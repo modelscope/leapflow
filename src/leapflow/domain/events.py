@@ -15,7 +15,7 @@ PRIORITY_NORMAL: int = 3     # Default: clipboard, scroll, etc.
 PRIORITY_LOW: int = 2        # Background: filesystem changes
 PRIORITY_DEFERRED: int = 1   # System: unmapped / internal
 
-PRE_NORMALIZED_EVENT_PREFIXES: tuple[str, ...] = ("gateway.", "daemon.", "hw.")
+PRE_NORMALIZED_EVENT_PREFIXES: tuple[str, ...] = ("gateway.", "daemon.", "hw.", "model.")
 """Event-type prefixes whose producers already emit normalized types.
 
 Every normalizer passes these through unchanged, because downstream consumers --
@@ -46,6 +46,41 @@ class SystemEvent:
     timestamp: float  # Wall-clock (time.time()); for storage/display only, NOT for ordering.
     platform_hint: str = ""
     priority: int = PRIORITY_NORMAL
+
+
+@dataclass(frozen=True)
+class RecordScope:
+    """Exact caller ownership for private, non-activating observations."""
+
+    profile_id: str
+    workspace_id: str
+    session_id: str
+
+
+@dataclass(frozen=True)
+class RecordAdmission:
+    """Receipt from the unified signal boundary; payload contains metadata only."""
+
+    admitted: bool
+    reason: str
+    scope: RecordScope
+    event_type: str
+    payload_json: str = "{}"
+
+
+@runtime_checkable
+class RecordNoiseGate(Protocol):
+    """Attribute-based noise filtering at private record admission."""
+
+    def should_pass(self, event: SystemEvent) -> bool: ...
+
+
+@runtime_checkable
+class RecordSignalPort(Protocol):
+    async def admit_record(
+        self, event_type: str, payload: Dict[str, Any], *, scope: RecordScope,
+        dedup_key: str, noise_gate: RecordNoiseGate,
+    ) -> RecordAdmission: ...
 
 
 @dataclass(frozen=True)

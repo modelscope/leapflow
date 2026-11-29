@@ -54,6 +54,15 @@ _RUN_SCHEMA: dict[str, Any] = {
                 f"{DEFAULT_RUN_TIMEOUT_S:g}, max {MAX_RUN_TIMEOUT_S:g})"
             ),
         },
+        "export_evidence": {
+            "type": "boolean",
+            "description": (
+                "Opt-in only for a fresh passive perceive.snapshot. Ask before retaining the "
+                "shared image in this private session cache (TTL at most 300s, capped by native "
+                "validity; quota 64 MiB). Returns opaque artifact IDs for model_query; never "
+                "sends an image to the primary chat model. Both frame-sharing switches required."
+            ),
+        },
         "candidates": {
             "type": "array", "minItems": 1, "maxItems": 8,
             "items": {"type": "object", "required": ["id", "args"],
@@ -73,6 +82,20 @@ _RUN_SCHEMA: dict[str, Any] = {
                                               "direction": {"type": "string", "enum": ["min", "max"]}}}]}},
             },
             "description": "Lexicographic advertised metrics, default joint_margin max, joint_travel min, tcp_distance_mm min. Verified candidates rank first.",
+        },
+        "consultation_refs": {
+            "type": "array", "maxItems": 8,
+            "items": {"type": "object", "additionalProperties": False,
+                      "required": ["call_id", "disposition"],
+                      "properties": {
+                          "call_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                          "disposition": {"type": "string", "enum": ["adopted", "overridden", "unused"]},
+                      }},
+            "description": (
+                "Optional explicit attribution to consultation.call_id from this session/task. "
+                "Declare adopted, overridden, or unused advice for this plan. Metadata only: "
+                "does not execute advice, grant permission, or establish measured task success."
+            ),
         },
         "approved_plan": {
             "type": "object",

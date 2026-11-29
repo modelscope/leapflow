@@ -34,7 +34,10 @@ Replay determinism is the load-bearing design constraint, and two facts shape it
 
 The model touches static ``setpoint``/``homed`` channels and one simulated
 multi-candidate sequence. Its selected digest-bound plan is also checked directly
-on the node, independently of the model-facing result budget.
+on the node, independently of the model-facing result budget. Further phases
+capture consented snapshot/clip evidence and exercise both primary adoption and
+override of visible advisory scores through the same daemon and aggregate budget.
+Only provider responses and cameras are simulated; this proves wiring, not quality.
 Persistence of the streaming channel's durable windows is verified through the
 daemon's board digest (``storage.windows_written``, ``counts.series``), which
 reads ``channel_history()`` — the identical data path that populates
@@ -45,8 +48,12 @@ the daemon-exclusive DuckDB file (2.1 LocalConnectionHolder migration).
 from __future__ import annotations
 
 import asyncio
+import base64
+import importlib.util
 import json
 import shutil
+import socket
+import time
 from contextlib import AsyncExitStack
 import tempfile
 from pathlib import Path
@@ -54,8 +61,8 @@ from typing import Any
 
 import pytest
 
-from tests._harness.cassette_proxy import answer, scripted, tool_call
-from tests._harness.journey import JourneyFactory
+from tests._harness.cassette_proxy import ScriptedTurn, answer, scripted, tool_call
+from tests._harness.journey import Journey, JourneyFactory
 from tests._harness.leapd import await_for
 from tests._harness.planning import placement
 from tests._harness.skill_stubs import ARM_ID, SEQUENCE, WORKCELL_ID, move_by
@@ -65,6 +72,8 @@ SUBJECT_PATHS = (
     "src/leapflow/hardware/",
     "src/leapflow/dashboard/",
     "src/leapflow/monitor/",
+    "src/leapflow/llm/",
+    "src/leapflow/tools/model_tools.py",
 )
 
 # The journey exercises the hardware data/approval/observation wiring across a
@@ -204,12 +213,211 @@ def _detail(events: list[Any], tool_name: str) -> Any:
     return [event.type for event in events]
 
 
+async def _qualified_provider(journey: Journey, stack: AsyncExitStack, root: Path) -> Any:
+    """An offline deployment receipt, real isolated provider and owning node registry.
+
+    The receipt represents synthetic qualification evidence, not live/native parity.
+    All provider traffic shares the journey proxy's unchanged aggregate budget.
+    """
+    from leapflow.config import Settings
+    from leapflow.hardware.context import Channel, ContextProvenance, HardwareContext, TransportRef
+    from leapflow.hardware.model_contract import ModelInfo
+    from leapflow.hardware.model_qualification import deployment_action, qualification_binding
+    from leapflow.hardware.registry import HardwareRegistry, HardwareSettings
+    from leapflow.hardware.verification import EvidenceBundle
+    from leapflow.layout import build_layout
+    from leapflow.llm.services.composition import model_transport_factories
+    from leapflow.llm.services.config import parse_services
+    from leapflow.llm.services.runtime import ModelServiceRuntime
+    from leapflow.security.approval import ApprovalDecision
+    from leapflow.security.grants import ApprovalAuditLog
+    from leapflow.security.orchestrator import ApprovalOrchestrator
+
+    info = ModelInfo("grounding", "r8-fixture", "1", "sha256:r8-fixture", "r8-instance")
+    spec = parse_services({"native": {
+        "schema_version": 1, "provider": "openai", "base_url": journey.proxy.base_url,
+        "model": "fixture-native", "task": "grounding", "auth": {"mode": "none"},
+        "processing_location": "local", "identity": {"mode": "server_reported"},
+        "model_info": info.to_dict(), "deployment": {
+            "engine_version": "offline-fixture-1", "adapter_digest": "sha256:r8-adapter",
+            "qualification_ref": "r8-qualification"},
+    }})[0]
+    layout = build_layout(root)
+    profile = layout.ensure(profile_id="default")
+    settings = Settings("", "", "", 0, True, root / "signals.duckdb", "INFO",
+                        llm_services=(spec,), layout=layout, profile_layout=profile,
+                        profile_manifest=profile.load_manifest(), workspace_root=root)
+    owner = ModelServiceRuntime.from_settings(settings)
+    registry = HardwareRegistry(HardwareSettings(
+        enabled=True, stream_enabled=False, instrument_db_path=str(root / "instrument.duckdb")),
+        providers=(), transport_factories=model_transport_factories(owner, settings, lambda: registry.evidence_store))
+    registry.scope.async_effect(owner.aclose)
+    stack.push_async_callback(registry.close_all)
+    context = HardwareContext(
+        device_id="native_model", display_name="R8 Qualified Fixture", halt_supported=False,
+        transport=TransportRef(kind="model_service", config={
+            "backend": "provider", "service": "native", "task": "grounding"}),
+        channels=(Channel(channel_id="model.info", direction="read", quantity="model_metadata"),),
+        provenance=ContextProvenance(verified_by="offline-qualification-fixture"))
+    registry.register_external_contexts("offline_model", (context,))
+    assert registry.load().admitted == ("native_model",)
+    audit = ApprovalAuditLog(profile.approval.audit_path)
+
+    class Operator:
+        async def request_approval(self, request: Any) -> ApprovalDecision:
+            assert request.action.kind == "device.configure"
+            return ApprovalDecision.ALLOW_ONCE
+
+    action = deployment_action(qualification_binding(spec, info))
+    assert (await ApprovalOrchestrator(Operator(), audit=audit).evaluate(action)).user_consent
+    await registry.evidence_store.record(EvidenceBundle(
+        "r8-qualification", "model_qualification", "native", time.time(), None, None, (),
+        metadata={"model_qualification": {
+            "schema_version": 1, "binding": qualification_binding(spec, info),
+            "expires_at": time.time() + 120, "revoked": False, "identity_insertion": "runtime",
+            "native_parity": True, "approval_action_id": action.action_id}}))
+    transport = await registry.transport("native_model")
+    result = await transport.infer({"image": base64.b64encode(b"\xff\xd8r8-fixture").decode(), "queries": ["cup"]})
+    assert result.detections == () and result.model == info.identity
+    assert transport.model_info.details["service_basis"]["generation"] == 1
+    return registry
+
+
+def _media_script() -> tuple[ScriptedTurn, ...]:
+    """Both choices share one daemon but retain evidence in their own sessions."""
+    declaration = {
+        "goal": "Compare these two options using the admitted evidence.",
+        "candidates": [{"id": "a", "description": "Keep the current option."},
+                       {"id": "b", "description": "Use the alternative."}],
+        "state": {"measured": False},
+    }
+    recommendation = {"selected_id": "a", "ranking": ["a", "b"],
+                      "candidate_scores": [{"id": "a", "score": 0.8}, {"id": "b", "score": 0.2}]}
+    captures = (
+        tool_call("hw_skill_run", workcell="r9/piper_cell", skill="perceive.snapshot",
+                  args={"camera": "camera", "overlay": False}, share_frames=True, export_evidence=True),
+        answer("SNAPSHOT_RETAINED"),
+        tool_call("hw_skill_run", workcell="r9/piper_cell", skill="perceive.clip",
+                  args={"camera": "camera", "seconds": 2, "max_side": 64},
+                  share_frames=True, export_evidence=True),
+        answer("CLIP_RETAINED"),
+    )
+    turns = []
+    for final in ("PRIMARY_ADOPTS_A", "PRIMARY_OVERRIDES_WITH_B"):
+        turns.extend((*captures,
+            tool_call("model_query", service_id="fixture", input=declaration,
+                      artifacts={"snapshot": "CURRENT_IMAGE", "clip": "CURRENT_VIDEO"}),
+            answer(json.dumps(recommendation)), answer(final),
+        ))
+    return tuple(turns)
+
+
+async def _media_node(root: Path, stack: AsyncExitStack) -> tuple[Any, str, int]:
+    """An observe-only camera owner, sharing the hardware journey's lifecycle."""
+    from leapflow.hardware.lhp.permit import PermitIssuer, generate_keypair
+    from leapflow.hardware.lhp.server import WRITE_MODE_OBSERVE_ONLY
+    from leapflow.hardware.skills.builtin.clip import Clip
+    from leapflow.hardware.skills.builtin.scene import Snapshot
+    from tests._harness.skill_stubs import CAMERA_ID, WORKCELL_YAML, SimRgbdCamera
+    from test_skill_tools import _Node
+
+    private, _ = generate_keypair()
+    cell = {**WORKCELL_YAML, "roles": {**WORKCELL_YAML["roles"], "camera": CAMERA_ID}, "share_frames": True}
+    node = _Node(root, PermitIssuer(private), node_id="r9", write_mode=WRITE_MODE_OBSERVE_ONLY,
+                 cell=cell, node_skills=(Snapshot(), Clip()), devices={CAMERA_ID: SimRgbdCamera()})
+    stack.callback(node.registry.calibration_store.close)
+    stack.push_async_callback(node.runtime.close)
+    stack.push_async_callback(node.server.stop)
+    host, port = await node.server.start(host="127.0.0.1", port=0)
+    return node, host, port
+
+
+def _media_blocks(request: dict[str, Any], kind: str) -> list[dict[str, Any]]:
+    return [block for message in request.get("messages", [])
+            if isinstance(message.get("content"), list) for block in message["content"]
+            if isinstance(block, dict) and block.get("type") == kind]
+
+
+def _assert_media_advice(requests: list[dict[str, Any]], session: str) -> None:
+    primary = [request for request in requests if request["model"] == "cassette-model"]
+    specialist = [request for request in requests if request["model"] == "fixture-specialist"]
+    assert len(specialist) == 1
+    advice = [json.loads(message["content"]) for message in primary[-1]["messages"]
+              if message.get("role") == "tool" and isinstance(message.get("content"), str)
+              and '"selected_id"' in message["content"]]
+    assert len(advice) == 1, "primary must receive actual advice before adopting or overriding it"
+    assert advice[-1]["result"] == {"selected_id": "a", "ranking": ["a", "b"],
+        "candidate_scores": [{"id": "a", "score": 0.8}, {"id": "b", "score": 0.2}]}
+    assert advice[-1]["provenance"]["advisory"] is True
+    assert advice[-1]["provenance"]["scores_calibrated"] is False
+    assert advice[-1]["provenance"]["physical_authority"] is False
+    assert advice[-1]["consultation"]["call_id"]
+    assert not any(_media_blocks(request, "video_url") for request in primary)
+    images = [block["image_url"]["url"] for request in requests
+              if request["model"] == "cassette-model" for block in _media_blocks(request, "image_url")]
+    specialist_images = _media_blocks(specialist[0], "image_url")
+    assert len(specialist_images) == 1 and specialist_images[0]["image_url"]["url"] in images
+    assert len(_media_blocks(specialist[0], "video_url")) == 1
+    envelope = json.loads(specialist[0]["messages"][-1]["content"][0]["text"])
+    assert envelope["context"]["session_id"] == session
+    assert set(envelope["artifact_order"]) == {"snapshot", "clip"}
+
+
+async def _media_phases(journey: Journey, node: Any, requests: list[dict[str, Any]]) -> None:
+    client = journey.client()
+    workspace = journey.workspace("media")
+    session = "r8-media-adopt"
+    declaration = workspace / "service.json"
+    declaration.write_text(json.dumps({"schema_version": 1, "provider": "openai", "base_url": journey.proxy.base_url,
+        "model": "fixture-specialist", "task": "decision", "auth": {"mode": "none"},
+        "processing_location": "local", "media": {"max_images": 4, "max_videos": 1}}))
+    configured = await client.command_execute("config", f"llm services set fixture --file {declaration}", session_id=session)
+    assert configured.get("ok"), configured
+    for choice, final in (("adopt", "PRIMARY_ADOPTS_A"), ("override", "PRIMARY_OVERRIDES_WITH_B")):
+        with journey.phase(f"advisory discretion: {final}"):
+            session = f"r8-media-{choice}"
+            workspace = journey.workspace(f"media-{choice}")
+            offset = len(requests)
+            before = journey.proxy.stats.call_count
+            for prompt in ("Capture and retain a snapshot without motion.", "Capture and retain a bounded clip without motion."):
+                with journey.phase(prompt):
+                    events = await _drive_with_auto_approval(client, f"/r8-capture {prompt}", session_id=session, workspace=str(workspace))
+                    assert _completed_ok(events, "hw_skill_run"), journey.daemon.tail_log()
+                    assert any(event.type == "approval_request" for event in events)
+            assert journey.proxy.stats.call_count - before == 4  # No automatic specialist consultation.
+            detail = await client.session_detail(session, workspace_root=str(workspace))
+            assert detail.get("ok"), detail
+            retained = [json.loads(message["content"])["evidence"] for message in detail["messages"]
+                        if message.get("role") == "tool" and message.get("tool_name") == "hw_skill_run"]
+            references = [{"kind": item["kind"], "artifact_id": item["artifact_id"]} for item in retained
+                          if item.get("status") == "retained"]
+            assert {item["kind"] for item in references} == {"image", "video"}
+            before = journey.proxy.stats.call_count
+            prompt = ("/r8-compare Compare the alternatives using these selected artifacts; you decide what to adopt.\n"
+                      "Selected retained artifacts: " + json.dumps(references))
+            events = await _drive_with_auto_approval(client, prompt,
+                                                    session_id=session, workspace=str(workspace))
+            assert _completed_ok(events, "model_query"), _detail(events, "model_query")
+            assert any(event.type == "approval_request" for event in events)  # Distinct egress consent.
+            assert journey.proxy.stats.call_count - before == 3
+            history = await client.session_history(session_id=session)
+            assert final in json.dumps(history)
+            _assert_media_advice(requests[offset:], session)
+            assert not node.sim.batches and not node.runtime.status()
+
 
 @pytest.mark.asyncio
 async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
     devices_dir = Path(tempfile.mkdtemp(prefix="lfj-r8dev-"))
     (devices_dir / f"{DEVICE_ID}.yaml").write_text(DEVICE_YAML, encoding="utf-8")
     stack = AsyncExitStack()
+    # Reserve a not-yet-listening loopback endpoint. The daemon keeps it as a
+    # pending fleet node until the final phase; no specialist traffic escapes
+    # the journey's time/call/token accounting during setup.
+    reserved = socket.socket()
+    reserved.bind(("127.0.0.1", 0))
+    native_port = reserved.getsockname()[1]
+    stack.callback(reserved.close)
     try:
         registry, runtime = await stack.enter_async_context(placement(devices_dir / "planning"))
         # Build the declaration-only advisory before the journey's fixed transport budget.
@@ -219,17 +427,22 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
                              write_mode=WRITE_MODE_TRUSTED_V1)
         host, port = await node.start(host="127.0.0.1", port=0)
         stack.push_async_callback(node.stop)
+        media = None
+        media_endpoints = []
+        if all(importlib.util.find_spec(name) is not None for name in ("cv2", "numpy")):
+            media, media_host, media_port = await _media_node(devices_dir / "media", stack)
+            media_endpoints.append({"node_id": "r9", "endpoint": f"tcp://{media_host}:{media_port}"})
         # Startup fetches the actual socket declaration; keep its owner loop responsive.
         journey = await asyncio.to_thread(lambda: journeys(
             "r8_hardware",
             script=scripted(
                 # Phase 1: discover
-                tool_call("hw_list"),
-                tool_call("hw_describe", device_id=DEVICE_ID),
-                answer("Discovered the simulated bench and read its channel limits."),
-                # Phase 3: read
-                tool_call("hw_read", device_id=DEVICE_ID, channel_id=SETPOINT),
-                answer("Read the setpoint channel."),
+                ScriptedTurn(tool_calls=(
+                    {"name": "hw_list", "arguments": {}},
+                    {"name": "hw_describe", "arguments": {"device_id": DEVICE_ID}},
+                    {"name": "hw_read", "arguments": {"device_id": DEVICE_ID, "channel_id": SETPOINT}},
+                )),
+                answer("Discovered the bench, its channel limits and current setpoint."),
                 # Phase 4a: readiness hard stop (homed=false)
                 # The engine hard-stops the turn on a permission hard-stop payload,
                 # so the model is never asked for a follow-up answer after this.
@@ -237,9 +450,7 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
                 # Phase 4b: init / homing
                 tool_call("hw_configure", device_id=DEVICE_ID, channel_id=HOMED, value=True),
                 answer("Homed the device; the readiness gate is now satisfied."),
-                # Phase 4c: dry-run preview after homing
-                tool_call("hw_actuate", device_id=DEVICE_ID, channel_id=SETPOINT, value=55.0, dry_run=True),
-                answer("Dry run confirmed the setpoint command is feasible after homing."),
+                # Phase 4c uses the existing board/daemon dry-run RPC without an LLM round.
                 # Phase 5: actuate with approval (homed=true)
                 tool_call("hw_actuate", device_id=DEVICE_ID, channel_id=SETPOINT, value=65.0),
                 answer("Commanded the setpoint through the approval path."),
@@ -255,11 +466,32 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
                                   {"op": "move", "relative": {"dz": -995}}]}},
                           ], selection={"order": ["tcp_distance_mm"]}),
                 answer("Executed exactly the selected simulated sequence through approval."),
+                # Qualified specialist admission (three describes), then describe + infer.
+                *(answer(json.dumps({"model_info": {
+                    "task": "grounding", "name": "r8-fixture", "version": "1",
+                    "checksum": "sha256:r8-fixture", "instance": "r8-instance"}})) for _ in range(4)),
+                answer(json.dumps({"detections": [], "infer_ms": 1, "model": {
+                    "name": "r8-fixture", "version": "1", "checksum": "sha256:r8-fixture",
+                    "instance": "r8-instance"}})),
+                # A concurrent fleet health probe can consume the one remaining call.
+                answer(json.dumps({"model_info": {
+                    "task": "grounding", "name": "r8-fixture", "version": "1",
+                    "checksum": "sha256:r8-fixture", "instance": "r8-instance"}})),
             ),
             deadline_s=90.0,
-            max_llm_calls=15,
+            # Aggregate of the existing 15-call hardware and two 7-call media
+            # paths; one daemon/deadline, with no increase to the combined ceiling.
+            max_llm_calls=29 if media is not None else 15,
             max_llm_tokens=300_000,
             requires_scripted_responses=True,
+            skill_tools={
+                "r8-discover": ("hw_list", "hw_describe", "hw_read"),
+                "r8-actuate": ("hw_actuate",),
+                "r8-configure": ("hw_configure",),
+                "r8-program": ("hw_skill_run",),
+                "r8-capture": ("hw_skill_run",),
+                "r8-compare": ("model_query",),
+            },
             extra_env={
                 "LEAPFLOW_HARDWARE_ENABLED": "1",
                 "LEAPFLOW_HARDWARE_DEVICES_DIR": str(devices_dir),
@@ -269,8 +501,12 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
                 # second device would invalidate the cassette on every new runner.
                 "LEAPFLOW_HARDWARE_PROVIDERS": "yaml",
                 "LEAPFLOW_HARDWARE_FLEET_NODES": json.dumps([
-                    {"node_id": "r8_planning", "endpoint": f"tcp://{host}:{port}"}
+                    {"node_id": "r8_planning", "endpoint": f"tcp://{host}:{port}"},
+                    {"node_id": "r8_native", "endpoint": f"tcp://127.0.0.1:{native_port}"},
+                    *media_endpoints,
                 ]),
+                "LEAPFLOW_HARDWARE_SHARE_FRAMES": "true",
+                "LEAPFLOW_LLM_SUPPORTS_VISION": "true",
                 # Memory prefetch injects a "## Recent Context" block into the
                 # system prompt from the profile's signal store, and that store
                 # picks up ambient desktop events (a focus switch to loginwindow)
@@ -290,13 +526,18 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
                 "LEAPFLOW_HARDWARE_DOWNSAMPLE_INTERVAL_S": "1",
             },
         ))
+        from tests._harness.media_replay import bind_media_response
+
+        raw_requests: list[dict[str, Any]] = []
+        if media is not None:
+            bind_media_response(journey.proxy, raw_requests)
         workspace = journey.workspace("bench")
         client = journey.client(timeout_s=120.0)
 
         with journey.phase("discover: list and describe the simulated bench"):
             events = await _drive_with_auto_approval(
                 client,
-                "List the connected hardware devices, then describe bench_r8 in full.",
+                "/r8-discover List the connected hardware devices, describe bench_r8, and read its setpoint channel.",
                 session_id=SESSION,
                 workspace=str(workspace),
             )
@@ -304,6 +545,7 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
             # A successful describe proves the device and its channels were admitted:
             # an unknown device would complete with ok=False instead.
             assert _completed_ok(events, "hw_describe"), _detail(events, "hw_describe")
+            assert _completed_ok(events, "hw_read"), _detail(events, "hw_read")
 
         with journey.phase("sample: wait for the sampling loop to land windows"):
             # After 2.1 (ReadingStore → LocalConnectionHolder) the daemon holds an
@@ -316,13 +558,8 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
             await asyncio.sleep(2.0)
 
         with journey.phase("read: setpoint value confirms tool pipeline"):
-            events = await _drive_with_auto_approval(
-                client,
-                "Read the current value of the setpoint channel on bench_r8.",
-                session_id=SESSION,
-                workspace=str(workspace),
-            )
-            assert _completed_ok(events, "hw_read"), _detail(events, "hw_read")
+            reading = await client.hardware_read(DEVICE_ID, SETPOINT)
+            assert reading["ok"] and reading["value"] == 50.0, reading
             # Durable window persistence for the streaming sensor was already
             # verified in the sample phase via board digest (storage.windows_written
             # and counts.series).  A streaming read cannot be scripted because its
@@ -333,7 +570,7 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
         with journey.phase("readiness: unready write is hard-stopped before approval"):
             events = await _drive_with_auto_approval(
                 client,
-                "Actuate the bench_r8 setpoint to 60.",
+                "/r8-actuate Actuate the bench_r8 setpoint to 60.",
                 session_id=SESSION,
                 workspace=str(workspace),
             )
@@ -357,31 +594,25 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
         with journey.phase("init: homing satisfies the readiness gate"):
             events = await _drive_with_auto_approval(
                 client,
-                f"Configure the {DEVICE_ID} {HOMED} channel to true to complete homing.",
+                f"/r8-configure Configure the {DEVICE_ID} {HOMED} channel to true to complete homing.",
                 session_id=SESSION,
                 workspace=str(workspace),
             )
             assert _completed_ok(events, "hw_configure"), _detail(events, "hw_configure")
 
         with journey.phase("preview: dry run confirms feasibility without writing"):
-            events = await _drive_with_auto_approval(
-                client,
-                f"Preview an actuate of {DEVICE_ID} setpoint to 55, dry run only.",
-                session_id=SESSION,
-                workspace=str(workspace),
-            )
+            preview = await client.hardware_write_request(DEVICE_ID, SETPOINT, 55.0)
+            assert preview["ok"], preview
+            assert not preview.get("approval_pending"), preview
             # The dry run returns ok=True because the homed interlock now holds,
             # but never reaches the approval gate or the device: ok with no
             # approval_request proves the dry-run short-circuit.
-            assert _completed_ok(events, "hw_actuate"), _detail(events, "hw_actuate")
-            assert not any(e.type == "approval_request" for e in events), (
-                "a dry run must return before consent is sought"
-            )
+            # The next actual write still emits its own routed approval request.
 
         with journey.phase("actuate: setpoint write is routed through daemon approval"):
             events = await _drive_with_auto_approval(
                 client,
-                "Actuate the bench_r8 setpoint to 65.",
+                "/r8-actuate Actuate the bench_r8 setpoint to 65.",
                 session_id=SESSION,
                 workspace=str(workspace),
             )
@@ -437,7 +668,7 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
             assert not transport.write_log
             events = await _drive_with_auto_approval(
                 client,
-                "On r8_planning/piper_cell, supply task-equivalent complete alternatives that "
+                "/r8-program On r8_planning/piper_cell, supply task-equivalent complete alternatives that "
                 "end 5 mm above the current TCP. Select by TCP distance and execute one.",
                 session_id=SESSION, workspace=str(workspace),
             )
@@ -455,6 +686,47 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
             assert [c["status"] for c in report["candidates"]] == ["feasible", "feasible", "refused"]
             assert report["evidence"]["state_reads"] == 1 and report["evidence"]["llm_calls"] == 0
             assert run.outcome.ok and not runtime._plans
+
+        with journey.phase("provider: qualified isolated inference"):
+            before = journey.proxy.stats.call_count
+            native_registry = await _qualified_provider(journey, stack, devices_dir / "native")
+            assert journey.proxy.stats.call_count - before == 5
+
+        if media is not None:
+            with journey.phase("media: scoped capture and optional advice without motion authority"):
+                # The native fleet endpoint stays reserved until all primary
+                # requests finish, so disconnect timing cannot change their context.
+                # Reset only synthetic responses, never aggregate accounting.
+                journey.proxy._script = scripted(*_media_script())
+                await _media_phases(journey, media, raw_requests)
+
+        with journey.phase("provider: qualified metadata crosses the existing fleet read RPC"):
+            journey.proxy._script = scripted(answer(json.dumps({"model_info": {
+                "task": "grounding", "name": "r8-fixture", "version": "1",
+                "checksum": "sha256:r8-fixture", "instance": "r8-instance"}})))
+            reserved.close()
+            native_node = LhpNodeServer(native_registry, node_id="r8_native")
+            await native_node.start(host="127.0.0.1", port=native_port)
+            stack.push_async_callback(native_node.stop)
+            assert (await client.hardware_fleet_reconnect("r8_native"))["ok"]
+
+            async def _native_metadata() -> dict[str, Any] | None:
+                reading = await client.hardware_read("r8_native__native_model", "model.info")
+                # Reconnect may report a registration already in flight. Wait
+                # only for that admission, not for a failed provider inference.
+                if reading.get("code") == "unknown_channel":
+                    return None
+                assert reading["ok"], reading
+                return reading
+
+            reading = await await_for(_native_metadata, timeout_s=10.0, interval_s=0.1,
+                                      what="native fleet channel admission")
+            assert reading["device_id"] == "r8_native__native_model"
+            assert reading["value"]["instance"] == "r8-instance"
+            assert reading["value"]["service_basis"]["qualification_ref"] == "r8-qualification"
+            native_calls = [r for r in journey.proxy.stats.requests if r["model"] == "fixture-native"]
+            assert 5 <= len(native_calls) <= 6
+            assert all(not r.get("stream", False) for r in native_calls)
 
         journey.finish()
     finally:

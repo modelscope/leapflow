@@ -165,11 +165,25 @@ omit approval/idempotency metadata.
 | Key | Type | Purpose |
 |-----|------|---------|
 | `category` | `str` | PCD disclosure grouping |
+| `disclosure` | `str` | `"bootstrap"` or `"on_demand"`; omitted values default to `"on_demand"`, independently of risk or schema cost |
 | `risk_level` | `str` | `"read_only"` / `"low"` / `"medium"` / `"high"` |
 | `schema_cost` | `str` | `"low"` / `"medium"` / `"high"` — token cost hint for PCD |
 | `requires_approval` | `bool` | Whether the engine gates this tool behind approval |
 | `mutates_state` | `bool` | Auto-populated from the field when `True` |
 | `execution_policy` | `str` | `read_only`, `mutating_idempotent`, `mutating_once`, or `external_side_effect`; undeclared policies fail safe as external |
+
+A published handler is discoverable, not automatically callable. With
+`agent.admission_policy=demand_driven` (default), fresh turns expose `self_describe`,
+`tool_search`, `tool_describe`, `capability_expand`, and policy-required emergency controls.
+Known names go directly to `tool_describe(tool_name="...")`; its `activate_tools` names are
+resolved against the owning frame's catalog/handler snapshot, never arbitrary schema bodies.
+Independent descriptions may be batched; category expansion remains available for broad work.
+Native and text-fallback dispatch both refuse unloaded tools with recoverable
+`capability_unavailable` feedback and an exact discovery route. Activation grants no approval,
+trust, or side-effect exemption. Explicitly invoked SKILL.md dependencies or a validated
+current-turn plan may preload exact tools; earlier turns do not preload their categories.
+The `legacy` rollout value rolls back disclosure behavior only, not turn ownership,
+canonical finalization, or scope isolation.
 
 ### 2.3 GatewayAdapterPlugin Protocol
 
@@ -245,6 +259,172 @@ class LLMProviderPlugin(Protocol):
 ```
 
 LLM provider plugins support **entry_point discovery** via setuptools group `"leapflow.llm_providers"`.
+
+Primary inference accounting is caller-scoped. Providers can use `ProviderAttempt`
+from `llm/services/telemetry.py` around each actual request attempt, sharing one
+logical call ID across retries. Observe usage before extracting domain payloads;
+return `LLMChatResponse.inference_call_id` intact through response wrappers so the
+engine can deduplicate response-level accounting. Streaming recorders must not hold
+ContextVar tokens across yields. Accounting sinks and optional usage extraction
+must never change provider retry/failure behavior.
+
+Opaque providers remain supported: the owning LearningBridge records a
+`call_boundary` with unknown inner retry count. Combined usage reports observed
+attempts as a lower bound, `call_boundaries`, and `attempt_count_complete=False`;
+missing token usage stays unknown. Specialist services use runtime-owned accounting
+and suppress nested primary-provider records. Receipts contain no prompts or images,
+are admitted privately through the typed signal boundary, and remain bound to the
+owning profile/workspace/session. Neither usage nor advice grants physical authority.
+
+#### Structured model services
+
+A supported specialist uses a profile-only `llm.services` declaration and the existing
+`model_describe` / `model_query` tools, not a new provider or tool per model. See the
+[onboarding example](../../README.md#optional-read-only-model-specialists). OpenAI-compatible
+Chat Completions and Anthropic Messages are reused; serving-engine names do not determine
+client routing. Native processor/head execution and decoding belong on the serving side.
+
+The existing configuration plugin also exposes `config_model_service` before any specialist
+is configured. Per-ID `show/set/enable/disable/unset/check` reuse `ConfigService`; validation precedes
+`ApprovalOrchestrator.evaluate(runtime.configure)`, with the active ToolExecutionContext's
+session/turn and ID/key-only metadata. Durable writes reread under a cross-process lock;
+approval waits never hold the lock. File and inline text fixtures share staged validation.
+Runtime publication uses the existing profile-owner reload and per-turn catalog invalidation.
+The declaration's `enabled` is strictly boolean, defaulting to true when omitted. Toggle
+transactions merge only that field, preserving concurrent endpoint/budget/secret-ref edits.
+Disabled declarations remain discoverable; acquisition refuses before secret/provider/artifact
+access. Disabling or removing an ID irreversibly revokes prior handles, including late results;
+re-enabling creates fresh admission. Ordinary enabled edits preserve generation pinning.
+Durable save and effective runtime publication are separate outcomes; external processes reload
+through their existing entry points, not an additional watcher.
+Do not change the primary model or reroute a denied save through shell/file tools.
+
+The extension contracts are `runtime_checkable` Protocols in `llm/services/protocol.py`:
+
+| Contract | Responsibility |
+|----------|----------------|
+| `StructuredModelClient` | Cached `describe`, generation-pinned `acquire`, owned `aclose` |
+| `ServiceHandle` | Immutable `spec`, `generation`, `contract`, `codec_revision`, bounded `invoke(request, schema, validate=...)`, `aclose` |
+| `ServiceCodec` | Provider-native messages/options from `encode`; strict structured result from `decode` |
+| `TaskContract` (`llm/services/contracts.py`) | Domain schemas, semantic validation, evidence references, revision, description, and read-only/governed-actuation classification |
+| `ModelBackend` (`hardware/model_contract.py`) | Owned `open/close/describe/infer` binding behind existing `model_service` |
+
+Camera retention is composed through `SessionEvidenceSink` in `hardware/snapshot_evidence.py`,
+injected as `hardware_evidence_sink` into the hardware plugin. `EvidenceReference` and
+`EvidenceFailure` are frozen values; `EvidenceError` is mutable. Only the fresh passive
+snapshot's explicit `export_evidence` option invokes this sink. No model-supplied path,
+owner, base64, or URL is accepted as an artifact authority.
+
+`RecordSignalPort`, `RecordNoiseGate`, `RecordScope`, and `RecordAdmission` in `domain/events.py`
+define private RECORD admission. The production EventBus uses its normalizer/privacy
+boundary, noise gate, dedup, and redaction, returning a scoped receipt without global memory,
+subscriber delivery, or agent activation. Metadata only crosses that boundary. Bytes are
+validated and retained by the cache only after separate retention approval; refusal and
+no-op statuses remain visible to the hardware caller. `hardware.snapshot_evidence` bounds
+TTL/quota/media/cleanup and is read per export; frame-sharing switch changes still require restart.
+The Context owns the sink's EffectScope and closes it in both runtime modes. Cancellation
+suppresses references and schedules cleanup for disk work that cannot be preempted.
+
+`ServiceSpec`, `ServiceLimits`, and `StructuredResult` are immutable. Expected refusals
+use mutable `ServiceError` carrying a frozen `ServiceFailure`; tool adapters convert them
+into the existing typed failure/recovery boundary. Never execute generated tool calls.
+
+`LLMProviderRegistry.create_isolated(provider_id, config)` bypasses the primary provider
+cache. A specialist-capable provider must accept the supplied bounded HTTP client and
+provider-wrapper `max_retries=1` (one attempt), disable SDK retries (`max_retries=0`),
+and implement `AsyncCloseableProvider.aclose`; unsupported capabilities refuse. The
+service runtime owns retries, total work deadline, byte/decompression limits, concurrency,
+queue admission, and cleanup. Default limits are 5 seconds, one attempt, one
+in-flight request, no queue, 8 MiB request, 2 MiB response, and 1,024 output tokens.
+Approval waits do not consume inference work time. Calls are nonstreaming.
+
+A plugin declares `model_services`, `settings`, `model_approval_gate`, and `effect_scope`
+in `dependencies` and accepts them through `bind_runtime`, without capturing global
+settings or opening clients at import time. Use the existing wrapper in
+`plugins/tool_plugins/model_services.py` as a reference: domain behavior lives in
+`tools/model_tools.py`; publication and cleanup belong to the plugin wrapper.
+Acquire a handle for one consumer and release it in `finally`; register longer-lived
+cleanup with `effect_scope.async_effect(...)`. Register a codec using
+`ModelServiceRuntime.register_codec(name, codec)` and attach its returned undo callback
+to the registering plugin's scope. Register a domain contract with
+`ModelServiceRuntime.register_contract(contract)` and attach its returned undo in the
+same way. `TaskContract.schemas()` returns object input/output schemas;
+`validate_input(request)` and `validate_result(request, result)` enforce domain semantics;
+`evidence_references(request)` maps labels to caller-owned session cache IDs.
+The contract declares `task`, `revision`, `description`, and `classification`
+(`read_only` or `governed_actuation`). Built-in advisory contracts are domain-owned by
+`world_model`, geometry/actuation contracts by `hardware`, and composed with EffectScope
+cleanup. A new text contract can arrive through an ordinary dependency-bound plugin;
+new physical/tensor semantics still need qualified adapters.
+
+Task and codec names are structurally parsed at configuration bootstrap; composed
+CLI/chat/runtime admission resolves the registered provider, codec, and contract.
+Unknown contracts are unavailable, never implicitly advisory. Removing/replacing a
+provider, codec, or contract invalidates calls and late results. Contract registration
+identity and codec revision are pinned even when the same implementation is re-registered.
+
+`json.v1` supports `json_text`, OpenAI-compatible `json_schema`, and `tool_call` output;
+duplicate keys, excessive nesting, truncation, malformed results, and schema violations
+refuse. Strict OpenAI wire schemas require closed, explicitly typed objects. Optional
+domain fields compile to required nullable wire fields, and only optional nulls normalize
+back to absence before domain validation. Open/unrepresentable strict schemas refuse
+before HTTP; choose `json_text` or an admitted codec explicitly, with no silent downgrade.
+Anthropic seed is refused at admission; portable stop strings/lists become native
+`stop_sequences`. Images are shaped for the chosen provider. Unknown eligible candidate IDs refuse;
+predictions remain hypothetical and evaluations remain teacher assessments. Scores are
+uncalibrated unless separately qualified. `action_chunk` cannot execute via `model_query`.
+
+Artifact IDs resolve only within the caller's profile/workspace/session. Evidence must
+be sensitive, nonsyncable, checksum-bound, TTL-limited, and inside the owned session cache.
+File consent and network disclosure use `ApprovalOrchestrator.evaluate`; missing gates
+fail closed, and ownership/TTL/checksum are rechecked around consent and reads. Do not
+substitute paths, URLs, inline images, or a second approval interface. Localhost alone is
+not processing-locality evidence; unknown locality refuses sensitive media/evidence.
+
+For hardware, retain `kind: model_service` and explicitly choose `backend: provider` with
+`service: <ID>` and an existing model task. Bind `model_transport_factories` at the owning
+CLI/LHP registry; do not mutate process-global factories for one endpoint. The serving
+adapter must implement the `leapflow.model.v1.1` describe/infer envelope, supply actual
+native metadata, and insert checkpoint/instance identity outside generation. Managed
+qualification binds checkpoint, native metadata, effective service declaration, adapter,
+endpoint, locality, expiry, and operator approval. A YAML identity or successful fixture
+check is not qualification. Existing HCP/LHP skill consent, adaptation, SafetyShield,
+permits, leases, and controlled stops continue to govern physical use; no transparent
+native-model failover is permitted.
+
+Collaboration accounting uses frozen `InferenceAttempt`, `ConsultationRecord`, and
+`GovernedPlanRecord` values in `llm/services/telemetry.py`. `InferenceUsageSink` counts
+unique attempt IDs; `ConsultationLookup` resolves only admitted, exact profile/workspace/
+session/task references. Primary and specialist totals are separate, with a deduplicated
+combined view. Opaque provider boundaries are labeled `call_boundary`; their attempt counts
+are incomplete. Missing token usage stays unknown, including on failure or cancellation.
+Provider usage is retained before hardware payload extraction. Consultation `timing` records
+measured acquisition, approval evaluation/wait, artifact and codec encoding, provider-attempt
+network/inference, validation, queue, and cleanup intervals. Missing/unentered phases stay
+absent; network/inference sums attempts and excludes retry backoff. Nested captures forward
+phase samples only within their owning scope. Client ownership and pooling are unchanged.
+Telemetry defects are logged with tracebacks and never reclassified as provider or physical
+failures.
+
+`model_query` returns a consultation ID and canonical result digest. Optional
+`hw_skill_run.consultation_refs` entries are `{call_id, disposition}`, where disposition is
+`adopted`, `overridden`, or `unused`. This is explicit LLM attribution, not permission:
+unknown/foreign references remain unlinked, and ineligible advice cannot become eligible.
+Only verified node plans establish plan/permit identity. Later owner-scoped status/stop
+observations append immutable records with `origin_record_id` and the same confirmed run,
+workcell, and plan digest. Node grasp-verifier notes supply bounded `operation_verification`
+metadata with sensor/scene/calibration identity and complete-note digests; contact is not
+proof of lifting. Full-task success stays `unverified` pending independent rubric review.
+Model labels and teacher scores do not qualify as measured outcomes.
+
+The owning LearningBridge admits `model.inference_attempt`, `model.consultation`, and
+`model.plan_link` through private RECORD signals. Detached admission receipts are stored in
+transcript metadata even when result text is truncated. Replay excludes bulky receipts but
+retains compact consultation identity. Bounded feedback is retrieved through the normal
+tool surface outside the stable prompt prefix. Unified skill/delegate calls use the same
+governance; child identity is bound before calls, child artifacts/consultation authority
+stay child-owned, and only original-scope inference accounting is merged into parent totals.
+No mandatory consultation, second execution loop, or generated-action dispatch is introduced.
 
 ### 2.5 SelectionPolicyPlugin Protocol
 
@@ -397,7 +577,32 @@ def bind_runtime(self, **deps: Any) -> None:
 ```
 
 Available dependency names (wired by the daemon):
-`plugin_approval_gate`, `llm_provider`, `plugin_generation_enabled`, `plugin_install_dir`, `marketplace_client`, `marketplace_trusted_pubkeys`, `memory_manager`, `gateway_server`, `research_ledger`, `reentry_scheduler`, `file_read_gate`, `file_write_gate`, `desktop_gate`, `capability_catalog_provider`, `subagent_manager`.
+`plugin_approval_gate`, `llm_provider`, `plugin_generation_enabled`, `plugin_install_dir`, `marketplace_client`, `marketplace_trusted_pubkeys`, `memory_manager`, `gateway_server`, `research_ledger`, `reentry_scheduler`, `file_read_gate`, `file_write_gate`, `desktop_gate`, `capability_catalog_provider`, `subagent_manager`, `model_services`, `model_approval_gate`, `settings`, `effect_scope`.
+
+The shared `subagent_manager` does not own a caller's session. Production tool dispatch
+supplies `ToolExecutionContext` through `current_tool_context()`; unified delegation uses
+its live `run_subagent` callback and binds the child's parent to that context's session.
+A scoped call without an owning runner fails closed. This callback is internal execution
+context, not another `bind_runtime` dependency or a sandbox permission grant.
+Children use the same unified loop with fresh prompt, memory, compression, and dispatch
+state. Only explicitly delegated context enters the child; parent artifact references and
+approval authority are not inherited. `delegate_task` returns the persisted child
+`session_id`, `tool_calls`, and terminal status, including failures and cancellation;
+classified failures carry JSON-safe `failure` metadata. An advisory specialist result
+never dispatches model-generated actions or supplies an execution permit.
+
+Session-sensitive tools also use the owning `ToolExecutionContext` callbacks:
+`capability_catalog` reads the filtered frame snapshot, `evidence_detail` retrieves bounded
+session-local records, `research_ledger` selects the current task's notes, and
+`capability_knowledge` reads workspace/session-scoped observations. These are optional internal
+execution-context fields, not process-global ownership or sandbox permission grants.
+`tool_describe(include_observations=True)` explicitly retrieves scoped historical observations;
+ordinary description does not. `session_detail(message_ids=[...])` selects at most 32 exact
+messages with bounded content and truncation metadata. Foreign workspace/session data cannot
+substitute for absent evidence. Tool results remain observations; successful execution does
+not establish task usefulness, a verified fact, or a user preference. Completed-turn consumers
+receive the originating immutable `TurnOutcome`, including final visible answer, terminal
+status, current executions, scope, and captured telemetry, rather than reverse-scanning history.
 
 ### 3.3 Side-Effect-Free Import
 

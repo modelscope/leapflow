@@ -18,7 +18,7 @@ from typing import Any, Callable, List, Optional, Sequence
 
 from leapflow.monitor.delivery import BoundedFindingDelivery, DeliveryCandidate, DeliveryStore, DeliveryValidator, FindingPresentation
 from leapflow.monitor.event_bridge import EventBridge
-from leapflow.monitor.finding_store import FindingStore
+from leapflow.monitor.finding_store import FindingRetention, FindingStore
 from leapflow.monitor.producers import ProducerRegistry
 from leapflow.monitor.types import (
     EVENT_ERROR,
@@ -95,9 +95,12 @@ class _MonitorExecutor:
         services: Any,
         delivery: FindingPresentation,
         run_db: Any = None,
+        retention: FindingRetention | None = None,
     ) -> None:
         self._delivery = delivery
         self._run_db = run_db
+        self._retention = retention or FindingRetention()
+        self._next_prune_at = 0.0
         self._tasks = task_store
         self._findings = finding_store
         self._producers = producers
@@ -147,7 +150,22 @@ class _MonitorExecutor:
             logger.warning("monitor: persistence/delivery failed", exc_info=True)
             self._push(EVENT_ERROR, {"watch_id": spec.watch_id, "domain": spec.domain, "error": str(exc)})
             return {"ok": False, "error": str(exc)}
+        await self._maybe_prune()
         return {"ok": True, "findings": len(saved), "emitted": 0}
+
+    async def _maybe_prune(self) -> None:
+        """Bound finding history on the write path, at most once per interval."""
+        now = time.monotonic()
+        if now < self._next_prune_at:
+            return
+        self._next_prune_at = now + self._retention.interval_s
+        try:
+            removed = await self._db(lambda: self._findings.prune(self._retention, time.time()))
+        except Exception:  # noqa: BLE001 - retention is housekeeping, never a failed cycle
+            logger.warning("monitor: finding retention failed", exc_info=True)
+            return
+        if removed:
+            logger.info("monitor: pruned %d finding(s) beyond retention", removed)
 
     async def _db(self, fn: Callable[[], Any]) -> Any:
         return await self._run_db(fn) if self._run_db else await asyncio.to_thread(fn)
@@ -160,6 +178,10 @@ class _MonitorExecutor:
             existing = self._findings.find_dedup(finding.watch_id, finding.dedup_key) if finding.dedup_key else None
             if existing is not None:
                 finding = replace(finding, finding_id=existing.finding_id)
+                if finding.payload.get("notification") and not finding.payload.get("partial"):
+                    # A reoffered transition may carry this cycle's only complete
+                    # snapshot. Refresh its reference before persisting partial rows.
+                    self._findings.save(finding)
                 delivery = finding.delivery
                 withdrawn = delivery.withdrawn_keys
                 if delivery.key and not delivery.actionable and (not delivery.active or not delivery.current):
@@ -202,6 +224,7 @@ class MonitorManager:
         grace_seconds: float = 120.0,
         delivery_factory: Callable[[DeliveryStore, Optional[EmitFn], DeliveryValidator], FindingPresentation] | None = None,
         run_db: Any = None,
+        retention: FindingRetention | None = None,
     ) -> None:
         self._run_db = run_db
         self._task_store = TaskStore(holder)
@@ -219,6 +242,7 @@ class MonitorManager:
             services=services,
             delivery=self.delivery,
             run_db=run_db,
+            retention=retention,
         )
         self._scheduler = LocalScheduler(
             store=self._task_store,

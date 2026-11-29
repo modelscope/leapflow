@@ -125,35 +125,74 @@ def test_working_memory_snapshot_exposes_retention_and_eviction() -> None:
     assert snapshot["evicted_messages"] >= 1
 
 
-def test_session_resume_restores_persisted_tool_evidence() -> None:
-    from types import SimpleNamespace
+def test_session_resume_restores_persisted_tool_evidence(tmp_path) -> None:
+    from dataclasses import replace
+    from test_session_factory import _build_base_engine, _EchoLLM
+    from leapflow.storage.conversation_store import DuckDBConversationStore
 
-    from leapflow.engine.session_persistence import SessionPersistence
+    engine, memory = _build_base_engine(str(tmp_path), _EchoLLM())
+    engine._settings = replace(engine._settings, workspace_root=tmp_path)
+    store = DuckDBConversationStore(tmp_path / "conversation.duckdb")
+    engine.set_conversation_store(store)
+    try:
+        store.create_session("session-1", cwd=str(tmp_path))
+        store.append_message("session-1", "user", "Research the topic",
+                             metadata={"turn_id": "turn-1", "message_kind": "request"})
+        evidence = store.append_message("session-1", "tool",
+            '{"ok": true, "kind": "web_fetch_evidence", "text": "source finding"}',
+            tool_name="web_fetch", metadata={"turn_id": "turn-1"})
+        store.append_message("session-1", "assistant", "Initial findings",
+                             metadata={"turn_id": "turn-1", "message_kind": "final"})
+        assert engine.load_session("session-1") is True
+        restored = "\n".join(str(message["content"]) for message in engine._wm.as_chat_messages())
+        assert "source finding" not in restored
+        assert len(engine._wm.completed_dialogue()) == 2
+        detail = engine._session_persistence.evidence_detail("session-1", message_ids=[evidence.message_id])
+        assert "source finding" in detail["messages"][0]["content"]
+        assert detail["messages"][0]["metadata"]["turn_id"] == "turn-1"
+        assert not engine._session_persistence.evidence_detail("foreign", message_ids=[evidence.message_id])["ok"]
+        engine._settings = replace(engine._settings, workspace_root=tmp_path / "foreign")
+        assert not engine.load_session("session-1")
+    finally:
+        store.close()
+        memory.close()
 
-    class Store:
-        def get_messages(self, session_id: str, limit: int = 500):
-            assert session_id == "session-1" and limit == 500
-            return [
-                SimpleNamespace(role="user", content="Research the topic", tool_name=""),
-                SimpleNamespace(
-                    role="tool",
-                    content='{"ok": true, "kind": "web_fetch_evidence", "text": "source finding"}',
-                    tool_name="web_fetch",
-                ),
-                SimpleNamespace(role="assistant", content="Initial findings", tool_name=""),
-            ]
 
-    wm = WorkingMemoryProvider(max_tokens=2_048)
-    engine = SimpleNamespace(
-        _conversation_store=Store(),
-        _current_session_id="",
-        _wm=wm,
-        _settings=SimpleNamespace(session_resume_cache_policy="cache_priority"),
-    )
-    assert SessionPersistence(engine).load_session("session-1") is True
-    restored = "\n".join(str(message["content"]) for message in wm.as_chat_messages())
-    assert "[Tool Evidence — persisted" in restored
-    assert "web_fetch" in restored and "source finding" in restored
+def test_persisted_evidence_is_independent_of_prompt_result_budget(tmp_path) -> None:
+    import json
+    from dataclasses import replace
+    from test_session_factory import _build_base_engine, _EchoLLM
+    from leapflow.storage.conversation_store import DuckDBConversationStore
+
+    engine, memory = _build_base_engine(str(tmp_path), _EchoLLM())
+    engine._settings = replace(engine._settings, workspace_root=tmp_path)
+    store = DuckDBConversationStore(tmp_path / "evidence.duckdb")
+    engine.set_conversation_store(store)
+    engine._current_session_id = "owned"
+    engine._current_turn_id = "origin"
+    payload = {"ok": True, "result": {"description": "x" * 2000},
+               "evidence": {"status": "retained", "kind": "image", "artifact_id": "owned-image"}}
+    try:
+        store.create_session("owned", cwd=str(tmp_path))
+        engine._session_persistence._persist_message(
+            "owned", "tool", '{"ok": true, "truncated": true}', tool_name="capture",
+            evidence_payload=payload, metadata={"source_chars": len(json.dumps(payload)), "truncated": True})
+        row = store.get_messages("owned")[0]
+        assert json.loads(row.content) == payload
+        local = engine._session_persistence.evidence_detail("owned", message_ids=[row.message_id])
+        record = local["messages"][0]
+        assert json.loads(record["content"])["evidence"]["artifact_id"] == "owned-image"
+        assert record["metadata"]["turn_id"] == "origin"
+        assert record["metadata"]["prompt_retained_chars"] < record["metadata"]["retained_chars"]
+        assert record["metadata"]["prompt_truncated"] is True
+        assert record["metadata"]["truncated"] is False
+        assert "owned-image" not in engine._session_persistence.historical_evidence_context()
+        assert engine.load_session("owned")
+        assert "owned-image" not in json.dumps(engine._wm.as_chat_messages())
+        assert engine._session_persistence.evidence_detail("owned", message_ids=[row.message_id])["messages"]
+    finally:
+        store.close()
+        memory.close()
 
 
 def test_working_memory_pattern_counting() -> None:
@@ -615,3 +654,23 @@ def test_memory_tiers_integration(tmp_db) -> None:
         assert hits[0].metadata["source"] == "test"
     finally:
         lt.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cross_domain", [False, True])
+async def test_manager_admission_isolates_session_private_records_even_with_broad_provider(tmp_path, cross_domain):
+    from leapflow.memory.protocol import MemoryQuery
+
+    manager = MemoryManager()
+    manager.add_provider(WorkingMemoryProvider(max_tokens=16000))
+    for owner in ("a", "b"):
+        await manager.insert(MemoryEntry(content=f"Private {owner} observation", metadata={
+            "scope": "session", "workspace_root": str(tmp_path)}), session_id=owner)
+    await manager.insert(MemoryEntry(content="Unowned workspace observation", metadata={"scope": "workspace"}))
+    await manager.insert(MemoryEntry(content="Global observation", metadata={"scope": "global"}))
+    entries = await manager.search(MemoryQuery(keywords=["observation"], workspace_root=str(tmp_path),
+                                               session_scope="a", cross_domain=cross_domain))
+    assert {entry.content for entry in entries} == {"Private a observation", "Global observation"}
+    anonymous = await manager.search(MemoryQuery(keywords=["observation"], workspace_root=str(tmp_path),
+                                                 cross_domain=cross_domain))
+    assert {entry.content for entry in anonymous} == {"Global observation"}

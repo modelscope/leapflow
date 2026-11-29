@@ -26,6 +26,7 @@ digests that bind an approval to one plan live in ``digest``.
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field, fields, replace
 from typing import Any, Mapping
@@ -97,6 +98,12 @@ REQUIRE_RECORD = "record:"
 # A measured-but-uninstalled estimate of a frame (``candidate:camera``): holds once
 # some calibration produced one that is still admissible, so promoting it is listed.
 REQUIRE_CANDIDATE = "candidate:"
+# A workcell (or device) declaration a skill cannot plan without, beyond geometry:
+# ``declare:home`` holds once the workcell or the arm's kinematics names a home
+# posture, so a listing refuses the skill instead of advertising one that can only
+# ever refuse. ``mode`` takes the declaration's name.
+REQUIRE_DECLARATION = "declare:"
+DECLARE_HOME = "home"
 REQUIRE_PREFIXES = (
     REQUIRE_ROLE,
     REQUIRE_CALIBRATION,
@@ -104,13 +111,16 @@ REQUIRE_PREFIXES = (
     REQUIRE_SHARE,
     REQUIRE_RECORD,
     REQUIRE_CANDIDATE,
+    REQUIRE_DECLARATION,
 )
 
 # How a camera mount was measured. A calibration record names its method, and the
 # frame graph checks the evidence that method produces -- a board's measured mount
-# for the board path, per-joint screw agreement for the board-free one -- so a
-# record cannot borrow the standing of a method it was not measured by.
+# for the board path, per-joint screw agreement for the board-free one, and the
+# held-out residual of a carried ball for the one that needs no board and no TCP
+# -- so a record cannot borrow the standing of a method it was not measured by.
 METHOD_MARKERLESS_SCREW = "markerless_screw"
+METHOD_CARRIED_BALL = "carried_ball"
 
 # Who grounded a ``LocatedObject``: the workcell's locator model, or S2 itself
 # pointing into a shared frame (``perceive.lift``).
@@ -245,8 +255,13 @@ class SkillSpec:
     provides: tuple[str, ...] = ()
     provides_when: tuple[str, ...] = ()
     bounded_planning: bool = False
+    evidence_media: str = ""
 
     def __post_init__(self) -> None:
+        if self.evidence_media not in {"", "image", "video"}:
+            raise ValueError("evidence_media must be empty, image, or video")
+        if self.evidence_media and (self.effect != EFFECT_READ or self.leased):
+            raise ValueError("evidence export requires a non-leased read skill")
         if type(self.bounded_planning) is not bool:
             raise ValueError("bounded planning must be an explicit boolean")
         if type(self.motion_allowed) is not bool:
@@ -674,6 +689,16 @@ class TargetObservation:
     def center_in_camera(self) -> Vec3:
         return self.transform.apply(self.center)
 
+    @property
+    def depth_scale(self) -> float | None:
+        """Depth/PnP distance ratio: a coarse scale check, not accuracy certification."""
+        if self.depth_point is None:
+            return None
+        predicted, measured = math.hypot(*self.center_in_camera), math.hypot(*self.depth_point)
+        if not all(math.isfinite(v) and v > 0 for v in (predicted, measured)):
+            return None
+        return measured / predicted
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "target_in_camera": self.transform.to_pose().to_dict(),
@@ -769,6 +794,7 @@ __all__ = [
     "COORDS_PER_MILLE",
     "COORDS_PIXEL",
     "COORDS_UNIT",
+    "DECLARE_HOME",
     "EFFECT_ACTUATE",
     "EFFECT_READ",
     "FAILURE_ARM_NOT_READY",
@@ -797,6 +823,7 @@ __all__ = [
     "FAILURE_UNREACHABLE",
     "FAILURE_WRITE_REFUSED",
     "REQUIRE_CALIBRATION",
+    "REQUIRE_DECLARATION",
     "REQUIRE_MODEL",
     "REQUIRE_RECORD",
     "REQUIRE_ROLE",

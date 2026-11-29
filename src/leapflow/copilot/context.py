@@ -189,10 +189,7 @@ class CopilotEventSubscriber:
             pass
 
     def _extract_conversation_hint(self) -> str:
-        """Extract latest user intent from WorkingMemory (lightweight, <0.1ms)."""
-        messages = self._working_memory.as_chat_messages()  # type: ignore[union-attr]
-        for msg in reversed(messages):
-            if msg.get("role") == "user":
-                content = str(msg.get("content", ""))
-                return content[:80].strip()
-        return ""
+        """Read the insertion-time cached intent without copying conversation history."""
+        if self._working_memory is None:
+            return ""
+        return self._working_memory.latest_user_text[:80].strip()

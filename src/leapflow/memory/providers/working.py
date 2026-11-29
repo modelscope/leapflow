@@ -91,6 +91,8 @@ class WorkingMemoryProvider:
         self._token_sum: int = 0
         self._evicted_messages: int = 0
         self._pattern_counts: Counter[str] = Counter()
+        self._latest_user: Dict[str, object] | None = None
+        self._latest_user_text = ""
 
     # ── Protocol properties ───────────────────────────────────────────
 
@@ -115,7 +117,8 @@ class WorkingMemoryProvider:
             "role": entry.metadata.get("role", "system"),
             "content": entry.content,
         }
-        self.remember_chat(msg)
+        self.remember_chat(msg, turn_id=str(entry.metadata.get("turn_id") or ""),
+                           kind=str(entry.metadata.get("message_kind") or "memory"))
         self._entries[entry.entry_id] = entry
         return entry.entry_id
 
@@ -190,14 +193,56 @@ class WorkingMemoryProvider:
 
     # ── Engine-facing convenience methods ─────────────────────────────
 
-    def remember_chat(self, message: Dict[str, object]) -> None:
-        """Insert a chat-style message; evict from left if over budget."""
+    def remember_chat(
+        self, message: Dict[str, object], *, turn_id: str = "", kind: str = ""
+    ) -> None:
+        """Insert an owned message; metadata never enters provider payloads."""
+        message = dict(message)
+        if turn_id:
+            message["_turn_id"] = turn_id
+        if kind:
+            message["_message_kind"] = kind
         w = _message_token_weight(message)
         self._items.append(message)
+        if message.get("role") == "user":
+            self._latest_user = message
+            self._latest_user_text = str(message.get("content", ""))
         self._token_sum += w
         self._evict_if_needed()
 
-    _INTERNAL_KEYS = frozenset({"_event_ts", "_event_kind", "_event_text"})
+    _INTERNAL_KEYS = frozenset({
+        "_event_ts", "_event_kind", "_event_text", "_turn_id", "_message_kind",
+    })
+
+    def completed_dialogue(self, *, exclude_turn_id: str = "") -> List[Dict[str, object]]:
+        """Return complete request/final pairs, excluding evidence and open turns.
+
+        Untagged persisted legacy dialogue is paired by role, never by text.
+        """
+        pairs: List[Dict[str, object]] = []
+        pending: Optional[Dict[str, object]] = None
+        for message in self._items:
+            owner = str(message.get("_turn_id") or "")
+            if exclude_turn_id and owner == exclude_turn_id:
+                continue
+            kind = message.get("_message_kind", "")
+            if kind and kind not in {"request", "final"}:
+                continue
+            role = message.get("role")
+            content = str(message.get("content") or "")
+            if role == "user":
+                pending = message
+            elif role == "assistant" and pending is not None and content:
+                if content.startswith(("[Called:", "[Tool Evidence")) or message.get("tool_calls"):
+                    continue
+                if owner != str(pending.get("_turn_id") or ""):
+                    continue
+                pairs.extend([
+                    {k: v for k, v in item.items() if k not in self._INTERNAL_KEYS}
+                    for item in (pending, message)
+                ])
+                pending = None
+        return pairs
 
     def remember_event(self, kind: str, text: str, metadata: Optional[Dict[str, object]] = None) -> None:
         """Store a compact system-side event as a synthetic system message."""
@@ -235,6 +280,11 @@ class WorkingMemoryProvider:
                 break
         result.reverse()
         return result
+
+    @property
+    def latest_user_text(self) -> str:
+        """Latest retained user content, cached at insertion for constant-time hints."""
+        return self._latest_user_text
 
     def as_chat_messages(self) -> List[Dict[str, object]]:
         """Return a list copy suitable for LLM APIs.
@@ -285,6 +335,8 @@ class WorkingMemoryProvider:
         self._token_sum = 0
         self._evicted_messages = 0
         self._pattern_counts.clear()
+        self._latest_user = None
+        self._latest_user_text = ""
 
     def get_pattern_count(self, key: str) -> int:
         return self._pattern_counts[key]
@@ -298,5 +350,8 @@ class WorkingMemoryProvider:
     def _evict_if_needed(self) -> None:
         while self._token_sum > self._max_tokens and self._items:
             old = self._items.popleft()
+            if old is self._latest_user:
+                self._latest_user = None
+                self._latest_user_text = ""
             self._token_sum -= _message_token_weight(old)
             self._evicted_messages += 1

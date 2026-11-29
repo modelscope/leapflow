@@ -7,14 +7,14 @@ runtime into multiple loops.
 
 Design contract (do not regress): disclosure decisions are derived *only* from
 structural, deterministic runtime facts — capability manifests (static tool
-metadata) and stable runtime gates (slash commands, context posture, recent
-failures, prior-turn tool-category continuity). Reading the user's free-form
+metadata) and current, explicitly bound capability plans. Legacy rollout may
+use posture and category continuity. Reading the user's free-form
 text to guess which tools "sound relevant" is explicitly forbidden here: that
 approach has unbounded coverage gaps and was the root cause of LLMs inventing
 non-existent tool names when their real need fell outside a keyword table.
-The compact tool index (Tier 0) is therefore always disclosed in full, and a
-static low-risk tool whitelist (Tier 0.5) is always native-callable, so a turn
-never presents an empty or contradictory tool contract to the model.
+The compact tool index (Tier 0) is therefore always disclosed in full, and an
+explicit bootstrap discovery surface is callable when present. All execution
+schemas default to on-demand admission, independent of risk or schema size.
 """
 from __future__ import annotations
 
@@ -31,14 +31,10 @@ logger = logging.getLogger(__name__)
 class DisclosureLevel(str, Enum):
     """Stable disclosure levels understood by the unified loop.
 
-    CORE: Tier 0 compact index + Tier 0.5 static low-risk tool whitelist.
-        This is the floor — it is never empty and never omitted.
-    EXPANDED: CORE plus Tier 1 categories opened by a structural gate
-        (prior-turn continuity, or a model-initiated capability_expand call
-        already reflected in this turn's native tool schema).
-    FULL: All registered tool schemas, for high-stakes/broad-context turns
-        (slash commands, research/converging/finalizing posture, recent
-        failure recovery).
+    CORE: Compact capability index plus manifest-declared bootstrap tools.
+    EXPANDED: Exact bound-plan tools or model-activated execution schemas.
+    FULL: All allowed schemas, available through explicit expansion or legacy
+        disclosure. Tool admission does not itself grant memory or history.
     """
 
     CORE = "core"
@@ -107,6 +103,7 @@ class CapabilityManifest:
     risk_level: str = "read_only"
     requires_approval: bool = False
     schema_cost: str = "medium"
+    disclosure: str = "on_demand"
 
     @classmethod
     def from_tool_definition(cls, tool_definition: Mapping[str, Any]) -> "CapabilityManifest":
@@ -135,16 +132,13 @@ class CapabilityManifest:
             risk_level=risk_level,
             requires_approval=requires_approval,
             schema_cost=schema_cost,
+            disclosure=str(metadata.get("disclosure") or "on_demand"),
         )
 
     @property
     def is_core(self) -> bool:
-        """Return whether this tool belongs in the always-on Tier 0.5 whitelist.
-
-        Core tools are read-only and cheap to disclose (small schema). This is
-        a static property of the tool, evaluated once — never a per-turn guess.
-        """
-        return self.risk_level == "read_only" and self.schema_cost != "high"
+        """Return manifest-declared bootstrap eligibility, independent of risk."""
+        return self.disclosure == "bootstrap"
 
 
 @dataclass(frozen=True)
@@ -217,6 +211,9 @@ class DisclosureRuntimeState:
     recent_failure: bool = False
     last_turn_tool_categories: frozenset[str] = field(default_factory=frozenset)
     active_capability_plan: Any | None = None
+    admission_policy: str = "demand_driven"
+    session_id: str = ""
+    turn_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -264,7 +261,10 @@ class DisclosurePlanner:
                 tool_definitions, runtime, committed_level, committed_tool_names,
             )
 
-        # ── Normal PCD logic ──────────────────────────────────────────────
+        if runtime.admission_policy != "legacy":
+            return self._demand_plan(tool_definitions, runtime, cache_benefit=cache_benefit)
+
+        # ── Legacy disclosure rollback; ownership fixes remain unconditional ──
         manifests = self.manifests or build_capability_manifests(tool_definitions)
         manifest_by_name = {m.name: m for m in manifests if m.name}
 
@@ -274,7 +274,10 @@ class DisclosurePlanner:
                 result = result.with_cache_boundary(CacheBoundary.SOFT)
             return result
 
-        core_defs, core_names = _core_whitelist(tool_definitions, manifest_by_name)
+        core_defs = [td for td in tool_definitions
+                     if (m := manifest_by_name.get(_tool_name(td))) is not None
+                     and m.risk_level == "read_only" and m.schema_cost != "high"]
+        core_names = [_tool_name(td) for td in core_defs]
         expanded_defs: list[Mapping[str, Any]] = list(core_defs)
         expanded_names: set[str] = set(core_names)
         expanded_categories: list[str] = []
@@ -342,6 +345,38 @@ class DisclosurePlanner:
             result = result.with_cache_boundary(CacheBoundary.SOFT)
         return result
 
+    def _demand_plan(
+        self, tool_definitions: Sequence[Mapping[str, Any]], runtime: DisclosureRuntimeState,
+        *, cache_benefit: bool = False,
+    ) -> PromptAssemblyPlan:
+        """Discovery availability, retrieval, dialogue, and reasoning are independent."""
+        manifests = self.manifests or build_capability_manifests(tool_definitions)
+        by_name = {m.name: m for m in manifests}
+        bootstrap, names = _core_whitelist(tool_definitions, by_name)
+        bound = runtime.active_capability_plan
+        def value(key: str, default: Any = None) -> Any:
+            return bound.get(key, default) if isinstance(bound, Mapping) else getattr(bound, key, default)
+        planned = set()
+        if (bound is not None and value("validated") is True
+                and value("turn_id") == runtime.turn_id and value("session_id") == runtime.session_id):
+            planned.update(_planned_tool_names(bound))
+            planned.update(value("tool_names", ()) or ())
+        selected = set(names) | planned
+        definitions = tuple(td for td in tool_definitions if _tool_name(td) in selected)
+        actual = tuple(_tool_name(td) for td in definitions)
+        return PromptAssemblyPlan(
+            level=DisclosureLevel.EXPANDED if planned else DisclosureLevel.CORE,
+            tool_definitions=definitions, catalog_definitions=tuple(tool_definitions),
+            selected_tool_names=actual, memory=MemoryDisclosure.NONE,
+            reasoning=ReasoningDisclosure.ON if runtime.enable_thinking else ReasoningDisclosure.OFF,
+            native_tools=runtime.native_tools_enabled and bool(definitions),
+            history=HistoryDisclosure.SHORT, max_prior_turns=2,
+            reason="current bound plan" if planned else "demand-driven discovery bootstrap",
+            risk_level=_highest_risk([by_name[n] for n in actual if n in by_name]),
+            context_planes=("task_semantic", "control_plane"),
+            cache_boundary=CacheBoundary.SOFT if cache_benefit else CacheBoundary.NONE,
+        )
+
     def _committed_plan(
         self,
         tool_definitions: Sequence[Mapping[str, Any]],
@@ -357,6 +392,14 @@ class DisclosurePlanner:
         level so the plan is coherent but never *escalates* beyond what was
         committed — preserving the PCD minimum-sufficiency invariant.
         """
+        if runtime.admission_policy != "legacy":
+            base = self._demand_plan(tool_definitions, runtime)
+            frozen = set(frozen_tool_names)
+            definitions = tuple(td for td in tool_definitions if _tool_name(td) in frozen)
+            actual = tuple(_tool_name(td) for td in definitions)
+            return replace(base, level=frozen_level, tool_definitions=definitions,
+                           selected_tool_names=actual, native_tools=runtime.native_tools_enabled and bool(definitions)
+                           ).with_cache_boundary(CacheBoundary.COMMITTED, actual)
         if frozen_level == DisclosureLevel.FULL:
             base = self.full_plan(
                 tool_definitions, runtime,
@@ -366,7 +409,7 @@ class DisclosurePlanner:
             committed_set = set(frozen_tool_names)
             frozen_defs = tuple(
                 td for td in tool_definitions if _tool_name(td) in committed_set
-            ) if committed_set else tuple(tool_definitions)
+            )
             manifests = self.manifests or build_capability_manifests(tool_definitions)
             scoped = [m for m in manifests if m.name in committed_set]
             is_expanded = frozen_level != DisclosureLevel.CORE
@@ -435,7 +478,7 @@ def _core_whitelist(
     tool_definitions: Sequence[Mapping[str, Any]],
     manifest_by_name: Mapping[str, CapabilityManifest],
 ) -> tuple[list[Mapping[str, Any]], list[str]]:
-    """Return the static Tier 0.5 whitelist: always-on, low-risk, cheap-schema tools."""
+    """Return only the manifest-declared bootstrap surface."""
     defs: list[Mapping[str, Any]] = []
     names: list[str] = []
     for tool_definition in tool_definitions:
@@ -460,8 +503,9 @@ def _planned_tool_names(plan: Any | None) -> tuple[str, ...]:
     if plan is None:
         return ()
     result: list[str] = []
-    for step in getattr(plan, "steps", ()) or ():
-        name = str(getattr(step, "tool_name", "") or "")
+    steps = plan.get("steps", ()) if isinstance(plan, Mapping) else getattr(plan, "steps", ())
+    for step in steps or ():
+        name = str((step.get("tool_name", "") if isinstance(step, Mapping) else getattr(step, "tool_name", "")) or "")
         if name:
             result.append(name)
     return tuple(result)

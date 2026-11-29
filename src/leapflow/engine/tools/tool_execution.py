@@ -462,6 +462,13 @@ class ToolExecutionLedger:
         self._inflight: dict[str, asyncio.Future[ToolExecutionRecord]] = {}
         self._store = store
 
+    def snapshot(self, *, turn_id: str) -> tuple[ToolExecutionRecord, ...]:
+        """Detach current-turn records before deferred consumers can observe resets."""
+        from copy import deepcopy
+
+        return tuple(deepcopy(record) for record in self._records.values()
+                     if record.turn_id == turn_id)
+
     def reset(self, *, store: Any | None = None) -> None:
         self._records.clear()
         self._inflight.clear()

@@ -34,8 +34,8 @@ from leapflow.memory import (
 
 
 @pytest.mark.asyncio
-async def test_progressive_disclosure_light_query_omits_tools_and_thinking() -> None:
-    """Plain chat should stay on the light path even when thinking is requested."""
+async def test_demand_disclosure_keeps_reasoning_independent_of_tools() -> None:
+    """Discovery-only availability must not disable explicitly requested reasoning."""
     from leapflow.llm.base import LLMChatResponse, LLMProvider
     from leapflow.platform.mock import MockBridge
 
@@ -79,15 +79,16 @@ async def test_progressive_disclosure_light_query_omits_tools_and_thinking() -> 
 
             assert out == "I am LeapFlow."
             assert llm.call_count == 1
-            # CORE disclosure keeps a static low-risk tool whitelist always callable
-            # (never an empty/contradictory tool contract), but excludes heavy/mutating tools.
+            # Bootstrap is explicit discovery, independent of side-effect risk.
             core_names = {
                 tool.get("function", {}).get("name", "")
                 for tool in llm.kwargs.get("tools", [])
             }
             assert "shell_run" not in core_names
             assert "hub_push" not in core_names
-            assert llm.enable_thinking is False
+            assert {"self_describe", "tool_search", "tool_describe", "capability_expand"} <= core_names
+            assert "file_read" not in core_names
+            assert llm.enable_thinking is True
             system_prompt = str(llm.messages[0].get("content", ""))
             assert "## Presentation Style" in system_prompt
             assert "Avoid redundant tool calls" in system_prompt
@@ -151,8 +152,8 @@ def test_task_contract_replaces_stale_contract_block() -> None:
 
 
 @pytest.mark.asyncio
-async def test_progressive_disclosure_file_query_selects_file_schemas() -> None:
-    """File-oriented requests should disclose file schemas without the full catalog."""
+async def test_file_request_starts_with_discovery_schemas() -> None:
+    """The model decides information need; the request is not a keyword tool router."""
     from leapflow.llm.base import LLMChatResponse, LLMProvider
     from leapflow.platform.mock import MockBridge
 
@@ -190,26 +191,18 @@ async def test_progressive_disclosure_file_query_selects_file_schemas() -> None:
 
             tools = llm.kwargs.get("tools", [])
             names = {tool.get("function", {}).get("name", "") for tool in tools}
-            assert "file_read" in names
-            assert "file_list" in names
+            assert "tool_describe" in names
+            assert "file_read" not in names
+            assert "file_list" not in names
             assert "shell_run" not in names
-            # file_read/file_list are part of the static Tier 0.5 core whitelist, so a
-            # plain file-oriented turn (no prior-turn tool-category continuity, no
-            # slash command / escalation signal) stays at the CORE floor level.
             assert engine.context_budget_snapshot["disclosure_level"] == "core"
         finally:
             lt.close()
 
 
 @pytest.mark.asyncio
-async def test_progressive_disclosure_expands_write_category_after_prior_turn_tool_use() -> None:
-    """Tier 1 continuity: a native tool_call executed in turn N structurally
-    opens its capability category for turn N+1 — a purely structural signal,
-    never a re-reading of user text. Regression guard for the dedicated
-    ``AgentEngine._last_turn_tool_categories`` state: working memory only
-    stores a synthetic "[Called: ...]" summary with no structured tool_calls,
-    so continuity must not be derived from ``wm.as_chat_messages()``.
-    """
+async def test_previous_execution_does_not_preload_next_turn_categories() -> None:
+    """Exact activation in a task never implies availability in an unrelated turn."""
     from leapflow.llm.base import LLMChatResponse, LLMProvider, ToolCallInfo
     from leapflow.platform.mock import MockBridge
 
@@ -220,6 +213,9 @@ async def test_progressive_disclosure_expands_write_category_after_prior_turn_to
         async def achat(self, messages, *, stream=True, enable_thinking=False, on_chunk=None, **kwargs):
             self.calls.append(kwargs)
             if len(self.calls) == 1:
+                return LLMChatResponse(content="", tool_calls=[
+                    ToolCallInfo(id="describe", name="tool_describe", arguments={"tool_name": "text_replace"})])
+            if len(self.calls) == 2:
                 return LLMChatResponse(
                     content="",
                     tool_calls=[
@@ -255,21 +251,23 @@ async def test_progressive_disclosure_expands_write_category_after_prior_turn_to
             first_turn_names = {
                 t.get("function", {}).get("name") for t in llm.calls[0].get("tools", [])
             }
-            # text_replace is not in the static core whitelist and nothing opened
-            # its category yet, so the model's own tools schema does not include it
-            # (the mock LLM here bypasses that constraint only to exercise the
-            # engine's post-execution bookkeeping, not provider-side enforcement).
+            # The first provider round requests exact activation, then executes it.
             assert "text_replace" not in first_turn_names
+            active_names = {t["function"]["name"] for t in llm.calls[1].get("tools", [])}
+            assert "text_replace" in active_names
+            assert "file_write" not in active_names
+            from leapflow.engine.tools.tool_execution import result_tier
+            assert result_tier(engine._last_turn_outcome.executions[-1].result) == "succeeded"
 
             await engine.run("hi again")
             second_turn_names = {
                 t.get("function", {}).get("name") for t in llm.calls[-1].get("tools", [])
             }
-            assert "text_replace" in second_turn_names
-            assert "file_write" in second_turn_names  # same "write" category opened
-            assert "memory_add" in second_turn_names
-            assert engine.context_budget_snapshot["disclosure_level"] == "expanded"
-            assert "write" in engine.context_budget_snapshot["disclosure"]["expanded_categories"]
+            assert "text_replace" not in second_turn_names
+            assert "file_write" not in second_turn_names
+            assert "memory_add" not in second_turn_names
+            assert engine.context_budget_snapshot["disclosure_level"] == "core"
+            assert not engine.context_budget_snapshot["disclosure"]["expanded_categories"]
 
             # A third turn with no tool use must not carry the category forever —
             # continuity is exactly one turn, not a sticky escalation.
@@ -369,14 +367,8 @@ async def test_core_turn_hides_desktop_schemas_but_lists_them_in_index(monkeypat
         _deactivate_desktop_plugin()
 
 
-def test_expanded_disclosure_tier_positively_includes_desktop_schemas(monkeypatch) -> None:
-    """Tier-1 continuity expands native tools with the desktop semantic schemas.
-
-    Positive counterpart of test_core_turn_hides_desktop_schemas_but_lists_them_in_index:
-    once the prior turn actually used desktop tools (structural category fact),
-    the EXPANDED disclosure plan must carry the semantic schemas in its native
-    tool_definitions, not just name the category in the catalog index.
-    """
+def test_bound_plan_preloads_exact_desktop_schema(monkeypatch) -> None:
+    """An explicitly validated current-task plan loads only its declared schemas."""
     from leapflow.engine.context.context_disclosure import (
         DisclosureLevel,
         DisclosurePlanner,
@@ -393,6 +385,9 @@ def test_expanded_disclosure_tier_positively_includes_desktop_schemas(monkeypatc
                     DisclosureRuntimeState(
                         native_tools_enabled=True,
                         last_turn_tool_categories=frozenset({"desktop"}),
+                        turn_id="turn-1", session_id="own",
+                        active_capability_plan={"validated": True, "turn_id": "turn-1",
+                                                "session_id": "own", "tool_names": ["observe_ui"]},
                     ),
                 )
                 assert plan.level == DisclosureLevel.EXPANDED
@@ -400,7 +395,8 @@ def test_expanded_disclosure_tier_positively_includes_desktop_schemas(monkeypatc
                 plan_names = {
                     tool["function"]["name"] for tool in plan.tool_definitions
                 }
-                assert {"click", "observe_ui"} <= plan_names
+                assert "observe_ui" in plan_names
+                assert "click" not in plan_names
             finally:
                 lt.close()
     finally:

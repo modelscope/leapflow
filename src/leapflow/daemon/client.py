@@ -605,6 +605,15 @@ class DaemonClient:
             "session.history", {"limit": limit, "session_id": session_id},
         ) or {})
 
+    async def session_execution_detail(
+        self, session_id: str, idempotency_key: str, *, workspace_root: str = "",
+    ) -> dict[str, Any]:
+        """Read one durable execution; never ask the engine to run it again."""
+        return dict(await self.request("session.execution_detail", {
+            "session_id": session_id, "idempotency_key": idempotency_key,
+            "workspace_root": workspace_root,
+        }) or {})
+
     async def session_detail(
         self,
         session_id: str,
@@ -613,8 +622,9 @@ class DaemonClient:
         offset: int = 0,
         include_inactive: bool = True,
         workspace_root: str = "",
+        message_ids: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Return a persisted historical session transcript by id."""
+        """Return a persisted transcript or exact evidence messages by id."""
         return dict(await self.request(
             "session.detail",
             {
@@ -623,6 +633,7 @@ class DaemonClient:
                 "offset": offset,
                 "include_inactive": include_inactive,
                 "workspace_root": workspace_root,
+                "message_ids": message_ids,
             },
         ) or {})
 

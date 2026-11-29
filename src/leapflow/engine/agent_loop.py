@@ -16,7 +16,9 @@ zero-risk: no engine wiring, no runtime import of the bundled subsystems.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Optional
+from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Literal, Optional
+
+from leapflow.domain.events import RecordScope
 
 if TYPE_CHECKING:  # imported lazily; never required at runtime for the value object
     from leapflow.engine.budget import IterationBudget
@@ -27,6 +29,23 @@ if TYPE_CHECKING:  # imported lazily; never required at runtime for the value ob
     from leapflow.engine.research_ledger import ResearchLedger
     from leapflow.engine.recovery.turn_recovery import TurnRecoveryState
     from leapflow.engine.turn_usage import TurnUsageTracker
+    from leapflow.engine.tools.tool_execution import ToolExecutionRecord
+
+
+@dataclass(frozen=True)
+class TurnOutcome:
+    """Captured visible result; never inferred later from a historical transcript."""
+
+    scope: RecordScope
+    workspace_root: str
+    turn_id: str
+    command_id: str
+    request: str
+    final_answer: str
+    status: Literal["completed", "refused", "cancelled", "failed"]
+    executions: tuple[ToolExecutionRecord, ...] = ()
+    usage_json: str = "{}"
+    context_json: str = "{}"
 
 
 @dataclass

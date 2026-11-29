@@ -9,7 +9,7 @@ are selected transparently based on sys.platform.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Protocol, runtime_checkable
+from typing import Any, Dict, List, Protocol, runtime_checkable
 
 
 @runtime_checkable
@@ -55,6 +55,18 @@ class ObserverConfig:
 
     # clipboard settings
     clipboard_poll_interval_s: float = 1.0
+    focus_poll_interval_s: float = 0.5
+    focus_max_backoff_s: float = 30.0
+
+    @classmethod
+    def from_settings(cls, settings: Any) -> ObserverConfig:
+        """Bind focus pacing and enabled observers from the layered settings."""
+        defaults = cls()
+        return cls(
+            enabled=dict(getattr(settings, "observer_enabled_set", defaults.enabled)),
+            focus_poll_interval_s=float(getattr(settings, "observer_focus_poll_interval_s", 0.5)),
+            focus_max_backoff_s=float(getattr(settings, "observer_focus_max_backoff_s", 30.0)),
+        )
 
     # input_tap settings
     input_throttle_ms: int = 50

@@ -302,9 +302,12 @@ def test_raw_samples_are_written_as_readable_ndjson(tmp_path: Path) -> None:
     files = list((tmp_path / "raw").glob("*.ndjson"))
     assert len(files) == 1
     lines = files[0].read_text(encoding="utf-8").strip().splitlines()
-    assert len(lines) == 5
-    first = json.loads(lines[0])
-    assert first["channel_id"] == "level"
+    assert len(lines) == 6
+    header = json.loads(lines[0])
+    assert header["format"] == "leapflow.readings/2"
+    assert header["channel_id"] == "level"
+    first = json.loads(lines[1])
+    assert "channel_id" not in first
     assert first["value"] == 0.0
     assert first["sequence"] == 0
 
@@ -325,7 +328,53 @@ def test_raw_writes_append_across_flushes(tmp_path: Path) -> None:
     store.record(_reading(2.0, sequence=2))
     store.flush(force=True)
     path = tmp_path / "raw" / "dev.level.0000.ndjson"
-    assert len(path.read_text(encoding="utf-8").strip().splitlines()) == 2
+    assert len(path.read_text(encoding="utf-8").strip().splitlines()) == 3
+
+
+def test_unchanged_raw_runs_preserve_exact_timestamps_and_sequence(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    store = _store(tmp_path)
+    readings = [replace(_reading(1.0, sequence=i, at=at), acquisition_at=at + 10.0,
+                        acquisition_epoch="boot") for i, at in enumerate((0.0, 0.13, 0.31))]
+    for reading in readings:
+        store.record(reading)
+    store.flush(force=True)
+    header, record = [json.loads(line) for line in
+                      (tmp_path / "raw/dev.level.0000.ndjson").read_text().splitlines()]
+    assert header["acquisition_epoch"] == "boot"
+    assert record["count"] == 3 and record["sequence"] == 0
+    assert [record["observed_at"], *record["observed_times"]] == [r.observed_at for r in readings]
+    assert [record["acquisition_at"], *record["acquisition_times"]] == [r.acquisition_at for r in readings]
+    assert store._raw_writes == 3
+
+
+@pytest.mark.parametrize("changed", [{"value": True}, {"quality": "suspect"},
+                                     {"unit": "other"}, {"acquisition_epoch": "new"}])
+def test_raw_runs_do_not_hide_value_or_metadata_changes(changed: dict[str, Any]) -> None:
+    from dataclasses import replace
+    from leapflow.hardware.raw_encoding import compact_records, segment_header
+
+    first = _reading(1, sequence=1)
+    second = replace(first, sequence=2, **changed)
+    records = list(compact_records((first, second), segment_header(first)))
+    assert len(records) == 2 and all("count" not in row for row in records)
+
+
+@pytest.mark.parametrize("sequences", [(0, 1, 2), (14, 28, 42), (14, 42, 0), (7, 7, 7)])
+def test_raw_runs_roundtrip_device_sequence_strides_gaps_and_resets(sequences) -> None:
+    from dataclasses import replace
+    from leapflow.hardware.raw_encoding import compact_records, expand_record, segment_header
+    from leapflow.hardware.replay import _reading_from_dict
+
+    readings = [replace(_reading({"unchanged": [1, 2]}, sequence=seq, at=i * 0.13),
+                        sequence_scope="device_read", acquisition_at=i * 0.17,
+                        acquisition_epoch="boot") for i, seq in enumerate(sequences)]
+    header = segment_header(readings[0])
+    records = list(compact_records(readings, header))
+    assert len(records) == 1 and records[0]["count"] == len(readings)
+    restored = [_reading_from_dict(data).to_dict() for data in expand_record(records[0], header)]
+    assert restored == [reading.to_dict() for reading in readings]
 
 
 def test_raw_samples_are_indexed_as_sensitive_and_non_syncable(tmp_path: Path) -> None:
@@ -825,7 +874,8 @@ def test_history_excludes_rows_written_before_the_clock_was_fixed(tmp_path: Path
     assert store.flush(force=True) == 1
 
     db = tmp_path / "instrument.duckdb"
-    connection = duckdb.connect(str(db))
+    from leapflow.storage.duckdb_connect import resource_config
+    connection = duckdb.connect(str(db), config=resource_config())
     try:
         # A row as the previous implementation would have written it: monotonic
         # instants, and no version column value.
@@ -1281,6 +1331,34 @@ def test_calibration_latest_returns_the_most_recent_version(tmp_path: Path) -> N
     store.close()
 
 
+def test_calibration_exact_version_read_is_bounded_parameterized_and_persistent(tmp_path: Path) -> None:
+    store = _calibration_store(tmp_path)
+    assert store.get_version("cell", "frame", 1000) is None
+    assert not (tmp_path / "instrument.duckdb").exists()
+    old = _calibration_record(device_id="cell' OR 1=1 --", procedure_id="frame'", recorded_at=1000)
+    new = _calibration_record(device_id=old.device_id, procedure_id=old.procedure_id, recorded_at=2000)
+    assert store.record(old) and store.record(new)
+    assert store.get_version(old.device_id, old.procedure_id, 1000) == old
+    assert store.get_version(old.device_id, old.procedure_id, 1000.000001) is None
+    assert store.get_version("other", old.procedure_id, 1000) is None
+    assert store.get_version(old.device_id, "other", 1000) is None
+    assert store.records_written == 2
+    store.close()
+    reopened = _calibration_store(tmp_path)
+    assert reopened.get_version(old.device_id, old.procedure_id, 1000) == old
+    assert reopened.latest(old.device_id, old.procedure_id) == new
+    reopened.close()
+
+
+@pytest.mark.parametrize("version", [True, "1000", None, float("nan"), float("inf")])
+def test_calibration_exact_version_refuses_nonfinite_or_ambiguous_identity(tmp_path: Path, version: Any) -> None:
+    store = _calibration_store(tmp_path)
+    with pytest.raises(ValueError, match="finite calibration version"):
+        store.get_version("cell", "frame", version)
+    assert not (tmp_path / "instrument.duckdb").exists()
+    store.close()
+
+
 def test_calibration_latest_time_is_none_until_a_calibration_exists(tmp_path: Path) -> None:
     """hw_describe reads this: a device never calibrated reports no instant, not zero."""
     store = _calibration_store(tmp_path)
@@ -1374,6 +1452,10 @@ def test_registry_shares_one_instrument_connection_across_both_stores(tmp_path: 
     assert reading is not None and calibration is not None
     assert reading._holder is calibration._holder  # noqa: SLF001
     assert reading._holder is registry._instrument_conn  # noqa: SLF001
+    record = _calibration_record()
+    assert calibration.record(record)
+    assert calibration.get_version(record.device_id, record.procedure_id, record.recorded_at) == record
+    assert calibration._holder is reading._holder  # noqa: SLF001
 
 
 def test_registry_calibration_store_is_independent_of_reading_persistence(tmp_path: Path) -> None:

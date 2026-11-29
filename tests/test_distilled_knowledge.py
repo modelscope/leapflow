@@ -67,7 +67,8 @@ def _reader(store: Any, *, fingerprint: str = "", limit: int = 12) -> AgentEngin
     engine._knowledge_store = store
     engine._knowledge_store_unavailable = False
     engine._environment_fingerprint_id = fingerprint
-    engine._settings = SimpleNamespace(distilled_knowledge_limit=limit)
+    engine._settings = SimpleNamespace(distilled_knowledge_limit=limit,
+                                           agent_admission_policy="legacy", workspace_root="/tmp")
     engine._prompt_assembler = PromptAssembler(engine)
     return engine
 
@@ -259,6 +260,7 @@ def test_the_reader_uses_the_injected_event_projection(tmp_path):
     engine._environment_fingerprint_id = ""
     engine._settings = SimpleNamespace(
         distilled_knowledge_limit=12,
+        agent_admission_policy="legacy",
         workspace_root=str(tmp_path),
     )
 
@@ -297,3 +299,65 @@ def test_an_unknown_action_still_discloses_its_recommendation(tmp_path):
     block = _reader(store)._prompt_assembler._distilled_knowledge_context()
     assert "do the thing" in block, "an unmapped action must not drop its target"
     events.close()
+
+
+def test_demand_knowledge_is_targeted_and_workspace_owned(tmp_path):
+    from leapflow.layout import workspace_id_for_path
+    from test_session_factory import _build_base_engine, _EchoLLM
+    from leapflow.engine.session.session_factory import build_session_engine
+    from leapflow.memory import WorkingMemoryProvider
+
+    events = _events(tmp_path)
+    roots = [tmp_path / name for name in ("first", "second")]
+    for index, root in enumerate(roots):
+        verdict = _verdict("absorb", "file.read", f"Private observation {index}")
+        events.append(EvolutionEvent.create(EvolutionEventType.TEACHER_VERDICT_RECORDED,
+            context=EvolutionContext(profile_id="p", workspace_id=workspace_id_for_path(root),
+                                     session_id=f"session-{index}", turn_id=f"turn-{index}"),
+            payload=verdict.to_dict(), producer="test", privacy_class="workspace"))
+    store = EvolutionDistilledKnowledgeStore(events, profile_id="p")
+    store.refresh()
+    base, memory = _build_base_engine(str(tmp_path), _EchoLLM())
+    try:
+        base.set_distilled_knowledge_store(store)
+        engines = [build_session_engine(base, session_id=f"session-{i}", workspace_root=root,
+                                       working_memory=WorkingMemoryProvider())
+                   for i, root in enumerate(roots)]
+        for index, engine in enumerate(engines):
+            assembler = engine._prompt_assembler
+            assert assembler._distilled_knowledge_context() == ""
+            assert assembler.targeted_capability_knowledge(["unrelated"]) == []
+            result = assembler.targeted_capability_knowledge(["file.read"])
+            assert len(result) == 1
+            assert result[0]["knowledge"] == f"Private observation {index}"
+            assert result[0]["turn_id"] == f"turn-{index}"
+        assert store.live() == ()
+    finally:
+        memory.close()
+        events.close()
+
+
+def test_session_private_knowledge_supersedes_and_retracts_only_its_owner(tmp_path):
+    events = _events(tmp_path)
+    try:
+        for session in ("a", "b"):
+            verdict = _verdict("absorb", "file.read", f"Private {session} observation")
+            events.append(EvolutionEvent.create(EvolutionEventType.TEACHER_VERDICT_RECORDED,
+                context=EvolutionContext(profile_id="p", workspace_id="workspace", session_id=session),
+                payload=verdict.to_dict(), producer="test", privacy_class="session"))
+        store = EvolutionDistilledKnowledgeStore(events, profile_id="p")
+        store.refresh()
+        assert store.live(workspace_id="workspace") == ()
+        assert store.live(workspace_id="foreign", session_id="a") == ()
+        assert store.for_capability("file.read", workspace_id="workspace", session_id="a").knowledge == "Private a observation"
+        assert store.for_capability("file.read", workspace_id="workspace", session_id="b").knowledge == "Private b observation"
+        assert not store.retract("file.read", workspace_id="workspace")
+        assert store.retract("file.read", workspace_id="workspace", session_id="a")
+        assert store.for_capability("file.read", workspace_id="workspace", session_id="a") is None
+        assert store.for_capability("file.read", workspace_id="workspace", session_id="b") is not None
+        replayed = EvolutionDistilledKnowledgeStore(events, profile_id="p")
+        replayed.refresh()
+        assert replayed.live(workspace_id="workspace", session_id="a") == ()
+        assert len(replayed.live(workspace_id="workspace", session_id="b")) == 1
+    finally:
+        events.close()

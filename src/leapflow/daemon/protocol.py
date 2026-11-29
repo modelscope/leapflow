@@ -241,8 +241,15 @@ class LeapService(Protocol):
         offset: int = 0,
         include_inactive: bool = True,
         workspace_root: str = "",
+        message_ids: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Return a persisted historical session transcript by id."""
+        """Return a workspace-scoped transcript or exact selected messages."""
+        ...
+
+    async def session_execution_detail(
+        self, session_id: str, idempotency_key: str, *, workspace_root: str = "",
+    ) -> Dict[str, Any]:
+        """Read exact durable execution evidence, scoped to session and workspace."""
         ...
 
     async def session_analyze(self) -> Dict[str, Any]:
@@ -518,6 +525,7 @@ METHOD_REGISTRY: Dict[str, str] = {
     "watch.findings": "watch_findings",
     "session.history": "session_history",
     "session.detail": "session_detail",
+    "session.execution_detail": "session_execution_detail",
     "session.analyze": "session_analyze",
     "evolution.run": "evolution_run",
     "evolution.projection": "evolution_projection",

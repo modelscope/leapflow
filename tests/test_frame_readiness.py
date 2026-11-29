@@ -11,6 +11,7 @@ and that step must leave a record the frame graph then trusts.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Mapping
@@ -22,6 +23,7 @@ from leapflow.hardware.calibration_store import CalibrationRecord, CalibrationSt
 from leapflow.hardware.skill_results import frame_status_view, workcell_view
 from leapflow.hardware.skills.builtin.camera_calibration import skills as camera_skills
 from leapflow.hardware.skills.builtin.frame_lifecycle import skills as frame_lifecycle_skills
+from leapflow.hardware.skills.builtin.grasp_verify import InstallGraspEvidence
 from leapflow.hardware.skills.frame_status import Accuracy, FrameCandidate, FrameStatus
 from leapflow.hardware.skills.frames import FrameGraph, unmet_requirements
 from leapflow.hardware.skills.geometry import Pose, Transform
@@ -105,11 +107,14 @@ def _legacy_fixed(store: _Store, mount: Transform = FIXED_MOUNT) -> float:
 
 
 def _verified_wrist(store: _Store, achieved_mm: float = 2.5) -> float:
-    return store.put(
+    version = store.put(
         WRIST_PROC,
         {"target_mount": IDENTITY, "achieved_accuracy": {"translation_mm": achieved_mm}},
         WRIST_MOUNT.to_matrix(),
     )
+    store.put(f"{WRIST}.verify", {"training_disjoint": True, "p95_mm": achieved_mm,
+                                 "depends_on": {WRIST: version}})
+    return version
 
 
 def _candidate(dependency: Mapping[str, float], achieved_mm: float, digest: str = "a" * 64) -> FrameCandidate:
@@ -241,6 +246,37 @@ def test_a_check_coarser_than_required_leaves_the_frame_unusable(store: _Store) 
     assert "required 5.0 mm" in diagnosis.reason
 
 
+def test_a_frame_that_does_not_hold_remembers_the_geometry_it_measured(store: _Store) -> None:
+    """The last measurement survives a diagnosis that publishes no transform.
+
+    ``calib.ball`` is offered for an inaccurate or drifted camera and begins its
+    search where the previous measurement landed. Dropping that geometry along with
+    the transform left the skill that repairs this status with nothing to seed from,
+    so it refused on exactly the state it advertises.
+    """
+    spec = _cell()
+    version = _legacy_fixed(store)
+    store.put(f"{FIXED}.verify", {"passed": True, "training_disjoint": True, "p95_mm": 7.0,
+                                  "depends_on": {FIXED: version}})
+    coarse = FrameGraph.snapshot(spec, store.store)
+    assert coarse.diagnosis(FIXED).status is FrameStatus.INSUFFICIENT_ACCURACY
+    assert coarse.transform(FIXED) is None
+    assert coarse.measured(FIXED).translation == pytest.approx(FIXED_MOUNT.translation)
+
+    store.put(f"{FIXED}.attestation", {"passed": False, "reason": "moved 30 mm",
+                                       "depends_on": {FIXED: version}})
+    drifted = FrameGraph.snapshot(spec, store.store)
+    assert drifted.diagnosis(FIXED).status is FrameStatus.DRIFT_DETECTED
+    assert drifted.transform(FIXED) is None
+    assert drifted.measured(FIXED).translation == pytest.approx(FIXED_MOUNT.translation)
+
+
+def test_an_uncalibrated_frame_remembers_nothing(store: _Store) -> None:
+    frames = FrameGraph.snapshot(_cell(), store.store)
+    assert frames.diagnosis(FIXED).status is FrameStatus.MISSING
+    assert frames.transform(FIXED) is None and frames.measured(FIXED) is None
+
+
 def test_candidates_solved_through_a_replaced_frame_are_dropped(store: _Store) -> None:
     spec = _cell()
     _legacy_fixed(store)
@@ -255,6 +291,7 @@ def test_an_installed_candidate_is_no_longer_on_offer(store: _Store) -> None:
     wrist = _verified_wrist(store)
     candidate = _candidate({WRIST: wrist}, 3.0)
     store.put(FIXED_PROC, {"method": METHOD_CANDIDATE_PROMOTION, "depends_on": {WRIST: wrist},
+                           "achieved_accuracy": candidate.achieved.to_dict(),
                            "promotion": {"candidate_digest": candidate.digest,
                                          "matrix": [list(r) for r in candidate.matrix]}},
               candidate.matrix)
@@ -276,6 +313,34 @@ def test_a_malformed_frame_accuracy_is_refused_at_admission(accuracy: Any) -> No
 def test_an_undeclared_accuracy_keeps_the_declaration_digest_stable() -> None:
     frames = {FIXED: {"parent": "base", "procedure": FIXED_PROC}}
     assert "accuracy" not in _cell(frames=frames).to_dict()["frames"][FIXED]
+
+
+@pytest.mark.parametrize("mounted", [False, True])
+def test_unknown_accuracy_only_blocks_device_frames(store: _Store, mounted: bool) -> None:
+    name = FIXED if mounted else "tcp"
+    spec = _cell(roles={"arm": "arm0", **({FIXED: "cam_fixed"} if mounted else {})},
+                 frames={name: {"parent": "base", "procedure": "mount"}})
+    version = store.put("mount", {"target_mount": IDENTITY} if mounted else {}, IDENTITY)
+    frames = FrameGraph.snapshot(spec, store.store)
+    assert frames.diagnosis(name).status is (FrameStatus.INSUFFICIENT_ACCURACY if mounted else FrameStatus.VALID)
+    if mounted:
+        assert frames.transform(name) is None
+        assert frames.measured(name) is not None
+        assert "checked independently" in unmet_requirements((f"calib:{name}",), spec, frames)[0]
+        store.put(f"{name}.verify", {"p95_mm": 2, "training_disjoint": True, "depends_on": {name: version}})
+        checked = FrameGraph.snapshot(spec, store.store)
+        assert checked.diagnosis(name).ok and checked.diagnosis(name).achieved == Accuracy(2)
+
+
+def test_unknown_accuracy_has_a_safe_readiness_remedy(store: _Store) -> None:
+    store.put(FIXED_PROC, {"target_mount": IDENTITY}, FIXED_MOUNT.to_matrix())
+    _verified_wrist(store)
+    spec = _cell()
+    frames = FrameGraph.snapshot(spec, store.store)
+    readiness = WorkcellReadiness(_catalog(), spec, frames)
+    explained = readiness.explain(_requester(f"calib:{FIXED}"))
+    assert not explained.ready and explained.blockers[0].status == "insufficient_accuracy"
+    assert explained.next_steps[0].skill_id == "calib.attest"
 
 
 # ── Readiness ────────────────────────────────────────────────────────────────
@@ -411,7 +476,7 @@ def test_attesting_an_unmoved_camera_restores_it_without_motion(store: _Store) -
     _verified_wrist(store, achieved_mm=2.5)
     ctx = _Ctx(spec, store)
     result = _attest(ctx, store)
-    assert result["p95_mm"] < 1e-3 and result["achieved"] == {"translation_mm": 2.5, "rotation_deg": 0.0}
+    assert result["p95_mm"] < 1e-3 and result["achieved"] == {"translation_mm": 2.5}
     ctx.refresh()
     diagnosis = ctx.frames.diagnosis(FIXED)
     assert diagnosis.ok and diagnosis.verified_by == f"{FIXED}.verify"
@@ -430,6 +495,55 @@ def test_attesting_a_moved_camera_marks_it_drifted(store: _Store) -> None:
         _attest(ctx, store)
     ctx.refresh()
     assert ctx.frames.diagnosis(FIXED).status is FrameStatus.DRIFT_DETECTED
+
+
+class _Basis:
+    """The port half ``calib.attest`` plans over, over a basis already measured."""
+
+    def __init__(self, basis: Mapping[str, Any]) -> None:
+        self._basis = basis
+
+    async def attestation_basis(self, args: Any) -> Mapping[str, Any]:
+        return self._basis
+
+    async def promotion_basis(self, args: Any) -> Mapping[str, Any]:
+        raise NotImplementedError("planning an attestation never promotes")
+
+    async def promote(self, plan: SkillPlan) -> Mapping[str, Any]:
+        raise NotImplementedError("planning an attestation never promotes")
+
+    async def attest(self, plan: SkillPlan) -> Mapping[str, Any]:
+        raise NotImplementedError("planning an attestation never attests")
+
+
+def _attestation_plan(p95_mm: float, bound_mm: float,
+                      required: Mapping[str, float] | None) -> Any:
+    ctx = SimpleNamespace(frame_lifecycle=_Basis({
+        "frame": FIXED, "reference": WRIST, "version": 1.0, "reference_version": 2.0,
+        "samples": 3, "flange": None, "required": required,
+        "preview": {"p95_mm": p95_mm, "rotation_p95_deg": 0.0,
+                    "bound": {"translation_mm": bound_mm}},
+    }))
+    skill = next(s for s in frame_lifecycle_skills() if s.spec.skill_id == "calib.attest")
+    return asyncio.run(skill.plan(ctx, {"frame": FIXED, "reference": WRIST, "samples": 3}))
+
+
+def test_an_attestation_plan_names_the_accuracy_it_must_meet() -> None:
+    """An approved plan has to say what the run will be judged against.
+
+    The preview used to report only its own bound, so a 148.3 mm disagreement
+    shown against a 151.0 mm bound read like a pass while the run required 5.0
+    mm -- the operator learned the real criterion only after spending the run.
+    """
+    plan = _attestation_plan(148.3, 151.0, {"translation_mm": 5.0})
+    assert "must meet 5.0 mm" in plan.summary
+    assert "can only record camera as drifted" in plan.summary
+
+
+def test_an_attestation_plan_with_room_left_promises_no_drift() -> None:
+    plan = _attestation_plan(0.4, 2.9, {"translation_mm": 5.0})
+    assert "must meet 5.0 mm" in plan.summary
+    assert "drifted" not in plan.summary
 
 
 def test_a_reference_too_coarse_to_vouch_writes_nothing(store: _Store) -> None:
@@ -491,3 +605,105 @@ def test_promotion_with_no_admissible_candidate_is_refused(store: _Store) -> Non
     port = WorkcellFrameLifecycle(_Ctx(spec, store), _registry(store))
     with pytest.raises(SkillError, match="no admissible camera candidate"):
         asyncio.run(port.promotion_basis({"frame": FIXED}))
+
+
+@pytest.mark.parametrize("change", ["version", "drift", "invalid"])
+@pytest.mark.parametrize("own_evidence", [False, True])
+def test_cross_view_check_loses_changed_reference_but_preserves_own_geometry(
+    store: _Store, change: str, own_evidence: bool,
+) -> None:
+    subject = (_verified_wrist(store) if own_evidence else
+               store.put(WRIST_PROC, {"method": METHOD_MARKERLESS_SCREW}, WRIST_MOUNT.to_matrix()))
+    anchor = store.put(FIXED_PROC, {"target_mount": IDENTITY,
+                                   "achieved_accuracy": {"translation_mm": 2}}, FIXED_MOUNT.to_matrix())
+    store.put(f"{FIXED}.verify", {"training_disjoint": True, "p95_mm": 2,
+                                "depends_on": {FIXED: anchor}})
+    store.put(f"{WRIST}.verify", {"training_disjoint": True, "p95_mm": 3,
+                                "depends_on": {WRIST: subject, FIXED: anchor}})
+    assert FrameGraph.snapshot(_cell(), store.store).diagnosis(WRIST).verified_by
+    if change == "version":
+        store.put(FIXED_PROC, {"target_mount": IDENTITY}, FIXED_MOUNT.to_matrix())
+    elif change == "invalid":
+        store.put(FIXED_PROC, {}, FIXED_MOUNT.to_matrix())
+    else:
+        store.put(f"{FIXED}.attestation", {"passed": False, "depends_on": {FIXED: anchor}})
+    diagnosis = FrameGraph.snapshot(_cell(), store.store).diagnosis(WRIST)
+    assert not diagnosis.verified_by
+    assert diagnosis.ok is own_evidence
+
+
+def test_cross_view_proof_is_order_independent_and_cannot_bootstrap_a_cycle(store: _Store) -> None:
+    a = _legacy_fixed(store)
+    b = store.put(WRIST_PROC, {"method": METHOD_MARKERLESS_SCREW}, WRIST_MOUNT.to_matrix())
+    for subject, reference, version, ref_version in [(FIXED, WRIST, a, b), (WRIST, FIXED, b, a)]:
+        store.put(f"{subject}.verify", {"training_disjoint": True, "p95_mm": 2,
+                                     "depends_on": {subject: version, reference: ref_version}})
+    spec = _cell()
+    reverse = _cell(frames=dict(reversed(list(spec.to_dict()["frames"].items()))))
+    first, second = FrameGraph.snapshot(spec, store.store), FrameGraph.snapshot(reverse, store.store)
+    assert first.diagnoses == second.diagnoses
+    assert not first.versions
+    store.put(f"{WRIST}.verify", {"training_disjoint": True, "p95_mm": 2, "depends_on": {WRIST: b}})
+    assert all(d.ok for d in FrameGraph.snapshot(spec, store.store).diagnoses.values())
+
+
+def test_attestation_unknown_reference_accuracy_refuses_before_capture(store: _Store) -> None:
+    _legacy_fixed(store)
+    store.put(WRIST_PROC, {"target_mount": IDENTITY}, WRIST_MOUNT.to_matrix())
+    ctx = _Ctx(_cell(), store)
+    ctx._views.clear()  # capture would fail if the reference gate did not run first
+    with pytest.raises(SkillError, match="reference camera.wrist does not hold"):
+        _attest(ctx, store)
+    assert store.store.latest(CELL_ID, f"{FIXED}.verify") is None
+
+
+def test_unknown_rotation_does_not_satisfy_a_rotational_bound() -> None:
+    assert not Accuracy(1).within(Accuracy(2, 1))
+    assert Accuracy(1, .2).plus(Accuracy(1)).rotation_deg is None
+    assert not Accuracy(float("nan")).within(Accuracy(2))
+
+
+def test_lost_reference_lineage_invalidates_record_tokens_even_with_valid_geometry(store: _Store) -> None:
+    subject = _verified_wrist(store)
+    anchor = store.put(FIXED_PROC, {"target_mount": IDENTITY}, FIXED_MOUNT.to_matrix())
+    store.put(f"{FIXED}.verify", {"training_disjoint": True, "p95_mm": 2, "depends_on": {FIXED: anchor}})
+    store.put(f"{WRIST}.verify", {"training_disjoint": True, "p95_mm": 3,
+                                 "depends_on": {WRIST: subject, FIXED: anchor}})
+    token = f"record:{WRIST}.verify"
+    assert not unmet_requirements((token,), _cell(), FrameGraph.snapshot(_cell(), store.store, (f"{WRIST}.verify",)))
+    store.put(f"{FIXED}.verify", {"training_disjoint": False, "depends_on": {FIXED: anchor}})
+    frames = FrameGraph.snapshot(_cell(), store.store, (f"{WRIST}.verify",))
+    assert frames.diagnosis(WRIST).ok and not frames.diagnosis(WRIST).verified_by
+    assert "independent dependency lineage" in unmet_requirements((token,), _cell(), frames)[0]
+
+
+def test_unknown_reference_rotation_cannot_support_a_rotational_cross_view_check(store: _Store) -> None:
+    wrist = _verified_wrist(store)
+    fixed = _legacy_fixed(store)
+    store.put(f"{FIXED}.verify", {"training_disjoint": True,
+                                "achieved_accuracy": {"translation_mm": 3, "rotation_deg": .5},
+                                "depends_on": {FIXED: fixed, WRIST: wrist}})
+    spec = _cell()
+    frames = spec.to_dict()["frames"]
+    frames[FIXED]["accuracy"]["rotation_deg"] = 1
+    spec = _cell(frames=frames)
+    assert not FrameGraph.snapshot(spec, store.store).diagnosis(FIXED).ok
+    ctx = _Ctx(spec, store)
+    ctx._views.clear()
+    with pytest.raises(SkillError, match="rotational accuracy"):
+        _attest(ctx, store)
+
+
+def test_readiness_marks_missing_evidence_and_ranks_complete_no_motion_options_first(store: _Store) -> None:
+    install = replace(InstallGraspEvidence.spec, requires=())
+    complete = SkillSpec(skill_id="evidence.restore", version="1", card="Restore a known artifact",
+                         effect=EFFECT_READ, provides=install.provides, args_schema={"type": "object"})
+    catalog = [SimpleNamespace(spec=install), SimpleNamespace(spec=complete)]
+    readiness = WorkcellReadiness(catalog, _cell(), FrameGraph.snapshot(_cell(), store.store))
+    options = readiness.options("record:grasp.qualification")
+    assert options[0].steps[0].skill_id == complete.skill_id
+    step = options[1].steps[0]
+    assert step.skill_id == install.skill_id and step.needs_args == ("qualification",)
+    assert not step.actionable and not step.motion and step.consent
+    assert step.to_dict()["actionable"] is False
+    assert step.describe().startswith("supply evidence/arguments")

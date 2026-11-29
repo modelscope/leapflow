@@ -19,7 +19,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import duckdb
 
@@ -36,10 +36,55 @@ LOCK_KEYWORDS = frozenset({
     "cannot open file",
     "being used by another process",
     "另一个程序正在使用",
+    # The file is already open in *this* process under other options (read-only
+    # probe vs. read-write, or different resource caps). It is in use, not corrupt,
+    # and must never be routed to repair.
+    "different configuration",
 })
 
 _CONNECT_RETRIES = int(os.getenv("LEAPFLOW_DB_CONNECT_RETRIES", "5" if sys.platform == "win32" else "3"))
 _CONNECT_BACKOFF_S = float(os.getenv("LEAPFLOW_DB_CONNECT_BACKOFF_S", "1.0" if sys.platform == "win32" else "0.5"))
+
+_DEFAULT_MEMORY_LIMIT = "1GB"
+_DEFAULT_THREADS = 4
+
+# Effective caps adopted from Settings by the process composition root.
+_configured: Optional[tuple[str, int]] = None
+
+
+def configure_resources(*, memory_limit: str, threads: int) -> None:
+    """Adopt the effective ``db.memory_limit``/``db.threads`` for later connections.
+
+    ``load_config`` applies layered YAML to the environment only while it builds
+    Settings, so connections cannot rediscover durable overrides from the
+    environment. The runtime context calls this once with the resolved Settings;
+    already open instances keep their caps until restart.
+    """
+    global _configured
+    _configured = (memory_limit.strip() or _DEFAULT_MEMORY_LIMIT, max(1, int(threads)))
+
+
+def resource_config(*, threads: Optional[int] = None) -> dict[str, Any]:
+    """Per-instance DuckDB resource caps for a new connection.
+
+    DuckDB defaults to 80% of RAM and one worker thread per core *per database
+    instance*. A daemon holds several instances, so the defaults meant ~70 idle
+    worker threads and a buffer pool that grew to the size of the largest scan
+    and was never returned to the OS. ``db.memory_limit`` and ``db.threads`` bound
+    both: Settings-configured values win; standalone tools that never build a
+    runtime context fall back to ``LEAPFLOW_DB_MEMORY_LIMIT``/``LEAPFLOW_DB_THREADS``.
+    """
+    if _configured is not None:
+        memory_limit, configured = _configured
+    else:
+        memory_limit = os.getenv("LEAPFLOW_DB_MEMORY_LIMIT", _DEFAULT_MEMORY_LIMIT).strip()
+        try:
+            configured = int(os.getenv("LEAPFLOW_DB_THREADS", str(_DEFAULT_THREADS)))
+        except ValueError:
+            logger.warning("duckdb_connect: invalid LEAPFLOW_DB_THREADS, using %d", _DEFAULT_THREADS)
+            configured = _DEFAULT_THREADS
+    count = max(1, threads if threads is not None else configured)
+    return {"memory_limit": memory_limit or _DEFAULT_MEMORY_LIMIT, "threads": count}
 
 
 class DatabaseLockedError(RuntimeError):
@@ -126,7 +171,7 @@ def connect(
     last_exc: Optional[Exception] = None
     for attempt in range(max_attempts):
         try:
-            conn = duckdb.connect(str(db_path), read_only=read_only)
+            conn = duckdb.connect(str(db_path), read_only=read_only, config=resource_config())
             return conn
         except Exception as exc:
             last_exc = exc

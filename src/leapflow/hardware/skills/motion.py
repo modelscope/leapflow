@@ -445,6 +445,17 @@ class GovernedMotion:
         """
         self.geometry_snapshot().check_joint_target(pose, start=start)
 
+    def check_carried_target(self, pose: Pose, start: Pose) -> None:
+        """Check a cartesian target that keeps its attitude instead of commanding one.
+
+        A translation states where the tool goes, not where it points, so the cone
+        cannot be an admission test here either.  By the same argument as a
+        joint-space move, the target may hold or reduce the tilt it is carried from
+        and never add to it -- otherwise a posture the cell would never choose
+        could never be left through a cartesian move either.
+        """
+        self.geometry_snapshot().check_carried_target(pose, start)
+
     def joint_tilt_slack_deg(self) -> float:
         """How much tilt the declared joint tolerance alone can add.
 
@@ -507,9 +518,20 @@ class GovernedMotion:
         return () if channel is None else tuple(map(str, channel.envelope.allowed_values))
 
     async def move_tcp(
-        self, pose: Pose, *, speed_pct: float | None = None, path: str = PATH_DEFAULT
+        self, pose: Pose, *, speed_pct: float | None = None, path: str = PATH_DEFAULT,
+        carried_from: Pose | None = None,
     ) -> MotionResult:
-        self.check_target(pose)
+        """Move to *pose*; *carried_from* marks a step that keeps its attitude.
+
+        The caller that resolves a program knows whether the step states an attitude
+        or inherits the previous one.  An inherited attitude is judged by what it
+        keeps, not by the cone, so a posture the cell would never command can still
+        be left -- the same rule that governs a joint-space move.
+        """
+        if carried_from is None:
+            self.check_target(pose)
+        else:
+            self.check_carried_target(pose, carried_from)
         settings = self._path_command(path)
         flange = self.tcp_to_flange(pose)
         commands = tuple(zip(POSE_CHANNELS, flange.as_tuple()))
@@ -863,12 +885,46 @@ class GovernedMotion:
     # ── Plumbing ──
 
     async def _read(self, device_id: str, channel_ids: Sequence[str]) -> dict[str, Any]:
-        batch = await self._registry.read_batch(device_id, tuple(channel_ids))
-        return {
-            reading.channel_id: reading.value
-            for reading in batch.readings
-            if getattr(reading, "is_trustworthy", True)
-        }
+        """Read a complete, trustworthy cohort, waiting out a reception dip.
+
+        One read can come back short for a reason that is not the arm: the Piper
+        ledger marks a channel stale when the CAN group carrying it was not
+        received inside the driver's freshness window, and a depth capture
+        decoded in the same interpreter starves the SDK read thread long enough
+        to cause exactly that. The driver requalifies a *write* for the same
+        reason; treating the first short read as a fault turned one such dip into
+        a non-retryable ``device_fault`` that halted the arm mid-swing and
+        aborted a multi-minute calibration (``calib.screws``, right after a
+        still, 2026-11-26).
+
+        A short cohort is a dip, not a verdict, so it is retried inside the
+        declared ``feedback_requalify_s`` budget. What is accepted is unchanged
+        -- every requested channel present and trustworthy -- so this never
+        reports a stale value as an observation. When the budget is spent the
+        short cohort is returned as it came back, and the caller raises its own
+        fault naming exactly what the arm did not report.
+        """
+        wanted = tuple(channel_ids)
+        budget = max(0.0, float(self._limits.get(
+            "feedback_requalify_s", DEFAULT_LIMITS["feedback_requalify_s"])))
+        poll_s = max(1e-3, self._poll_s)
+        attempts = max(1, int(budget / poll_s) + 1)
+        deadline = self._clock() + budget
+        while True:
+            batch = await self._registry.read_batch(device_id, wanted)
+            values = {
+                reading.channel_id: reading.value
+                for reading in batch.readings
+                if getattr(reading, "is_trustworthy", True)
+            }
+            if all(channel_id in values for channel_id in wanted):
+                return values
+            attempts -= 1
+            remaining = deadline - self._clock()
+            if attempts <= 0 or remaining <= 0.0:
+                return values
+            self._checkpoint()
+            await self._sleep(min(poll_s, remaining))
 
     def _checkpoint(self) -> None:
         """Raise when the run was stopped or ran out of time."""

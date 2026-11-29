@@ -141,10 +141,14 @@ async def test_list_marks_cartesian_skills_unavailable_until_calibrated(tmp_path
     by_id = {skill["skill_id"]: skill for skill in cell["skills"]}
     assert not by_id[SEQUENCE]["available"]
     assert "run calib.tcp" in by_id[SEQUENCE]["reason"]
-    assert "run calib.workspace" in by_id[SEQUENCE]["reason"]
+    assert "supply evidence/arguments for calib.workspace" in by_id[SEQUENCE]["reason"]
     # The listing names the declared providers in order: the tcp before the workspace.
-    steps = [step.split()[1] for step in by_id[SEQUENCE]["next"]]
-    assert steps.index("calib.tcp") < steps.index("calib.workspace")
+    steps = by_id[SEQUENCE]["readiness"]["next_steps"]
+    ids = [step["skill_id"] for step in steps]
+    assert ids.index("calib.tcp") < ids.index("calib.workspace")
+    workspace = steps[ids.index("calib.workspace")]
+    assert workspace["actionable"] is False
+    assert workspace["needs_args"] == ["x", "y", "z_max"]
     assert cell["calibration_status"]["tcp"]["status"] == "missing"
     assert by_id["motion.home"]["available"]
     assert by_id["arm.state"]["available"]
@@ -448,6 +452,32 @@ async def test_a_joint_move_may_not_add_to_the_tilt_it_started_with(tmp_path: Pa
     assert limit["value"] > limit["max"] > 30.0
     assert outcome.result["step"] == 1
     assert registry.sim.batches == []
+
+
+async def test_a_translation_may_keep_a_tilt_the_cone_forbids(tmp_path: Path) -> None:
+    """A translation carries its attitude; it does not command a new one.
+
+    A calibration ring (or a halt) can leave the tool well off vertical.  Judging
+    every cartesian destination against the cone then stranded the arm: it could
+    not even be lifted away, because the lift kept the attitude already there.
+    """
+    registry = _joint_registry(tmp_path, _OFF_CONE_JOINTS)
+    run = await _run(_runtime(tmp_path, registry), SEQUENCE, _steps(_UP))
+
+    # Planning and execution have to agree: an approved lift of this kind may not
+    # be refused a second time once the arm is asked to move.
+    assert run.outcome is not None and run.outcome.ok, run.outcome
+    assert len(registry.sim.batches) == 1
+
+
+async def test_a_commanded_attitude_still_has_to_stay_inside_the_cone(tmp_path: Path) -> None:
+    registry = _joint_registry(tmp_path, _OFF_CONE_JOINTS)
+    program = _steps({"op": "move", "pose": {"rx": 180.0, "ry": 85.0}})
+    outcome = await _runtime(tmp_path, registry).plan(WORKCELL_ID, SEQUENCE, program)
+
+    assert isinstance(outcome, SkillOutcome) and not outcome.ok
+    assert outcome.failure_code == FAILURE_UNREACHABLE
+    assert outcome.result["limit"]["quantity"] == "tool_tilt"
 
 
 async def test_a_workspace_refusal_names_the_axis_its_bound_and_the_step(tmp_path: Path) -> None:

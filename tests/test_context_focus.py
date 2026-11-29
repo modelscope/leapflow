@@ -47,7 +47,7 @@ def test_config_set_records_control_event_without_replacing_task_focus() -> None
     assert [event.value for event in state.recent_control_events] == ["qwen3.8-max", "qwen3.7-plus"]
 
 
-def test_reference_resolver_prefers_task_focus_over_control_events() -> None:
+def test_reference_resolver_keeps_task_focus_as_unbound_candidate() -> None:
     state = SessionFocusState()
     state.record_focus(_minicpm_focus())
     state.record_tool_result(
@@ -57,16 +57,16 @@ def test_reference_resolver_prefers_task_focus_over_control_events() -> None:
         turn_id=2,
     )
 
-    # Regardless of user text, the task entity takes priority
+    # Candidate availability does not establish the request's semantic target.
     resolution = ReferenceResolver().resolve("上面的 paper 需要更深层次解读", state)
 
-    assert resolution.target_id == "paper:minicpm"
-    assert resolution.target_name == "MiniCPM-O 4.5 Technical Report"
-    assert resolution.plane == ContextPlane.TASK_SEMANTIC
-    assert resolution.confidence >= 0.9
+    assert resolution.target_id == ""
+    assert resolution.target_name == ""
+    assert resolution.confidence == 0.0
+    assert state.active_focus.canonical_name == "MiniCPM-O 4.5 Technical Report"
 
 
-def test_reference_resolver_falls_back_to_control_event_when_no_task_entity() -> None:
+def test_reference_resolver_does_not_invent_control_event_binding() -> None:
     state = SessionFocusState()
     # Only control events, no task-semantic entities
     state.record_tool_result(
@@ -78,10 +78,10 @@ def test_reference_resolver_falls_back_to_control_event_when_no_task_entity() ->
 
     resolution = ReferenceResolver().resolve("刚才设置的默认模型是什么？", state)
 
-    assert resolution.target_kind == "config"
-    assert resolution.target_name == "qwen3.8-max"
-    assert resolution.plane == ContextPlane.CONTROL_PLANE
-    assert resolution.confidence > 0.0
+    assert resolution.target_kind == ""
+    assert resolution.target_name == ""
+    assert resolution.confidence == 0.0
+    assert state.recent_control_events[0].value == "qwen3.8-max"
 
 
 def test_focus_entity_from_arxiv_fetch_is_paper_evidence() -> None:
@@ -136,12 +136,14 @@ def test_prompt_focus_block_separates_task_focus_from_control_events() -> None:
     )
     resolution = ReferenceResolver().resolve("上面的 paper", state)
 
-    assert resolution.target_id == "paper:minicpm"  # task entity takes priority
+    assert resolution.target_id == ""
 
     block = state.render_prompt_context(resolution)
 
-    assert "Current task focus" in block
+    assert "Historical resource candidates" in block
+    assert "Current task focus" not in block
+    assert "Resolved user reference" not in block
     assert "MiniCPM-O 4.5 Technical Report" in block
     assert "Recent control-plane events" in block
     assert "llm.model -> qwen3.8-max" in block
-    assert "not task targets unless explicitly requested" in block
+    assert "llm.model" in block

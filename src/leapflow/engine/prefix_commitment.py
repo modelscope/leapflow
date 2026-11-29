@@ -294,6 +294,7 @@ class PrefixCommitmentController:
         tool_error: bool = False,
         slash_command: bool = False,
         transform_retry: bool = False,
+        schema_changed: bool = False,
     ) -> bool:
         """Return whether enforcement should be broken.
 
@@ -301,7 +302,7 @@ class PrefixCommitmentController:
         recovery-driven transform retry) means the stable prefix assumption
         no longer holds and the planner should fall back to normal PCD.
         """
-        return posture_changed or tool_error or slash_command or transform_retry
+        return posture_changed or tool_error or slash_command or transform_retry or schema_changed
 
     def break_commitment(self) -> None:
         """Clear enforcement without reverting the commitment decision.

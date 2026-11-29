@@ -13,7 +13,6 @@ provider is admissible, and must change nothing at all when it is not.
 
 from __future__ import annotations
 
-import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -213,24 +212,29 @@ def test_the_preference_weight_stays_below_the_structural_weights():
 # ── the reader, which is where a snapshot would go stale ──────────────────────
 
 
-def test_the_engine_reads_preferences_per_resolution_not_once():
+def test_the_engine_reads_preferences_per_resolution_not_once(tmp_path):
     """A captured snapshot would keep preferring a provider the knowledge dropped.
 
     Retraction and supersession happen between sessions, so the value has to be read when
     it is used.
     """
     from leapflow.engine.engine import AgentEngine
-    from leapflow.engine.prompt_assembler import PromptAssembler
+    from conftest import StubLLM, make_settings
+    from leapflow.engine._tool_helpers import build_default_registry
+    from leapflow.memory import EpisodicMemoryProvider, SemanticMemoryProvider, WorkingMemoryProvider
+    from leapflow.platform.mock import MockBridge
+    from _fixtures.agent_execution import _FixedClassifier
 
-    events = DuckDBEvolutionEventStore(Path(tempfile.mkdtemp()) / "events.duckdb")
+    events = DuckDBEvolutionEventStore(tmp_path / "events.duckdb")
     store = EvolutionDistilledKnowledgeStore(events, profile_id="p")
     store.refresh()
-    engine = AgentEngine.__new__(AgentEngine)
+    settings = make_settings(str(tmp_path))
+    semantic = SemanticMemoryProvider(source=settings.duckdb_path)
+    rpc, llm, working = MockBridge(), StubLLM(["unused"]), WorkingMemoryProvider()
+    registry = build_default_registry(rpc, llm, working, semantic)
+    engine = AgentEngine(settings, rpc, llm, working, semantic, EpisodicMemoryProvider(),
+                         registry, _FixedClassifier("complex"))
     engine._knowledge_store = store
-    engine._knowledge_store_unavailable = False
-    engine._environment_fingerprint_id = ""
-    engine._settings = SimpleNamespace(distilled_knowledge_limit=12)
-    engine._prompt_assembler = PromptAssembler(engine)
 
     assert engine._prompt_assembler._rebind_preferences() == ()
     _seed(
@@ -241,6 +245,7 @@ def test_the_engine_reads_preferences_per_resolution_not_once():
     assert engine._prompt_assembler._rebind_preferences() == (("chat.reply", "chat_reply_v2"),)
     store.retract("chat.reply")
     assert engine._prompt_assembler._rebind_preferences() == ()
+    semantic.close()
     events.close()
 
 
@@ -248,7 +253,7 @@ def test_a_failing_store_costs_a_preference_not_a_resolution():
     from leapflow.engine.engine import AgentEngine
 
     class _Broken:
-        def rebind_preferences(self):
+        def rebind_preferences(self, **scope):
             raise OSError("disk gone")
 
         def live(self):
@@ -258,7 +263,7 @@ def test_a_failing_store_costs_a_preference_not_a_resolution():
     engine._knowledge_store = _Broken()
     engine._knowledge_store_unavailable = False
     engine._environment_fingerprint_id = ""
-    engine._settings = SimpleNamespace(distilled_knowledge_limit=12)
+    engine._settings = SimpleNamespace(distilled_knowledge_limit=12, workspace_root=Path.cwd())
 
     from leapflow.engine.prompt_assembler import PromptAssembler
     engine._prompt_assembler = PromptAssembler(engine)

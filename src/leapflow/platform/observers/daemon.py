@@ -61,7 +61,10 @@ class ObservationDaemon:
             )
 
         if enabled.get("app_focus", True):
-            self._observers["app_focus"] = AppFocusObserver(bus=self._bus)
+            self._observers["app_focus"] = AppFocusObserver(
+                bus=self._bus, poll_interval_s=self._config.focus_poll_interval_s,
+                max_backoff_s=self._config.focus_max_backoff_s,
+            )
 
         if enabled.get("clipboard", True):
             self._observers["clipboard"] = ClipboardObserver(

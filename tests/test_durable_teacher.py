@@ -165,7 +165,13 @@ async def test_teacher_worker_persists_one_call_result_and_verdict(tmp_path: Pat
     ]
     assert EvolutionEventType.TEACHER_GRADED in event_types
     assert EvolutionEventType.TEACHER_VERDICT_RECORDED in event_types
-    assert knowledge.for_capability("repository.inspect") is not None
+    assert knowledge.for_capability("repository.inspect", workspace_id="ws-1",
+                                    session_id="session-a") is not None
+    assert knowledge.for_capability("repository.inspect") is None
+    assert knowledge.for_capability("repository.inspect", workspace_id="ws-2",
+                                    session_id="session-a") is None
+    assert knowledge.for_capability("repository.inspect", workspace_id="ws-1",
+                                    session_id="session-b") is None
     assert worker.metrics.claim_latency.count == 1
     assert worker.metrics.job_latency.count == 1
     await outbox.close()

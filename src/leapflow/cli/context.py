@@ -474,6 +474,8 @@ class Context:
         except Exception:
             logger.debug("Path sensitivity root configuration skipped", exc_info=True)
         self.effective_mock = bool(mock_host or settings.mock_host)
+        from leapflow.storage.duckdb_connect import configure_resources
+        configure_resources(memory_limit=settings.db_memory_limit, threads=settings.db_threads)
 
         # Shared DuckDB connection holder — single leap.duckdb for all stores (P1).
         # Created here (lazy, not yet opened) so __init__-time providers such as
@@ -573,6 +575,12 @@ class Context:
 
         self._config_signature = self._runtime_config_signature(settings)
         self._configure_llm_clients(settings)
+        from leapflow.domain.effect_scope import EffectScope
+        from leapflow.llm.services.runtime import ModelServiceRuntime
+
+        self.model_services = ModelServiceRuntime.from_settings(settings)
+        self._model_service_scope = EffectScope("profile-model-services")
+        self._model_service_scope.async_effect(self.model_services.aclose)
 
         self.audit = AuditLogger(settings.audit_log_path)
 
@@ -657,7 +665,10 @@ class Context:
         from leapflow.hardware.registry import build_registry as _build_hardware_registry
         from leapflow.hardware.risk import build_risk_classifier as _build_risk_classifier
 
-        self._hardware_registry = _build_hardware_registry(settings)
+        from leapflow.llm.services.composition import model_transport_factories
+
+        self._hardware_registry = _build_hardware_registry(settings, transport_factories=model_transport_factories(
+            self.model_services, settings, lambda: self._hardware_registry.evidence_store))
 
         approval_layout = settings.profile_layout.approval
         self._tui_approval = _TUIApprovalGate()
@@ -669,6 +680,30 @@ class Context:
             grants=JsonApprovalGrantStore(approval_layout.grants_path),
             audit=ApprovalAuditLog(approval_layout.audit_path),
         )
+        self._bind_model_services(publish=False)
+
+    def _bind_model_services(self, *, publish: bool = True) -> None:
+        """Refresh dependency-bound publication; no service enumeration calls the network."""
+        from leapflow.plugins import get_registry, get_scoped_registry
+
+        registry = get_registry()
+        registry.bind_runtime(model_services=self.model_services, settings=self.settings,
+                              model_approval_gate=self._approval_orchestrator)
+        get_scoped_registry().adopt_existing_plugins()
+        # Catalog access assembles every plugin. During construction hardware
+        # and other optional dependencies are not yet bound; defer publication
+        # until critical initialization has composed those capabilities.
+        if not publish:
+            return
+        plugin = registry.get_plugin("model_collaboration")
+        if plugin is None:
+            return
+        wanted = {tool.name for tool in plugin.tools}
+        owned = {name for name, owner in registry.tool_owners.items() if owner == plugin.plugin_id}
+        if owned - wanted:
+            registry.unregister_tools(owned - wanted)
+        if wanted - owned:
+            registry.publish_plugin_tools(plugin)
 
     def set_approval_handler(self, handler: Optional[Callable[["ApprovalRequest"], Any]]) -> None:
         """Bind the current interactive surface as the approval renderer."""
@@ -916,7 +951,9 @@ class Context:
         for key, value in bundle.env.items():
             os.environ[key] = value
         try:
-            return _build_settings_from_env(
+            from leapflow.config import settings_with_model_services
+
+            loaded = _build_settings_from_env(
                 layout=self.settings.layout,
                 profile_layout=self.settings.profile_layout,
                 profile_manifest=self.settings.profile_manifest,
@@ -924,6 +961,7 @@ class Context:
                 watched_config_paths=bundle.watched_paths,
                 config_warnings=bundle.warnings,
             )
+            return settings_with_model_services(loaded, bundle.values)
         finally:
             # Restore original env to avoid polluting daemon global state.
             for key in bundle.env:
@@ -1159,7 +1197,15 @@ class Context:
             or previous.vlm_model != updated.vlm_model
             or previous.visual_track_enabled != updated.visual_track_enabled
         )
+        if updated.llm_services_error:
+            from dataclasses import replace
+            updated = replace(updated, llm_services=previous.llm_services)
+            logger.warning("Invalid service catalog; retaining its last admitted generation")
         self.settings = updated
+        owner = getattr(self, "model_services", None)
+        if owner is not None:
+            owner.publish(updated.llm_services, revision=owner.secret_revision(updated))
+            self._bind_model_services()
         self._configure_mcp_manager(updated)
         if not llm_changed:
             if self.engine is not None:
@@ -1660,8 +1706,15 @@ class Context:
                 self._hardware_view_priors = priors
             except Exception:
                 logger.warning("Observation learning unavailable; survey remains unlearned", exc_info=True)
+        evidence = getattr(self, "_hardware_evidence_sink", None)
+        if evidence is None:
+            from leapflow.hardware.snapshot_evidence import SnapshotEvidenceService
+
+            evidence = SnapshotEvidenceService(lambda: self.settings, self.event_bus)
+            self._hardware_evidence_sink = evidence
         _get_tool_registry().bind_runtime(
             hardware_registry=registry,
+            hardware_evidence_sink=evidence,
             hardware_approval_gate=self._approval_orchestrator,
             hardware_trust_gate=self._hardware_trust_gate,
             hardware_view_priors=priors,
@@ -1924,6 +1977,7 @@ class Context:
         logger.info("Desktop semantic plugin bound (perception=%s)", perception is not None)
 
         self._bind_hardware_plugin()
+        self._bind_model_services()
         await self._maybe_start_hardware_streams()
         await self._maybe_start_hardware_fleet()
 
@@ -2552,8 +2606,8 @@ class Context:
 
             self.engine.set_event_bus(self.event_bus)
 
-        # ── Register persisted session tools ──
-        if self._conversation_store:
+        # Session evidence remains discoverable when durable storage is unavailable.
+        if self._conversation_store or self.engine is not None:
             try:
                 from leapflow.daemon.session_coordinator import SessionCoordinator
                 from leapflow.plugins import get_registry
@@ -2580,6 +2634,8 @@ class Context:
                     limit = _bounded_int(params.get("limit", 5), 5, minimum=1, maximum=50)
                     if not query:
                         return {"ok": False, "error": "Missing query parameter"}
+                    if conv_store is None:
+                        return {"ok": False, "error": "Conversation search storage unavailable"}
                     workspace_cwd = _active_tool_workspace_root(fallback_workspace_cwd)
                     results = conv_store.search_messages(query, limit=limit, cwd=workspace_cwd)
                     if not results:
@@ -2632,6 +2688,8 @@ class Context:
                         return str(ts)[:16]
 
                 async def _session_list_handler(params: dict) -> dict:
+                    if conv_store is None:
+                        return {"ok": False, "error": "Conversation history storage unavailable"}
                     limit = _bounded_int(params.get("limit", 10), 10, minimum=1, maximum=30)
                     workspace_cwd = _active_tool_workspace_root(fallback_workspace_cwd)
                     sessions = conv_store.list_sessions(limit=limit, active_only=False, cwd=workspace_cwd)
@@ -2678,12 +2736,51 @@ class Context:
                 logger.debug("session_list tool registered")
 
                 # ── Register session_detail tool ──
+                def _session_detail_result(detail: dict, *, exact: bool, workspace: str) -> dict:
+                    ok = bool(detail.get("ok", False))
+                    if ok and exact:
+                        # The explicit selection is atomic evidence, not a string
+                        # to head/tail-elide inside another JSON wrapper.
+                        records = []
+                        for message in detail.get("messages", []):
+                            metadata = message.get("metadata") or {}
+                            records.append({
+                                "message_id": message["message_id"],
+                                "tool_name": message.get("tool_name", ""),
+                                "role": message.get("role", ""),
+                                "content": message.get("content", ""),
+                                "turn_id": metadata.get("turn_id", ""),
+                                "result_status": metadata.get("result_status", ""),
+                                "truncated": bool(metadata.get("truncated")),
+                            })
+                        return {"ok": True, "result": {
+                            "session_id": detail.get("session", {}).get("session_id", ""),
+                            "workspace_root": workspace, "messages": records,
+                            "missing_message_ids": detail.get("missing_message_ids", []),
+                        }, "_context_fields": {"ok": True, "result": True}}
+                    response = {"ok": ok, "result": _json_result(detail)}
+                    if not ok:
+                        response["error"] = str(detail.get("error", "session detail unavailable"))
+                    return response
+
                 async def _session_detail_handler(params: dict) -> dict:
                     session_id = str(params.get("session_id", "") or "").strip()
                     limit = _bounded_int(params.get("limit", 200), 200, minimum=1, maximum=1000)
                     offset = _bounded_int(params.get("offset", 0), 0, minimum=0, maximum=1_000_000)
                     include_inactive = bool(params.get("include_inactive", True))
+                    message_ids = params.get("message_ids")
+                    if message_ids is not None and (not isinstance(message_ids, list)
+                            or any(not isinstance(mid, str) for mid in message_ids)):
+                        return {"ok": False, "error": "message_ids must be a list of strings"}
+                    from leapflow.tools.execution_context import current_tool_context
+
+                    tool_context = current_tool_context()
                     workspace_cwd = _active_tool_workspace_root(fallback_workspace_cwd)
+                    if tool_context is not None and tool_context.evidence_detail is not None:
+                        local = tool_context.evidence_detail(session_id, message_ids=message_ids, limit=limit)
+                        if local.get("ok") and (conv_store is None or message_ids is not None
+                                                and not local.get("missing_message_ids")):
+                            return _session_detail_result(local, exact=message_ids is not None, workspace=workspace_cwd)
                     detail = await session_reader.get_detail(
                         self,
                         self.settings,
@@ -2692,12 +2789,9 @@ class Context:
                         offset=offset,
                         include_inactive=include_inactive,
                         workspace_root=workspace_cwd,
+                        message_ids=message_ids,
                     )
-                    ok = bool(detail.get("ok", False))
-                    response = {"ok": ok, "result": _json_result(detail)}
-                    if not ok:
-                        response["error"] = str(detail.get("error", "session detail unavailable"))
-                    return response
+                    return _session_detail_result(detail, exact=message_ids is not None, workspace=workspace_cwd)
 
                 _tool_reg_session.register_late_tool(
                     {
@@ -2705,13 +2799,15 @@ class Context:
                         "function": {
                             "name": "session_detail",
                             "description": (
-                                "Read a paginated persisted transcript for one past conversation session in the current workspace. "
-                                "Use after session_list or session_search returns a session_id."
+                                "Retrieve exact historical evidence by message_ids, or a paginated transcript in the current workspace. "
+                                "Use historical evidence references or ids from session_list/session_search; bounded local evidence works without persistence."
                             ),
                             "parameters": {
                                 "type": "object",
                                 "properties": {
-                                    "session_id": {"type": "string", "description": "Exact session_id from session_list or session_search"},
+                                    "session_id": {"type": "string", "description": "Exact session_id from historical references or session discovery"},
+                                    "message_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 32,
+                                                    "description": "Exact message selection (max 32, bounded content); omit for pagination"},
                                     "limit": {"type": "integer", "description": "Max messages to return (default: 200, max: 1000)"},
                                     "offset": {"type": "integer", "description": "Message offset for pagination (default: 0)"},
                                     "include_inactive": {"type": "boolean", "description": "Include inactive or compacted messages (default: true)"},
@@ -3322,7 +3418,7 @@ class Context:
         if settings.observer_auto_start and not self.effective_mock:
             from leapflow.platform.observers import ObserverConfig
             from leapflow.platform.observers.daemon import ObservationDaemon
-            observer_config = ObserverConfig(enabled=settings.observer_enabled_set)
+            observer_config = ObserverConfig.from_settings(settings)
             self._observation_daemon = ObservationDaemon(
                 bus=self.event_bus, config=observer_config,
             )
@@ -4025,6 +4121,9 @@ class Context:
             gw.register_trigger_policy(platform_id, policy)
 
     async def cleanup(self) -> None:
+        engine = getattr(self, "engine", None)
+        if callable(getattr(engine, "drain_background", None)):
+            await engine.drain_background()
         # Physical devices come first. A sampling loop still reading from a transport
         # that is being torn down logs a failure per channel on the way out, burying
         # whatever actually caused the shutdown; and a device left commanded -- a fan
@@ -4036,6 +4135,15 @@ class Context:
                 await registry.close_all()
             except Exception:
                 logger.warning("Hardware teardown failed", exc_info=True)
+
+        evidence = getattr(self, "_hardware_evidence_sink", None)
+        if evidence is not None:
+            await evidence.aclose()
+            self._hardware_evidence_sink = None
+
+        service_scope = getattr(self, "_model_service_scope", None)
+        if service_scope is not None:
+            await service_scope.async_dispose()
 
         priors = getattr(self, "_hardware_view_priors", None)
         if priors is not None:

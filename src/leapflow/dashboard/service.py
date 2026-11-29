@@ -685,10 +685,14 @@ class DashboardViewBuilder:
 
         Newest rather than merged: each of these payloads is a self-consistent
         snapshot of a subject at one instant, and stitching two together would show
-        a state that never existed.
+        a state that never existed. A payload marked ``partial`` is not such a
+        snapshot (a producer attached its snapshot to a sibling finding of the same
+        cycle), so the newest complete one is rendered.
         """
         watch, domain_findings = await self._domain_watch_payload(provider, finding_domain)
-        payload = dict(domain_findings[0].get("payload") or {}) if domain_findings else {}
+        complete = next((f for f in domain_findings
+                         if not (f.get("payload") or {}).get("partial")), None)
+        payload = dict(complete.get("payload") or {}) if complete else {}
         event_projection: dict[str, Any] = {}
         if finding_domain == "framework_evolution":
             event_projection = await self._event_projection(provider, session_id=session_id)

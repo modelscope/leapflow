@@ -324,6 +324,9 @@ def main(argv: list[str] | None = None) -> int:
     hw_sub = hw_parser.add_subparsers(dest="hw_action")
     hw_json = argparse.ArgumentParser(add_help=False)
     hw_json.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    hw_board = hw_sub.add_parser("board", parents=[hw_json], help="Export a printable calibration board offline")
+    hw_board.add_argument("--workcell", default="", metavar="ID|PATH", help="Workcell id or YAML path; required if ambiguous")
+    hw_board.add_argument("--out", default="calibration-board.svg", metavar="FILE", help="New SVG file (never overwrites)")
     hw_sub.add_parser("list", parents=[hw_json], help="List admitted hardware devices")
     hw_describe = hw_sub.add_parser("describe", parents=[hw_json], help="Show the full reference for one device")
     hw_describe.add_argument("device", help="Device id from `leap hw list`")
@@ -422,6 +425,8 @@ def main(argv: list[str] | None = None) -> int:
     config_llm = config_sub.add_parser("llm", help="Configure the primary LLM provider")
     config_llm_sub = config_llm.add_subparsers(dest="llm_action")
     config_llm_sub.add_parser("show", help="Show LLM configuration")
+    from leapflow.cli.commands.model_service_config import add_service_arguments
+    add_service_arguments(config_llm_sub.add_parser("services", help="Manage profile specialist services"))
     config_llm_set = config_llm_sub.add_parser("set", help="Set LLM provider fields")
     config_llm_set.add_argument("--api-key", help="LLM API key; prefer --ask-api-key for shell history safety")
     config_llm_set.add_argument("--ask-api-key", action="store_true", help="Prompt securely for the LLM API key")

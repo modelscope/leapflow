@@ -61,6 +61,9 @@ _ALLOWED = {
     # Measurement maths only -- clouds and screws in, a camera mount out -- and the
     # same rule as geometry: no transport, no device, no registry.
     "leapflow.hardware.skills.screw",
+    # A sphere out of a window of cloud: the target a carried-ball mount is solved
+    # from. Same rule again -- points in, a centre and a radius out.
+    "leapflow.hardware.skills.ball",
     # Typed frame diagnoses (statuses, accuracies): pure contract values, no device.
     "leapflow.hardware.skills.frame_status",
 }
@@ -153,6 +156,7 @@ def test_builtin_skills_satisfy_the_protocol_with_unique_ids() -> None:
         "episode.record",
         "grasp.verify",
         "grasp.inspect",
+        "grasp.evidence",
     }
     assert all(skill.spec.effect in (EFFECT_ACTUATE, EFFECT_READ) for skill in found)
 

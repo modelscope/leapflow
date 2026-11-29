@@ -484,6 +484,55 @@ class TestTimeoutInterceptor:
             await asyncio.wait_for(task, timeout=1.0)
 
     @pytest.mark.asyncio
+    async def test_nested_human_decision_pause_suspends_every_ancestor_deadline(self) -> None:
+        waiting = asyncio.Event()
+        answered = asyncio.Event()
+        context = ToolCallContext(tool_name="hw_skill_run", arguments={})
+
+        async def child(_: ToolCallContext) -> Dict[str, Any]:
+            async with pause_tool_execution_timeout_for_human_decision():
+                waiting.set()
+                await answered.wait()
+            return {"completed": True}
+
+        async def parent() -> Dict[str, Any]:
+            return {"child": await run_tool_with_timeout(child(context), 0.03)}
+
+        task = asyncio.create_task(run_tool_with_timeout(parent(), 0.02))
+        await asyncio.wait_for(waiting.wait(), timeout=1.0)
+        await asyncio.sleep(0.06)
+        assert not task.done(), "a child approval wait must not expire the enclosing recipe"
+
+        answered.set()
+        assert await asyncio.wait_for(task, timeout=1.0) == {"child": {"completed": True}}
+
+    @pytest.mark.asyncio
+    async def test_parent_active_work_still_times_out_after_a_nested_pause(self) -> None:
+        waiting = asyncio.Event()
+        answered = asyncio.Event()
+        context = ToolCallContext(tool_name="hw_skill_run", arguments={})
+
+        async def child(_: ToolCallContext) -> Dict[str, Any]:
+            async with pause_tool_execution_timeout_for_human_decision():
+                waiting.set()
+                await answered.wait()
+            return {"completed": True}
+
+        async def parent() -> Dict[str, Any]:
+            await run_tool_with_timeout(child(context), 1.0)
+            await asyncio.sleep(0.1)
+            return {"completed": True}
+
+        task = asyncio.create_task(run_tool_with_timeout(parent(), 0.03))
+        await asyncio.wait_for(waiting.wait(), timeout=1.0)
+        await asyncio.sleep(0.06)
+        assert not task.done()
+
+        answered.set()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(task, timeout=1.0)
+
+    @pytest.mark.asyncio
     async def test_timeout_wrapper_times_out(self) -> None:
         ctx = ToolCallContext(tool_name="slow", arguments={"delay": 10.0})
         ctx.annotations["_timeout"] = 0.05  # 50ms

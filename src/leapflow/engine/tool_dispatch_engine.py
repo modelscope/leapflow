@@ -11,6 +11,15 @@ assembly, side-effect batch gating, and guardrail evaluation share one
 dispatch state machine; splitting them would fork the failure path the
 gating exists to protect. Productive turn-cap extension remains part of this
 shared evaluation path, before its terminal verdict is handed to the loop.
+Scoped inference receipts are attached at the same execution boundary so
+cancellation and transcript persistence cannot diverge between loop modes.
+Verified-plan lineage uses that same boundary and remains advisory metadata.
+Replay projects consultation identity separately from durable private receipts
+so ordinary result compaction cannot erase the LLM's explicit reference.
+Attachment inference shares live caller accounting, with description reuse
+bounded to the current session/task rather than a process-global visual cache.
+Demand-driven activation and callable enforcement share this dispatch boundary;
+returned schemas cannot grant access outside the frame's catalog snapshot.
 """
 
 from __future__ import annotations
@@ -20,6 +29,7 @@ import json
 import time
 import uuid
 import logging
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from leapflow.llm.message_builder import build_user_message_text
@@ -74,6 +84,10 @@ class ToolDispatchEngine:
         # Images popped from tool results, keyed by tool_call_id, until the
         # batch that produced them shows them to the model.
         self._attachments: Dict[str, tuple[ToolAttachment, ...]] = {}
+        self._description_cache: OrderedDict[tuple[str, ...], str] = OrderedDict()
+        self._description_scope: tuple[Any, str] | None = None
+        self._turn_catalog: Dict[str, Any] = {}
+        self._active_tool_names: set[str] | None = None
 
     def _check_guardrail(
         self,
@@ -320,10 +334,18 @@ class ToolDispatchEngine:
         tool_name: str,
         arguments: Dict[str, Any] | None,
         result: Any,
+        result_text: str | None = None,
     ) -> Dict[str, Any]:
-        """Merge existing execution metadata with semantic-focus metadata."""
+        """Preserve execution status and compaction provenance with source metadata."""
+        from leapflow.engine.tools.tool_execution import result_tier
+
         metadata = self._tool_execution_metadata(result)
         metadata.update(self._engine._learning_bridge._tool_focus_metadata(tool_name, arguments, result))
+        metadata["result_status"] = result_tier(result)
+        if result_text is not None:
+            source_chars = len(json.dumps(result, ensure_ascii=False, default=str))
+            metadata.update(source_chars=source_chars, retained_chars=len(result_text),
+                            truncated=source_chars > len(result_text))
         return metadata
     @staticmethod
     def _expand_tools_kwarg_full(
@@ -336,8 +358,46 @@ class ToolDispatchEngine:
         full catalog immediately rather than guessing a smaller subset again.
         """
         return {"tools": list(tool_definitions)}
-    @staticmethod
+    def bind_disclosure(self, catalog: List[Dict[str, Any]], schemas: Any) -> None:
+        """Bind activation to the current filtered catalog, including text fallback."""
+        from copy import deepcopy
+        self._turn_catalog = {td["function"]["name"]: deepcopy(td) for td in catalog}
+        self._active_tool_names = {td["function"]["name"] for td in schemas}
+
+    def _capability_unavailable(self, name: str) -> Dict[str, Any] | None:
+        if self._active_tool_names is None or name in self._active_tool_names:
+            return None
+        from dataclasses import asdict
+        from leapflow.engine.recovery.failure_envelope import (
+            FailureEnvelope, FailureSource, FailureContext, RecoveryHint,
+        )
+
+        known = name in self._turn_catalog
+        discovery = ({"tool": "tool_describe", "arguments": {"tool_name": name}} if known
+                     else {"tool": "tool_search", "arguments": {"query": name}})
+        hint = (f"Call tool_describe(tool_name={name!r}) before invoking this tool." if known
+                else "This name is unavailable in this frame; discover an allowed capability with tool_search.")
+        envelope = FailureEnvelope.create(
+            source=FailureSource.TOOL, category="capability_unavailable",
+            failure_class="invalid_request", failure_code="capability_unloaded" if known else "capability_unavailable",
+            message=f"Tool '{name}' is not loaded in this frame.",
+            recoverability=Recoverability.AUTO_RECOVER,
+            context=FailureContext(tool_name=name, session_id=str(self._engine._current_session_id or "")),
+            provider_hint=RecoveryHint(hint_text=hint),
+        )
+        return {
+            # Preserve the existing structured gap signal only for absent names;
+            # a registered, unloaded capability is not an acquisition requirement.
+            "ok": False, "error_type": "capability_unavailable" if known else "unknown_tool",
+            "original_tool_name": name, "failure_envelope": asdict(envelope),
+            "failure_code": envelope.failure_code, "failure_class": envelope.failure_class,
+            "error": envelope.message, "recoverable": True, "counts_as_failure": False,
+            "side_effect_state": "none", "discovery": discovery, "hint": hint,
+            "recovery_hint": hint,
+        }
+
     def _merge_expanded_tool_schemas(
+        self,
         tools_kwarg: Dict[str, Any],
         results: List[Dict[str, Any]],
     ) -> Dict[str, Any]:
@@ -347,26 +407,54 @@ class ToolDispatchEngine:
         capability_expand and it succeeds, the returned tool schemas become
         callable for the rest of this turn.
         """
-        additions: List[Dict[str, Any]] = []
+        requested: set[str] = set()
         for item in results:
             result = item.get("result")
-            if isinstance(result, dict) and result.get("ok") and result.get("expanded_tools"):
-                additions.extend(result["expanded_tools"])
+            producer = str(item.get("name") or "")
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                continue
+            if producer == "tool_describe":
+                requested.update(str(n) for n in result.get("activate_tools", ()))
+            elif producer == "capability_expand":
+                requested.update(str(td.get("function", {}).get("name") or "")
+                                 for td in result.get("expanded_tools", ()) if isinstance(td, dict))
+        active = self._active_tool_names
+        if active is None:
+            return tools_kwarg
+        additions = requested.intersection(self._turn_catalog).difference(active)
         if not additions:
             return tools_kwarg
-        existing = list(tools_kwarg.get("tools") or [])
-        existing_names = {td.get("function", {}).get("name") for td in existing}
-        for td in additions:
-            name = td.get("function", {}).get("name")
-            if name and name not in existing_names:
-                existing.append(td)
-                existing_names.add(name)
-        return {"tools": existing}
+        active.update(additions)
+        existing = [td for name, td in self._turn_catalog.items() if name in active]
+        engine = self._engine
+        engine._calibration_manager._maybe_break_commitment(schema_changed=True)
+        engine._last_tool_definitions_json = engine._safe_tools_json(existing)
+        engine._last_disclosure_level = "expanded"
+        engine._last_disclosure_metadata.update(
+            level="expanded", tools=[td["function"]["name"] for td in existing],
+            tool_count=len(existing), reason="model-requested schema activation",
+        )
+        return {**tools_kwarg, "tools": existing}
+
     def _compact_tool_result(
         self, tool_name: str, arguments: Dict[str, Any] | None, result: Any
     ) -> Any:
-        """Return compact tool evidence for LLM replay."""
-        return self._engine._context_governance_controller.compact_tool_result(tool_name, arguments, result)
+        """Return compact tool evidence; durable receipts never consume replay budget."""
+        consultation = None
+        if isinstance(result, dict) and "collaboration_signal_receipts" in result:
+            result = {key: value for key, value in result.items() if key != "collaboration_signal_receipts"}
+            raw = result.get("consultation")
+            if isinstance(raw, dict):
+                consultation = {key: raw[key] for key in (
+                    "call_id", "scope", "task_id", "tool_call_id", "service_id", "status",
+                    "failure_code", "elapsed_ms", "result_digest", "adoption") if key in raw}
+                result["consultation"] = consultation
+        compact = self._engine._context_governance_controller.compact_tool_result(tool_name, arguments, result)
+        if consultation is not None and isinstance(compact, dict):
+            # Error compaction strips unknown fields. Identity is still required
+            # to explicitly reference refused/overridden advice; it grants nothing.
+            compact = {**compact, "consultation": consultation}
+        return compact
 
     @staticmethod
     def _head_tail_memory_text(text: str, limit: int) -> str:
@@ -610,10 +698,16 @@ class ToolDispatchEngine:
         )
         registry = getattr(engine, "_model_capabilities", None)
         sees_images = model_sees_images(registry, model)
+        capture = engine._learning_bridge._primary_capture()
+        scope = (capture.scope, capture.task_id)
+        if scope != self._description_scope:
+            self._description_cache.clear()
+            self._description_scope = scope
         resolver = getattr(engine, "_vision_capability", None)
         if resolver is not None:
             sees_images = await resolver.sees_images(
-                llm, model, hint=sees_images, registry=registry
+                llm, model, hint=sees_images, registry=registry,
+                call_provider=engine._learning_bridge.call_primary,
             )
         await present_attachments(
             messages,
@@ -621,6 +715,8 @@ class ToolDispatchEngine:
             keep=int(getattr(engine._settings, "agent_tool_images_kept", 2)),
             sees_images=sees_images,
             vlm=getattr(engine, "_vlm", None),
+            call_provider=engine._learning_bridge.call_primary,
+            description_cache=self._description_cache,
         )
 
     async def _execute_tool_batch(
@@ -702,8 +798,9 @@ class ToolDispatchEngine:
                     tool_name=normalized_name,
                     tool_call_id=str(tc.id),
                     metadata=self._tool_execution_metadata_with_focus(
-                        normalized_name, tc.arguments, result
+                        normalized_name, tc.arguments, result, result_text
                     ),
+                    evidence_payload=result_payload,
                 )
                 executed.append(
                     {
@@ -827,8 +924,9 @@ class ToolDispatchEngine:
                     tool_name=ctc.name,
                     tool_call_id=str(ctc.id),
                     metadata=self._tool_execution_metadata_with_focus(
-                        ctc.name, ctc.arguments, effective_result
+                        ctc.name, ctc.arguments, effective_result, result_text
                     ),
+                    evidence_payload=result_payload,
                 )
                 executed.append(
                     {
@@ -903,7 +1001,8 @@ class ToolDispatchEngine:
                 result_text,
                 tool_name=ctc.name,
                 tool_call_id=str(ctc.id),
-                metadata=self._tool_execution_metadata_with_focus(ctc.name, ctc.arguments, result),
+                metadata=self._tool_execution_metadata_with_focus(ctc.name, ctc.arguments, result, result_text),
+                evidence_payload=result_payload,
             )
             executed.append(
                 {
@@ -995,6 +1094,11 @@ class ToolDispatchEngine:
             task_id=contract.task_id,
             approval_bypass=getattr(self._engine._settings, "approval_bypass", False),
             orchestrator=orchestrator,
+            run_subagent=self._engine._run_subagent_goal,
+            capability_catalog=lambda: list(self._turn_catalog.values()) if self._active_tool_names is not None else self._unified_tool_catalog(),
+            evidence_detail=self._engine._session_persistence.evidence_detail,
+            research_ledger=self._engine._research_ledger,
+            capability_knowledge=self._engine._prompt_assembler.targeted_capability_knowledge,
         )
     async def _execute_tool_scoped(
         self,
@@ -1008,13 +1112,39 @@ class ToolDispatchEngine:
         Images the tool attached are popped here, before the ledger, trace or
         transcript sees the result, and held until the batch shows them.
         """
+        from leapflow.domain.events import RecordScope
+        from leapflow.layout import workspace_id_for_path
+        from leapflow.llm.services.telemetry import InferenceCapture, capture_inference
         from leapflow.tools.execution_context import reset_tool_context, set_tool_context
 
-        token = set_tool_context(self._tool_execution_context())
+        context = self._tool_execution_context()
+        scope = RecordScope(str(getattr(self._engine._settings, "profile", "") or ""),
+            workspace_id_for_path(context.workspace_root) if context else "",
+            context.session_id if context else "")
+        token = set_tool_context(context)
+        result: Dict[str, Any] = {"ok": False, "failure_code": "tool_failed"}
+        completed = False
+        capture: InferenceCapture | None = None
         try:
-            result = await self._execute_general_tool(tool_call, handlers)
+            with capture_inference(scope=scope, task_id=context.task_id if context else "",
+                tool_call_id=tool_call_id, sink=self._engine._usage_tracker) as capture:
+                result = await self._execute_general_tool(tool_call, handlers)
+                completed = True
+        except asyncio.CancelledError:
+            result["failure_code"] = "tool_cancelled"
+            raise
         finally:
             reset_tool_context(token)
+            if capture is not None and (capture.attempts or capture.consultations or capture.plans):
+                try:
+                    await self._engine._learning_bridge._admit_collaboration_records(result, capture)
+                    if not completed:
+                        self._engine._session_persistence._persist_message(
+                            scope.session_id, "tool", "Inference tool terminated without a delivered result",
+                            tool_name=str(tool_call.get("name") or ""), tool_call_id=tool_call_id,
+                            metadata=self._tool_execution_metadata(result))
+                except Exception:  # noqa: BLE001 - telemetry cannot replace an execution failure
+                    logger.warning("Inference tool receipt retention failed", exc_info=True)
         attachments = take_attachments(
             result, tool_call_id=tool_call_id, tool_name=str(tool_call.get("name", ""))
         )
@@ -1034,6 +1164,9 @@ class ToolDispatchEngine:
         args = dict(tool_call.get("arguments") or {})
         registry = _default_tool_registry()
         resolution = registry.resolve(proposed_name, args)
+        unavailable = self._capability_unavailable(resolution.normalized_name or proposed_name)
+        if unavailable is not None:
+            return unavailable
         if not resolution.auto_executable or resolution.normalized_name is None:
             # Semantic desktop tools are registered at runtime rather than in the
             # static name resolver. They still need the same failure fingerprint
@@ -1214,6 +1347,10 @@ class ToolDispatchEngine:
         original_name = str(tool_call.get("original_tool_name") or tool_call.get("name", ""))
         proposed_name = str(tool_call.get("name", ""))
         args = tool_call.get("arguments", {})
+        resolved = _default_tool_registry().resolve(proposed_name, args)
+        unavailable = self._capability_unavailable(resolved.normalized_name or proposed_name)
+        if unavailable is not None:
+            return unavailable
 
         if proposed_name in SEMANTIC_TOOL_NAMES:
             if proposed_name not in handlers:
@@ -1376,6 +1513,8 @@ class ToolDispatchEngine:
             "stdout_sha256",
             "stderr_sha256",
             "audit_returncode",
+            "collaboration_signal_receipts",
+            "collaboration_signal_status",
         ):
             if key in result:
                 metadata[key] = result[key]

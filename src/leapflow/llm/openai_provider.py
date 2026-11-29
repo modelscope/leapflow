@@ -17,6 +17,7 @@ import openai
 from openai import AsyncOpenAI, OpenAI
 
 from leapflow.llm.base import ChunkCallback, LLMChatResponse, LLMProvider, ToolCallInfo
+from leapflow.llm.services.telemetry import ProviderAttempt, new_call_id
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,22 @@ def _extract_cached_tokens(usage: Any) -> int:
     if isinstance(hit, int) and hit > cached:
         cached = hit
     return cached
+
+
+def _parse_provider_usage(usage: Any) -> Dict[str, int]:
+    """Metadata extraction is contained and independent of response payload parsing."""
+    result: Dict[str, int] = {}
+    try:
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            value = getattr(usage, key, None)
+            if type(value) is int and value >= 0:
+                result[key] = value
+        cached = _extract_cached_tokens(usage)
+        if cached:
+            result["cached_tokens"] = cached
+    except Exception:  # noqa: BLE001 - telemetry never enters provider retry handling
+        logger.warning("OpenAI usage extraction failed", exc_info=True)
+    return result
 
 
 @dataclass(frozen=True)
@@ -152,6 +169,7 @@ class OpenAIChat(LLMProvider):
         max_retries: int = 3,
         provider: Optional[str] = None,
         timeout_s: float = 180.0,
+        async_http_client: httpx.AsyncClient | None = None,
     ) -> None:
         timeout = httpx.Timeout(
             connect=30.0,
@@ -167,9 +185,18 @@ class OpenAIChat(LLMProvider):
         # assume ``timeout_s`` bounds one attempt. Measured: a 45s timeout failed after
         # 137s. One retry owner, and it is this class.
         self._sync = OpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0)
-        self._async = AsyncOpenAI(
-            api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0
-        )
+        async_options: Dict[str, Any] = {}
+        if async_http_client is not None:
+            async_options["http_client"] = async_http_client
+        try:
+            self._async = AsyncOpenAI(
+                api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0,
+                **async_options,
+            )
+        except Exception:
+            self._sync.close()
+            raise
+        self._close_task: asyncio.Task[None] | None = None
         self._model = model
         self._max_retries = max(1, int(max_retries))
         self._base_url = base_url
@@ -179,6 +206,18 @@ class OpenAIChat(LLMProvider):
     @property
     def model(self) -> str:
         return self._model
+
+    async def aclose(self) -> None:
+        """Close both SDK clients once, even if the awaiting consumer is canceled."""
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_clients())
+        await asyncio.shield(self._close_task)
+
+    async def _close_clients(self) -> None:
+        try:
+            await self._async.close()
+        finally:
+            self._sync.close()
 
     def _thinking_kwargs(self, enable_thinking: bool) -> Dict[str, Any]:
         if not enable_thinking or not self._profile.thinking_param:
@@ -216,17 +255,22 @@ class OpenAIChat(LLMProvider):
         **kwargs: Any,
     ) -> OpenAIChatResponse:
         messages = _sanitize_messages(messages)
+        call_id = new_call_id()
         last_err: Optional[BaseException] = None
         for attempt in range(self._max_retries):
             try:
-                if stream:
-                    return await self._achat_stream_collapsed(
-                        messages, enable_thinking=enable_thinking,
-                        on_chunk=on_chunk, **kwargs,
-                    )
-                return await self._achat_nonstream(
-                    messages, enable_thinking=enable_thinking, **kwargs
-                )
+                with ProviderAttempt(call_id, attempt + 1, self._profile.name,
+                                     kwargs.get("model", self._model)) as accounting:
+                    if stream:
+                        response = await self._achat_stream_collapsed(
+                            messages, enable_thinking=enable_thinking,
+                            on_chunk=on_chunk, accounting=accounting, **kwargs,
+                        )
+                    else:
+                        response = await self._achat_nonstream(
+                            messages, enable_thinking=enable_thinking, accounting=accounting, **kwargs
+                        )
+                    return accounting.response(response)
             except _RETRYABLE_ERRORS as exc:
                 last_err = exc
                 if attempt >= self._max_retries - 1:
@@ -244,6 +288,7 @@ class OpenAIChat(LLMProvider):
         messages: List[Dict[str, Any]],
         *,
         enable_thinking: bool,
+        accounting: ProviderAttempt | None = None,
         **kwargs: Any,
     ) -> OpenAIChatResponse:
         create_kwargs = {
@@ -255,19 +300,12 @@ class OpenAIChat(LLMProvider):
         t0 = time.monotonic()
         resp = await self._async.chat.completions.create(**create_kwargs)
         dt_ms = int((time.monotonic() - t0) * 1000)
+        usage_map = _parse_provider_usage(getattr(resp, "usage", None))
+        if accounting is not None:
+            accounting.observe(usage_map, getattr(resp, "model", None))
         choice = resp.choices[0]
         msg = choice.message
         text, thinking = self._extract_text_and_thinking(msg)
-        usage_map: Dict[str, int] = {}
-        u = getattr(resp, "usage", None)
-        if u is not None:
-            for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                v = getattr(u, k, None)
-                if isinstance(v, int):
-                    usage_map[k] = v
-            cached = _extract_cached_tokens(u)
-            if cached:
-                usage_map["cached_tokens"] = cached
         usage_map["latency_ms"] = dt_ms
 
         # Extract native tool_calls from the response message
@@ -284,7 +322,10 @@ class OpenAIChat(LLMProvider):
                 fn_args = json.loads(fn_args_raw) if isinstance(fn_args_raw, str) else fn_args_raw
             except (json.JSONDecodeError, TypeError):
                 fn_args = {}
-            tool_calls_parsed.append(ToolCallInfo(id=tc_id, name=fn_name, arguments=fn_args))
+            tool_calls_parsed.append(ToolCallInfo(
+                id=tc_id, name=fn_name, arguments=fn_args,
+                raw_arguments=fn_args_raw if isinstance(fn_args_raw, str) else None,
+            ))
 
         return OpenAIChatResponse(
             content=text or "",
@@ -302,6 +343,7 @@ class OpenAIChat(LLMProvider):
         *,
         enable_thinking: bool,
         on_chunk: ChunkCallback = None,
+        accounting: ProviderAttempt | None = None,
         **kwargs: Any,
     ) -> OpenAIChatResponse:
         create_kwargs = {
@@ -324,6 +366,9 @@ class OpenAIChat(LLMProvider):
         async for chunk in stream:
             if getattr(chunk, "model", None):
                 model_name = chunk.model
+            usage_map.update(_parse_provider_usage(getattr(chunk, "usage", None)))
+            if accounting is not None:
+                accounting.observe(usage_map, model_name)
             ch0 = chunk.choices[0] if chunk.choices else None
             if ch0 is None:
                 continue
@@ -339,15 +384,6 @@ class OpenAIChat(LLMProvider):
             d_think = getattr(delta, field, None)
             if isinstance(d_think, str) and d_think:
                 thinking_parts.append(d_think)
-            u = getattr(chunk, "usage", None)
-            if u is not None:
-                for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                    v = getattr(u, k, None)
-                    if isinstance(v, int):
-                        usage_map[k] = v
-                cached = _extract_cached_tokens(u)
-                if cached:
-                    usage_map["cached_tokens"] = cached
 
         dt_ms = int((time.monotonic() - t0) * 1000)
         usage_map.setdefault("latency_ms", dt_ms)
@@ -388,19 +424,23 @@ class OpenAIChat(LLMProvider):
             **kwargs,
         }
 
+        call_id = new_call_id()
         last_err: Optional[BaseException] = None
         for attempt in range(self._max_retries):
             try:
-                stream = await self._async.chat.completions.create(**create_kwargs)
-                async for chunk in stream:
-                    ch0 = chunk.choices[0] if chunk.choices else None
-                    if ch0 is None:
-                        continue
-                    delta = ch0.delta
-                    d_content = getattr(delta, "content", None)
-                    if d_content:
-                        yield d_content
-                return
+                with ProviderAttempt(call_id, attempt + 1, self._profile.name, create_kwargs["model"]) as accounting:
+                    stream = await self._async.chat.completions.create(**create_kwargs)
+                    async for chunk in stream:
+                        accounting.observe(_parse_provider_usage(getattr(chunk, "usage", None)),
+                                           getattr(chunk, "model", None))
+                        ch0 = chunk.choices[0] if chunk.choices else None
+                        if ch0 is None:
+                            continue
+                        delta = ch0.delta
+                        d_content = getattr(delta, "content", None)
+                        if d_content:
+                            yield d_content
+                    return
             except _RETRYABLE_ERRORS as exc:
                 last_err = exc
                 if attempt >= self._max_retries - 1:
@@ -422,16 +462,21 @@ class OpenAIChat(LLMProvider):
         """Synchronous chat with retry (uses the synchronous OpenAI client)."""
         messages = _sanitize_messages(messages)
 
+        call_id = new_call_id()
         last_err: Optional[BaseException] = None
         for attempt in range(self._max_retries):
             try:
-                if stream:
-                    return self._chat_stream_collapsed(
-                        messages, enable_thinking=enable_thinking, **kwargs
-                    )
-                return self._chat_nonstream(
-                    messages, enable_thinking=enable_thinking, **kwargs
-                )
+                with ProviderAttempt(call_id, attempt + 1, self._profile.name,
+                                     kwargs.get("model", self._model)) as accounting:
+                    if stream:
+                        response = self._chat_stream_collapsed(
+                            messages, enable_thinking=enable_thinking, accounting=accounting, **kwargs
+                        )
+                    else:
+                        response = self._chat_nonstream(
+                            messages, enable_thinking=enable_thinking, accounting=accounting, **kwargs
+                        )
+                    return accounting.response(response)
             except _RETRYABLE_ERRORS as exc:
                 last_err = exc
                 if attempt >= self._max_retries - 1:
@@ -449,6 +494,7 @@ class OpenAIChat(LLMProvider):
         messages: List[Dict[str, Any]],
         *,
         enable_thinking: bool,
+        accounting: ProviderAttempt | None = None,
         **kwargs: Any,
     ) -> OpenAIChatResponse:
         create_kwargs = {
@@ -460,19 +506,12 @@ class OpenAIChat(LLMProvider):
         t0 = time.monotonic()
         resp = self._sync.chat.completions.create(**create_kwargs)
         dt_ms = int((time.monotonic() - t0) * 1000)
+        usage_map = _parse_provider_usage(getattr(resp, "usage", None))
+        if accounting is not None:
+            accounting.observe(usage_map, getattr(resp, "model", None))
         choice = resp.choices[0]
         msg = choice.message
         text, thinking = self._extract_text_and_thinking(msg)
-        usage_map: Dict[str, int] = {}
-        u = getattr(resp, "usage", None)
-        if u is not None:
-            for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                v = getattr(u, k, None)
-                if isinstance(v, int):
-                    usage_map[k] = v
-            cached = _extract_cached_tokens(u)
-            if cached:
-                usage_map["cached_tokens"] = cached
         usage_map["latency_ms"] = dt_ms
 
         # Extract native tool_calls from the response message (sync path)
@@ -489,7 +528,10 @@ class OpenAIChat(LLMProvider):
                 fn_args = json.loads(fn_args_raw) if isinstance(fn_args_raw, str) else fn_args_raw
             except (json.JSONDecodeError, TypeError):
                 fn_args = {}
-            tool_calls_parsed.append(ToolCallInfo(id=tc_id, name=fn_name, arguments=fn_args))
+            tool_calls_parsed.append(ToolCallInfo(
+                id=tc_id, name=fn_name, arguments=fn_args,
+                raw_arguments=fn_args_raw if isinstance(fn_args_raw, str) else None,
+            ))
 
         return OpenAIChatResponse(
             content=text or "",
@@ -506,6 +548,7 @@ class OpenAIChat(LLMProvider):
         messages: List[Dict[str, Any]],
         *,
         enable_thinking: bool,
+        accounting: ProviderAttempt | None = None,
         **kwargs: Any,
     ) -> OpenAIChatResponse:
         create_kwargs = {
@@ -528,6 +571,9 @@ class OpenAIChat(LLMProvider):
         for chunk in stream:
             if getattr(chunk, "model", None):
                 model_name = chunk.model
+            usage_map.update(_parse_provider_usage(getattr(chunk, "usage", None)))
+            if accounting is not None:
+                accounting.observe(usage_map, model_name)
             ch0 = chunk.choices[0] if chunk.choices else None
             if ch0 is None:
                 continue
@@ -541,15 +587,6 @@ class OpenAIChat(LLMProvider):
             d_think = getattr(delta, field, None)
             if isinstance(d_think, str) and d_think:
                 thinking_parts.append(d_think)
-            u = getattr(chunk, "usage", None)
-            if u is not None:
-                for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                    v = getattr(u, k, None)
-                    if isinstance(v, int):
-                        usage_map[k] = v
-                cached = _extract_cached_tokens(u)
-                if cached:
-                    usage_map["cached_tokens"] = cached
 
         dt_ms = int((time.monotonic() - t0) * 1000)
         usage_map.setdefault("latency_ms", dt_ms)

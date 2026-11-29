@@ -35,7 +35,7 @@ import json
 import logging
 import os
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Mapping
@@ -312,9 +312,53 @@ class CassetteProxy:
             )
 
         response = self._resolve(key, payload, stream=stream, model=model)
+        if self._mode in (SEED, REPLAY):
+            response = self._bind_historical_response(payload, response)
         with self._lock:
             self.stats.total_tokens += total_tokens_of(response)
         return response
+
+    @staticmethod
+    def _bind_historical_response(
+        payload: Mapping[str, Any], response: CassetteResponse,
+    ) -> CassetteResponse:
+        """Bind explicit script symbols to exact references in the current prompt.
+
+        Captures keep the symbol, not a stale persistence ID. Only offline scripts
+        use this adapter; it neither retrieves evidence nor bypasses tool access.
+        """
+        if response.status != 200 or response.is_stream or b"HISTORICAL_MESSAGE:" not in response.body:
+            return response
+        decoded = json.loads(response.body)
+        changed = False
+        for choice in decoded.get("choices", []):
+            for call in choice.get("message", {}).get("tool_calls", []):
+                function = call.get("function", {})
+                if function.get("name") != "session_detail":
+                    continue
+                args = json.loads(function["arguments"])
+                identities = args.get("message_ids", [])
+                for index, identity in enumerate(identities):
+                    if not isinstance(identity, str) or not identity.startswith("HISTORICAL_MESSAGE:"):
+                        continue
+                    source = identity.removeprefix("HISTORICAL_MESSAGE:")
+                    matches = []
+                    for message in payload.get("messages", []):
+                        content = message.get("content", "")
+                        if message.get("role") != "system" or not isinstance(content, str):
+                            continue
+                        for line in content.splitlines():
+                            if not line.startswith("- session_id="):
+                                continue
+                            fields = dict(part.split("=", 1) for part in line[2:].split() if "=" in part)
+                            if fields.get("session_id") == args.get("session_id") and fields.get("source") == source:
+                                matches.append(fields.get("message_id", ""))
+                    if not matches or not matches[-1]:
+                        raise ValueError(f"current prompt contains no historical {source} reference in the selected session")
+                    identities[index] = matches[-1]
+                    changed = True
+                function["arguments"] = json.dumps(args)
+        return replace(response, body=json.dumps(decoded).encode()) if changed else response
 
     def _resolve(
         self, key: str, payload: Mapping[str, Any], *, stream: bool, model: str

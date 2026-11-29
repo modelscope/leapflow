@@ -523,8 +523,11 @@ class RuntimeLeapService:
             event_bus = getattr(ctx, "event_bus", None)
             if event_bus is not None:
                 try:
+                    from leapflow.platform.observers import ObserverConfig
                     from leapflow.platform.observers.daemon import ObservationDaemon
-                    self._observation = ObservationDaemon(bus=event_bus)
+                    self._observation = ObservationDaemon(
+                        bus=event_bus, config=ObserverConfig.from_settings(settings),
+                    )
                     await self._observation.start()
                 except Exception:
                     logger.debug("daemon: observation subsystem start failed", exc_info=True)
@@ -652,6 +655,9 @@ class RuntimeLeapService:
                 logger.debug("daemon: observation stop failed", exc_info=True)
             self._observation = None
         await self._monitor_coordinator.stop()
+        registry = self._session_coordinator.registry
+        if registry is not None:
+            await registry.drain_background()
         checkpoint_open_connection(ctx)
         await ctx.cleanup()
 
@@ -1061,6 +1067,14 @@ class RuntimeLeapService:
             self._ctx, self._settings, limit=limit, session_id=session_id,
         )
 
+    async def session_execution_detail(
+        self, session_id: str, idempotency_key: str, *, workspace_root: str = "",
+    ) -> dict[str, Any]:
+        return await self._session_coordinator.get_execution_detail(
+            self._ctx, self._settings, session_id, idempotency_key,
+            workspace_root=workspace_root,
+        )
+
     async def session_detail(
         self,
         session_id: str,
@@ -1068,6 +1082,7 @@ class RuntimeLeapService:
         offset: int = 0,
         include_inactive: bool = True,
         workspace_root: str = "",
+        message_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         return await self._session_coordinator.get_detail(
             self._ctx,
@@ -1077,6 +1092,7 @@ class RuntimeLeapService:
             offset=offset,
             include_inactive=include_inactive,
             workspace_root=workspace_root,
+            message_ids=message_ids,
         )
 
     async def session_analyze(self) -> dict[str, Any]:
@@ -1781,6 +1797,13 @@ class RuntimeLeapService:
 
     async def command_execute(self, name: str, args: str = "", session_id: str = "") -> dict[str, Any]:
         from leapflow.cli.commands.slash_handlers import command_execute
+        if name == "config":
+            # A relative fixture belongs to the named caller's workspace, never
+            # the daemon template or whichever client was most recently active.
+            registry = self._session_registry
+            session = registry.get(session_id) if registry is not None and session_id else None
+            root = str(session.workspace_root) if session is not None else ""
+            return await command_execute(self.context, name, args, session_id=session_id, workspace_root=root)
         return await command_execute(self.context, name, args, session_id=session_id)
 
     # ── Delegate: gateway (stubs) ────────────────────────────────────

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import tempfile
@@ -15,6 +16,7 @@ from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 import yaml
 
 from leapflow.config import Settings
+from leapflow.config_transaction import config_transaction
 from leapflow.security.secrets import ScopedSecretResolver, secret_ref, secret_scope
 
 ConfigScope = Literal["profile", "workspace", "user"]
@@ -98,6 +100,7 @@ _BOOTSTRAP_ONLY_SETTINGS = frozenset(
         "config_sources",
         "watched_config_paths",
         "config_warnings",
+        "llm_services_error",
         "duckdb_path",
         "runtime_dir",
         "audit_log_path",
@@ -113,6 +116,12 @@ _SECRET_SETTINGS = frozenset(
 )
 
 _FIELD_DESCRIPTIONS = {
+    "observer.focus_poll_interval_s": "Foreground application polling interval in seconds (default 0.5). Requires daemon restart.",
+    "observer.focus_max_backoff_s": "Maximum focus polling backoff while locked or unavailable (default 30 seconds). Requires daemon restart.",
+    "db.memory_limit": "DuckDB buffer-pool limit per database instance (default 1GB). Requires daemon restart.",
+    "db.threads": "Maximum DuckDB workers per database instance (default 4; cache index uses 1). Requires daemon restart.",
+    "monitor.findings_max_age_s": "Finding history TTL in seconds (default 14 days); notification checkpoints are retained. Requires daemon restart.",
+    "monitor.findings_max_per_watch": "Maximum retained findings per watch (default 500), enforced during retention sweeps. Requires daemon restart.",
     "benchmark.commands": (
         "JSON object mapping external benchmark ids to explicitly approved command templates. "
         "The harness never downloads, installs, or invents commands."
@@ -344,6 +353,11 @@ _FIELD_DESCRIPTIONS = {
         "every write, which is costly on many channels. Read when sampling starts, so a "
         "change needs a daemon restart."
     ),
+    "hardware.raw_quota_mb": (
+        "Raw readings byte quota per workspace session (default 2048 MiB); 0 disables it. "
+        "Oldest closed segments are evicted when a segment rolls and during TTL sweeps. "
+        "Active segments are spared. Requires daemon restart."
+    ),
     "hardware.reading_store_sensitive": (
         "Register the durable instrument.duckdb history tier as sensitive and "
         "non-syncable, so a profile backup excludes physical series that may carry a "
@@ -453,8 +467,17 @@ _FIELD_DESCRIPTIONS = {
     "hardware.share_frames": (
         "Let the model look at workcell camera frames (perceive.snapshot). Off by default; "
         "the workcell must also declare share_frames. Each shared frame is audited and "
-        "shown to the model only for the current turns, never persisted. Read when the "
-        "skill tools are built, so a change needs a daemon restart."
+        "shown only for the current turns by default. Explicit hw_skill_run export_evidence "
+        "has separate transient-retention approval and returns specialist-only artifact IDs. "
+        "Read when the skill tools are built, so a change needs a daemon restart."
+    ),
+    "hardware.snapshot_evidence": (
+        "JSON bounds for explicit passive snapshot retention: ttl_s (default/max 300), "
+        "quota_bytes (default/max 67108864), max_frame_bytes (default/max 1048576), "
+        "max_pixels (default/max 16777216), cleanup_interval_s (default 5, max 60). "
+        "Does not enable retention or image upload. Export requires both frame-sharing "
+        "switches and separate consent; artifacts are session-owned, sensitive, non-syncable, "
+        "capped by native validity, and invalidated on runtime restart. Read per export."
     ),
     "llm.api_key": "Primary LLM API key stored in the local secret vault.",
     "llm.aux_api_key": "Auxiliary LLM provider API key stored in the local secret vault.",
@@ -536,6 +559,7 @@ _FIELD_DESCRIPTIONS = {
     "agent.calibration_difficulty_max_k": "Operator ceiling for calibrated difficulty scaling, clamped by the built-in safety envelope.",
     "agent.calibration_finalizing_min_ratio": "Operator floor for calibrated finalization ratio, never below the safety minimum.",
     "agent.calibration_finalizing_max_ratio": "Operator ceiling for calibrated finalization ratio, never above the safety maximum.",
+    "agent.admission_policy": "Context admission: demand_driven (default) loads schemas and historical evidence on demand; legacy rolls back disclosure only, never turn-ownership correctness.",
     "agent.compression_writeback": "Persist structural context compression back into the loop's message history so append-only frozen segments stay byte-stable across rounds (continuous prefix-cache reuse). Opt-in; the recent raw tail is preserved (default off).",
     "agent.reentry_enabled": "Enable event-driven re-entry: allow tasks to register a resume trigger (schedule_reentry) that seeds a future run from the saved orientation (default off).",
     "agent.reentry_tick_seconds": "How often (seconds) the daemon dispatches due re-entry triggers as isolated subagents (only when reentry is enabled).",
@@ -729,7 +753,7 @@ _PARTIAL_RELOAD_SECTIONS = frozenset(
         "dashboard",
     }
 )
-_RESTART_REQUIRED_SECTIONS = frozenset({"daemon", "plugins", "hardware", "mcp"})
+_RESTART_REQUIRED_SECTIONS = frozenset({"daemon", "plugins", "hardware", "mcp", "db"})
 
 _PROFILE_FILE_BY_SECTION = {
     "llm": "llm.yaml",
@@ -769,6 +793,14 @@ _PERCEPTION_SECTIONS = frozenset(
 )
 
 _EXPLICIT_SPECS = {
+    "llm_services": ConfigFieldSpec(
+        "llm.services", "llm", "services", dict, "llm.yaml",
+        setting_name="llm_services", scopes=("profile",),
+        description="Profile-only structured specialist catalog; enabled defaults to true per service. "
+                    "Disabling revokes admitted consumers without stopping serving processes. "
+                    "Credentials are vault references. No network probe occurs on update.",
+        value_hint="v1 service mapping; llm services set <id> --file <declaration.yaml>; enable/disable <id>",
+    ),
     "llm_api_key": ConfigFieldSpec(
         "llm.api_key",
         "llm",
@@ -859,9 +891,11 @@ def _profile_file_for_section(section: str) -> str:
 class ConfigService:
     """Read and mutate LeapFlow configuration through layout-owned paths."""
 
-    def __init__(self, settings: Settings, *, hardware_registry: Any = None) -> None:
+    def __init__(self, settings: Settings, *, hardware_registry: Any = None,
+                 model_services: Any = None) -> None:
         self._settings = settings
         self._hardware_registry = hardware_registry
+        self._model_services = model_services
         self._secrets = ScopedSecretResolver(settings.layout, settings.profile_layout)
 
     def snapshot(self) -> ConfigSnapshot:
@@ -909,6 +943,9 @@ class ConfigService:
             value = str(getattr(self._settings, spec.setting_name or "", "") or "")
             return ConfigValueView(normalized, _mask_secret(value), secret=True)
         value = getattr(self._settings, spec.setting_name or "", None)
+        if normalized == "llm.services":
+            from leapflow.llm.services.config import declarations
+            return ConfigValueView(normalized, json.dumps(declarations(value), sort_keys=True), source="profile.llm")
         return ConfigValueView(normalized, _format_value(value), secret=False)
 
     def set(
@@ -923,6 +960,9 @@ class ConfigService:
         if spec.secret:
             return self._set_secret_backed_field(spec, str(value), scope=scope)
         coerced = _coerce_value(value, spec.value_type)
+        if normalized == "llm.services":
+            from leapflow.llm.services.config import declarations, parse_services
+            coerced = declarations(parse_services(coerced))
         if normalized in {
             "hardware.fleet_retry_initial_s", "hardware.fleet_retry_max_s",
             "plugin_health.error_window_s", "plugin_health.min_calls",
@@ -935,6 +975,9 @@ class ConfigService:
                     raise ValueError(f"{normalized} must be within 0..1")
             elif coerced <= 0:
                 raise ValueError(f"{normalized} must be positive")
+        if normalized == "hardware.snapshot_evidence":
+            from leapflow.hardware.snapshot_evidence import SnapshotEvidenceSettings
+            SnapshotEvidenceSettings.from_json(coerced)
         if normalized == "monitor.delivery":
             from leapflow.monitor.delivery import DeliveryConfig
             DeliveryConfig.parse(coerced)
@@ -956,11 +999,11 @@ class ConfigService:
 
             PlanningSettings(**{normalized.removeprefix("hardware.skills_planning_"): coerced})
         path = self._path_for_spec(spec, scope)
-        data = _read_yaml(path)
-        section = dict(data.get(spec.section) or {})
-        section[spec.name] = coerced
-        data[spec.section] = section
-        _write_yaml_atomic(path, data)
+        with config_transaction(path, self._settings.layout.config_mutation_lock_path(path)) as data:
+            section = dict(data.get(spec.section) or {})
+            section[spec.name] = coerced
+            data[spec.section] = section
+            _write_yaml_atomic(path, data)
         return ConfigMutationResult(
             True,
             f"Updated {normalized}",
@@ -977,11 +1020,11 @@ class ConfigService:
         if scope not in spec.scopes:
             raise ValueError(f"Config key {normalized} does not support scope: {scope}")
         path = self._path_for_spec(spec, scope)
-        data = _read_yaml(path)
-        section = dict(data.get(spec.section) or {})
-        section.pop(spec.name, None)
-        data[spec.section] = section
-        _write_yaml_atomic(path, data)
+        with config_transaction(path, self._settings.layout.config_mutation_lock_path(path)) as data:
+            section = dict(data.get(spec.section) or {})
+            section.pop(spec.name, None)
+            data[spec.section] = section
+            _write_yaml_atomic(path, data)
         return ConfigMutationResult(
             True,
             f"Unset {normalized}",
@@ -989,6 +1032,116 @@ class ConfigService:
             path,
             _restart_warnings(spec),
         )
+
+    def model_services(self) -> dict[str, Any]:
+        """Read durable declarations, keeping only vault references, without endpoint I/O."""
+        path = self._path_for_spec(_FIELD_SPECS["llm.services"], "profile")
+        data = _read_yaml(path).get("llm", {}).get("services", {})
+        from leapflow.llm.services.config import declarations, parse_services
+        return declarations(parse_services(data))
+
+    def model_service_permissions(self, service_id: str = "") -> dict[str, Any]:
+        """List only declaration-bound model-query grants, including removed services."""
+        from leapflow.security.grants import JsonApprovalGrantStore
+
+        store = JsonApprovalGrantStore(self._settings.profile_layout.approval.grants_path)
+        grants = [grant for grant in store.list() if self._model_grant_matches(grant, service_id)]
+        return {"ok": True, "mode": "permissions", "endpoint_probed": False,
+                "permissions": [{"service_id": grant.binding["service_id"], "scope": grant.scope,
+                                 "decision": grant.decision, "binding": grant.binding,
+                                 "created_at": grant.created_at, "expires_at": grant.expires_at} for grant in grants]}
+
+    @staticmethod
+    def _model_grant_matches(grant: Any, service_id: str) -> bool:
+        return (grant.action_kind == "network.fetch" and grant.effect == "read"
+                and grant.binding.get("platform") == "model_services"
+                and bool(grant.binding.get("service_id"))
+                and (not service_id or grant.binding.get("service_id") == service_id))
+
+    def revoke_model_service_permissions(self, service_id: str) -> dict[str, Any]:
+        """Revoke consent only; this operator command never stops or disables a service."""
+        from leapflow.security.actions import ActionDescriptor
+        from leapflow.security.grants import ApprovalAuditLog, JsonApprovalGrantStore
+
+        if not service_id:
+            raise ValueError("revoke requires a service ID")
+        layout = self._settings.profile_layout.approval
+        store = JsonApprovalGrantStore(layout.grants_path)
+        removed = store.revoke_where(lambda grant: self._model_grant_matches(grant, service_id),
+                                     binding={"platform": "model_services", "service_id": service_id})
+        audit = ApprovalAuditLog(layout.audit_path)
+        for grant in removed:
+            audit.record(action=ActionDescriptor(kind=grant.action_kind, effect=grant.effect,
+                summary=f"Revoke model service {service_id} consent", detail="<model-permission>",
+                resource=grant.resource, origin="user", metadata={"approval_binding": grant.binding}),
+                decision="revoke", risk_level="medium", scope=grant.scope, actor="user",
+                reason="operator_revoked_model_consent")
+        return {"ok": True, "mode": "revoke", "service_id": service_id, "revoked": len(removed),
+                "endpoint_probed": False, "service_disabled": False,
+                "message": "Consent revoked; the next matching query asks again. No service was stopped or disabled."}
+
+    def set_model_service(self, service_id: str, declaration: object) -> ConfigMutationResult:
+        """Validate a single declaration, then atomically upsert only its ID."""
+        from leapflow.llm.services.config import declarations, parse_services
+        specs = parse_services({service_id: declaration})
+        status = self.model_service_admission(specs)["services"][0]
+        if status["capability_problem"]:
+            raise ValueError(f"Model service admission refused: {status['capability_problem']}")
+        validated = declarations(specs)
+        return self._mutate_model_service(service_id, validated[service_id])
+
+    def unset_model_service(self, service_id: str) -> ConfigMutationResult:
+        return self._mutate_model_service(service_id, None)
+
+    def set_model_service_enabled(self, service_id: str, enabled: bool) -> ConfigMutationResult:
+        """Merge one admission flag under the catalog lock, preserving adjacent writes."""
+        if type(enabled) is not bool:
+            raise ValueError("enabled must be boolean")
+        return self._mutate_model_service(service_id, None, enabled=enabled)
+
+    def _mutate_model_service(self, service_id: str, declaration: dict[str, Any] | None,
+                              *, enabled: bool | None = None) -> ConfigMutationResult:
+        from leapflow.llm.services.config import declarations, parse_services
+
+        path = self._path_for_spec(_FIELD_SPECS["llm.services"], "profile")
+        with config_transaction(path, self._settings.layout.config_mutation_lock_path(path)) as data:
+            section = dict(data.get("llm") or {})
+            catalog = declarations(parse_services(section.get("services", {})))
+            if enabled is not None:
+                if service_id not in catalog:
+                    raise ValueError(f"Unknown model service: {service_id}")
+                if catalog[service_id].get("enabled", True) == enabled:
+                    return ConfigMutationResult(True, f"Model service {service_id} already "
+                                                f"{'enabled' if enabled else 'disabled'}", path=path)
+                catalog[service_id] = declarations(parse_services({service_id: {
+                    **catalog[service_id], "enabled": enabled}}))[service_id]
+            elif declaration is None:
+                if service_id not in catalog:
+                    raise ValueError(f"Unknown model service: {service_id}")
+                del catalog[service_id]
+            else:
+                catalog[service_id] = declaration
+            section["services"] = catalog
+            data["llm"] = section
+            _write_yaml_atomic(path, data)
+        return ConfigMutationResult(True, f"Updated model service {service_id}", ("llm.services",), path)
+
+    def model_service_admission(self, specs: tuple[Any, ...]) -> dict[str, Any]:
+        """Resolve against the active composition, or a resource-free CLI composition."""
+        from leapflow.llm.services.composition import local_service_catalog
+        return local_service_catalog(self._settings, specs, owner=self._model_services)
+
+    def check_model_services(self, service_id: str = "") -> dict[str, Any]:
+        """Local-only validation/discovery; this is not endpoint or hardware qualification."""
+        from leapflow.llm.services.config import parse_services
+        catalog = self.model_services()
+        if service_id and service_id not in catalog:
+            raise ValueError(f"Unknown model service: {service_id}")
+        specs = parse_services({name: item for name, item in catalog.items() if not service_id or name == service_id})
+        result = self.model_service_admission(specs)
+        return {"ok": True, "mode": "local_only", "services": [
+            {**item, "qualified_for_hardware": False, "endpoint_probed": False}
+            for item in result["services"]]}
 
     def configure_llm(
         self,
@@ -1064,11 +1217,11 @@ class ConfigService:
         ref = secret_ref("profile", *[part for part in secret_path.split("/") if part])
         self._secrets.set(ref, value, metadata={"source": "config", "owner": spec.section})
         path = self._path_for_spec(spec, scope)
-        data = _read_yaml(path)
-        section = dict(data.get(spec.section) or {})
-        section[spec.name] = ref
-        data[spec.section] = section
-        _write_yaml_atomic(path, data)
+        with config_transaction(path, self._settings.layout.config_mutation_lock_path(path)) as data:
+            section = dict(data.get(spec.section) or {})
+            section[spec.name] = ref
+            data[spec.section] = section
+            _write_yaml_atomic(path, data)
         return ConfigMutationResult(
             True, f"Updated {spec.key}", (spec.key, f"{spec.key}_ref"), path
         )
@@ -1099,9 +1252,12 @@ class ConfigService:
 
 
 def _with_metadata(spec: ConfigFieldSpec) -> ConfigFieldSpec:
-    if spec.key == "hardware.observation":
+    if spec.key in {"hardware.observation", "hardware.snapshot_evidence"}:
         reload_semantics = "yes"
-    elif spec.section in _RESTART_REQUIRED_SECTIONS:
+    elif spec.section in _RESTART_REQUIRED_SECTIONS or spec.key in {
+        "monitor.findings_max_age_s", "monitor.findings_max_per_watch",
+        "observer.focus_poll_interval_s", "observer.focus_max_backoff_s",
+    }:
         reload_semantics = "restart-required"
     elif spec.section in _PARTIAL_RELOAD_SECTIONS:
         reload_semantics = "partial"
@@ -1250,7 +1406,7 @@ def _coerce_value(value: object, value_type: Any) -> object:
             return list(value)
         return [part.strip() for part in str(value).split(",") if part.strip()]
     if origin is dict or value_type is dict:
-        parsed = yaml.safe_load(str(value))
+        parsed = dict(value) if isinstance(value, dict) else yaml.safe_load(str(value))
         if not isinstance(parsed, dict):
             raise ValueError(f"Expected mapping value, got: {value}")
         return parsed

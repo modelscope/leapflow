@@ -12,7 +12,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Any, Dict, Optional
+import json
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, Dict, Iterator, Literal, Optional
+
+from leapflow.engine.agent_loop import TurnOutcome
+from leapflow.domain.events import RecordScope
 
 from leapflow.llm.message_builder import (
     build_assistant_message,
@@ -42,6 +47,171 @@ class SessionPersistence:
     def __init__(self, engine: "AgentEngine") -> None:
         self._engine = engine
 
+    @contextmanager
+    def audit_turn(self, request: str) -> Iterator[None]:
+        """Audit entry-path failures without duplicating loop finalization."""
+        try:
+            yield
+        except BaseException as exc:
+            engine = self._engine
+            previous = engine._last_turn_outcome
+            if previous is None or previous.turn_id != engine._current_turn_id:
+                self._ensure_session(request)
+                self.finalize_turn(request, "", status="cancelled"
+                                   if isinstance(exc, (asyncio.CancelledError, GeneratorExit)) else "failed")
+            raise
+
+    def finalize_turn(
+        self, request: str, answer: str, *,
+        status: Literal["completed", "refused", "cancelled", "failed"] = "completed",
+    ) -> TurnOutcome:
+        """Persist once, after visible-answer selection, then schedule scoped consumers."""
+        from leapflow.layout import workspace_id_for_path
+
+        engine = self._engine
+        if engine._cancel_requested:
+            status = "cancelled"
+        turn_id = engine._current_turn_id
+        previous = getattr(engine, "_last_turn_outcome", None)
+        if previous is not None and previous.turn_id == turn_id:
+            return previous
+        root = str(engine._settings.workspace_root)
+        session_id = str(engine._current_session_id or "")
+        outcome = TurnOutcome(
+            scope=RecordScope(str(getattr(engine._settings, "profile", "") or ""),
+                              workspace_id_for_path(engine._settings.workspace_root), session_id),
+            workspace_root=root, turn_id=turn_id, command_id=engine._current_command_id,
+            request=request, final_answer=answer, status=status,
+            executions=engine._tool_execution_ledger.snapshot(turn_id=turn_id),
+            usage_json=json.dumps(engine._usage_tracker.to_learning_signal(), default=str),
+            context_json=json.dumps(engine._last_context_snapshot or {}, default=str),
+        )
+        engine._last_turn_outcome = outcome
+        engine._wm.remember_chat(build_assistant_message(answer), turn_id=turn_id, kind="final")
+        self._persist_message(session_id, "assistant", answer, metadata={
+            "turn_id": turn_id, "message_kind": "final", "terminal_status": status,
+        })
+        self._persist_session_snapshot(session_id)
+        if getattr(engine._active_frame, "is_root", True):
+            if engine._memory_manager and engine._settings.memory_integration_enabled:
+                self._schedule_background(engine._memory_manager.sync_turn(outcome))
+            if engine._evolution is not None:
+                self._schedule_background(engine._learning_bridge._post_turn_review(outcome))
+        return outcome
+
+    def _schedule_background(self, work: Any) -> None:
+        """Keep deferred work bounded, timed, and owned by this engine."""
+        engine = self._engine
+        tasks = engine._background_tasks
+        if len(tasks) >= 32:
+            work.close()
+            logger.warning("turn background work capacity reached")
+            return
+
+        timeout = max(0.1, engine._settings.memory_prefetch_timeout_s)
+        started = False
+
+        async def bounded() -> None:
+            nonlocal started
+            started = True
+            try:
+                await asyncio.wait_for(work, timeout=timeout)
+            except Exception:
+                logger.debug("turn background work unavailable", exc_info=True)
+
+        def completed(task: asyncio.Task[Any]) -> None:
+            tasks.discard(task)
+            # Cancellation before the wrapper starts must still close its coroutine.
+            if not started:
+                work.close()
+
+        task = asyncio.create_task(bounded())
+        tasks.add(task)
+        task.add_done_callback(completed)
+
+    async def drain_background(self, *, timeout: float = 2.0) -> None:
+        """Drain owned tasks on lifecycle exit without closing shared services."""
+        tasks = tuple(self._engine._background_tasks)
+        if not tasks:
+            return
+        _, pending = await asyncio.wait(tasks, timeout=timeout)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    def historical_evidence_context(self) -> str:
+        """Disclose references, not earlier tool bodies or implied task relevance."""
+        records = list(self._engine._session_evidence.values())[-12:]
+        if not records:
+            return ""
+        lines = ["## Historical evidence candidates",
+                 "Not active-task evidence. Retrieve exact message_ids with session_detail only if needed."]
+        for record in records:
+            lines.append(f"- session_id={record['session_id']} message_id={record['message_id']} "
+                         f"turn_id={record['metadata'].get('turn_id', '')} source={record['tool_name']}")
+        return "\n".join(lines)
+
+    def retain_evidence(
+        self, session_id: str, content: str, *, tool_name: str = "", message_id: str = "",
+        tool_call_id: str = "", metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Bound session-local reference storage independently of conversation speech."""
+        import uuid
+        from copy import deepcopy
+
+        if not session_id or session_id != self._engine._current_session_id:
+            return
+        records = self._engine._session_evidence
+        identity = message_id or f"local-{uuid.uuid4().hex}"
+        records[identity] = {
+            "message_id": identity, "session_id": session_id, "role": "tool",
+            "content": content[:32768], "tool_name": tool_name, "tool_call_id": tool_call_id,
+            "metadata": {**deepcopy(metadata or {}),
+                         "turn_id": str((metadata or {}).get("turn_id") or self._engine._current_turn_id),
+                         "workspace_root": str(self._engine._settings.workspace_root),
+                         "truncated": len(content) > 32768 or bool((metadata or {}).get("truncated"))},
+        }
+        while len(records) > 128 or sum(len(r["content"]) for r in records.values()) > 262144:
+            records.pop(next(iter(records)))
+
+    def evidence_detail(self, session_id: str, *, message_ids: list[str] | None = None,
+                        limit: int = 32, **kwargs: Any) -> dict[str, Any]:
+        """Retrieve only this engine's bounded session-local evidence view."""
+        if not session_id or session_id != self._engine._current_session_id:
+            return {"ok": False, "code": "not_found", "error": "session evidence unavailable"}
+        from copy import deepcopy
+
+        if message_ids is not None and (not isinstance(message_ids, list)
+                or any(not isinstance(mid, str) or not mid for mid in message_ids)):
+            return {"ok": False, "code": "invalid_message_ids", "error": "message_ids must be nonempty strings"}
+        identities = list(dict.fromkeys(message_ids or []))[:32]
+        records = [deepcopy(record) for record in self._engine._session_evidence.values()
+                   if record["session_id"] == session_id
+                   and (message_ids is None or record["message_id"] in identities)]
+        try:
+            bounded_limit = min(max(1, int(limit)), 32)
+        except (ValueError, TypeError, OverflowError):
+            return {"ok": False, "code": "invalid_limit", "error": "limit must be an integer"}
+        records = records[:bounded_limit]
+        return {"ok": True, "session": {"session_id": session_id}, "messages": records,
+                "missing_message_ids": [identity for identity in identities
+                                        if not any(r["message_id"] == identity for r in records)],
+                "source": "session_local", "has_more": False}
+
+    def mandatory_memory_context(self) -> str:
+        """Keep explicit preferences/safety separate from discretionary retrieval."""
+        manager = self._engine._memory_manager
+        if manager is None or not self._engine._settings.memory_integration_enabled:
+            return ""
+        narrative = manager.get_provider("narrative")
+        if narrative is None or not hasattr(narrative, "mandatory_context"):
+            return ""
+        try:
+            return narrative.mandatory_context(workspace_root=str(self._engine._settings.workspace_root))
+        except Exception:
+            logger.debug("mandatory memory context unavailable", exc_info=True)
+            return ""
+
     def load_session(self, session_id: str) -> bool:
         """Resume a previous session by loading messages from DuckDB.
 
@@ -53,24 +223,48 @@ class SessionPersistence:
             messages = self._engine._conversation_store.get_messages(session_id, limit=500)
             if not messages:
                 return False
+            session = self._engine._conversation_store.get_session(session_id)
+            from pathlib import Path
+            if session is None or not session.cwd or Path(session.cwd).resolve() != Path(self._engine._settings.workspace_root).resolve():
+                return False
+            self._engine._wm.clear()
+            self._engine._session_evidence.clear()
             self._engine._current_session_id = session_id
             for msg in messages:
                 role = msg.role
                 content = msg.content
+                metadata = getattr(msg, "metadata", {}) or {}
+                owner = str(metadata.get("turn_id") or "")
                 if role == "user":
-                    self._engine._wm.remember_chat(build_user_message_text(content))
-                elif role == "assistant":
-                    self._engine._wm.remember_chat(build_assistant_message(content))
+                    self._engine._wm.remember_chat(build_user_message_text(content), turn_id=owner, kind="request")
+                elif role == "assistant" and not getattr(msg, "tool_calls_json", None):
+                    kind = metadata.get("message_kind", "final")
+                    self._engine._wm.remember_chat(build_assistant_message(content), turn_id=owner, kind=kind)
                 elif role == "tool":
-                    self._engine._wm.remember_chat(build_assistant_message(
-                        _persisted_tool_evidence(str(getattr(msg, "tool_name", "") or ""), content)
-                    ))
+                    self.retain_evidence(session_id, content, tool_name=str(msg.tool_name or ""),
+                                         message_id=msg.message_id, tool_call_id=str(msg.tool_call_id or ""), metadata=metadata)
+                    self._restore_collaboration_receipts(msg, session_id)
             logger.info("session.resume loaded %d messages from %s", len(messages), session_id)
             self.apply_resume_cache_snapshot(session_id)
             return True
         except Exception:
             logger.debug("session.resume failed", exc_info=True)
             return False
+
+    def _restore_collaboration_receipts(self, message: Any, session_id: str) -> None:
+        """Rehydrate a bounded private view without re-ingestion or trust promotion."""
+        try:
+            from leapflow.domain.events import RecordScope
+            from leapflow.layout import workspace_id_for_path
+
+            metadata = getattr(message, "metadata", None)
+            if not isinstance(metadata, dict):
+                return
+            scope = RecordScope(str(self._engine._settings.profile or ""),
+                workspace_id_for_path(self._engine._settings.workspace_root), session_id)
+            self._engine._usage_tracker.restore_collaboration(metadata, scope)
+        except Exception:  # noqa: BLE001 - auxiliary history cannot prevent session resume
+            logger.warning("Collaboration receipt resume failed", exc_info=True)
 
     def freeze_prefix_for_resume(
         self,
@@ -134,6 +328,19 @@ class SessionPersistence:
         logger.info("session.resume applied cache-priority prefix freeze for %s", session_id)
         return True
 
+    def _bind_child_frame_identity(self, frame: "AgentLoopFrame") -> None:
+        """Install child ownership before prompt retrieval or any provider/tool call."""
+        from dataclasses import replace
+
+        frame.parent_session_id = self._engine._current_session_id
+        self._engine._current_session_id = self._ensure_session_for_frame(frame, frame.user_text)
+        contract = self._engine._prompt_assembler._build_task_contract(frame.user_text)
+        self._engine._current_task_contract = replace(contract, task_id=f"{frame.session_id}:turn")
+        self._engine._current_turn_id = self._engine._current_task_contract.task_id
+        self._engine._current_command_id = self._engine._current_turn_id
+        frame.turn_id = self._engine._current_turn_id
+        frame.command_id = self._engine._current_command_id
+
     def _ensure_session_for_frame(
         self, frame: "AgentLoopFrame", user_text: str
     ) -> Optional[str]:
@@ -146,39 +353,44 @@ class SessionPersistence:
         """
         if frame.is_root:
             return self._ensure_session(user_text)
+        if frame.session_id:
+            return frame.session_id
+        import uuid as _uuid
+
+        child_session = f"sub_{_uuid.uuid4().hex[:12]}"
+        frame.session_id = child_session
         if (
             not self._engine._conversation_store
             or not self._engine._settings.session_persistence_enabled
         ):
-            return None
+            return child_session
         try:
-            import uuid as _uuid
-
-            child_session = f"sub_{_uuid.uuid4().hex[:12]}"
             title = user_text[:80].replace("\n", " ").strip() or "subagent"
             self._engine._conversation_store.create_session(
                 child_session,
                 title=title,
+                parent_session_id=frame.parent_session_id,
                 model=self._engine._settings.llm_model,
                 source="subagent",
+                cwd=str(self._engine._settings.workspace_root),
             )
             return child_session
         except Exception:
             logger.debug("child session creation failed; skipping child persistence", exc_info=True)
-            return None
+            return child_session
 
     def _ensure_session(self, user_text: str) -> Optional[str]:
-        """Create or reuse a conversation session. Returns session_id or None."""
+        """Maintain a session identity even when durable persistence is disabled."""
+        import uuid as _uuid
+
+        if not self._engine._current_session_id:
+            self._engine._current_session_id = _uuid.uuid4().hex[:16]
         if (
             not self._engine._conversation_store
             or not self._engine._settings.session_persistence_enabled
         ):
-            return None
+            return self._engine._current_session_id
         try:
-            import uuid as _uuid
-
-            if self._engine._current_session_id is None:
-                self._engine._current_session_id = _uuid.uuid4().hex[:16]
             # Create the session row if it does not exist yet. This covers a
             # freshly-minted id and a client-provided id alike (e.g. a distinct
             # per-TUI session bound by the daemon), so persistence works no matter
@@ -192,11 +404,13 @@ class SessionPersistence:
                     source="cli",
                     cwd=str(getattr(self._engine._settings, "workspace_root", "") or ""),
                 )
-            self._persist_message(self._engine._current_session_id, "user", user_text)
+            self._persist_message(self._engine._current_session_id, "user", user_text, metadata={
+                "turn_id": self._engine._current_turn_id, "message_kind": "request",
+            })
             return self._engine._current_session_id
         except Exception:
             logger.debug("session.ensure failed", exc_info=True)
-            return None
+            return self._engine._current_session_id
 
     def _persist_message(
         self,
@@ -208,22 +422,43 @@ class SessionPersistence:
         tool_call_id: Optional[str] = None,
         tool_calls: Optional[list] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        evidence_payload: Any = None,
     ) -> None:
-        """Persist a message to conversation store (fire-and-forget)."""
-        if not session_id or not self._engine._conversation_store:
+        """Persist dialogue or bounded evidence independently of provider replay budget."""
+        metadata = {"turn_id": self._engine._current_turn_id, **(metadata or {})}
+        if role == "tool" and evidence_payload is not None:
+            from leapflow.engine.context.result_budget import fit_result_to_budget
+
+            prompt_chars = len(content)
+            content = fit_result_to_budget(evidence_payload, 32768)
+            metadata.update(prompt_retained_chars=prompt_chars, retained_chars=len(content),
+                            prompt_truncated=bool(metadata.get("truncated")))
+            metadata["truncated"] = (
+                isinstance(evidence_payload, dict) and bool(evidence_payload.get("truncated"))
+            ) or int(metadata.get("source_chars", len(content))) > len(content)
+        retained_id = ""
+        if (not session_id or not self._engine._conversation_store
+                or not self._engine._settings.session_persistence_enabled):
+            if role == "tool":
+                self.retain_evidence(str(self._engine._current_session_id or ""), content,
+                                     tool_name=tool_name or "", tool_call_id=tool_call_id or "", metadata=metadata)
             return
         try:
-            self._engine._conversation_store.append_message(
+            row = self._engine._conversation_store.append_message(
                 session_id,
                 role,
-                content[:8000],
+                content,
                 tool_name=tool_name,
                 tool_call_id=tool_call_id,
                 tool_calls=tool_calls,
                 metadata=metadata,
             )
+            retained_id = str(getattr(row, "message_id", "") or "")
         except Exception:
             logger.debug("session.persist_message failed", exc_info=True)
+        if role == "tool":
+            self.retain_evidence(session_id, content, message_id=retained_id,
+                                 tool_name=tool_name or "", tool_call_id=tool_call_id or "", metadata=metadata)
 
     def _persist_session_snapshot(self, session_id: Optional[str]) -> None:
         """Persist the current committed prefix for cache-priority resume (5b).
@@ -268,16 +503,6 @@ class SessionPersistence:
 
         parts: list[str] = []
 
-        # Layer 1: Narrative memory (MEMORY.md — always loaded, no timeout)
-        narrative = self._engine._memory_manager.get_provider("narrative")
-        if narrative is not None and hasattr(narrative, "context_block"):
-            try:
-                block = narrative.context_block()
-                if block:
-                    parts.append(block)
-            except Exception:
-                logger.debug("narrative.context_block failed", exc_info=True)
-
         # Layer 2: Signal-based prefetch (DuckDB — timeout-bounded)
         try:
             entries = await asyncio.wait_for(
@@ -295,7 +520,7 @@ class SessionPersistence:
                         else ""
                     ),
                     scope_keywords=self._engine._prompt_assembler._task_scope_keywords(user_text),
-                    session_scope="",
+                    session_scope=str(self._engine._current_session_id or ""),
                 ),
                 timeout=self._engine._settings.memory_prefetch_timeout_s,
             )
@@ -316,7 +541,9 @@ class SessionPersistence:
         try:
             semantic = self._engine._memory_manager.get_provider("semantic")
             if semantic is not None and hasattr(semantic, "query_recent_summaries"):
-                summaries = semantic.query_recent_summaries(limit=5)
+                summaries = semantic.query_recent_summaries(
+                    limit=5, workspace_root=str(self._engine._settings.workspace_root),
+                )
                 if summaries:
                     history_lines = []
                     for s in summaries:

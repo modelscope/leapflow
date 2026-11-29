@@ -103,6 +103,7 @@ _EVENT_CLASS_MAP: dict[str, str] = {
     # ── Record (informational, store only) ──
     "settled": HardwareEventClass.RECORD,
     "observation_trial": HardwareEventClass.RECORD,
+    "snapshot_evidence": HardwareEventClass.RECORD,
     "sample_loss": HardwareEventClass.RECORD,
     "calibration_started": HardwareEventClass.RECORD,
     "calibration_completed": HardwareEventClass.RECORD,
@@ -172,6 +173,7 @@ class EventKind:
     QUALITY_DEGRADED = "quality_degraded"
     SETTLED = "settled"
     OBSERVATION_TRIAL = "observation_trial"
+    SNAPSHOT_EVIDENCE = "snapshot_evidence"
     UNREACHABLE = "unreachable"
     """A command was refused because the device could not be reached.
 
@@ -583,14 +585,17 @@ class HardwareEventDetector:
             self.safety_evidence[EventKind.RATE_EXCEEDED] = event
             events.append(event)
         now = _observation_now(reading)
-        threshold_notice = self._observation.condition(
-            "threshold_exceeded", breached=self._breached, clear=not self._breached,
-            reading=reading, now=now, valid=reading.is_trustworthy,
-            reason=f"declared range ({_bounds(envelope)})")
+        threshold_notice = self._observation.observe_threshold(reading, numeric, now)
         if threshold_notice:
             events = [replace(event, observation=threshold_notice)
                       if event.kind in {EventKind.THRESHOLD_EXCEEDED, EventKind.SETTLED} else event
                       for event in events]
+            if not any(event.kind in {EventKind.THRESHOLD_EXCEEDED, EventKind.SETTLED} for event in events):
+                # Confirmation can finish while the raw hard-limit state is unchanged.
+                kind = (EventKind.OBSERVATION_CLEARED if threshold_notice["phase"] == "recovery"
+                        else EventKind.OBSERVATION_WARNING)
+                events.append(replace(self._event(kind, reading, "measurement-qualified threshold report"),
+                                      observation=threshold_notice))
         report_valid = rate_valid and report_continuous
         rate_notice = self._observation.condition(
             "rate_exceeded", breached=bool(rate_breached), clear=not rate_breached,

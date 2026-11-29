@@ -20,7 +20,10 @@ import time
 from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Deque, Iterable, Mapping, Sequence
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Callable, Deque, Iterable, Mapping, Sequence
+
+from leapflow.domain.effect_scope import EffectScope
 
 from leapflow.hardware.context import (
     SUPPORTED_HC_VERSIONS,
@@ -41,7 +44,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_DEVICE_ID_ALLOWED = set("abcdefghijklmnopqrstuvwxyz0123456789_")
+DEVICE_ID_ALLOWED = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
+"""Characters a device id may use (V2): a stable key and a safe file name.
+
+Exported so the commands that *write* declarations can refuse a name admission
+would reject, instead of producing a file that silently never loads.
+"""
 
 
 class UnverifiedContextPolicy:
@@ -82,6 +90,7 @@ class HardwareSettings:
     raw_retention_days: float = 7.0
     history_retention_days: float = 90.0
     raw_segment_mb: float = 32.0
+    raw_quota_mb: float = 2048.0
     # Minimum spacing between cache-index refreshes of an open raw segment; 0 refreshes
     # on every write. New and rolled segments are always indexed immediately.
     raw_index_refresh_s: float = 60.0
@@ -190,6 +199,7 @@ class HardwareSettings:
                 getattr(settings, "hardware_history_retention_days", 90.0) or 90.0
             ),
             raw_segment_mb=float(getattr(settings, "hardware_raw_segment_mb", 32.0) or 32.0),
+            raw_quota_mb=float(getattr(settings, "hardware_raw_quota_mb", 2048.0)),
             # Not ``or 60.0``: zero is a valid setting (refresh on every write).
             raw_index_refresh_s=float(getattr(settings, "hardware_raw_index_refresh_s", 60.0)),
             reading_store_sensitive=bool(
@@ -291,7 +301,7 @@ def _provider_rows(
     return tuple(rows)
 
 
-def build_registry(settings: Any) -> HardwareRegistry | None:
+def build_registry(settings: Any, *, transport_factories: Mapping[str, Callable[..., HardwareTransport]] | None = None) -> HardwareRegistry | None:
     """Return a loaded registry, or None when hardware is disabled.
 
     Returning None rather than an empty registry is the whole default-off contract:
@@ -305,7 +315,7 @@ def build_registry(settings: Any) -> HardwareRegistry | None:
     policy = HardwareSettings.from_settings(settings)
     if not policy.enabled:
         return None
-    registry = HardwareRegistry(policy)
+    registry = HardwareRegistry(policy, transport_factories=transport_factories)
     try:
         report = registry.load()
     except (OSError, ValueError) as exc:
@@ -385,7 +395,10 @@ class HardwareRegistry:
         settings: HardwareSettings | None = None,
         *,
         providers: Sequence[HardwareContextProvider] = (),
+        transport_factories: Mapping[str, Callable[..., HardwareTransport]] | None = None,
     ) -> None:
+        self.scope = EffectScope("hardware-registry-resources")
+        self._transport_factories = MappingProxyType(dict(transport_factories or {}))
         self._settings = settings or HardwareSettings()
         from leapflow.hardware.observation import ObservationSettings
         self._observation_settings = ObservationSettings.parse(self._settings.hardware_observation)
@@ -852,7 +865,7 @@ class HardwareRegistry:
         device_id = context.device_id
 
         # V2 -- identity must be usable as a stable key and safe in a path.
-        if not device_id or any(ch not in _DEVICE_ID_ALLOWED for ch in device_id):
+        if not device_id or any(ch not in DEVICE_ID_ALLOWED for ch in device_id):
             notes.append(
                 AdmissionNote(
                     device_id=device_id or "<unnamed>",
@@ -889,7 +902,7 @@ class HardwareRegistry:
             return None
 
         # V4 -- a transport we cannot build makes the device unusable entirely.
-        if context.transport.kind not in available_transports():
+        if context.transport.kind not in set(available_transports()) | set(self._transport_factories):
             notes.append(
                 AdmissionNote(
                     device_id=device_id,
@@ -1144,7 +1157,9 @@ class HardwareRegistry:
             if existing is not None:
                 return existing
             await self._release_orphan(device_id)
-            transport = build_transport(context.transport.kind, context.transport.config)
+            factory = self._transport_factories.get(context.transport.kind)
+            transport = (factory(context.transport.config) if factory is not None else
+                         build_transport(context.transport.kind, context.transport.config))
             status = await transport.open(context)
             if not status.connected:
                 raise TransportError(
@@ -1445,6 +1460,7 @@ class HardwareRegistry:
                 downsample_interval_s=self._settings.downsample_interval_s,
                 history_ttl_s=self._settings.history_retention_days * 24 * 3600.0,
                 raw_segment_bytes=int(self._settings.raw_segment_mb * 1024 * 1024),
+                raw_quota_bytes=int(self._settings.raw_quota_mb * 1024 * 1024),
                 raw_index_refresh_s=self._settings.raw_index_refresh_s,
             )
         return self._reading_store
@@ -2236,6 +2252,7 @@ class HardwareRegistry:
         self._holds.clear()
         for device_id in list(self._orphans):
             await self._release_orphan(device_id)
+        await self.scope.async_dispose()
 
 
 __all__ = [

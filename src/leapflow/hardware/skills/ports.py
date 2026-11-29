@@ -108,6 +108,15 @@ class FrameView(Protocol):
         """``T_parent_frame`` for a declared frame, or None when uncalibrated."""
         ...
 
+    def measured(self, name: str) -> Transform | None:
+        """The last geometry recorded for *name*, whether or not the frame holds.
+
+        A frame that is inaccurate, drifted or unproven publishes nothing through
+        ``transform``. What its latest record still carries is where a refinement
+        of that measurement begins its search -- never geometry to act on.
+        """
+        ...
+
     def parent(self, name: str) -> str:
         """The frame *name* is expressed in: ``flange`` or ``base`` (``""`` if unknown)."""
         ...
@@ -183,6 +192,10 @@ class MotionFacade(Protocol):
         """Check a joint endpoint and path with FK; return its predicted TCP."""
         ...
 
+    def check_carried_target(self, pose: Pose, start: Pose) -> None:
+        """Refuse a target that tilts further than the attitude it is carried from."""
+        ...
+
     def check_cartesian_path(
         self, state: ArmState, targets: Sequence[Pose]
     ) -> tuple[Mapping[str, Any], ...]:
@@ -207,8 +220,11 @@ class MotionFacade(Protocol):
         ...
 
     async def move_tcp(
-        self, pose: Pose, *, speed_pct: float | None = None, path: str = PATH_DEFAULT
-    ) -> MotionResult: ...
+        self, pose: Pose, *, speed_pct: float | None = None, path: str = PATH_DEFAULT,
+        carried_from: Pose | None = None,
+    ) -> MotionResult:
+        """Move to *pose*; ``carried_from`` marks a step that keeps its attitude."""
+        ...
 
     async def move_joints(
         self, targets: Mapping[str, float], *, speed_pct: float | None = None,
@@ -458,6 +474,14 @@ class GraspVerificationPort(Protocol):
 
     def admit(self, data: Mapping[str, Any]) -> Mapping[str, Any]: ...
 
+    async def installation(self, args: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Validate supplied or stored evidence for the existing governed installation."""
+        ...
+
+    async def evidence(self, *, include_package: bool = False, max_bytes: int = 65536) -> Mapping[str, Any]:
+        """Stored metadata only, available without valid calibration or capture."""
+        ...
+
     def qualification(self) -> Mapping[str, Any]: ...
 
     async def inspect(self) -> Mapping[str, Any]: ...
@@ -515,6 +539,15 @@ class CalibrationRollbackPort(Protocol):
 
 
 @runtime_checkable
+class ClipPort(Protocol):
+    """Bounded camera-only temporal evidence from live frames or recorded episodes."""
+
+    async def capture(
+        self, camera: str, *, source: str, run_id: str, seconds: float, max_side: int,
+    ) -> Mapping[str, Any]: ...
+
+
+@runtime_checkable
 class SkillContext(Protocol):
     """Everything a skill may touch. Nothing else is reachable from a skill."""
 
@@ -545,6 +578,11 @@ class SkillContext(Protocol):
     @property
     def scene(self) -> ScenePort:
         """Perception; raises ``SkillError`` when the workcell has no camera or locator."""
+        ...
+
+    @property
+    def clips(self) -> ClipPort:
+        """Passive clips; optional encoder failures are typed skill outcomes."""
         ...
 
     @property

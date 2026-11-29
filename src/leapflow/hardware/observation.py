@@ -441,6 +441,38 @@ class ObservationJudgment:
         notices.append(dict(data))
         return data
 
+    def observe_threshold(self, reading: Reading, numeric: float, now: float) -> dict[str, Any] | None:
+        """Report excursions beyond declared measurement uncertainty, not command noise.
+
+        This does not classify raw safety evidence or authorize writes. The sampling
+        detector evaluates those against the unchanged hard envelope independently.
+        """
+        envelope = self.channel.envelope
+        if envelope.allowed_values:
+            # Enumerated values carry no measurement continuum to qualify.
+            allowed = envelope.contains(numeric)
+            return self.condition(
+                "threshold_exceeded", breached=not allowed, clear=allowed,
+                reading=reading, now=now, valid=reading.is_trustworthy,
+                reason="outside declared allowed values",
+                extra={"measurement_margin": 0.0},
+            )
+        margin = float(self.policy.margin_floor or 0.0)
+        excess = max(
+            envelope.min_value - numeric if envelope.min_value is not None else 0.0,
+            numeric - envelope.max_value if envelope.max_value is not None else 0.0,
+        )
+        clear = (
+            excess <= max(0.0, margin - envelope.settle_margin) if margin > 0
+            else envelope.contains(numeric, margin=envelope.settle_margin)
+        )
+        return self.condition(
+            "threshold_exceeded", breached=excess > margin, clear=clear,
+            reading=reading, now=now, valid=reading.is_trustworthy, soft=margin > 0,
+            reason="outside declared range beyond measurement uncertainty",
+            extra={"measurement_margin": margin},
+        )
+
     def observe_soft(
         self,
         reading: Reading,

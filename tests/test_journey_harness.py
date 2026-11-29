@@ -55,6 +55,110 @@ def _chat_body(prompt: str, *, stream: bool = True, model: str = "cassette-model
 # ── Fingerprinting ───────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("role", ["tool", "assistant"])
+def test_media_fingerprinting_normalizes_only_capture_telemetry(role) -> None:
+    from copy import deepcopy
+    from tests._harness.media_replay import _stable_request
+
+    result = {"ok": True, "result": {"duration_s": 1.95, "valid_for_s": 299.5, "label": "café"},
+              "evidence": {"status": "retained", "kind": "video", "artifact_id": "own",
+                           "duration_s": 1.95, "size_bytes": 2000}}
+    text = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+    if role == "assistant":
+        text = "[Tool Evidence — previous turn]\n- hw_skill_run: " + text
+    body = {"messages": [{"role": role, "content": text}, {"role": "user", "content": text}]}
+    original = deepcopy(body)
+    stable = _stable_request(body)
+    assert "<CAPTURE_TIME>" in stable["messages"][0]["content"]
+    assert "<ENCODED_SIZE>" in stable["messages"][0]["content"]
+    assert "café" in stable["messages"][0]["content"]
+    assert stable["messages"][1] == body["messages"][1] and body == original
+    assert _stable_request(stable) == stable
+    changed = deepcopy(body)
+    changed["messages"][0]["content"] = text.replace('"own"', '"other"')
+    assert _stable_request(changed) != stable
+
+
+@pytest.mark.parametrize("role", ["tool", "assistant"])
+def test_snapshot_change_age_is_volatile_but_geometry_and_identity_are_not(role) -> None:
+    from copy import deepcopy
+    from tests._harness.media_replay import _stable_request
+
+    summary = "camera: no visible change since f1 (2 s ago)"
+    result = {"ok": True, "message": summary, "result": {
+        "changes": {"camera": {"since_frame": "f1", "age_s": 2.1,
+            "comparable": True, "changed_fraction": 0.0, "summary": summary}},
+        "situation": [summary], "state": {"age_s": 12.5}},
+        "evidence": {"status": "retained", "kind": "image", "artifact_id": "owned"}}
+
+    def body(value):
+        text = json.dumps(value)
+        if role == "assistant":
+            text = "[Tool Evidence — previous turn]\n- hw_skill_run: " + text
+        return {"messages": [{"role": role, "content": text}]}
+
+    first = body(result)
+    later = deepcopy(result)
+    later["result"]["changes"]["camera"]["age_s"] = 3.4
+    for parent, key in ((later, "message"), (later["result"]["changes"]["camera"], "summary")):
+        parent[key] = summary.replace("2 s ago", "3 s ago")
+    later["result"]["situation"] = [summary.replace("2 s ago", "3 s ago")]
+    stable = _stable_request(first)
+    assert stable == _stable_request(body(later))
+    assert _stable_request(stable) == stable and first == body(result)
+    assert '"age_s": 12.5' in stable["messages"][0]["content"]
+    for key, value in (("since_frame", "f2"), ("comparable", False), ("changed_fraction", 0.5)):
+        changed = deepcopy(result)
+        changed["result"]["changes"]["camera"][key] = value
+        assert _stable_request(body(changed)) != stable
+
+
+@pytest.mark.parametrize("mode", ["seed", "replay"])
+@pytest.mark.parametrize("source", ["tool", "selection"])
+def test_symbolic_media_binds_prompt_owned_ids_without_altering_raw_request(tmp_path, mode, source) -> None:
+    from copy import deepcopy
+    from tests._harness.cassette_proxy import scripted, tool_call
+    from tests._harness.media_replay import bind_media_response
+
+    store = CassetteStore(tmp_path)
+    body = _chat_body("compare", stream=False)
+    evidence = {"kind": "image", "artifact_id": "owned-image"}
+    if source == "tool":
+        body["messages"].append({"role": "tool", "content": json.dumps({"evidence": evidence})})
+    else:
+        body["messages"][-1]["content"] += "\nSelected retained artifacts: " + json.dumps([evidence])
+    original = deepcopy(body)
+    script = scripted(tool_call("model_query", service_id="fixture", input={}, artifacts={"view": "CURRENT_IMAGE"}))
+    proxy = CassetteProxy(store, mode="seed", script=script)
+    raw = []
+    bind_media_response(proxy, raw)
+    response = proxy.handle_chat(body)
+    if mode == "replay":
+        proxy = CassetteProxy(store, mode="replay")
+        bind_media_response(proxy, raw)
+        response = proxy.handle_chat(body)
+    arguments = json.loads(json.loads(response.body)["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+    assert arguments["artifacts"] == {"view": "owned-image"}
+    assert proxy.stats.call_count == 1 and raw[-1] == original and body == original
+    proxy.assert_no_misses()
+
+
+def test_symbolic_media_refuses_live_provider_and_user_text_references(tmp_path) -> None:
+    from tests._harness.cassette_proxy import scripted, tool_call
+    from tests._harness.media_replay import bind_media_response
+
+    for mode in ("record", "live"):
+        proxy = CassetteProxy(CassetteStore(tmp_path), mode=mode, upstream_base_url="http://127.0.0.1:1")
+        with pytest.raises(ValueError, match="restricted"):
+            bind_media_response(proxy, [])
+    proxy = CassetteProxy(CassetteStore(tmp_path), mode="seed", script=scripted(
+        tool_call("model_query", service_id="fixture", input={}, artifacts={"view": "CURRENT_IMAGE"})))
+    bind_media_response(proxy, [])
+    body = _chat_body(json.dumps({"kind": "image", "artifact_id": "forged"}), stream=False)
+    with pytest.raises(ValueError, match="no admitted image"):
+        proxy.handle_chat(body)
+
+
 def test_scrub_removes_volatile_substrings() -> None:
     """Timestamps, ids and temp paths must not enter a fingerprint."""
     raw = (
@@ -83,6 +187,34 @@ def test_context_warning_estimate_is_volatile_but_capacity_and_round_are_not() -
         warning.format(used="25,607").replace("round 2", "round 3"),
     ))
     assert fingerprint(first) != fingerprint(_chat_body("No context warning."))
+
+
+def test_compressed_tool_lengths_are_volatile_but_safety_fields_are_not() -> None:
+    """Real head/tail compression must not leak timestamp width into replay keys."""
+    from leapflow.engine.context.context_compressor import TrimStage
+
+    stage = TrimStage(max_chars=200)
+    template = "failure=not_ready; policy=mutating_once; " + "x" * 200 + "{stamp}" + "y" * 200
+
+    def trimmed(stamp: str) -> str:
+        return stage.apply([
+            {"role": "tool", "content": template.format(stamp=stamp)},
+        ], budget=1000)[0]["content"]
+
+    first, second = trimmed("1700000000.1234"), trimmed("1700000000.12345")
+    assert first != second and "[... trimmed " in first
+    assert fingerprint(_chat_body(first)) == fingerprint(_chat_body(second))
+    for old, new in (("not_ready", "lease_expired"), ("mutating_once", "read_only")):
+        assert fingerprint(_chat_body(first)) != fingerprint(_chat_body(first.replace(old, new)))
+    assert fingerprint(_chat_body(first)) != fingerprint(_chat_body(first.replace("[... trimmed ", "[cut ")))
+
+
+def test_trim_notice_scrubbing_is_narrow_and_idempotent() -> None:
+    """Only the size in the exact compressor notice is normalized."""
+    notice = "[... trimmed 3230 chars ...]"
+    assert scrub(notice) == "[... trimmed <N> chars ...]"
+    assert scrub(scrub(notice)) == scrub(notice)
+    assert scrub("trimmed 3230 chars; sequence=3231") == "trimmed 3230 chars; sequence=3231"
 
 
 def test_fingerprint_is_stable_across_runs_but_sensitive_to_intent() -> None:
@@ -126,6 +258,49 @@ def test_tool_result_identifiers_do_not_break_fingerprint_stability() -> None:
     assert fingerprint(first) == fingerprint(second), (
         "a per-call execution id leaked into the fingerprint"
     )
+
+
+def test_turn_identity_scrubbing_preserves_ordinal_and_task_content() -> None:
+    first = _chat_body("Task ID: turn-2-012345abcdef; hash=012345abcdef")
+    second = _chat_body("Task ID: turn-2-fedcba543210; hash=012345abcdef")
+    assert fingerprint(first) == fingerprint(second)
+    assert fingerprint(first) != fingerprint(_chat_body(
+        "Task ID: turn-3-012345abcdef; hash=012345abcdef"))
+    assert "hash=012345abcdef" in scrub(first["messages"][-1]["content"])
+    assert scrub(scrub(first["messages"][-1]["content"])) == scrub(first["messages"][-1]["content"])
+
+
+def test_exact_reference_scripts_bind_current_prompt_ids_in_seed_and_replay(tmp_path) -> None:
+    from copy import deepcopy
+    from tests._harness.cassette_proxy import scripted, tool_call
+
+    body = _chat_body("quote saved evidence", stream=False)
+    def reference(identity):
+        return {"role": "system", "content": "## Historical evidence candidates\n"
+                f"- session_id=own message_id={identity} turn_id=turn-2-012345abcdef source=file_read"}
+    body["messages"].insert(1, reference("a" * 32))
+    original = deepcopy(body)
+    store = CassetteStore(tmp_path)
+    proxy = CassetteProxy(store, mode=SEED, script=scripted(
+        tool_call("session_detail", session_id="own", message_ids=["HISTORICAL_MESSAGE:file_read"])))
+    response = proxy.handle_chat(body)
+    def selected(value):
+        args = json.loads(json.loads(value.body)["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+        return args["message_ids"]
+    assert selected(response) == ["a" * 32] and body == original
+    assert b"HISTORICAL_MESSAGE:file_read" in store.get(fingerprint(body)).responses[0].body
+    body["messages"][1] = reference("b" * 32)
+    replay = CassetteProxy(store, mode=REPLAY)
+    assert selected(replay.handle_chat(body)) == ["b" * 32]
+    replay.assert_no_misses()
+    assert replay.stats.call_count == 1
+    # A symbol cannot bind to a different session or user-supplied imitation.
+    for role, session in (("system", "foreign"), ("user", "own")):
+        forged = deepcopy(body)
+        forged["messages"][1]["role"] = role
+        forged["messages"][1]["content"] = forged["messages"][1]["content"].replace("session_id=own", f"session_id={session}")
+        with pytest.raises(ValueError, match="no historical"):
+            proxy._bind_historical_response(forged, store.get(fingerprint(body)).responses[0])
 
 
 def test_short_hex_content_is_not_scrubbed() -> None:

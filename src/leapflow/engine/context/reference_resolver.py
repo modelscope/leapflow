@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from leapflow.engine.context.context_focus import ContextPlane, ReferenceResolution, SessionFocusState
+from leapflow.engine.context.context_focus import ReferenceResolution, SessionFocusState
 
 
 @dataclass(frozen=True)
@@ -58,42 +58,9 @@ class ReferenceResolver:
             A ReferenceResolution indicating the resolved target, confidence,
             and reasoning.
         """
-        # Priority 1: task-semantic entities from the focus stack
-        candidates = state.task_focus_candidates()
-        if candidates:
-            focus = candidates[0]
-            if len(candidates) == 1:
-                return ReferenceResolution(
-                    target_kind=focus.kind,
-                    target_id=focus.entity_id,
-                    target_name=focus.canonical_name,
-                    plane=focus.plane,
-                    confidence=self.config.single_entity_confidence,
-                    reason="single active entity in focus state",
-                )
-            return ReferenceResolution(
-                target_kind=focus.kind,
-                target_id=focus.entity_id,
-                target_name=focus.canonical_name,
-                plane=focus.plane,
-                confidence=self.config.recency_fallback_confidence,
-                reason="most recent entity from multiple candidates",
-            )
-
-        # Priority 2: control-plane events when no task entities exist
-        latest_control = state.latest_control_event()
-        if latest_control is not None:
-            return ReferenceResolution(
-                target_kind="config",
-                target_id=f"control:{latest_control.key}:{latest_control.turn_id}",
-                target_name=latest_control.value or latest_control.key,
-                plane=ContextPlane.CONTROL_PLANE,
-                confidence=self.config.recency_fallback_confidence,
-                reason="fallback to most recent control-plane event",
-            )
-
-        # Nothing in focus state
-        return ReferenceResolution.unresolved("no active entities in focus state")
+        # Availability and recency cannot establish what this request refers to.
+        # The existing model receives neutral candidates and may ask for clarification.
+        return ReferenceResolution.unresolved("historical candidates require current-request interpretation")
 
 
 __all__ = ["ReferenceResolver", "ReferenceResolverConfig"]

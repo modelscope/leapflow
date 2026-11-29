@@ -57,6 +57,28 @@ class SkillDispatcher:
     def __init__(self, engine: "AgentEngine") -> None:
         self._engine = engine
 
+    def _bind_skill_disclosure(self, skill_name: str) -> None:
+        """Bind only the exact declared dependencies of an explicitly invoked skill."""
+        index = self._engine._skill_index
+        injector = self._engine._skill_injector
+        if index is None or injector is None:
+            return
+        # Use the same resolved document as injection, including profile overrides
+        # and normalized slash names; dependency names themselves remain exact.
+        directory = injector.find_skill_dir(skill_name)
+        if directory is None:
+            return
+        for entry in index.get_entries():
+            if not entry.skill_dir or Path(entry.skill_dir).resolve() != directory.resolve():
+                continue
+            self._engine._active_capability_plan = {
+                "validated": True, "source": f"skill:{entry.name}",
+                "turn_id": self._engine._current_turn_id,
+                "session_id": str(self._engine._current_session_id or ""),
+                "tool_names": tuple(entry.requires_tools),
+            }
+            return
+
     async def _try_trigger_match(self, user_text: str) -> Optional[str]:
         """Check if a learned skill directly matches the user's request.
 

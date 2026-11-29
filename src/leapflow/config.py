@@ -14,11 +14,12 @@ from __future__ import annotations
 import logging
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict
 
 from leapflow.config_loader import load_config_bundle
+from leapflow.domain.model_service import ServiceSpec
 from leapflow.domain.trajectory import RecordingMode
 from leapflow.layout import (
     PathLayout,
@@ -105,6 +106,10 @@ class Settings:
     mock_host: bool
     duckdb_path: Path
     log_level: str
+    db_memory_limit: str = "1GB"
+    db_threads: int = 4
+    llm_services: tuple[ServiceSpec, ...] = ()
+    llm_services_error: str = ""
 
     # ── Memory Providers ──
     # ``0`` selects an adaptive fraction of the active model context window;
@@ -254,6 +259,7 @@ class Settings:
     # finished one is a write-once artifact -- its recorded size and TTL are correct,
     # and old data can be dropped without discarding the file being written to.
     hardware_raw_segment_mb: float = 32.0
+    hardware_raw_quota_mb: float = 2048.0
     # Minimum spacing between cache-index refreshes of a raw segment still being
     # written. Each refresh is a DuckDB open/update/close on the shared cache index, so
     # refreshing on every append kept cores busy on a multi-channel arm. New and rolled
@@ -356,9 +362,10 @@ class Settings:
     hardware_skills_episode_fps: float = 30.0
     hardware_skills_episode_min_free_mb: float = 2048.0
     # Host consent to let the model look at workcell camera frames (perceive.snapshot).
-    # Both this and the workcell's own share_frames must be on; every frame shared
-    # is audited and none is persisted.
+    # Both this and the workcell's own share_frames must be on; ordinary shared
+    # images are volatile. Explicit evidence export has separate retention consent.
     hardware_share_frames: bool = False
+    hardware_snapshot_evidence: str = "{}"
     runtime_dir: Path = field(default_factory=lambda: _bootstrap_profile_layout().runtime_dir)
 
     # Audit
@@ -663,6 +670,7 @@ class Settings:
     agent_calibration_difficulty_max_k: float = 3.0
     agent_calibration_finalizing_min_ratio: float = 0.6
     agent_calibration_finalizing_max_ratio: float = 0.98
+    agent_admission_policy: str = "demand_driven"
     agent_compression_writeback: bool = False
     agent_reentry_enabled: bool = False
     agent_reentry_hardware_enabled: bool = False
@@ -918,6 +926,8 @@ class Settings:
 
     # ── Observer / Daemon ──
     observer_auto_start: bool = False  # Auto-start ObservationDaemon on initialize
+    observer_focus_poll_interval_s: float = 0.5
+    observer_focus_max_backoff_s: float = 30.0
     observer_enabled_set: Dict[str, bool] = field(
         default_factory=lambda: {
             "fs_watcher": True,
@@ -964,6 +974,9 @@ class Settings:
     monitor_session_use_model_salience: bool = False
     monitor_session_debounce_s: float = 15.0
     monitor_session_max_refresh_per_min: int = 4
+    # Finding history retention (findings are history; notification progress is kept)
+    monitor_findings_max_age_s: float = 14 * 86400.0
+    monitor_findings_max_per_watch: int = 500
 
     @property
     def profile_dir(self) -> Path:
@@ -1032,7 +1045,21 @@ def load_config() -> Settings:
                 os.environ[key] = original_env[key]
             else:
                 os.environ.pop(key, None)
-    return settings
+    return settings_with_model_services(settings, bundle.values)
+
+
+def settings_with_model_services(settings: Settings, values: dict) -> Settings:
+    """Decode the nested profile catalog identically at startup and runtime reload."""
+    from leapflow.llm.services.config import parse_services
+    try:
+        services = parse_services(values.get("llm", {}).get("services", {}))
+    except ValueError:
+        # An invalid optional catalog cannot break ordinary conversation. Runtime
+        # reload retains its previous admitted snapshot when this marker is set.
+        error = "Invalid llm.services; use config llm services check to repair the profile catalog"
+        return replace(settings, llm_services_error=error,
+                       config_warnings=(*settings.config_warnings, error))
+    return replace(settings, llm_services=services)
 
 
 def _build_settings_from_env(
@@ -1077,6 +1104,8 @@ def _build_settings_from_env(
 
     mock_host = os.getenv("LEAPFLOW_MOCK_HOST", "0").strip() in ("1", "true", "True", "yes")
     duckdb = os.getenv("LEAPFLOW_DUCKDB_PATH", str(profile_layout.duckdb_path)).strip()
+    db_memory_limit = os.getenv("LEAPFLOW_DB_MEMORY_LIMIT", "1GB").strip() or "1GB"
+    db_threads = max(1, int(os.getenv("LEAPFLOW_DB_THREADS", "4")))
     # Interactive CLI/TUI surface verbosity. WARNING matches the historical
     # visible behavior (quiet interactive surface); verbose field diagnostics
     # belong to the daemon file log (daemon.log_level, default INFO).
@@ -1420,6 +1449,9 @@ def _build_settings_from_env(
     agent_calibration_finalizing_max_ratio = float(
         os.getenv("LEAPFLOW_AGENT_CALIBRATION_FINALIZING_MAX_RATIO", "0.98")
     )
+    agent_admission_policy = os.getenv("LEAPFLOW_AGENT_ADMISSION_POLICY", "demand_driven").strip()
+    if agent_admission_policy not in {"demand_driven", "legacy"}:
+        raise ValueError("agent.admission_policy must be demand_driven or legacy")
     agent_compression_writeback = os.getenv(
         "LEAPFLOW_AGENT_COMPRESSION_WRITEBACK", "0"
     ).strip().lower() in ("1", "true", "yes")
@@ -1546,6 +1578,7 @@ def _build_settings_from_env(
         os.getenv("LEAPFLOW_HARDWARE_HISTORY_RETENTION_DAYS", "90")
     )
     hardware_raw_segment_mb = float(os.getenv("LEAPFLOW_HARDWARE_RAW_SEGMENT_MB", "32"))
+    hardware_raw_quota_mb = max(0.0, float(os.getenv("LEAPFLOW_HARDWARE_RAW_QUOTA_MB", "2048")))
     hardware_raw_index_refresh_s = max(
         0.0, float(os.getenv("LEAPFLOW_HARDWARE_RAW_INDEX_REFRESH_S", "60") or 60.0)
     )
@@ -1638,6 +1671,9 @@ def _build_settings_from_env(
     hardware_skills_episode_min_free_mb = float(
         os.getenv("LEAPFLOW_HARDWARE_SKILLS_EPISODE_MIN_FREE_MB", "2048") or 2048.0
     )
+    hardware_snapshot_evidence = os.getenv("LEAPFLOW_HARDWARE_SNAPSHOT_EVIDENCE", "{}").strip()
+    from leapflow.hardware.snapshot_evidence import SnapshotEvidenceSettings
+    SnapshotEvidenceSettings.from_json(hardware_snapshot_evidence)
     hardware_share_frames = os.getenv("LEAPFLOW_HARDWARE_SHARE_FRAMES", "0").strip().lower() in (
         "1",
         "true",
@@ -1842,6 +1878,8 @@ def _build_settings_from_env(
 
     # Observer / Daemon
     observer_auto_start = _bool("LEAPFLOW_OBSERVER_AUTO_START", "false")
+    observer_focus_poll_interval_s = max(0.05, float(os.getenv("LEAPFLOW_OBSERVER_FOCUS_POLL_INTERVAL_S", "0.5")))
+    observer_focus_max_backoff_s = max(observer_focus_poll_interval_s, float(os.getenv("LEAPFLOW_OBSERVER_FOCUS_MAX_BACKOFF_S", "30")))
     _observer_enabled_raw = os.getenv("LEAPFLOW_OBSERVER_ENABLED_SET", "")
     observer_enabled_set: Dict[str, bool] = {
         "fs_watcher": True,
@@ -1909,6 +1947,10 @@ def _build_settings_from_env(
     monitor_session_max_refresh_per_min = int(
         os.getenv("LEAPFLOW_MONITOR_SESSION_MAX_REFRESH_PER_MIN", "4")
     )
+    monitor_findings_max_age_s = float(
+        os.getenv("LEAPFLOW_MONITOR_FINDINGS_MAX_AGE_S", str(14 * 86400.0))
+    )
+    monitor_findings_max_per_watch = int(os.getenv("LEAPFLOW_MONITOR_FINDINGS_MAX_PER_WATCH", "500"))
 
     settings = Settings(
         llm_api_key=api_key,
@@ -1917,6 +1959,8 @@ def _build_settings_from_env(
         llm_max_retries=max(1, max_retries),
         mock_host=mock_host,
         duckdb_path=_expand_path(duckdb),
+        db_memory_limit=db_memory_limit,
+        db_threads=db_threads,
         log_level=log_level,
         # Memory Providers
         memory_working_max_tokens=memory_working_max_tokens,
@@ -2106,6 +2150,7 @@ def _build_settings_from_env(
         agent_calibration_difficulty_max_k=agent_calibration_difficulty_max_k,
         agent_calibration_finalizing_min_ratio=agent_calibration_finalizing_min_ratio,
         agent_calibration_finalizing_max_ratio=agent_calibration_finalizing_max_ratio,
+        agent_admission_policy=agent_admission_policy,
         agent_compression_writeback=agent_compression_writeback,
         agent_reentry_enabled=agent_reentry_enabled,
         agent_reentry_hardware_enabled=agent_reentry_hardware_enabled,
@@ -2157,6 +2202,7 @@ def _build_settings_from_env(
         hardware_raw_retention_days=hardware_raw_retention_days,
         hardware_history_retention_days=hardware_history_retention_days,
         hardware_raw_segment_mb=hardware_raw_segment_mb,
+        hardware_raw_quota_mb=hardware_raw_quota_mb,
         hardware_raw_index_refresh_s=hardware_raw_index_refresh_s,
         hardware_reading_store_sensitive=hardware_reading_store_sensitive,
         hardware_host_interval_s=hardware_host_interval_s,
@@ -2194,6 +2240,7 @@ def _build_settings_from_env(
         hardware_skills_episode_fps=hardware_skills_episode_fps,
         hardware_skills_episode_min_free_mb=hardware_skills_episode_min_free_mb,
         hardware_share_frames=hardware_share_frames,
+        hardware_snapshot_evidence=hardware_snapshot_evidence,
         web_transport=web_transport,
         web_timeout_s=web_timeout_s,
         web_max_bytes=web_max_bytes,
@@ -2307,6 +2354,8 @@ def _build_settings_from_env(
         hub_search_sources=hub_search_sources,
         # Observer / Daemon
         observer_auto_start=observer_auto_start,
+        observer_focus_poll_interval_s=observer_focus_poll_interval_s,
+        observer_focus_max_backoff_s=observer_focus_max_backoff_s,
         observer_enabled_set=observer_enabled_set,
         plugin_health_error_rate_threshold=plugin_health_error_rate_threshold,
         plugin_health_error_window_s=plugin_health_error_window_s,
@@ -2335,6 +2384,8 @@ def _build_settings_from_env(
         monitor_session_use_model_salience=monitor_session_use_model_salience,
         monitor_session_debounce_s=monitor_session_debounce_s,
         monitor_session_max_refresh_per_min=monitor_session_max_refresh_per_min,
+        monitor_findings_max_age_s=monitor_findings_max_age_s,
+        monitor_findings_max_per_watch=monitor_findings_max_per_watch,
     )
 
     if not settings.llm_api_key:

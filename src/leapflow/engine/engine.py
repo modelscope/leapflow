@@ -7,7 +7,13 @@ wrappers. Behavior is progressively extracted into delegate components and
 sub-packages; the remaining length is loop-iteration state shared across
 those components, which resists further splitting without indirection that
 costs more than it saves. Guardrail stop context is handed from that loop to
-its existing tool-free finalization helpers; cap policy stays in tools/."""
+its existing tool-free finalization helpers; cap policy stays in tools/.
+Inference ownership and private receipt retention remain in LearningBridge;
+this orchestrator only routes the existing calls through that delegate. Child
+frames use the session factory before disclosure; tracked child tasks propagate
+cancellation, and only inference costs merge back, never consultation authority.
+Canonical turn finalization lives in SessionPersistence; this module adds only
+entry/exit adapters and retains a single OutputSink loop."""
 
 from __future__ import annotations
 
@@ -18,7 +24,7 @@ import time
 import types
 from contextlib import aclosing
 from dataclasses import asdict
-from typing import Any, AsyncIterator, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional, Union
 
 from leapflow.platform.protocol import HostRpc
 from leapflow.config import Settings
@@ -128,6 +134,7 @@ from leapflow.engine._message_helpers import (
     _permission_hard_stop_from_results,
     _build_native_tool_assistant_message,
     _permission_override_message,
+    _build_permission_recovery_text,
     _last_tool_failures_recovery_message,
     _app_onboarding_recovery_message,
     _clear_indicator,
@@ -140,8 +147,10 @@ from leapflow.engine.skill_dispatcher import SkillDispatcher
 from leapflow.engine.prompt_assembler import PromptAssembler
 from leapflow.engine.tool_dispatch_engine import ToolDispatchEngine
 
-logger = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from leapflow.engine.subagent import SubagentResult
 
+logger = logging.getLogger(__name__)
 
 
 class AgentEngine:
@@ -215,6 +224,10 @@ class AgentEngine:
         # Session persistence (injected by CLI)
         self._conversation_store: Optional[Any] = None
         self._current_session_id: Optional[str] = None
+        self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._last_turn_outcome: Any = None
+        self._session_evidence: Dict[str, Any] = {}
+        self._completed_history: List[Dict[str, Any]] = []
         self._current_turn_id: str = ""
         self._current_command_id: str = ""
         self._tool_execution_ledger = ToolExecutionLedger()
@@ -235,6 +248,7 @@ class AgentEngine:
 
         # Cancellation: tracks active task for interrupt support
         self._active_task: Optional[asyncio.Task] = None
+        self._child_tasks: set[asyncio.Task[str]] = set()
         self._cancel_requested = False
         # Per-turn identity, set at turn start; initialized so reads and the
         # subagent frame save/restore never hit an unset attribute. NOTE:
@@ -869,6 +883,9 @@ class AgentEngine:
         task = self._active_task
         if task is not None and not task.done():
             task.cancel()
+        for child_task in tuple(self._child_tasks):
+            if not child_task.done():
+                child_task.cancel()
 
     @property
     def is_cancelled(self) -> bool:
@@ -1216,6 +1233,7 @@ class AgentEngine:
                 usage,
                 provider=getattr(self._llm, "active_provider_name", ""),
                 model=getattr(resp, "model", "") or "",
+                call_id=getattr(resp, "inference_call_id", "") or "",
             )
             if int(usage.get("prompt_tokens", 0) or 0) > 0:
                 self._record_provider_usage(getattr(resp, "model", "") or "", usage)
@@ -1265,29 +1283,32 @@ class AgentEngine:
         self._session_turn_count += 1
         logger.info("audit.user_input chars=%s", len(user_text))
         self._prompt_assembler._begin_turn_context(user_text)
-        self._learning_bridge._emit_chat_event("user_message", {"content": user_text[:500]})
-
-        # 1. Slash command (skill injection — zero-ambiguity activation)
-        if user_text.startswith("/") and self._skill_injector:
+        with self._session_persistence.audit_turn(user_text):
+            self._learning_bridge._emit_chat_event("user_message", {"content": user_text[:500]})
             self._skill_dispatcher._inject_pending_skill_reminder()
-            self._wm.remember_chat(build_user_message_text(user_text))
-            logger.debug("route.slash command=%s", user_text.split()[0])
+            self._wm.remember_chat(build_user_message_text(user_text),
+                                   turn_id=self._current_turn_id, kind="request")
+
+            # 1. Slash command (skill injection — zero-ambiguity activation)
+            if user_text.startswith("/") and self._skill_injector:
+                logger.debug("route.slash command=%s", user_text.split()[0])
+                return await self._unified_tool_loop(user_text, enable_thinking=enable_thinking)
+
+            # 2. Teach command (special session mode switch)
+            if self._skill_dispatcher._is_teach_command(user_text):
+                result = await self._skill_dispatcher._handle_learn_command(user_text)
+                self._session_persistence._ensure_session(user_text)
+                self._session_persistence.finalize_turn(user_text, result)
+                return result
+
+            # 3. Everything else → unified tool loop (LLM decides tools vs direct response)
+            logger.debug("route.unified user_text_len=%d", len(user_text))
+            if not self._settings.has_llm_credentials:
+                msg = self._error_classifier.friendly_message(ErrorCategory.AUTH_PERMANENT)
+                self._session_persistence._ensure_session(user_text)
+                self._session_persistence.finalize_turn(user_text, msg, status="failed")
+                return msg
             return await self._unified_tool_loop(user_text, enable_thinking=enable_thinking)
-
-        self._skill_dispatcher._inject_pending_skill_reminder()
-        self._wm.remember_chat(build_user_message_text(user_text))
-
-        # 2. Teach command (special session mode switch)
-        if self._skill_dispatcher._is_teach_command(user_text):
-            return await self._skill_dispatcher._handle_learn_command(user_text)
-
-        # 3. Everything else → unified tool loop (LLM decides tools vs direct response)
-        logger.debug("route.unified user_text_len=%d", len(user_text))
-        if not self._settings.has_llm_credentials:
-            msg = self._error_classifier.friendly_message(ErrorCategory.AUTH_PERMANENT)
-            self._wm.remember_chat(build_assistant_message(msg))
-            return msg
-        return await self._unified_tool_loop(user_text, enable_thinking=enable_thinking)
 
     async def run_stream(
         self, user_text: str, *, enable_thinking: bool = False, request_id: str = ""
@@ -1304,43 +1325,45 @@ class AgentEngine:
         self._current_request_id = request_id
         logger.info("audit.user_input chars=%s", len(user_text))
         self._prompt_assembler._begin_turn_context(user_text)
-        self._learning_bridge._emit_chat_event("user_message", {"content": user_text[:500]})
-
-        # 1. Slash command (skill injection)
-        if user_text.startswith("/") and self._skill_injector:
+        with self._session_persistence.audit_turn(user_text):
+            self._learning_bridge._emit_chat_event("user_message", {"content": user_text[:500]})
             self._skill_dispatcher._inject_pending_skill_reminder()
-            self._wm.remember_chat(build_user_message_text(user_text))
-            logger.debug("route.slash command=%s", user_text.split()[0])
+            self._wm.remember_chat(build_user_message_text(user_text),
+                                   turn_id=self._current_turn_id, kind="request")
+
+            # 1. Slash command (skill injection)
+            if user_text.startswith("/") and self._skill_injector:
+                logger.debug("route.slash command=%s", user_text.split()[0])
+                async with aclosing(self._stream_via_sink(
+                    user_text, enable_thinking=enable_thinking
+                )) as events:
+                    async for event in events:
+                        yield event
+                return
+
+            # 2. Teach command (special session mode switch)
+            if self._skill_dispatcher._is_teach_command(user_text):
+                result = await self._skill_dispatcher._handle_learn_command(user_text)
+                self._session_persistence._ensure_session(user_text)
+                self._session_persistence.finalize_turn(user_text, result)
+                yield result
+                return
+
+            # 3. Everything else → unified tool loop (streaming)
+            logger.debug("route.unified user_text_len=%d", len(user_text))
+            if not self._settings.has_llm_credentials:
+                msg = self._error_classifier.friendly_message(ErrorCategory.AUTH_PERMANENT)
+                self._session_persistence._ensure_session(user_text)
+                self._session_persistence.finalize_turn(user_text, msg, status="failed")
+                yield StreamEvent(type="final", content=msg)
+                return
+            # ``aclosing``: closing this stream must stop the loop task now, not
+            # whenever the garbage collector finalizes an abandoned inner generator.
             async with aclosing(self._stream_via_sink(
                 user_text, enable_thinking=enable_thinking
             )) as events:
                 async for event in events:
                     yield event
-            return
-
-        self._skill_dispatcher._inject_pending_skill_reminder()
-        self._wm.remember_chat(build_user_message_text(user_text))
-
-        # 2. Teach command (special session mode switch)
-        if self._skill_dispatcher._is_teach_command(user_text):
-            result = await self._skill_dispatcher._handle_learn_command(user_text)
-            yield result
-            return
-
-        # 3. Everything else → unified tool loop (streaming)
-        logger.debug("route.unified user_text_len=%d", len(user_text))
-        if not self._settings.has_llm_credentials:
-            msg = self._error_classifier.friendly_message(ErrorCategory.AUTH_PERMANENT)
-            self._wm.remember_chat(build_assistant_message(msg))
-            yield StreamEvent(type="final", content=msg)
-            return
-        # ``aclosing``: closing this stream must stop the loop task now, not
-        # whenever the garbage collector finalizes an abandoned inner generator.
-        async with aclosing(self._stream_via_sink(
-            user_text, enable_thinking=enable_thinking
-        )) as events:
-            async for event in events:
-                yield event
 
     async def _stream_via_sink(
         self, user_text: str, *, enable_thinking: bool = False
@@ -1433,8 +1456,8 @@ class AgentEngine:
             provider = self._compression_provider or self._llm
             if provider is None:
                 return ""
-            resp = await provider.achat(
-                [build_user_message_text(prompt)],
+            resp = await self._learning_bridge.call_primary(
+                provider, [build_user_message_text(prompt)],
                 stream=False,
                 enable_thinking=False,
             )
@@ -1570,31 +1593,8 @@ class AgentEngine:
             parent_session_id=parent_session_id,
         )
 
-    def _install_frame(self, frame: AgentLoopFrame) -> Dict[str, Any]:
-        """Install a frame's per-turn subsystems as the engine's active state.
-
-        Returns the previous per-turn state for restoration. This lets a child
-        frame run the full loop on the shared engine while the parent frame's
-        subsystems stay untouched (see ``_run_child_frame``).
-        """
-        saved: Dict[str, Any] = {
-            "governance": self._context_governance_controller,
-            "ledger": self._research_ledger,
-            "commitment": self._prefix_commitment,
-            "usage": self._usage_tracker,
-            "compressor": self._compressor,
-            "coordinator": self._recovery_coordinator,
-            "snapshot": self._last_context_snapshot,
-            "categories": self._last_turn_tool_categories,
-            # Per-turn identity is turn-start-set and non-propagating, so it is
-            # scoped to the frame (a child that reassigns it must not leak to the
-            # parent). NOTE: _cancel_requested is deliberately NOT saved here — it
-            # is a cross-frame signal that must propagate into a running child.
-            "session_id": self._current_session_id,
-            "turn_id": self._current_turn_id,
-            "command_id": self._current_command_id,
-            "frame": self._active_frame,
-        }
+    def _install_frame(self, frame: AgentLoopFrame) -> None:
+        """Install frame state on its child-owned engine, never on the parent."""
         self._context_governance_controller = frame.governance
         self._research_ledger = frame.ledger
         self._prefix_commitment = frame.commitment
@@ -1605,35 +1605,23 @@ class AgentEngine:
         self._last_context_snapshot = frame.last_context_snapshot
         self._last_turn_tool_categories = frame.last_turn_tool_categories
         self._active_frame = frame
-        return saved
-
-    def _restore_per_turn_state(self, saved: Dict[str, Any]) -> None:
-        """Restore per-turn state previously saved by ``_install_frame``."""
-        self._context_governance_controller = saved["governance"]
-        self._research_ledger = saved["ledger"]
-        self._prefix_commitment = saved["commitment"]
-        self._usage_tracker = saved["usage"]
-        self._compressor = saved["compressor"]
-        self._recovery_coordinator = saved["coordinator"]
-        self._last_context_snapshot = saved["snapshot"]
-        self._last_turn_tool_categories = saved["categories"]
-        self._current_session_id = saved["session_id"]
-        self._current_turn_id = saved["turn_id"]
-        self._current_command_id = saved["command_id"]
-        self._active_frame = saved["frame"]
 
     async def _run_child_frame(self, frame: AgentLoopFrame) -> str:
-        """Run a recursive subagent's isolated frame through the full loop.
+        """Run the same loop on child-owned session state, including concurrent children."""
+        from leapflow.engine.session.session_factory import build_child_session_engine
 
-        Swaps the engine's per-turn state to the child frame for the duration of
-        the child loop, then restores the parent's state — so recursion is fully
-        state-isolated without duplicating the loop body.
-        """
-        saved = self._install_frame(frame)
+        if self._cancel_requested:
+            raise asyncio.CancelledError()
+        child = build_child_session_engine(self, frame)
+        task = asyncio.create_task(child._run_agent_loop(frame))
+        child._active_task = task
+        self._child_tasks.add(task)
         try:
-            return await self._run_agent_loop(frame)
+            return await task
         finally:
-            self._restore_per_turn_state(saved)
+            self._child_tasks.discard(task)
+            child._active_task = None
+            self._learning_bridge._retain_child_inference(frame.usage_tracker)
 
     async def _run_subagent_goal(
         self,
@@ -1642,27 +1630,47 @@ class AgentEngine:
         depth: int,
         tool_filter: "frozenset[str] | None" = None,
         enable_thinking: bool = False,
-    ) -> "tuple[str, int]":
-        """Run a subagent goal as an isolated child frame through the full loop.
+    ) -> tuple[str, int, str] | SubagentResult:
+        """Run an isolated child; preserve its real identity in success and failure.
 
-        Bridge for ``EngineFrameSubagentExecutor`` (opt-in full-loop subagents):
-        the child frame's fresh subsystems + per-frame swap keep the subagent
-        from contaminating the parent turn's state.
-
-        Returns ``(summary_text, tool_calls)`` so the executor can populate
-        ``SubagentResult.tool_calls`` with the real count.
+        The full-loop executor accepts the successful tuple or a typed failed
+        SubagentResult. Cancellation remains cancellation, not a completed child.
         """
         frame = self._build_child_frame(
             goal,
-            depth=depth,
+            depth=max(1, depth),
             tool_filter=tool_filter,
             enable_thinking=enable_thinking,
         )
-        summary = await self._run_child_frame(frame)
+        try:
+            summary = await self._run_child_frame(frame)
+        except asyncio.CancelledError as exc:
+            from leapflow.engine.subagent import ChildFrameCancelled
+
+            raise ChildFrameCancelled(frame.session_id,
+                frame.usage_tracker.summary().tool_calls) from exc
+        except Exception as exc:
+            from dataclasses import replace
+            from leapflow.engine.recovery.failure_envelope import SideEffectState
+            from leapflow.engine.subagent import SubagentResult
+
+            logger.error("Child loop failed (session=%s)", frame.session_id, exc_info=True)
+            failure = replace(self._unified_classifier.classify_system_error(exc),
+                              side_effect_state=SideEffectState.UNKNOWN)
+            return SubagentResult(
+                session_id=frame.session_id, goal=goal, summary=f"Subagent error: {exc}",
+                status="failed", error=str(exc),
+                tool_calls=frame.usage_tracker.summary().tool_calls,
+                metadata={"failure": {
+                    **asdict(failure), "source": failure.source.value,
+                    "recoverability": failure.recoverability.value,
+                    "side_effect_state": failure.side_effect_state.value,
+                }},
+            )
         tool_calls = 0
         if frame.usage_tracker is not None:
             tool_calls = frame.usage_tracker.summary().tool_calls
-        return summary, tool_calls
+        return summary, tool_calls, frame.session_id
 
     def _build_frame(
         self,
@@ -1707,7 +1715,22 @@ class AgentEngine:
             self._build_root_frame(user_text, enable_thinking=enable_thinking)
         )
 
+    async def drain_background(self, *, timeout: float = 2.0) -> None:
+        """Drain this engine's turn consumers without disposing shared services."""
+        await self._session_persistence.drain_background(timeout=timeout)
+
     async def _run_agent_loop(
+        self, frame: AgentLoopFrame, *, sink: Optional[OutputSink] = None
+    ) -> str:
+        """Audit exceptional exits at the same owned finalization boundary."""
+        try:
+            return await self._run_agent_loop_body(frame, sink=sink)
+        except BaseException as exc:
+            status = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
+            self._session_persistence.finalize_turn(frame.user_text, "", status=status)
+            raise
+
+    async def _run_agent_loop_body(
         self, frame: AgentLoopFrame, *, sink: Optional[OutputSink] = None
     ) -> str:
         """Unified adaptive OODA loop over an isolated per-frame state.
@@ -1729,6 +1752,9 @@ class AgentEngine:
         budget = frame.budget
         recovery = frame.recovery
         self._active_frame = frame
+        self._usage_tracker.reset()
+        self._cancel_requested = False
+        session_id = self._session_persistence._ensure_session_for_frame(frame, frame.user_text)
 
         # Detect slash command → inject skill context
         if user_text.startswith("/"):
@@ -1738,6 +1764,7 @@ class AgentEngine:
                 injection = self._skill_injector.build_injection_message(slash_name, remaining)
                 if injection:
                     user_text = injection  # Replace user_text with skill injection
+                    self._skill_dispatcher._bind_skill_disclosure(slash_name)
 
         # A restricted frame (e.g. a subagent) is offered only its permitted
         # tools; the root frame (tool_filter=None) sees the full registry,
@@ -1779,6 +1806,7 @@ class AgentEngine:
 
         content = ""
         fatal_error: Optional[str] = None
+        terminal_refusal = ""
         # P3: Initialize recovery coordinator for this turn
         recovery_budget = RecoveryBudget(
             turn_deadline_s=self._settings.recovery_turn_deadline_s,
@@ -1798,14 +1826,11 @@ class AgentEngine:
         result_budget = self._effective_tool_result_budget()
         unknown_tool_retry_used = False
         empty_response_retry_used = False
-        self._usage_tracker.reset()
 
         tools_kwarg: Dict[str, Any] = self._prompt_assembler._planned_tools_kwarg(assembly.plan)
+        self._tool_dispatch.bind_disclosure(tool_defs, assembly.plan.tool_definitions)
 
-        self._cancel_requested = False
         _signal_watermark = [time.time()]
-
-        session_id = self._session_persistence._ensure_session_for_frame(frame, user_text)
 
         # Prime per-turn guardrail baselines with the initial message state
         # (prior turns only) so that TurnCapGuard counts only calls added
@@ -1864,8 +1889,8 @@ class AgentEngine:
             # ── LLM call: native-tools path ─────────────────────────────
             if use_native_tools and tools_kwarg:
                 try:
-                    resp = await self._llm.achat(
-                        compressed,
+                    resp = await self._learning_bridge.call_primary(
+                        self._llm, compressed,
                         stream=False,
                         enable_thinking=planned_enable_thinking,
                         **self._tools_kwarg_with_cache_marker(tools_kwarg),
@@ -1932,6 +1957,7 @@ class AgentEngine:
                         thinking_content=thinking,
                     )
                     messages.append(assistant_msg)
+                    content = ""  # Tool-call preambles are not final answers.
                     self._session_persistence._persist_message(
                         session_id, "assistant", "", tool_calls=assistant_msg.get("tool_calls")
                     )
@@ -2001,6 +2027,7 @@ class AgentEngine:
 
                     permission_hard_stop = _permission_hard_stop_from_results(results)
                     if permission_hard_stop:
+                        terminal_refusal = _build_permission_recovery_text(permission_hard_stop)
                         logger.info(
                             "unified_loop: permission hard-stop after %s/%s",
                             permission_hard_stop.get("platform", "platform"),
@@ -2023,7 +2050,9 @@ class AgentEngine:
                         # PCD 2d: the frozen tool subset proved insufficient; break
                         # enforcement before escalating to the full catalog.
                         self._calibration_manager._maybe_break_commitment(tool_error=True)
-                        tools_kwarg = self._tool_dispatch._expand_tools_kwarg_full(tools_kwarg, tool_defs)
+                        if self._settings.agent_admission_policy == "legacy":
+                            tools_kwarg = self._tool_dispatch._expand_tools_kwarg_full(tools_kwarg, tool_defs)
+                            self._tool_dispatch.bind_disclosure(tool_defs, tool_defs)
                         use_native_tools = bool(tools_kwarg)
                         messages.append(
                             build_user_message_text(_unknown_tool_retry_prompt(retryable_unknown))
@@ -2047,14 +2076,7 @@ class AgentEngine:
                     if self._tool_dispatch._check_guardrail(messages) == "halt":
                         break
 
-                    self._wm.remember_chat(
-                        build_assistant_message(
-                            f"[Called: {', '.join(tc.name for tc in native_calls)}]"
-                        )
-                    )
-                    memory_evidence = self._tool_dispatch.working_memory_evidence(results)
-                    if memory_evidence:
-                        self._wm.remember_chat(build_assistant_message(memory_evidence))
+                    # Prior results are persisted reference records, not assistant speech.
 
                     if status == BudgetStatus.SOFT_LIMIT and not self._should_extend_budget(frame):
                         messages.append(
@@ -2078,10 +2100,11 @@ class AgentEngine:
                 if sink.supports_streaming and self._settings.stream_output:
                     # Real-time streaming
                     content_parts: list[str] = []
+                    stream_accounting: Dict[str, Any] = {}
                     try:
                         _clear_indicator()
-                        raw_stream = self._llm.achat_stream(
-                            compressed,
+                        raw_stream = self._learning_bridge.stream_primary(
+                            self._llm, compressed, accounting=stream_accounting,
                             enable_thinking=planned_enable_thinking,
                         )
                         guarded = stale_guarded_stream(
@@ -2144,18 +2167,15 @@ class AgentEngine:
                     # chunks — no response object carries usage.  Record the
                     # API call so the tracker counts it; token counters stay
                     # at zero when the provider's stream omits usage data.
-                    _stream_resp = types.SimpleNamespace(
-                        usage=None,
-                        model=getattr(self._llm, "model", ""),
-                    )
+                    _stream_resp = types.SimpleNamespace(**stream_accounting)
                     self._record_llm_call_telemetry(
                         _stream_resp, recovery=recovery,
                     )
                 else:
                     # Non-streaming text path
                     try:
-                        resp = await self._llm.achat(
-                            compressed,
+                        resp = await self._learning_bridge.call_primary(
+                            self._llm, compressed,
                             stream=False,
                             enable_thinking=planned_enable_thinking,
                         )
@@ -2208,10 +2228,7 @@ class AgentEngine:
                         continue
 
             # ── Text-mode tool handling (shared by all paths) ───────────
-            self._session_persistence._persist_message(session_id, "assistant", content)
-            # PCD 5b: snapshot the assembled prefix so a cache-priority resume
-            # can reproduce it verbatim and hit the provider cache immediately.
-            self._session_persistence._persist_session_snapshot(session_id)
+            # Final prose is persisted only after all visible-answer overrides.
             tool_call = (
                 None
                 if frame.metadata.get("task_completion_ready")
@@ -2233,7 +2250,6 @@ class AgentEngine:
                     )
                     messages.append(build_user_message_text(_EMPTY_RESPONSE_RETRY_PROMPT))
                     continue
-                self._wm.remember_chat(build_assistant_message(content))
                 trace.record(ExecutionMode.COMPLETE)
                 break
 
@@ -2242,9 +2258,12 @@ class AgentEngine:
             normalized_tool_call = _normalize_tool_call(tool_call)
             tool_name = str(normalized_tool_call["name"])
             original_tool_name = str(normalized_tool_call.get("original_tool_name", tool_name))
-            self._wm.remember_chat(build_assistant_message(f"[Called: {tool_name}]"))
+            self._session_persistence._persist_message(
+                session_id, "assistant", content, metadata={"message_kind": "execution"}
+            )
 
             messages.append(build_assistant_message(content))
+            content = ""  # A text-mode tool request is never the visible final answer.
             tool_arguments = normalized_tool_call.get("arguments")
             self._learning_bridge._emit_chat_event(
                 "tool_call",
@@ -2311,6 +2330,9 @@ class AgentEngine:
                 recovery.record_tool_success()
             self._learning_bridge._record_tool_focus(tool_name, tool_arguments, result)
             self._learning_bridge._observe_capability_result(result)
+            tools_kwarg = self._tool_dispatch._merge_expanded_tool_schemas(
+                tools_kwarg, [{"name": tool_name, "result": result}]
+            )
             result_payload = self._tool_dispatch._compact_tool_result(tool_name, tool_arguments, result)
             result_text = _truncate_result_for_budget(result_payload, result_budget)
             messages.append(build_user_message_text(f"Tool result ({tool_name}):\n{result_text}"))
@@ -2321,15 +2343,12 @@ class AgentEngine:
                 tool_name=tool_name,
                 tool_call_id=f"text-{budget.used}",
                 metadata=self._tool_dispatch._tool_execution_metadata_with_focus(
-                    tool_name, tool_arguments, result
+                    tool_name, tool_arguments, result, result_text
                 ),
+                evidence_payload=result_payload,
             )
             await self._tool_dispatch.append_tool_attachments(messages, [f"text-{budget.used}"])
-            memory_evidence = self._tool_dispatch.working_memory_evidence([
-                {"name": tool_name, "evidence": result_payload}
-            ])
-            if memory_evidence:
-                self._wm.remember_chat(build_assistant_message(memory_evidence))
+            # SessionPersistence retains exact, scoped evidence for on-demand follow-ups.
 
             if self._tool_dispatch.task_completion_ready():
                 messages.append(build_user_message_text(
@@ -2343,6 +2362,7 @@ class AgentEngine:
                 continue
 
             if _is_permission_hard_stop_payload(result):
+                terminal_refusal = _build_permission_recovery_text(result)
                 logger.info(
                     "unified_loop: permission hard-stop after %s/%s",
                     result.get("platform", "platform"),
@@ -2377,28 +2397,20 @@ class AgentEngine:
                 )
 
         # ── Post-loop finalization ──────────────────────────────────────
-        # Turn-end learning/memory-sync are top-level-turn concerns; a recursive
-        # child frame (subagent) must not pollute the parent's evolution/memory
-        # (its result flows back via SubagentResult) nor leak background tasks.
-        if (
-            getattr(self._active_frame, "is_root", True)
-            and self._memory_manager
-            and self._settings.memory_integration_enabled
-        ):
-            asyncio.create_task(self._sync_turn_safe(messages))
-
-        if getattr(self._active_frame, "is_root", True) and self._evolution is not None and content:
-            asyncio.create_task(self._learning_bridge._post_turn_review(messages, content))
-
+        # Persistence and deferred consumers receive only the selected visible answer.
         llm = self._llm
         if hasattr(llm, "try_restore_primary"):
             llm.try_restore_primary()
 
         logger.info("turn_usage: %s", self._usage_tracker.format_log_line())
 
+        permission_override = terminal_refusal or _permission_override_message(messages)
         if content:
-            permission_override = _permission_override_message(messages)
             final = permission_override or content
+            self._session_persistence.finalize_turn(
+                frame.user_text, final,
+                status="refused" if permission_override else "failed" if fatal_error else "completed",
+            )
             self._learning_bridge._emit_chat_event("response", {"content": final[:500]})
             await sink.emit_final(final)
             return final
@@ -2415,12 +2427,16 @@ class AgentEngine:
                 getattr(self._llm, "model", ""),
             )
             fallback = (
-                _app_onboarding_recovery_message(messages)
+                permission_override
+                or _app_onboarding_recovery_message(messages)
                 or _EMPTY_RESPONSE_DEGRADED_MESSAGE
             )
+        elif self._cancel_requested:
+            fallback = "Turn cancelled."
         else:
             fallback = (
-                _app_onboarding_recovery_message(messages)
+                permission_override
+                or _app_onboarding_recovery_message(messages)
                 or _last_tool_failures_recovery_message(messages, include_generic=False)
                 or await self._synthesize_forced_answer(
                     messages, stop_reason=getattr(self._last_guardrail_halt, "reason", None)
@@ -2430,6 +2446,11 @@ class AgentEngine:
                 or fatal_error
                 or self._budget_exhausted_response(messages)
             )
+        self._session_persistence.finalize_turn(
+            frame.user_text, fallback,
+            status="refused" if permission_override else "failed"
+            if fatal_error or empty_response_retry_used or not frame.metadata.get("task_completion_ready") else "completed",
+        )
         self._learning_bridge._emit_chat_event("response", {"content": fallback[:500]})
         await sink.emit_final(fallback)
         return fallback
@@ -2573,8 +2594,8 @@ class AgentEngine:
             compressed = self._prompt_assembler._prepare_llm_messages(
                 self._healer.heal(prompt), tools=None, round_number=0
             )
-            resp = await self._llm.achat(
-                compressed, stream=False, enable_thinking=False
+            resp = await self._learning_bridge.call_primary(
+                self._llm, compressed, stream=False, enable_thinking=False
             )
             text = (resp.content or "").strip()
             if self._sanitizer:
@@ -2623,19 +2644,12 @@ class AgentEngine:
             return f"Action failed: {observation.get('error', 'unknown error')}"
         return f"Action failed: {observation}"
 
-    async def _sync_turn_safe(self, messages: List[Dict[str, Any]]) -> None:
+    async def _sync_turn_safe(self, outcome: Any) -> None:
         """Non-blocking wrapper for MemoryManager.sync_turn."""
         try:
             assert self._memory_manager is not None
-            workspace_root = (
-                self._current_task_contract.workspace_root if self._current_task_contract else ""
-            )
             await asyncio.wait_for(
-                self._memory_manager.sync_turn(
-                    messages,
-                    workspace_root=workspace_root,
-                    session_id=self._current_session_id or "",
-                ),
+                self._memory_manager.sync_turn(outcome),
                 timeout=self._settings.memory_prefetch_timeout_s,
             )
             logger.debug("memory.sync_turn completed")
