@@ -4,20 +4,48 @@
 Shares the daemon's single ``leap.duckdb`` connection via ``ConnectionHolder``
 (same pattern as ``TaskStore``). Findings are append-mostly with a dedup guard
 keyed by ``(watch_id, dedup_key)`` so producers can re-observe without spamming.
+
+Findings are history, not state, so they are bounded by :meth:`FindingStore.prune`.
+Notification progress -- the one piece of finding content that *is* state -- lives in
+its own small keyed table, so neither retention nor a large payload can make reading
+it expensive. Deriving it from the findings table by a JSON window scan once cost a
+20 s, 20 GB query on every hardware watch cycle.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, List, Optional, Union
 
 from leapflow.monitor.types import Finding, Severity
 from leapflow.storage.connection import ConnectionHolder, LocalConnectionHolder
-from leapflow.storage.write_buffer import execute_with_retry
+from leapflow.storage.write_buffer import execute_with_retry, transaction_with_retry
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class FindingRetention:
+    """Bound on persisted finding history; both limits apply, the stricter wins."""
+
+    max_age_s: float = 14 * 86400.0
+    max_per_watch: int = 500
+    interval_s: float = 3600.0
+
+    def __post_init__(self) -> None:
+        if self.max_age_s <= 0 or self.max_per_watch <= 0 or self.interval_s <= 0:
+            raise ValueError("monitor finding retention limits must be positive")
+
+    @classmethod
+    def from_settings(cls, settings: Any) -> FindingRetention:
+        default = cls()
+        return cls(
+            max_age_s=float(getattr(settings, "monitor_findings_max_age_s", default.max_age_s)),
+            max_per_watch=int(getattr(settings, "monitor_findings_max_per_watch", default.max_per_watch)),
+        )
 
 
 class FindingStore:
@@ -32,6 +60,7 @@ class FindingStore:
         if self._owns_holder:
             source = LocalConnectionHolder(Path(source))
         self._holder = source
+        self._notification_revision = 0
         self._ensure_table()
 
     @property
@@ -71,6 +100,16 @@ class FindingStore:
             )
         """)
         self._con.execute("ALTER TABLE monitor_findings ADD COLUMN IF NOT EXISTS delivery TEXT DEFAULT '{}'")
+        self._con.execute("ALTER TABLE monitor_findings ADD COLUMN IF NOT EXISTS partial BOOLEAN DEFAULT false")
+        self._con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_monitor_findings_dedup ON monitor_findings (watch_id, dedup_key)"
+        )
+        self._con.execute("""
+            CREATE TABLE IF NOT EXISTS monitor_notification_checkpoints (
+                domain TEXT NOT NULL, key TEXT NOT NULL, ts DOUBLE NOT NULL,
+                checkpoint TEXT NOT NULL, PRIMARY KEY (domain, key)
+            )
+        """)
         self._con.execute("""
             CREATE TABLE IF NOT EXISTS monitor_delivery_state (
                 incident_key TEXT PRIMARY KEY, last_enqueued DOUBLE NOT NULL
@@ -175,15 +214,26 @@ class FindingStore:
 
     # ── Write ────────────────────────────────────────────────────────────
 
+    @property
+    def notification_revision(self) -> int:
+        """In-process invalidation token; advances only after a committed checkpoint."""
+        return self._notification_revision
+
     def save(self, finding: Finding) -> None:
-        """Insert or replace a finding by ``finding_id``."""
-        execute_with_retry(
-            self._con,
+        """Commit a finding and its notification checkpoint atomically."""
+        con = self._con
+        transaction_with_retry(con, lambda: self._save(con, finding))
+        checkpoint = finding.payload.get("notification")
+        if isinstance(checkpoint, dict) and checkpoint.get("key"):
+            self._notification_revision += 1
+
+    def _save(self, con: Any, finding: Finding) -> None:
+        con.execute(
             """
             INSERT OR REPLACE INTO monitor_findings (
                 finding_id, watch_id, domain, ts, severity, score,
-                title, summary, evidence, tags, suggested_actions, payload, dedup_key, delivery
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                title, summary, evidence, tags, suggested_actions, payload, dedup_key, delivery, partial
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 finding.finding_id,
@@ -200,8 +250,19 @@ class FindingStore:
                 json.dumps(dict(finding.payload), ensure_ascii=False),
                 finding.dedup_key,
                 json.dumps(finding.delivery.to_dict(), ensure_ascii=False),
+                bool(finding.payload.get("partial", False)),
             ],
         )
+        checkpoint = finding.payload.get("notification") if isinstance(finding.payload, dict) else None
+        if isinstance(checkpoint, dict) and checkpoint.get("key"):
+            con.execute(
+                """INSERT INTO monitor_notification_checkpoints VALUES (?, ?, ?, ?)
+                ON CONFLICT (domain, key) DO UPDATE SET ts = excluded.ts,
+                    checkpoint = excluded.checkpoint
+                WHERE excluded.ts >= monitor_notification_checkpoints.ts""",
+                [finding.domain, str(checkpoint["key"]), finding.ts,
+                 json.dumps(checkpoint, ensure_ascii=False)],
+            )
 
     def exists_dedup(self, watch_id: str, dedup_key: str) -> bool:
         """Return True if a finding with this dedup key already exists."""
@@ -223,30 +284,48 @@ class FindingStore:
         return self._row_to_finding(rows[0]) if rows else None
 
     def latest_notification_checkpoints(self, domain: str) -> dict[str, dict[str, Any]]:
-        """Latest persisted condition checkpoint across watch recreation, no new table.
+        """Latest persisted condition checkpoint, surviving watch recreation and pruning.
 
-        Ordinary dedup remains all-time per watch. Only producers carrying explicit
-        notification metadata participate in this query.
+        Written by :meth:`save` for findings whose payload carries ``notification``
+        metadata; one row per condition key, so the read is independent of history.
         """
         rows = self._con.execute(
-            """
-            SELECT payload FROM (
-                SELECT payload, row_number() OVER (
-                    PARTITION BY json_extract_string(payload, '$.notification.key')
-                    ORDER BY ts DESC, rowid DESC
-                ) AS position
-                FROM monitor_findings
-                WHERE domain = ? AND json_extract_string(payload, '$.notification.key') IS NOT NULL
-            ) WHERE position = 1
-            """, [domain],
+            "SELECT key, checkpoint FROM monitor_notification_checkpoints WHERE domain = ?",
+            [domain],
         ).fetchall()
         checkpoints = {}
-        for (payload,) in rows:
-            data = self._safe_json(payload, {})
-            checkpoint = data.get("notification", {}) if isinstance(data, dict) else {}
-            if isinstance(checkpoint, dict) and checkpoint.get("key"):
-                checkpoints[str(checkpoint["key"])] = checkpoint
+        for key, raw in rows:
+            checkpoint = self._safe_json(raw, {})
+            if isinstance(checkpoint, dict):
+                checkpoints[str(key)] = checkpoint
         return checkpoints
+
+    def prune(self, retention: FindingRetention, now: float) -> int:
+        """Drop findings older than the age limit or beyond each watch's newest rows.
+
+        Notification checkpoints are kept: they are bounded by the number of
+        monitored conditions and must outlive the findings that produced them.
+        """
+        before = self.count()
+        execute_with_retry(
+            self._con,
+            "DELETE FROM monitor_findings WHERE ts < ?",
+            [now - retention.max_age_s],
+        )
+        execute_with_retry(
+            self._con,
+            """
+            DELETE FROM monitor_findings WHERE finding_id IN (
+                SELECT finding_id FROM (
+                    SELECT finding_id, row_number() OVER (
+                        PARTITION BY watch_id ORDER BY ts DESC, partial ASC, finding_id DESC
+                    ) AS position FROM monitor_findings
+                ) WHERE position > ?
+            )
+            """,
+            [retention.max_per_watch],
+        )
+        return before - self.count()
 
     def delete_for_watch(self, watch_id: str) -> None:
         """Remove all findings belonging to a watch."""
@@ -290,7 +369,7 @@ class FindingStore:
                    title, summary, evidence, tags, suggested_actions, payload, dedup_key, delivery
             FROM monitor_findings
             {where}
-            ORDER BY ts DESC
+            ORDER BY ts DESC, partial ASC, finding_id DESC
             LIMIT ? OFFSET ?
             """,
             params,
@@ -347,4 +426,4 @@ class FindingStore:
             return default
 
 
-__all__ = ["FindingStore"]
+__all__ = ["FindingRetention", "FindingStore"]

@@ -116,6 +116,12 @@ _SECRET_SETTINGS = frozenset(
 )
 
 _FIELD_DESCRIPTIONS = {
+    "observer.focus_poll_interval_s": "Foreground application polling interval in seconds (default 0.5). Requires daemon restart.",
+    "observer.focus_max_backoff_s": "Maximum focus polling backoff while locked or unavailable (default 30 seconds). Requires daemon restart.",
+    "db.memory_limit": "DuckDB buffer-pool limit per database instance (default 1GB). Requires daemon restart.",
+    "db.threads": "Maximum DuckDB workers per database instance (default 4; cache index uses 1). Requires daemon restart.",
+    "monitor.findings_max_age_s": "Finding history TTL in seconds (default 14 days); notification checkpoints are retained. Requires daemon restart.",
+    "monitor.findings_max_per_watch": "Maximum retained findings per watch (default 500), enforced during retention sweeps. Requires daemon restart.",
     "benchmark.commands": (
         "JSON object mapping external benchmark ids to explicitly approved command templates. "
         "The harness never downloads, installs, or invents commands."
@@ -346,6 +352,11 @@ _FIELD_DESCRIPTIONS = {
         "bounds how stale an open segment's recorded size and TTL may be. 0 refreshes on "
         "every write, which is costly on many channels. Read when sampling starts, so a "
         "change needs a daemon restart."
+    ),
+    "hardware.raw_quota_mb": (
+        "Raw readings byte quota per workspace session (default 2048 MiB); 0 disables it. "
+        "Oldest closed segments are evicted when a segment rolls and during TTL sweeps. "
+        "Active segments are spared. Requires daemon restart."
     ),
     "hardware.reading_store_sensitive": (
         "Register the durable instrument.duckdb history tier as sensitive and "
@@ -742,7 +753,7 @@ _PARTIAL_RELOAD_SECTIONS = frozenset(
         "dashboard",
     }
 )
-_RESTART_REQUIRED_SECTIONS = frozenset({"daemon", "plugins", "hardware", "mcp"})
+_RESTART_REQUIRED_SECTIONS = frozenset({"daemon", "plugins", "hardware", "mcp", "db"})
 
 _PROFILE_FILE_BY_SECTION = {
     "llm": "llm.yaml",
@@ -1243,7 +1254,10 @@ class ConfigService:
 def _with_metadata(spec: ConfigFieldSpec) -> ConfigFieldSpec:
     if spec.key in {"hardware.observation", "hardware.snapshot_evidence"}:
         reload_semantics = "yes"
-    elif spec.section in _RESTART_REQUIRED_SECTIONS:
+    elif spec.section in _RESTART_REQUIRED_SECTIONS or spec.key in {
+        "monitor.findings_max_age_s", "monitor.findings_max_per_watch",
+        "observer.focus_poll_interval_s", "observer.focus_max_backoff_s",
+    }:
         reload_semantics = "restart-required"
     elif spec.section in _PARTIAL_RELOAD_SECTIONS:
         reload_semantics = "partial"

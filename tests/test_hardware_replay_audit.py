@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 from typing import Any
 
 import pytest
@@ -163,6 +164,47 @@ class TestReplaySegment:
         det = _build_replay_detector("x", "y")
         assert replay_segment(seg, det) == []
 
+    @pytest.mark.parametrize("scope", ["channel", "device_read"])
+    def test_compact_writer_replay_preserves_all_samples_and_loss_scope(self, tmp_path: Path, scope: str) -> None:
+        from leapflow.hardware.reading_store import ReadingStore
+
+        readings = [Reading("dev", "temp", 25.0, quantity="temperature", unit="C",
+                            sequence=seq, observed_at=100 + i * 0.13,
+                            acquisition_at=10 + i * 0.17, acquisition_epoch="boot",
+                            sequence_scope=scope) for i, seq in enumerate((14, 28, 42))]
+        store = ReadingStore(raw_dir=tmp_path, db_path=None)
+        for reading in readings:
+            store.record(reading)
+        store.flush(force=True)
+        segment = tmp_path / "dev.temp.0000.ndjson"
+        assert len(segment.read_text().splitlines()) == 2
+        detector = Mock()
+        detector.observe.return_value = []
+        replay_segment(segment, detector)
+        restored = [call.args[0].to_dict() for call in detector.observe.call_args_list]
+        assert restored == [reading.to_dict() for reading in readings]
+        expected_loss = [0, 13, 13] if scope == "channel" else [0, 0, 0]
+        assert [call.kwargs["lost"] for call in detector.observe.call_args_list] == expected_loss
+
+    @pytest.mark.parametrize("patch", [
+        {"count": 0}, {"count": True}, {"count": 3}, {"observed_times": []},
+        {"sequences": []}, {"acquisition_at": 10}, {"sequence_step": "14"},
+    ])
+    def test_malformed_run_is_skipped_without_partial_replay(self, tmp_path: Path, patch) -> None:
+        from leapflow.hardware.raw_encoding import FORMAT
+
+        segment = tmp_path / "invalid.ndjson"
+        header = {"format": FORMAT, "device_id": "dev", "channel_id": "temp"}
+        record = {"value": 1, "observed_at": 100, "sequence": 0,
+                  "count": 2, "observed_times": [101], **patch}
+        valid = {"value": 2, "observed_at": 102, "sequence": 2}
+        segment.write_text(_make_readings_ndjson([header, record, valid]))
+        detector = Mock()
+        detector.observe.return_value = []
+        replay_segment(segment, detector)
+        assert detector.observe.call_count == 1
+        assert detector.observe.call_args.args[0].value == 2
+
 
 class TestRunReplay:
     def test_end_to_end(self, tmp_path: Path) -> None:
@@ -178,6 +220,22 @@ class TestRunReplay:
         seg = tmp_path / "empty.ndjson"
         seg.write_text("", encoding="utf-8")
         assert run_replay(seg) == []
+
+    def test_compact_runs_produce_the_same_events_as_individual_samples(self, tmp_path: Path) -> None:
+        from leapflow.hardware.raw_encoding import compact_records, segment_header
+
+        samples = _sample_readings()
+        for data in samples:
+            data["value"] = 25.0
+        readings = [_reading_from_dict(data) for data in samples]
+        header = segment_header(readings[0])
+        compact = tmp_path / "compact.ndjson"
+        compact.write_text(_make_readings_ndjson([header, *compact_records(readings, header)]))
+        plain = tmp_path / "plain.ndjson"
+        plain.write_text(_make_readings_ndjson(samples))
+        assert run_replay(compact) == run_replay(plain)
+        from leapflow.hardware.replay import replay_report
+        assert replay_report(compact).readings == len(samples)
 
 
 # ════════════════════════════════════════════════════════════════
@@ -373,6 +431,22 @@ def test_cli_replay_renders(tmp_path: Path) -> None:
     args = SimpleNamespace(segment_path=str(seg), json=False)
     exit_code = _run_replay(args, json_mode=False)
     assert exit_code == 0
+
+
+def test_cli_replay_counts_expanded_samples_not_ndjson_lines(tmp_path: Path, capsys) -> None:
+    from leapflow.cli.commands.hardware import _run_replay
+    from leapflow.hardware.raw_encoding import compact_records, segment_header
+
+    readings = [Reading("dev", "temp", 1, sequence=i * 14, sequence_scope="device_read",
+                        observed_at=100 + i) for i in range(5)]
+    segment = tmp_path / "compact.ndjson"
+    segment.write_text(_make_readings_ndjson([
+        segment_header(readings[0]), *compact_records(readings, segment_header(readings[0])),
+    ]) + "INVALID TAIL\n")
+    assert _run_replay(SimpleNamespace(segment_path=str(segment)), json_mode=True) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["readings"] == 5
+    assert result["events"] == []
 
 
 def test_cli_replay_missing_file(tmp_path: Path) -> None:

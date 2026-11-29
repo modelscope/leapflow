@@ -611,7 +611,7 @@ def _run_offline(action: str, args: argparse.Namespace, json_mode: bool) -> int:
 def _run_replay(args: argparse.Namespace, json_mode: bool) -> int:
     from pathlib import Path
 
-    from leapflow.hardware.replay import run_replay
+    from leapflow.hardware.replay import replay_report
 
     segment_path = Path(str(args.segment_path))
     if not segment_path.exists():
@@ -624,17 +624,12 @@ def _run_replay(args: argparse.Namespace, json_mode: bool) -> int:
             },
             json_mode,
         )
-    events = run_replay(segment_path)
-    # Count readings from the file for the summary.
-    try:
-        reading_count = sum(1 for line in segment_path.read_text(encoding="utf-8").splitlines() if line.strip())
-    except OSError:
-        reading_count = 0
+    report = replay_report(segment_path)
     result: dict[str, Any] = {
         "ok": True,
         "segment": str(segment_path),
-        "readings": reading_count,
-        "events": [event.to_detail() for event in events],
+        "readings": report.readings,
+        "events": [event.to_detail() for event in report.events],
     }
     return _emit_result("replay", result, json_mode)
 

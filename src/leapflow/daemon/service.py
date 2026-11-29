@@ -523,8 +523,11 @@ class RuntimeLeapService:
             event_bus = getattr(ctx, "event_bus", None)
             if event_bus is not None:
                 try:
+                    from leapflow.platform.observers import ObserverConfig
                     from leapflow.platform.observers.daemon import ObservationDaemon
-                    self._observation = ObservationDaemon(bus=event_bus)
+                    self._observation = ObservationDaemon(
+                        bus=event_bus, config=ObserverConfig.from_settings(settings),
+                    )
                     await self._observation.start()
                 except Exception:
                     logger.debug("daemon: observation subsystem start failed", exc_info=True)

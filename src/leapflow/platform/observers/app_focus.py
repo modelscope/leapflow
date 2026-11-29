@@ -4,9 +4,14 @@
 Detects when the user switches between foreground applications.
 
 Backends:
-- macOS: NSWorkspace notification center (pyobjc)
-- Linux: X11 _NET_ACTIVE_WINDOW property via subprocess (xdotool/xprop)
-- Windows: pywin32 SetWinEventHook(EVENT_SYSTEM_FOREGROUND)
+- macOS: Quartz window list (front-to-back) + NSRunningApplication, no subprocess
+- Linux: X11 active window via xdotool/xprop, re-queried only when the window changes
+- Windows: user32 GetForegroundWindow via ctypes
+
+Every backend call runs off the event loop and backs off while it yields nothing:
+the previous macOS backend forked ``osascript`` twice a second from the daemon,
+blocking the loop ~130 ms each time and paying a page-table copy of a multi-GB
+process per fork -- for a title that the locked-screen session could not supply.
 """
 
 from __future__ import annotations
@@ -32,11 +37,15 @@ class AppFocusObserver:
     Automatically selects platform-specific backend.
     """
 
-    def __init__(self, bus: "EventBus") -> None:
+    def __init__(
+        self, bus: "EventBus", *, poll_interval_s: float = 0.5, max_backoff_s: float = 30.0
+    ) -> None:
         self._bus = bus
         self._running = False
         self._impl: Optional[_FocusBackend] = None
         self._task: Optional[asyncio.Task[None]] = None
+        self._poll_interval_s = max(0.05, poll_interval_s)
+        self._max_backoff_s = max(self._poll_interval_s, max_backoff_s)
 
     @property
     def running(self) -> bool:
@@ -77,19 +86,28 @@ class AppFocusObserver:
         logger.info("AppFocusObserver stopped")
 
     async def _poll_loop(self) -> None:
-        """Polling loop that detects focus changes."""
+        """Poll off-loop; back off exponentially while no focus can be read.
+
+        ``None`` means unavailable (screen locked, no permission, tool missing), so
+        polling at full rate would only burn CPU until something changes.
+        """
         last_app_id: Optional[str] = None
+        delay = self._poll_interval_s
 
         while self._running:
+            info: Optional[Dict[str, Any]] = None
             try:
-                info = self._impl.get_active_app() if self._impl else None
+                impl = self._impl
+                info = await asyncio.to_thread(impl.get_active_app) if impl else None
                 if info is not None and info.get("app_id") != last_app_id:
                     last_app_id = info.get("app_id")
                     await self._emit(info)
             except Exception:
                 logger.debug("Focus poll error", exc_info=True)
 
-            await asyncio.sleep(0.5)
+            delay = (self._poll_interval_s if info is not None
+                     else min(self._max_backoff_s, delay * 2))
+            await asyncio.sleep(delay)
 
     async def _emit(self, info: Dict[str, Any]) -> None:
         """Emit focus change event through EventBus."""
@@ -125,72 +143,59 @@ class _FocusBackend:
 
 
 class _MacOSFocusBackend(_FocusBackend):
-    """macOS backend using NSWorkspace (pyobjc)."""
+    """macOS backend reading the window server's front-to-back window list.
+
+    ``NSWorkspace.frontmostApplication`` is only refreshed by an AppKit run loop,
+    which a daemon does not run: it froze on whatever was frontmost at launch
+    (``loginwindow`` after a lock). The Quartz window list is queried from the
+    window server on every call, so it is current without a run loop. Titles come
+    from the same list and are empty without the Screen Recording permission;
+    that is reported as an empty title, never worked around with AppleScript.
+    """
+
+    _APP_LAYER = 0
 
     def get_active_app(self) -> Optional[Dict[str, Any]]:
         try:
-            from AppKit import NSWorkspace
-            ws = NSWorkspace.sharedWorkspace()
-            app = ws.frontmostApplication()
-            if app is None:
-                return None
-            return {
-                "app_id": app.bundleIdentifier() or "",
-                "app_name": app.localizedName() or "",
-                "pid": app.processIdentifier(),
-                "window_title": self._get_window_title(app.processIdentifier()),
-            }
+            import Quartz
+            from AppKit import NSRunningApplication
         except ImportError:
-            # Fallback: use AppleScript
-            return self._applescript_fallback()
+            logger.debug("pyobjc Quartz unavailable — macOS focus detection disabled")
+            return None
+        try:
+            session = Quartz.CGSessionCopyCurrentDictionary() or {}
+            if session.get("CGSSessionScreenIsLocked") or not session.get("kCGSSessionOnConsoleKey", 1):
+                return None
+            options = (Quartz.kCGWindowListOptionOnScreenOnly
+                       | Quartz.kCGWindowListExcludeDesktopElements)
+            windows = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or ()
+            front = next((w for w in windows if w.get("kCGWindowLayer") == self._APP_LAYER), None)
+            if front is None:
+                return None
+            pid = int(front.get("kCGWindowOwnerPID", 0))
+            app = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+            name = str((app.localizedName() if app else None) or front.get("kCGWindowOwnerName") or "")
+            return {
+                "app_id": str((app.bundleIdentifier() if app else None) or name),
+                "app_name": name,
+                "pid": pid,
+                "window_title": str(front.get("kCGWindowName") or ""),
+            }
         except Exception:
             logger.debug("macOS focus detection failed", exc_info=True)
             return None
 
-    def _get_window_title(self, pid: int) -> str:
-        """Get window title via AppleScript (best-effort)."""
-        try:
-            script = (
-                'tell application "System Events" to get name of first window '
-                f'of (first process whose unix id is {pid})'
-            )
-            result = subprocess.run(
-                ["osascript", "-e", script],
-                capture_output=True, text=True, timeout=2,
-            )
-            return result.stdout.strip() if result.returncode == 0 else ""
-        except Exception:
-            return ""
-
-    def _applescript_fallback(self) -> Optional[Dict[str, Any]]:
-        """Fallback when pyobjc unavailable."""
-        try:
-            script = (
-                'tell application "System Events" to get '
-                '{bundle identifier, name, unix id} of first application process '
-                'whose frontmost is true'
-            )
-            result = subprocess.run(
-                ["osascript", "-e", script],
-                capture_output=True, text=True, timeout=3,
-            )
-            if result.returncode != 0:
-                return None
-            parts = result.stdout.strip().split(", ")
-            if len(parts) >= 3:
-                return {
-                    "app_id": parts[0],
-                    "app_name": parts[1],
-                    "pid": int(parts[2]) if parts[2].isdigit() else 0,
-                    "window_title": "",
-                }
-        except Exception:
-            pass
-        return None
-
 
 class _LinuxFocusBackend(_FocusBackend):
-    """Linux backend using xdotool/xprop (X11)."""
+    """Linux backend using xdotool/xprop (X11).
+
+    One subprocess per poll: the title, pid and class are re-read only when the
+    active window id changes.
+    """
+
+    def __init__(self) -> None:
+        self._last_wid = ""
+        self._last_info: Optional[Dict[str, Any]] = None
 
     def get_active_app(self) -> Optional[Dict[str, Any]]:
         try:
@@ -202,6 +207,8 @@ class _LinuxFocusBackend(_FocusBackend):
             if wid_result.returncode != 0:
                 return None
             wid = wid_result.stdout.strip()
+            if wid == self._last_wid and self._last_info is not None:
+                return self._last_info
 
             # Get window name
             name_result = subprocess.run(
@@ -234,12 +241,14 @@ class _LinuxFocusBackend(_FocusBackend):
                     app_id = parts[1]
                     app_name = parts[1]
 
-            return {
+            self._last_wid = wid
+            self._last_info = {
                 "app_id": app_id,
                 "app_name": app_name,
                 "pid": pid,
                 "window_title": window_title,
             }
+            return self._last_info
         except FileNotFoundError:
             logger.debug("xdotool not found — Linux focus detection unavailable")
             return None

@@ -44,6 +44,7 @@ from leapflow.hardware.reading_store import (
     ReadingStore,
 )
 from leapflow.hardware.transports.simulated import SimulatedTransport
+from leapflow.storage.duckdb_connect import resource_config
 
 _EIGHT_HOURS_S = 8 * 3600.0
 _SEVEN_DAYS_S = 7 * 24 * 3600.0
@@ -332,7 +333,7 @@ async def test_history_stays_wall_ordered_across_a_restart(tmp_path: Path) -> No
     # A row exactly as the pre-fix implementation wrote them: monotonic instants in
     # the boundary columns, and schema version 0. Inserted after the flushes so no
     # prune runs against it -- history() must exclude it on read.
-    connection = duckdb.connect(str(db_path))
+    connection = duckdb.connect(str(db_path), config=resource_config())
     try:
         connection.execute(
             "INSERT INTO reading_windows (device_id, channel_id, quantity, unit, "

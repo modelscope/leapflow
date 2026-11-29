@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Iterable, Protocol, Sequence, runtime_checkable
 
 from leapflow.hardware.context import as_numeric
+from leapflow.hardware.raw_encoding import compact_records, segment_header
 from leapflow.hardware.raw_segment_index import DEFAULT_RAW_INDEX_REFRESH_S, RawSegmentIndex
 from leapflow.hardware.transport import Reading
 from leapflow.storage.connection import ConnectionHolder, LocalConnectionHolder
@@ -259,6 +260,7 @@ class ReadingStore:
         downsample_interval_s: float = DEFAULT_DOWNSAMPLE_INTERVAL_S,
         history_ttl_s: float = DEFAULT_HISTORY_TTL_S,
         raw_segment_bytes: int = DEFAULT_RAW_SEGMENT_BYTES,
+        raw_quota_bytes: int = 2 * 1024**3,
         raw_index_refresh_s: float = DEFAULT_RAW_INDEX_REFRESH_S,
         window_policy: AdaptiveWindowPolicy | None = None,
     ) -> None:
@@ -294,12 +296,14 @@ class ReadingStore:
             workspace_id=workspace_id,
             session_id=session_id,
             ttl_s=raw_ttl_s,
+            quota_bytes=raw_quota_bytes,
             refresh_s=raw_index_refresh_s,
         )
         self._pending: dict[tuple[str, str], list[Reading]] = {}
         self._dropped: dict[tuple[str, str], int] = {}
         self._window_start: dict[tuple[str, str], float] = {}
         self._segments: dict[tuple[str, str], int] = {}
+        self._raw_headers: dict[tuple[str, str], dict[str, Any]] = {}
         self._db_ready = False
         self._raw_writes = 0
         self._windows_written = 0
@@ -418,17 +422,9 @@ class ReadingStore:
     # ── Raw tier ──
 
     def _append_raw(self, readings: Sequence[Reading]) -> None:
-        """Append samples as NDJSON to the current segment for this channel.
+        """Append shared-metadata headers and lossless unchanged-value runs as NDJSON.
 
-        NDJSON rather than a binary format because these files are evidence: when an
-        experiment goes wrong somebody needs to read them with ordinary tools, and a
-        partially written line is recoverable where a truncated binary record is not.
-
-        The segment is marked for re-indexing after every append, and rolled once it
-        passes its byte cap. Both are required by how ``CacheManager`` accounts for an
-        artifact: it records the size it finds at registration, so a file registered
-        once and appended to forever is counted at the few kilobytes it started as, and
-        its TTL runs from the first sample rather than the last.
+        Index refresh and segment rotation keep byte accounting and TTL current.
         """
         if self._raw_dir is None:
             return
@@ -437,9 +433,14 @@ class ReadingStore:
         path = self._segment_path(key)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
+            header = self._raw_headers.get(key)
             with path.open("a", encoding="utf-8") as handle:
-                for reading in readings:
-                    handle.write(json.dumps(reading.to_dict(), ensure_ascii=False) + "\n")
+                if header is None:
+                    header = segment_header(first)
+                    handle.write(json.dumps(header, ensure_ascii=False, separators=(",", ":")) + "\n")
+                for record in compact_records(readings, header):
+                    handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+            self._raw_headers[key] = header
         except OSError as exc:
             logger.warning("Could not append hardware readings to %s: %s", path, exc)
             return
@@ -449,7 +450,9 @@ class ReadingStore:
 
     def _segment_path(self, key: tuple[str, str]) -> Path:
         device_id, channel_id = key
-        index = self._segments.setdefault(key, self._resume_segment(key))
+        if key not in self._segments:
+            self._segments[key] = self._resume_segment(key)
+        index = self._segments[key]
         assert self._raw_dir is not None
         return self._raw_dir / f"{device_id}.{channel_id}.{index:04d}.ndjson"
 
@@ -485,6 +488,7 @@ class ReadingStore:
             return
         self._segments[key] = self._segments.get(key, 0) + 1
         self._raw_index.mark_rolled(path)
+        self._raw_headers.pop(key, None)
         logger.debug("hardware readings: rolled %s at its size cap", path.name)
 
     # ── Downsampled tier ──

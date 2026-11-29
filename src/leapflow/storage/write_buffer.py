@@ -39,7 +39,7 @@ def execute_with_retry(
     retries: int = _WRITE_RETRIES,
     jitter_ms: Tuple[float, float] = (_JITTER_MIN_MS, _JITTER_MAX_MS),
 ) -> None:
-    """Execute a write SQL with jitter retry on lock errors.
+    """Execute an autocommit write with bounded retry on locks or MVCC conflicts.
 
     Raises the original exception if all retries are exhausted or if the
     error is not a lock conflict.
@@ -52,11 +52,34 @@ def execute_with_retry(
                 conn.execute(sql)
             return
         except Exception as exc:
-            if is_lock_error(exc) and attempt < retries - 1:
+            conflict = isinstance(exc, duckdb.TransactionException) and "conflict" in str(exc).lower()
+            if (is_lock_error(exc) or conflict) and attempt < retries - 1:
                 jitter = random.uniform(*jitter_ms) / 1000
                 time.sleep(jitter)
                 continue
             raise
+
+
+def transaction_with_retry(
+    conn: duckdb.DuckDBPyConnection,
+    operation: Callable[[], None],
+    *,
+    retries: int = _WRITE_RETRIES,
+    jitter_ms: Tuple[float, float] = (_JITTER_MIN_MS, _JITTER_MAX_MS),
+) -> None:
+    """Retry an entire database-only transaction after rolling back an MVCC conflict."""
+    for attempt in range(retries):
+        conn.execute("BEGIN TRANSACTION")
+        try:
+            operation()
+            conn.execute("COMMIT")
+            return
+        except Exception as exc:
+            conn.execute("ROLLBACK")
+            conflict = isinstance(exc, duckdb.TransactionException) and "conflict" in str(exc).lower()
+            if not (is_lock_error(exc) or conflict) or attempt == retries - 1:
+                raise
+            time.sleep(random.uniform(*jitter_ms) / 1000)
 
 
 _Op = Tuple[str, str, Any]  # (op_tag, sql, params)

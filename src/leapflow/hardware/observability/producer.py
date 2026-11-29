@@ -55,6 +55,7 @@ class HardwareObservationProducer:
         self._finding_store = finding_store
         self._run_db = run_db
         self._checkpoints: dict[str, dict[str, Any]] = {}
+        self._checkpoint_revision: int | None = -1
 
     @property
     def domain(self) -> str:
@@ -94,9 +95,15 @@ class HardwareObservationProducer:
                 return self._finding_store.latest_notification_checkpoints(DOMAIN)
 
             try:
-                checkpoints = (
-                    await self._run_db(query) if self._run_db else await asyncio.to_thread(query)
-                )
+                revision = getattr(self._finding_store, "notification_revision", None)
+                if revision is None or revision != self._checkpoint_revision:
+                    self._checkpoints = (
+                        await self._run_db(query) if self._run_db else await asyncio.to_thread(query)
+                    )
+                    self._checkpoint_revision = revision
+                # Candidate notifications may fail persistence. Never mutate the
+                # committed cache until the store's successful-write token changes.
+                checkpoints = {key: dict(value) for key, value in self._checkpoints.items()}
             except Exception:  # noqa: BLE001 - failed checkpoint reads must not re-page incidents
                 logger.warning("hardware watch: checkpoint read failed", exc_info=True)
                 return []
@@ -171,6 +178,11 @@ class HardwareObservationProducer:
                 detail = _notice_detail(notice, where, disabled)
                 current = bool(_is_current(row, ctx.now) and row.get("episode") == notice.get("episode"))
                 actionable = bool(notice.get("event_only") and condition == "unreachable")
+                # One bench snapshot per cycle is enough for the board; repeating the
+                # ~250 KB digest in every transition of a burst is what grew the
+                # findings table to gigabytes. The rest are marked partial.
+                payload = (_fit({**base, "notification": notification}) if not findings
+                           else {"notification": notification, "partial": True})
                 findings.append(Finding(
                     watch_id=ctx.spec.watch_id or DOMAIN, domain=DOMAIN,
                     title=f"Hardware {condition} {phase}: {where}", summary=detail,
@@ -178,7 +190,7 @@ class HardwareObservationProducer:
                     dedup_key=f"hardware:{row['key']}:{notification['episode']}:{notification['sequence']}",
                     tags=(DOMAIN, condition, phase),
                     evidence=(Evidence(kind="metric", label=where, value=detail),),
-                    payload=_fit({**base, "notification": notification}),
+                    payload=payload,
                     delivery=FindingDelivery(key=f"hardware:{row['key']}", phase=phase,
                         active=phase != "recovery", current=current, actionable=actionable,
                         withdrawn_keys=tuple(f"hardware:{key}" for key in withdrawn)),

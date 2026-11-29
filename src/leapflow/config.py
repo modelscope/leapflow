@@ -106,6 +106,8 @@ class Settings:
     mock_host: bool
     duckdb_path: Path
     log_level: str
+    db_memory_limit: str = "1GB"
+    db_threads: int = 4
     llm_services: tuple[ServiceSpec, ...] = ()
     llm_services_error: str = ""
 
@@ -257,6 +259,7 @@ class Settings:
     # finished one is a write-once artifact -- its recorded size and TTL are correct,
     # and old data can be dropped without discarding the file being written to.
     hardware_raw_segment_mb: float = 32.0
+    hardware_raw_quota_mb: float = 2048.0
     # Minimum spacing between cache-index refreshes of a raw segment still being
     # written. Each refresh is a DuckDB open/update/close on the shared cache index, so
     # refreshing on every append kept cores busy on a multi-channel arm. New and rolled
@@ -923,6 +926,8 @@ class Settings:
 
     # ── Observer / Daemon ──
     observer_auto_start: bool = False  # Auto-start ObservationDaemon on initialize
+    observer_focus_poll_interval_s: float = 0.5
+    observer_focus_max_backoff_s: float = 30.0
     observer_enabled_set: Dict[str, bool] = field(
         default_factory=lambda: {
             "fs_watcher": True,
@@ -969,6 +974,9 @@ class Settings:
     monitor_session_use_model_salience: bool = False
     monitor_session_debounce_s: float = 15.0
     monitor_session_max_refresh_per_min: int = 4
+    # Finding history retention (findings are history; notification progress is kept)
+    monitor_findings_max_age_s: float = 14 * 86400.0
+    monitor_findings_max_per_watch: int = 500
 
     @property
     def profile_dir(self) -> Path:
@@ -1096,6 +1104,8 @@ def _build_settings_from_env(
 
     mock_host = os.getenv("LEAPFLOW_MOCK_HOST", "0").strip() in ("1", "true", "True", "yes")
     duckdb = os.getenv("LEAPFLOW_DUCKDB_PATH", str(profile_layout.duckdb_path)).strip()
+    db_memory_limit = os.getenv("LEAPFLOW_DB_MEMORY_LIMIT", "1GB").strip() or "1GB"
+    db_threads = max(1, int(os.getenv("LEAPFLOW_DB_THREADS", "4")))
     # Interactive CLI/TUI surface verbosity. WARNING matches the historical
     # visible behavior (quiet interactive surface); verbose field diagnostics
     # belong to the daemon file log (daemon.log_level, default INFO).
@@ -1568,6 +1578,7 @@ def _build_settings_from_env(
         os.getenv("LEAPFLOW_HARDWARE_HISTORY_RETENTION_DAYS", "90")
     )
     hardware_raw_segment_mb = float(os.getenv("LEAPFLOW_HARDWARE_RAW_SEGMENT_MB", "32"))
+    hardware_raw_quota_mb = max(0.0, float(os.getenv("LEAPFLOW_HARDWARE_RAW_QUOTA_MB", "2048")))
     hardware_raw_index_refresh_s = max(
         0.0, float(os.getenv("LEAPFLOW_HARDWARE_RAW_INDEX_REFRESH_S", "60") or 60.0)
     )
@@ -1867,6 +1878,8 @@ def _build_settings_from_env(
 
     # Observer / Daemon
     observer_auto_start = _bool("LEAPFLOW_OBSERVER_AUTO_START", "false")
+    observer_focus_poll_interval_s = max(0.05, float(os.getenv("LEAPFLOW_OBSERVER_FOCUS_POLL_INTERVAL_S", "0.5")))
+    observer_focus_max_backoff_s = max(observer_focus_poll_interval_s, float(os.getenv("LEAPFLOW_OBSERVER_FOCUS_MAX_BACKOFF_S", "30")))
     _observer_enabled_raw = os.getenv("LEAPFLOW_OBSERVER_ENABLED_SET", "")
     observer_enabled_set: Dict[str, bool] = {
         "fs_watcher": True,
@@ -1934,6 +1947,10 @@ def _build_settings_from_env(
     monitor_session_max_refresh_per_min = int(
         os.getenv("LEAPFLOW_MONITOR_SESSION_MAX_REFRESH_PER_MIN", "4")
     )
+    monitor_findings_max_age_s = float(
+        os.getenv("LEAPFLOW_MONITOR_FINDINGS_MAX_AGE_S", str(14 * 86400.0))
+    )
+    monitor_findings_max_per_watch = int(os.getenv("LEAPFLOW_MONITOR_FINDINGS_MAX_PER_WATCH", "500"))
 
     settings = Settings(
         llm_api_key=api_key,
@@ -1942,6 +1959,8 @@ def _build_settings_from_env(
         llm_max_retries=max(1, max_retries),
         mock_host=mock_host,
         duckdb_path=_expand_path(duckdb),
+        db_memory_limit=db_memory_limit,
+        db_threads=db_threads,
         log_level=log_level,
         # Memory Providers
         memory_working_max_tokens=memory_working_max_tokens,
@@ -2183,6 +2202,7 @@ def _build_settings_from_env(
         hardware_raw_retention_days=hardware_raw_retention_days,
         hardware_history_retention_days=hardware_history_retention_days,
         hardware_raw_segment_mb=hardware_raw_segment_mb,
+        hardware_raw_quota_mb=hardware_raw_quota_mb,
         hardware_raw_index_refresh_s=hardware_raw_index_refresh_s,
         hardware_reading_store_sensitive=hardware_reading_store_sensitive,
         hardware_host_interval_s=hardware_host_interval_s,
@@ -2334,6 +2354,8 @@ def _build_settings_from_env(
         hub_search_sources=hub_search_sources,
         # Observer / Daemon
         observer_auto_start=observer_auto_start,
+        observer_focus_poll_interval_s=observer_focus_poll_interval_s,
+        observer_focus_max_backoff_s=observer_focus_max_backoff_s,
         observer_enabled_set=observer_enabled_set,
         plugin_health_error_rate_threshold=plugin_health_error_rate_threshold,
         plugin_health_error_window_s=plugin_health_error_window_s,
@@ -2362,6 +2384,8 @@ def _build_settings_from_env(
         monitor_session_use_model_salience=monitor_session_use_model_salience,
         monitor_session_debounce_s=monitor_session_debounce_s,
         monitor_session_max_refresh_per_min=monitor_session_max_refresh_per_min,
+        monitor_findings_max_age_s=monitor_findings_max_age_s,
+        monitor_findings_max_per_watch=monitor_findings_max_per_watch,
     )
 
     if not settings.llm_api_key:

@@ -474,6 +474,8 @@ class Context:
         except Exception:
             logger.debug("Path sensitivity root configuration skipped", exc_info=True)
         self.effective_mock = bool(mock_host or settings.mock_host)
+        from leapflow.storage.duckdb_connect import configure_resources
+        configure_resources(memory_limit=settings.db_memory_limit, threads=settings.db_threads)
 
         # Shared DuckDB connection holder — single leap.duckdb for all stores (P1).
         # Created here (lazy, not yet opened) so __init__-time providers such as
@@ -3416,7 +3418,7 @@ class Context:
         if settings.observer_auto_start and not self.effective_mock:
             from leapflow.platform.observers import ObserverConfig
             from leapflow.platform.observers.daemon import ObservationDaemon
-            observer_config = ObserverConfig(enabled=settings.observer_enabled_set)
+            observer_config = ObserverConfig.from_settings(settings)
             self._observation_daemon = ObservationDaemon(
                 bus=self.event_bus, config=observer_config,
             )

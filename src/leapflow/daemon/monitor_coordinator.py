@@ -67,6 +67,7 @@ class MonitorCoordinator:
                 PluginHealthProducer,
                 SessionAnalysisProducer,
             )
+            from leapflow.monitor.finding_store import FindingRetention
             from leapflow.monitor.signal_producer import SignalObservationProducer
 
             bus = notification_bus
@@ -80,6 +81,7 @@ class MonitorCoordinator:
                 tick_seconds=int(getattr(settings, "scheduler_tick_seconds", 120)),
                 grace_seconds=float(getattr(settings, "scheduler_grace_seconds", 120.0)),
                 run_db=self._off_loop,
+                retention=FindingRetention.from_settings(settings),
                 delivery_factory=lambda store, emit, validate: BoundedFindingDelivery(
                     store, emit, config=DeliveryConfig.parse(getattr(settings, "monitor_delivery", "{}")),
                     run_db=self._off_loop, validate=validate),

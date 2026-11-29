@@ -19,6 +19,7 @@ from typing import Any, Iterable
 import duckdb
 
 from leapflow.layout import CacheLayout
+from leapflow.storage.duckdb_connect import resource_config
 
 logger = logging.getLogger(__name__)
 
@@ -400,7 +401,10 @@ class CacheManager:
         category: str | None = None,
         workspace_id: str | None = None,
         session_id: str | None = None,
+        keep: Iterable[Path] = (),
     ) -> int:
+        """Evict oldest artifacts above quota, sparing active files and failed deletions."""
+        kept = {Path(path).expanduser().resolve() for path in keep}
         entries = self.list_entries(
             scope=scope,
             category=category,
@@ -415,8 +419,14 @@ class CacheManager:
         for entry in sorted(entries, key=lambda item: item.last_accessed_at or item.created_at):
             if total_size <= max_bytes:
                 break
+            if entry.path.resolve() in kept:
+                continue
             if self._is_managed_path(entry.path):
-                entry.path.unlink(missing_ok=True)
+                try:
+                    entry.path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("Could not delete cache file %s: %s", entry.path, exc)
+                    continue
             total_size -= entry.size_bytes
             to_delete_ids.append(entry.entry_id)
             removed += 1
@@ -693,10 +703,12 @@ class CacheManager:
         shared by every LeapFlow process on the profile (daemon, CLI, doctor, node), and
         DuckDB holds an exclusive file lock for as long as a read-write connection is
         open, so a long-lived connection in one process would lock the others out. The
-        cost of that choice is bounded by keeping writes infrequent and in place.
+        cost of that choice is bounded by keeping writes infrequent and in place. Each
+        connection is a fresh DuckDB instance, so it runs single-threaded: the default
+        would start one worker thread per core for every index operation.
         """
         with self._connect_lock:
-            return duckdb.connect(str(self._layout.index_path))
+            return duckdb.connect(str(self._layout.index_path), config=resource_config(threads=1))
 
     def _is_managed_path(self, path: Path) -> bool:
         try:

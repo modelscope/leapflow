@@ -48,7 +48,9 @@ class RawSegmentIndex:
 
     Thread-safe: every stream source writes from its own worker thread into one store.
     The lock is held across the cache write, so two writers never register the same
-    segment twice; the cache manager serializes its own writes anyway.
+    segment twice; the cache manager serializes its own writes anyway. It is also held
+    across eviction, so a segment opened and indexed mid-sweep cannot be deleted
+    outside the protected set captured for that sweep.
     """
 
     def __init__(
@@ -59,6 +61,7 @@ class RawSegmentIndex:
         workspace_id: str = "",
         session_id: str = "",
         ttl_s: float,
+        quota_bytes: int = 0,
         refresh_s: float = DEFAULT_RAW_INDEX_REFRESH_S,
         sweep_interval_s: float = DEFAULT_RAW_SWEEP_INTERVAL_S,
     ) -> None:
@@ -67,6 +70,7 @@ class RawSegmentIndex:
         self._workspace_id = workspace_id
         self._session_id = session_id
         self._ttl_s = ttl_s
+        self._quota_bytes = max(0, int(quota_bytes))
         self._refresh_s = max(0.0, float(refresh_s))
         self._sweep_interval_s = max(0.0, float(sweep_interval_s))
         self._last_sweep_at: float | None = None
@@ -89,6 +93,8 @@ class RawSegmentIndex:
             return
         with self._lock:
             self._rolled.add(path)
+            if self._quota_bytes:
+                self._last_sweep_at = None
 
     def index_due(self, *, force: bool = False) -> int:
         """Register every due segment through one ``register_many``; return how many.
@@ -151,9 +157,11 @@ class RawSegmentIndex:
         their recorded expiry can trail the file by up to the refresh interval -- and so
         is any segment *another* store sampled within the TTL, which only its file can
         tell: the index row of a segment another process is appending to may be stale.
-        A non-positive TTL disables the sweep instead of expiring everything at once.
+        A non-positive TTL disables age eviction; the byte quota remains independent.
+        Quota is checked again when a segment rolls, so hourly TTL pacing cannot leave
+        an actively growing tier unbounded. Open segments are never evicted.
         """
-        if self._cache is None or self._ttl_s <= 0:
+        if self._cache is None or (self._ttl_s <= 0 and self._quota_bytes <= 0):
             return 0
         with self._lock:
             moment = time.monotonic()
@@ -161,13 +169,21 @@ class RawSegmentIndex:
                 return 0
             self._last_sweep_at = moment
             keep = set(self._indexed_at) | self._unindexed
-        try:
-            removed = int(
-                self._cache.cleanup_expired(category=self._category, keep=keep, min_idle_s=self._ttl_s)
-            )
-        except Exception as exc:  # noqa: BLE001 - retention is maintenance, not a duty
-            logger.warning("Could not expire hardware reading files: %s", exc)
-            return 0
+            try:
+                removed = 0
+                if self._ttl_s > 0:
+                    removed += int(self._cache.cleanup_expired(
+                        category=self._category, keep=keep, min_idle_s=self._ttl_s,
+                    ))
+                if self._quota_bytes > 0:
+                    removed += int(self._cache.cleanup_quota(
+                        scope="session", category=self._category,
+                        workspace_id=self._workspace_id, session_id=self._session_id,
+                        max_bytes=self._quota_bytes, keep=keep,
+                    ))
+            except Exception as exc:  # noqa: BLE001 - retention is maintenance, not a duty
+                logger.warning("Could not expire hardware reading files: %s", exc)
+                return 0
         if removed:
-            logger.info("hardware readings: removed %d raw segment(s) past retention", removed)
+            logger.info("hardware readings: removed %d raw segment(s) past retention or quota", removed)
         return removed
