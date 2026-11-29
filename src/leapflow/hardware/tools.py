@@ -2586,6 +2586,7 @@ def build_hardware_tools(tools: HardwareTools) -> list[ToolMetadata]:
             },
             handler=tools.hw_estop,
             x_leapflow={
+                "disclosure": "bootstrap",
                 "category": "hardware",
                 "risk_level": "external",
                 "requires_approval": False,

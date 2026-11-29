@@ -435,6 +435,12 @@ def build_session_engine(
     engine._active_task = None
     engine._session_turn_count = 0
     engine._child_tasks = set()
+    engine._background_tasks = set()
+    engine._last_turn_outcome = None
+    engine._session_evidence = {}
+    engine._completed_history = []
+    if getattr(engine, "_learning_bridge", None) is not None:
+        engine._learning_bridge._nudge_policy = copy.deepcopy(engine._learning_bridge._nudge_policy)
     _reset_session_context(engine)
     # PCD cache-aware resume (5c): freeze the persisted prefix so the first
     # resumed turn reproduces the committed system prompt / tool schema and hits

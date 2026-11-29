@@ -667,6 +667,7 @@ class Settings:
     agent_calibration_difficulty_max_k: float = 3.0
     agent_calibration_finalizing_min_ratio: float = 0.6
     agent_calibration_finalizing_max_ratio: float = 0.98
+    agent_admission_policy: str = "demand_driven"
     agent_compression_writeback: bool = False
     agent_reentry_enabled: bool = False
     agent_reentry_hardware_enabled: bool = False
@@ -1438,6 +1439,9 @@ def _build_settings_from_env(
     agent_calibration_finalizing_max_ratio = float(
         os.getenv("LEAPFLOW_AGENT_CALIBRATION_FINALIZING_MAX_RATIO", "0.98")
     )
+    agent_admission_policy = os.getenv("LEAPFLOW_AGENT_ADMISSION_POLICY", "demand_driven").strip()
+    if agent_admission_policy not in {"demand_driven", "legacy"}:
+        raise ValueError("agent.admission_policy must be demand_driven or legacy")
     agent_compression_writeback = os.getenv(
         "LEAPFLOW_AGENT_COMPRESSION_WRITEBACK", "0"
     ).strip().lower() in ("1", "true", "yes")
@@ -2127,6 +2131,7 @@ def _build_settings_from_env(
         agent_calibration_difficulty_max_k=agent_calibration_difficulty_max_k,
         agent_calibration_finalizing_min_ratio=agent_calibration_finalizing_min_ratio,
         agent_calibration_finalizing_max_ratio=agent_calibration_finalizing_max_ratio,
+        agent_admission_policy=agent_admission_policy,
         agent_compression_writeback=agent_compression_writeback,
         agent_reentry_enabled=agent_reentry_enabled,
         agent_reentry_hardware_enabled=agent_reentry_hardware_enabled,

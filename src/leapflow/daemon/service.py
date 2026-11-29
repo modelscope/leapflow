@@ -652,6 +652,9 @@ class RuntimeLeapService:
                 logger.debug("daemon: observation stop failed", exc_info=True)
             self._observation = None
         await self._monitor_coordinator.stop()
+        registry = self._session_coordinator.registry
+        if registry is not None:
+            await registry.drain_background()
         checkpoint_open_connection(ctx)
         await ctx.cleanup()
 
@@ -1076,6 +1079,7 @@ class RuntimeLeapService:
         offset: int = 0,
         include_inactive: bool = True,
         workspace_root: str = "",
+        message_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         return await self._session_coordinator.get_detail(
             self._ctx,
@@ -1085,6 +1089,7 @@ class RuntimeLeapService:
             offset=offset,
             include_inactive=include_inactive,
             workspace_root=workspace_root,
+            message_ids=message_ids,
         )
 
     async def session_analyze(self) -> dict[str, Any]:

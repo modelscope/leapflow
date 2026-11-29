@@ -12,9 +12,8 @@ methods), preserving exact runtime semantics.
 
 from __future__ import annotations
 
-import json
 import logging
-from dataclasses import replace
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Dict, List
 
@@ -51,6 +50,11 @@ class PromptAssembler:
     def _begin_turn_context(self, user_text: str) -> None:
         """Reset turn-scoped state and build the stable task contract."""
         self._engine._calibration_manager._maybe_periodic_recalibration()
+        self._engine._completed_history = self._engine._wm.completed_dialogue()
+        self._engine._active_frame = None
+        self._engine._cancel_requested = False
+        self._engine._last_turn_outcome = None
+        self._engine._usage_tracker.reset()
         self._engine._memory_context_snapshot = None
         self._engine._last_context_snapshot = {}
         self._engine._last_disclosure_metadata = {}
@@ -60,12 +64,8 @@ class PromptAssembler:
         # starts uncommitted with no cache boundary until it re-earns one.
         self._engine._prev_context_posture = "baseline"
         self._engine._current_cache_boundary = CacheBoundary.NONE
-        if self._engine._research_ledger_store is not None and self._engine._current_session_id:
-            self._engine._research_ledger.load_state(
-                self._engine._research_ledger_store.load(self._engine._current_session_id)
-            )
-        else:
-            self._engine._research_ledger.reset()
+        # Older adopted notes remain persisted references, not this task's findings.
+        self._engine._research_ledger.reset()
         try:
             from leapflow.plugins import get_registry
 
@@ -96,35 +96,20 @@ class PromptAssembler:
         )
         protocol = self._research_protocol_for(user_text, self._engine._settings)
         return TaskContract(
-            task_id=f"turn-{self._engine._session_turn_count}",
+            task_id=f"turn-{self._engine._session_turn_count}-{uuid.uuid4().hex[:12]}",
             original_request=user_text.strip(),
             workspace_root=str(workspace_root),
             allowed_roots=(str(workspace_root),),
             research_protocol=protocol,
         )
 
-    _LARGE_TASK_PROTOCOL: tuple[str, ...] = (
-        "DECOMPOSE before reading: identify sub-goals, then address each one.",
-        "PREFER targeted search (code_search, symbols) over full file reads.",
-        "RECORD findings with research_note after each sub-goal — they survive context compression.",
-        "WRITE intermediate results to a file if the task produces a deliverable.",
-        "AVOID reading files >500 lines in full — use outline mode or line ranges.",
-    )
-
     @staticmethod
     def _research_protocol_for(user_text: str, settings: Any = None) -> tuple[str, ...]:
-        """Inject research protocol based on structural signals (input complexity).
-
-        Selection is driven by input length (a numeric structural signal),
-        NOT by keyword scanning. Post-first-round, the governance posture
-        and difficulty score handle escalation.
-        """
-        threshold = (
-            getattr(settings, "research_protocol_length_threshold", 120) if settings else 120
+        """State the universal information rule without predicting semantic need."""
+        return (
+            "Gather a missing fact only when needed for the requested result; reuse sufficient evidence.",
+            "Prefer targeted ranges or search, retain source provenance, and stop when sufficient.",
         )
-        if len(user_text.strip()) > threshold:
-            return PromptAssembler._LARGE_TASK_PROTOCOL
-        return ()
 
     def _task_scope_keywords(self, user_text: str) -> list[str]:
         keywords = _keywords_from_query(user_text)
@@ -217,8 +202,29 @@ class PromptAssembler:
         "": "Recommended: {target}.",
     }
 
+    def targeted_capability_knowledge(self, capabilities: list[str]) -> list[dict[str, Any]]:
+        """Retrieve exact, caller-scoped observations only after explicit discovery."""
+        from dataclasses import asdict
+        from leapflow.layout import workspace_id_for_path
+
+        store = self._resolve_knowledge_store()
+        if store is None:
+            return []
+        workspace_id = workspace_id_for_path(Path(self._engine._settings.workspace_root))
+        wanted = set(capabilities)
+        limit = max(0, int(getattr(self._engine._settings, "distilled_knowledge_limit", 12)))
+        try:
+            entries = store.live(workspace_id=workspace_id,
+                                 session_id=str(getattr(self._engine, "_current_session_id", "") or ""))
+            return [asdict(entry) for entry in entries if entry.capability in wanted][:limit]
+        except Exception:
+            logger.debug("targeted capability knowledge unavailable", exc_info=True)
+            return []
+
     def _distilled_knowledge_context(self) -> str:
-        """What the teacher concluded is true about this environment.
+        """Legacy automatic observation disclosure; demand-driven recall is targeted.
+
+        What the teacher concluded is true about this environment.
 
         A layer of its own, for the same reason ``_semantic_focus_context`` is: this is
         control-plane knowledge, not task-semantic recall. Routing it through memory
@@ -233,12 +239,18 @@ class PromptAssembler:
         upgrade invalidates a specific statement is a judgement about meaning, and it
         belongs to the reader rather than to a predicate here.
         """
+        if getattr(self._engine._settings, "agent_admission_policy", "demand_driven") == "demand_driven":
+            return ""
         store = self._resolve_knowledge_store()
         if store is None:
             return ""
         try:
             limit = max(0, int(getattr(self._engine._settings, "distilled_knowledge_limit", 12)))
-            entries = store.live()[:limit] if limit else ()
+            from leapflow.layout import workspace_id_for_path
+
+            workspace_id = workspace_id_for_path(Path(self._engine._settings.workspace_root))
+            entries = store.live(workspace_id=workspace_id,
+                                 session_id=str(getattr(self._engine, "_current_session_id", "") or ""))[:limit] if limit else ()
         except Exception:  # noqa: BLE001 - context is an improvement, never a gate
             logger.debug("engine: distilled knowledge unavailable", exc_info=True)
             return ""
@@ -280,7 +292,11 @@ class PromptAssembler:
         if store is None:
             return ()
         try:
-            return tuple(store.rebind_preferences())
+            from leapflow.layout import workspace_id_for_path
+
+            workspace_id = workspace_id_for_path(Path(self._engine._settings.workspace_root))
+            return tuple(store.rebind_preferences(workspace_id=workspace_id,
+                         session_id=str(getattr(self._engine, "_current_session_id", "") or "")))
         except Exception:  # noqa: BLE001 - evidence, never a gate
             logger.debug("engine: rebind preferences unavailable", exc_info=True)
             return ()
@@ -332,6 +348,9 @@ class PromptAssembler:
             recent_failure=bool(self._engine._last_context_snapshot.get("forced_final_answer")),
             last_turn_tool_categories=self._recent_tool_categories(),
             active_capability_plan=self._engine._active_capability_plan,
+            admission_policy=getattr(self._engine._settings, "agent_admission_policy", "demand_driven"),
+            turn_id=self._engine._current_turn_id,
+            session_id=str(self._engine._current_session_id or ""),
         )
         try:
             # PCD cache-aware: pass commitment state and cache-benefit signal
@@ -341,12 +360,8 @@ class PromptAssembler:
                 tool_definitions, runtime, **cache_kwargs,
             )
         except (TypeError, ValueError, RuntimeError) as exc:
-            logger.warning("disclosure planning failed; falling back to full context: %s", exc)
-            plan = DisclosurePlanner().full_plan(
-                tool_definitions,
-                runtime,
-                "planner fallback preserved unified-loop behavior",
-            )
+            logger.warning("disclosure planning failed; rebuilding admission plan: %s", exc)
+            plan = DisclosurePlanner().plan(tool_definitions, runtime)
 
         tool_catalog = self._engine._tool_dispatch._format_tool_catalog(list(plan.catalog_definitions))
         memory_context = ""
@@ -358,8 +373,10 @@ class PromptAssembler:
         app_connector_section = self._build_app_connector_section()
         focus_context = self._semantic_focus_context(user_text)
         knowledge_context = self._distilled_knowledge_context()
+        mandatory_context = self._engine._session_persistence.mandatory_memory_context()
+        evidence_context = self._engine._session_persistence.historical_evidence_context()
         memory_context = "\n\n".join(
-            part for part in (knowledge_context, focus_context, memory_context) if part
+            part for part in (mandatory_context, evidence_context, knowledge_context, focus_context, memory_context) if part
         )
         system = UNIFIED_SYSTEM_TEMPLATE.format(
             tool_catalog=tool_catalog,
@@ -374,19 +391,13 @@ class PromptAssembler:
         # state is re-applied here (after reset) and consumed once -- the frozen
         # fields are cleared so subsequent turns return to normal PCD dynamics.
         if self._engine._frozen_system_prompt is not None:
-            system = self._engine._frozen_system_prompt
             frozen_defs = self._engine._parse_tool_schema(self._engine._frozen_tool_schema)
-            if frozen_defs:
-                names = tuple(
-                    n for n in (self._engine._tool_def_name(td) for td in frozen_defs) if n
-                )
-                plan = replace(
-                    plan,
-                    tool_definitions=tuple(frozen_defs),
-                    catalog_definitions=tuple(frozen_defs),
-                    selected_tool_names=names,
-                )
-            self._engine._prefix_commitment.force_commit()
+            # Resume never grants prior-task schemas or stale/filtered handlers.
+            expected = self._engine._safe_tools_json(plan.tool_definitions)
+            compatible = self._engine._safe_tools_json(frozen_defs) == expected
+            if compatible and self._strip_task_contract_block(self._engine._frozen_system_prompt) == self._strip_task_contract_block(system):
+                system = self._append_task_contract_to_system(self._engine._frozen_system_prompt)
+                self._engine._prefix_commitment.force_commit()
             self._engine._frozen_system_prompt = None
             self._engine._frozen_tool_schema = None
         # Volatile context is assembled only after a resumed plan has been
@@ -456,9 +467,13 @@ class PromptAssembler:
         - Assistant turns with tool calls: tool names + brief outcome.
         - Assistant prose turns: content preview up to 300 chars.
         """
-        messages = self._engine._wm.as_chat_messages()
+        history = getattr(self._engine, "_completed_history", None)
+        if history is None:
+            history = self._engine._wm.completed_dialogue()
+        # Summaries cover only older pairs, never dialogue already replayed.
+        messages = history[:-max_messages * 2] if max_messages > 0 else history
         summary_lines: list[str] = []
-        for message in messages[-max(0, max_messages) :]:
+        for message in messages[-8:]:
             role = str(message.get("role") or "").strip()
             if role not in {"user", "assistant"}:
                 continue
@@ -476,16 +491,6 @@ class PromptAssembler:
                 first_line = content.strip().split("\n")[0][:400]
                 if first_line:
                     summary_lines.append(f"- [user] {first_line}")
-            elif content.startswith("[Called:"):
-                # Working-memory stores tool-calling turns as "[Called: t1, t2]"
-                # summary strings. Extract and preserve the tool list concisely.
-                called_text = content[8:].rstrip("]").strip()[:200]
-                summary_lines.append(f"- [assistant] called: {called_text}")
-            elif content.startswith("[Tool Evidence"):
-                # Bounded evidence is retained specifically for the next user
-                # turn; exposing only a one-line preview would recreate the same
-                # information-loss failure as dropping tool results entirely.
-                summary_lines.append(f"- [assistant] tool evidence: {_single_line_preview(content, limit=1_200)}")
             else:
                 # Assistant prose: single-line preview up to 300 chars.
                 preview = _single_line_preview(content, limit=300)
@@ -513,13 +518,13 @@ class PromptAssembler:
 
     def _prior_turns_for_plan(self, plan: PromptAssemblyPlan) -> List[Dict[str, Any]]:
         """Return bounded prior conversation turns according to the disclosure plan."""
-        wm_history = self._engine._wm.as_chat_messages()
-        prior_turns: List[Dict[str, Any]] = [
-            message
-            for message in wm_history
-            if isinstance(message.get("role"), str) and message["role"] in ("user", "assistant")
-        ]
-        return prior_turns[-max(0, plan.max_prior_turns) :]
+        history = getattr(self._engine, "_completed_history", None)
+        if history is None:
+            history = self._engine._wm.completed_dialogue(
+                exclude_turn_id=getattr(self._engine, "_current_turn_id", "")
+            )
+        count = max(0, plan.max_prior_turns) * 2
+        return history[-count:] if count else []
 
     @staticmethod
     def _planned_enable_thinking(plan: PromptAssemblyPlan, requested: bool) -> bool:
@@ -533,63 +538,8 @@ class PromptAssembler:
         return {}
 
     # ------------------------------------------------------------------
-    # P2-2: Pre-compression knowledge auto-extraction
+    # Message preparation and compression admission
     # ------------------------------------------------------------------
-
-    @staticmethod
-    def _auto_extract_findings(messages: List[Dict[str, Any]]) -> List[str]:
-        """Extract key file-read findings before compression discards them."""
-        findings: List[str] = []
-        for msg in messages:
-            role = msg.get("role", "")
-            content = str(msg.get("content", ""))
-            # Only extract from tool results (file reads) with substantial content
-            if role not in ("tool", "function"):
-                continue
-            if len(content) < 300:
-                continue
-            # Prefer structured JSON check over substring sniffing
-            _skip = False
-            if content.lstrip().startswith("{"):
-                try:
-                    parsed = json.loads(content)
-                    if isinstance(parsed, dict) and parsed.get("ok") is False:
-                        _skip = True
-                except (ValueError, TypeError):
-                    pass
-            if _skip:
-                continue
-            finding = PromptAssembler._extract_compact_finding(content)
-            if finding:
-                findings.append(finding)
-        return findings
-
-    @staticmethod
-    def _extract_compact_finding(content: str, max_chars: int = 400) -> str:
-        """Extract a compact summary from a tool result."""
-        lines = content.split("\n")
-        # Look for file path in first few lines
-        path_line = ""
-        for line in lines[:5]:
-            if "/" in line and ("." in line.split("/")[-1]):
-                path_line = line.strip()[:120]
-                break
-        if not path_line:
-            # Fallback: take first non-empty line
-            for line in lines:
-                stripped = line.strip()
-                if stripped and len(stripped) > 10:
-                    path_line = stripped[:120]
-                    break
-        if not path_line:
-            return ""
-        # Take first substantial paragraph as context
-        body = content[: max_chars - len(path_line) - 20].strip()
-        # Truncate to last complete line
-        last_newline = body.rfind("\n")
-        if last_newline > 100:
-            body = body[:last_newline]
-        return f"[auto-extracted] {path_line}: {body[: max_chars - len(path_line) - 30]}"
 
     def _prepare_llm_messages(
         self,
@@ -609,13 +559,8 @@ class PromptAssembler:
         """
         context_length = self._engine._active_context_length()
         token_count = self._engine._context_controller.estimator.estimate_messages(messages)
-        # P2-2: extract findings from messages that may be discarded by compression
-        pre_compression_findings = self._auto_extract_findings(messages)
+        # Raw observations are retained by source in session evidence, not adopted as findings.
         prepared = self._engine._compressor.compress(messages, token_count=token_count)
-        # Inject extracted findings into research ledger if compression actually ran
-        if len(prepared) < len(messages) and pre_compression_findings:
-            for finding in pre_compression_findings:
-                self._engine._research_ledger.note("finding", finding)
         if getattr(self._engine._settings, "agent_compression_writeback", False) and len(prepared) < len(
             messages
         ):

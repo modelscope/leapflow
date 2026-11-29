@@ -2,7 +2,8 @@
 """Resolve symbolic evidence references only at the synthetic provider boundary.
 
 Cassettes retain symbols, not stale random cache IDs. The adapter reads IDs from
-actual tool results in the requesting model's own prompt; it cannot retain media,
+actual tool results or explicitly selected references in the requesting model's
+own prompt; it cannot retain media,
 grant consent, bypass ownership, or call a production tool. Live providers are
 never wrapped. Raw traffic is captured for byte-parity assertions in tests only.
 """
@@ -18,12 +19,15 @@ from tests._harness.cassette_proxy import CassetteProxy
 
 
 def _result_texts(message: dict[str, Any]) -> list[str]:
-    """Read only actual tool JSON or the engine's persisted tool-evidence lines."""
+    """Read tool JSON or explicit selections; production still validates ownership."""
     content = message.get("content")
     if not isinstance(content, str):
         return []
     if message.get("role") == "tool":
         candidates = [content]
+    elif message.get("role") == "user":
+        candidates = [line.removeprefix("Selected retained artifacts: ") for line in content.splitlines()
+                      if line.startswith("Selected retained artifacts: ")]
     elif message.get("role") == "assistant" and "[Tool Evidence —" in content:
         candidates = [line.removeprefix("- hw_skill_run: ") for line in content.splitlines()
                       if line.startswith("- hw_skill_run: ")]

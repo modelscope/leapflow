@@ -59,17 +59,30 @@ def _scope_reschedule(scope: _AsyncTimeout, when: Optional[float]) -> None:
 
 
 class _ToolExecutionDeadline:
-    """Pauses one tool deadline while the tool awaits a human decision."""
+    """Pauses one tool deadline while the tool awaits a human decision.
 
-    def __init__(self, loop: asyncio.AbstractEventLoop, timeout_s: float) -> None:
+    A tool run from inside another tool (a composite tool's child) links to the
+    enclosing deadline: a human wait in the child pauses every active ancestor,
+    so a child approval cannot silently expire the parent invocation.
+    """
+
+    def __init__(
+        self, loop: asyncio.AbstractEventLoop, timeout_s: float,
+        parent: "_ToolExecutionDeadline | None" = None,
+    ) -> None:
         self._loop = loop
         self._remaining_s = timeout_s
         self._scope: _AsyncTimeout | None = None
         self._pause_depth = 0
+        self._parent = parent
 
     def bind(self, scope: _AsyncTimeout) -> None:
         """Bind the active timeout scope to this deadline."""
         self._scope = scope
+
+    def release(self) -> None:
+        """Detach the exited scope so a late descendant pause cannot touch it."""
+        self._scope = None
 
     def pause(self) -> None:
         """Suspend deadline accounting until the matching resume call."""
@@ -81,6 +94,8 @@ class _ToolExecutionDeadline:
             self._remaining_s = max(0.0, (deadline or self._loop.time()) - self._loop.time())
             _scope_reschedule(scope, None)
         self._pause_depth += 1
+        if self._parent is not None:
+            self._parent.pause()
 
     def resume(self) -> None:
         """Resume deadline accounting after the outermost human wait finishes."""
@@ -89,6 +104,8 @@ class _ToolExecutionDeadline:
         self._pause_depth -= 1
         if self._pause_depth == 0 and self._scope is not None:
             _scope_reschedule(self._scope, self._loop.time() + self._remaining_s)
+        if self._parent is not None:
+            self._parent.resume()
 
 
 _current_tool_execution_deadline: ContextVar[_ToolExecutionDeadline | None] = ContextVar(
@@ -118,13 +135,16 @@ async def run_tool_with_timeout(
     awaitable: Awaitable[Dict[str, Any]], timeout_s: float,
 ) -> Dict[str, Any]:
     """Run a tool with a deadline that pauses only for human decisions."""
-    controller = _ToolExecutionDeadline(asyncio.get_running_loop(), timeout_s)
+    controller = _ToolExecutionDeadline(
+        asyncio.get_running_loop(), timeout_s, _current_tool_execution_deadline.get(),
+    )
     token = _current_tool_execution_deadline.set(controller)
     try:
         async with _async_timeout(timeout_s) as scope:
             controller.bind(scope)
             return await awaitable
     finally:
+        controller.release()
         _current_tool_execution_deadline.reset(token)
 
 

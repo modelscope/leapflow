@@ -165,11 +165,25 @@ omit approval/idempotency metadata.
 | Key | Type | Purpose |
 |-----|------|---------|
 | `category` | `str` | PCD disclosure grouping |
+| `disclosure` | `str` | `"bootstrap"` or `"on_demand"`; omitted values default to `"on_demand"`, independently of risk or schema cost |
 | `risk_level` | `str` | `"read_only"` / `"low"` / `"medium"` / `"high"` |
 | `schema_cost` | `str` | `"low"` / `"medium"` / `"high"` — token cost hint for PCD |
 | `requires_approval` | `bool` | Whether the engine gates this tool behind approval |
 | `mutates_state` | `bool` | Auto-populated from the field when `True` |
 | `execution_policy` | `str` | `read_only`, `mutating_idempotent`, `mutating_once`, or `external_side_effect`; undeclared policies fail safe as external |
+
+A published handler is discoverable, not automatically callable. With
+`agent.admission_policy=demand_driven` (default), fresh turns expose `self_describe`,
+`tool_search`, `tool_describe`, `capability_expand`, and policy-required emergency controls.
+Known names go directly to `tool_describe(tool_name="...")`; its `activate_tools` names are
+resolved against the owning frame's catalog/handler snapshot, never arbitrary schema bodies.
+Independent descriptions may be batched; category expansion remains available for broad work.
+Native and text-fallback dispatch both refuse unloaded tools with recoverable
+`capability_unavailable` feedback and an exact discovery route. Activation grants no approval,
+trust, or side-effect exemption. Explicitly invoked SKILL.md dependencies or a validated
+current-turn plan may preload exact tools; earlier turns do not preload their categories.
+The `legacy` rollout value rolls back disclosure behavior only, not turn ownership,
+canonical finalization, or scope isolation.
 
 ### 2.3 GatewayAdapterPlugin Protocol
 
@@ -576,6 +590,19 @@ approval authority are not inherited. `delegate_task` returns the persisted chil
 `session_id`, `tool_calls`, and terminal status, including failures and cancellation;
 classified failures carry JSON-safe `failure` metadata. An advisory specialist result
 never dispatches model-generated actions or supplies an execution permit.
+
+Session-sensitive tools also use the owning `ToolExecutionContext` callbacks:
+`capability_catalog` reads the filtered frame snapshot, `evidence_detail` retrieves bounded
+session-local records, `research_ledger` selects the current task's notes, and
+`capability_knowledge` reads workspace/session-scoped observations. These are optional internal
+execution-context fields, not process-global ownership or sandbox permission grants.
+`tool_describe(include_observations=True)` explicitly retrieves scoped historical observations;
+ordinary description does not. `session_detail(message_ids=[...])` selects at most 32 exact
+messages with bounded content and truncation metadata. Foreign workspace/session data cannot
+substitute for absent evidence. Tool results remain observations; successful execution does
+not establish task usefulness, a verified fact, or a user preference. Completed-turn consumers
+receive the originating immutable `TurnOutcome`, including final visible answer, terminal
+status, current executions, scope, and captured telemetry, rather than reverse-scanning history.
 
 ### 3.3 Side-Effect-Free Import
 

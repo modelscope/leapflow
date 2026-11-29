@@ -113,7 +113,8 @@ class ConversationStore(Protocol):
     def complete_tool_execution(self, record: "ToolExecutionRecord") -> None: ...
     def get_tool_execution_by_key(self, session_id: str, idempotency_key: str) -> Optional["ToolExecutionRecord"]: ...
     def get_messages(
-        self, session_id: str, *, limit: int = 100, active_only: bool = True, offset: int = 0
+        self, session_id: str, *, limit: int = 100, active_only: bool = True, offset: int = 0,
+        message_ids: Optional[List[str]] = None,
     ) -> List[ConversationMessage]: ...
     def search_messages(
         self,
@@ -484,16 +485,25 @@ class DuckDBConversationStore:
         limit: int = 100,
         active_only: bool = True,
         offset: int = 0,
+        message_ids: Optional[List[str]] = None,
     ) -> List[ConversationMessage]:
         limit = max(0, int(limit))
         offset = max(0, int(offset))
         if limit <= 0:
             return []
         sql = "SELECT * FROM conversation_messages WHERE session_id = ?"
+        params: List[Any] = [session_id]
+        if message_ids is not None:
+            identities = list(dict.fromkeys(message_ids))[:32]
+            if not identities:
+                return []
+            sql += " AND message_id IN (" + ",".join("?" for _ in identities) + ")"
+            params.extend(identities)
+            limit = min(limit, 32)
         if active_only:
             sql += " AND active = TRUE"
         sql += " ORDER BY created_at ASC LIMIT ? OFFSET ?"
-        rows = self._conn.execute(sql, [session_id, limit, offset]).fetchall()
+        rows = self._conn.execute(sql, [*params, limit, offset]).fetchall()
         return [self._row_to_message(r) for r in rows]
 
     def _prepare_fts_query(self, query: str) -> str:

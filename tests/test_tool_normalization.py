@@ -224,9 +224,9 @@ async def test_unknown_tool_triggers_single_self_healing_retry() -> None:
             assert out == "recovered answer"
             assert llm.call_count == 2
             second_call_messages = "\n".join(str(message.get("content", "")) for message in llm.seen_messages[1])
-            assert "unavailable tool name" in second_call_messages
+            assert "capability_unavailable" in second_call_messages
             assert "missing_magic_tool" in second_call_messages
-            assert "Available tools include" in second_call_messages
+            assert "tool_search" in second_call_messages
         finally:
             lt.close()
 
@@ -237,8 +237,8 @@ async def test_unknown_tool_triggers_single_self_healing_retry() -> None:
 
 
 @pytest.mark.asyncio
-async def test_aliased_tool_in_stream_resolves_and_executes() -> None:
-    """Text-mode tool calls with a known drifted name resolve via alias and execute normally."""
+async def test_aliased_unloaded_tool_in_stream_requires_exact_activation() -> None:
+    """Name normalization must not bypass the current turn's callable set."""
     tool_reply = '<tool_call>{"name": "list_directory", "arguments": {"path": "."}}</tool_call>'
     with tempfile.TemporaryDirectory() as td:
         settings = make_settings(td)
@@ -260,6 +260,11 @@ async def test_aliased_tool_in_stream_resolves_and_executes() -> None:
             assert tool_events[0].metadata["original_tool_name"] == "list_directory"
             assert tool_events[0].metadata["tool_resolution_status"] == "aliased"
             assert tool_events[0].metadata["normalized_tool_name"] == "file_list"
+            assert tool_events[1].metadata["ok"] is False
+            assert tool_events[1].metadata["error_type"] == "capability_unavailable"
+            assert tool_events[1].metadata["failure_code"] == "capability_unloaded"
+            assert tool_events[1].metadata["side_effect_state"] == "none"
+            assert llm.call_count == 2
         finally:
             lt.close()
 
@@ -290,7 +295,10 @@ async def test_unknown_tool_in_stream_triggers_structured_retry() -> None:
             assert tool_events[0].metadata["tool_resolution_status"] == "unknown"
             assert tool_events[1].metadata["ok"] is False
             assert tool_events[1].metadata["error_type"] == "unknown_tool"
+            assert tool_events[1].metadata["counts_as_failure"] is False
+            assert tool_events[1].metadata["side_effect_state"] == "none"
             assert "resolved_from" not in tool_events[1].metadata
+            assert llm.call_count == 2
         finally:
             lt.close()
 

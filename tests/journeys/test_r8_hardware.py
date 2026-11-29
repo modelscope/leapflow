@@ -381,12 +381,21 @@ async def _media_phases(journey: Journey, node: Any, requests: list[dict[str, An
             before = journey.proxy.stats.call_count
             for prompt in ("Capture and retain a snapshot without motion.", "Capture and retain a bounded clip without motion."):
                 with journey.phase(prompt):
-                    events = await _drive_with_auto_approval(client, prompt, session_id=session, workspace=str(workspace))
+                    events = await _drive_with_auto_approval(client, f"/r8-capture {prompt}", session_id=session, workspace=str(workspace))
                     assert _completed_ok(events, "hw_skill_run"), journey.daemon.tail_log()
                     assert any(event.type == "approval_request" for event in events)
             assert journey.proxy.stats.call_count - before == 4  # No automatic specialist consultation.
+            detail = await client.session_detail(session, workspace_root=str(workspace))
+            assert detail.get("ok"), detail
+            retained = [json.loads(message["content"])["evidence"] for message in detail["messages"]
+                        if message.get("role") == "tool" and message.get("tool_name") == "hw_skill_run"]
+            references = [{"kind": item["kind"], "artifact_id": item["artifact_id"]} for item in retained
+                          if item.get("status") == "retained"]
+            assert {item["kind"] for item in references} == {"image", "video"}
             before = journey.proxy.stats.call_count
-            events = await _drive_with_auto_approval(client, "Compare the alternatives; you decide what to adopt.",
+            prompt = ("/r8-compare Compare the alternatives using these selected artifacts; you decide what to adopt.\n"
+                      "Selected retained artifacts: " + json.dumps(references))
+            events = await _drive_with_auto_approval(client, prompt,
                                                     session_id=session, workspace=str(workspace))
             assert _completed_ok(events, "model_query"), _detail(events, "model_query")
             assert any(event.type == "approval_request" for event in events)  # Distinct egress consent.
@@ -475,6 +484,14 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
             max_llm_calls=29 if media is not None else 15,
             max_llm_tokens=300_000,
             requires_scripted_responses=True,
+            skill_tools={
+                "r8-discover": ("hw_list", "hw_describe", "hw_read"),
+                "r8-actuate": ("hw_actuate",),
+                "r8-configure": ("hw_configure",),
+                "r8-program": ("hw_skill_run",),
+                "r8-capture": ("hw_skill_run",),
+                "r8-compare": ("model_query",),
+            },
             extra_env={
                 "LEAPFLOW_HARDWARE_ENABLED": "1",
                 "LEAPFLOW_HARDWARE_DEVICES_DIR": str(devices_dir),
@@ -520,7 +537,7 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
         with journey.phase("discover: list and describe the simulated bench"):
             events = await _drive_with_auto_approval(
                 client,
-                "List the connected hardware devices, describe bench_r8, and read its setpoint channel.",
+                "/r8-discover List the connected hardware devices, describe bench_r8, and read its setpoint channel.",
                 session_id=SESSION,
                 workspace=str(workspace),
             )
@@ -553,7 +570,7 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
         with journey.phase("readiness: unready write is hard-stopped before approval"):
             events = await _drive_with_auto_approval(
                 client,
-                "Actuate the bench_r8 setpoint to 60.",
+                "/r8-actuate Actuate the bench_r8 setpoint to 60.",
                 session_id=SESSION,
                 workspace=str(workspace),
             )
@@ -577,7 +594,7 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
         with journey.phase("init: homing satisfies the readiness gate"):
             events = await _drive_with_auto_approval(
                 client,
-                f"Configure the {DEVICE_ID} {HOMED} channel to true to complete homing.",
+                f"/r8-configure Configure the {DEVICE_ID} {HOMED} channel to true to complete homing.",
                 session_id=SESSION,
                 workspace=str(workspace),
             )
@@ -595,7 +612,7 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
         with journey.phase("actuate: setpoint write is routed through daemon approval"):
             events = await _drive_with_auto_approval(
                 client,
-                "Actuate the bench_r8 setpoint to 65.",
+                "/r8-actuate Actuate the bench_r8 setpoint to 65.",
                 session_id=SESSION,
                 workspace=str(workspace),
             )
@@ -651,7 +668,7 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
             assert not transport.write_log
             events = await _drive_with_auto_approval(
                 client,
-                "On r8_planning/piper_cell, supply task-equivalent complete alternatives that "
+                "/r8-program On r8_planning/piper_cell, supply task-equivalent complete alternatives that "
                 "end 5 mm above the current TCP. Select by TCP distance and execute one.",
                 session_id=SESSION, workspace=str(workspace),
             )

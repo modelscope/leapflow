@@ -100,15 +100,26 @@ class MemoryResearchPlugin:
 
     async def _research_note_handler(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Handler for research_note tool."""
-        if self._research_ledger is None:
+        from leapflow.tools.execution_context import current_tool_context
+
+        context = current_tool_context()
+        ledger = context.research_ledger if context is not None else self._research_ledger
+        if ledger is None:
             return {"ok": False, "error": "Research ledger not initialized"}
-        ok = self._research_ledger.note(params.get("kind", ""), params.get("text", ""))
+        sources = params.get("source_ids", [])
+        if not isinstance(sources, list) or any(not isinstance(source, str) for source in sources):
+            return {"ok": False, "error": "source_ids must be a list of strings"}
+        ok = ledger.note(params.get("kind", ""), params.get("text", ""),
+                         source_ids=tuple(sources),
+                         turn_id=context.task_id if context else "",
+                         session_id=context.session_id if context else "",
+                         workspace_root=str(context.workspace_root) if context else "")
         if not ok:
             return {
                 "ok": False,
                 "error": "invalid note: kind must be one of finding|open_question|resolved|decision|next_step and text must be non-empty",
             }
-        return {"ok": True, "open_questions": self._research_ledger.open_question_count}
+        return {"ok": True, "open_questions": ledger.open_question_count}
 
     # ── Tool metadata ──
 
@@ -181,7 +192,9 @@ class MemoryResearchPlugin:
                             ],
                             "description": "finding | open_question | resolved (closes a matching open question) | decision | next_step",
                         },
-                        "text": {"type": "string", "description": "One concise sentence."},
+                        "text": {"type": "string", "description": "One explicitly adopted task finding or decision; not an automatic verification."},
+                        "source_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 16,
+                                       "description": "Message IDs or source references supporting this adopted note."},
                     },
                     "required": ["kind", "text"],
                 },

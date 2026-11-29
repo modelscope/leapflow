@@ -376,15 +376,21 @@ class SemanticMemoryProvider:
         )
         return mid
 
-    def query_recent_summaries(self, limit: int = 5) -> list[dict]:
-        """Query recent session summaries for task history injection."""
+    def query_recent_summaries(self, limit: int = 5, *, workspace_root: str = "") -> list[dict]:
+        """Retrieve task history only for its explicitly owning workspace."""
+        if not workspace_root:
+            return []
+        from pathlib import Path
+
+        root = str(Path(workspace_root).expanduser().resolve())
         try:
             con = self._ensure_connection()
             results = con.execute(
                 "SELECT content, created_at, metadata FROM leap_memory "
                 "WHERE kind = 'session_summary' "
+                "AND json_extract_string(metadata, '$.workspace_root') = ? "
                 "ORDER BY created_at DESC LIMIT ?",
-                [limit],
+                [root, min(max(1, int(limit)), 100)],
             ).fetchall()
             entries = []
             for r in results:

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import tempfile
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -89,7 +90,7 @@ async def test_react_loop_tool_then_answer() -> None:
 
 @pytest.mark.asyncio
 async def test_native_tool_evidence_survives_into_follow_up_turn() -> None:
-    """A later question must see compact findings, not only a tool-name marker."""
+    """A later question sees references without replaying historical tool speech."""
     from leapflow.llm.base import LLMChatResponse, LLMProvider, ToolCallInfo
     from leapflow.platform.mock import MockBridge
 
@@ -118,6 +119,7 @@ async def test_native_tool_evidence_survives_into_follow_up_turn() -> None:
             **settings.__dict__,
             "native_tool_calling_enabled": True,
             "llm_context_length": 1_000_000,
+            "agent_admission_policy": "legacy",  # Execution script, not discovery policy.
         })
         rpc = MockBridge()
         llm = CaptureNativeLLM()
@@ -132,7 +134,8 @@ async def test_native_tool_evidence_survives_into_follow_up_turn() -> None:
             follow_up_prompt = "\n".join(
                 str(message.get("content", "")) for message in llm.calls[2]
             )
-            assert "[Tool Evidence" in follow_up_prompt
+            assert "## Historical evidence candidates" in follow_up_prompt
+            assert "[Tool Evidence" not in follow_up_prompt
             assert "time_get" in follow_up_prompt
             assert engine.context_budget_snapshot["working_memory"]["max_tokens"] == 125_000
             assert engine.context_budget_snapshot["working_memory_trimmed"] is False
@@ -143,7 +146,7 @@ async def test_native_tool_evidence_survives_into_follow_up_turn() -> None:
 
 @pytest.mark.asyncio
 async def test_dense_tool_batch_retains_bounded_evidence_for_follow_up() -> None:
-    """Large research payloads stay useful across turns without re-inflating context."""
+    """Large research payloads remain bounded, exact on-demand references."""
     from leapflow.llm.base import LLMChatResponse, LLMProvider, ToolCallInfo
     from leapflow.platform.mock import MockBridge
 
@@ -189,6 +192,7 @@ async def test_dense_tool_batch_retains_bounded_evidence_for_follow_up() -> None
             **settings.__dict__,
             "native_tool_calling_enabled": True,
             "llm_context_length": 1_000_000,
+            "agent_admission_policy": "legacy",  # Execution script, not discovery policy.
         })
         rpc = MockBridge()
         llm = DenseResearchLLM()
@@ -201,17 +205,19 @@ async def test_dense_tool_batch_retains_bounded_evidence_for_follow_up() -> None
             engine._tool_dispatch._execute_general_tool = AsyncMock(side_effect=_large_fetch)  # type: ignore[method-assign]
             assert await engine.run("Research eight sources.") == "Research collected."
             assert await engine.run("Synthesize the retained research.") == "Follow-up synthesized."
-            evidence = next(
-                str(message["content"])
-                for message in wm.as_chat_messages()
-                if str(message.get("content", "")).startswith("[Tool Evidence")
-            )
-            assert "FINDING-0" in evidence and "FINDING-7" in evidence
-            assert len(evidence) <= 48_000
+            records = list(engine._session_evidence.values())
+            assert len(records) <= 128
+            assert sum(len(record["content"]) for record in records) <= 262_144
+            assert all(len(record["content"]) <= 32_768 for record in records)
+            assert "FINDING-7" in records[-1]["content"]
+            detail = engine._session_persistence.evidence_detail(
+                engine._current_session_id, message_ids=[records[-1]["message_id"]])
+            assert detail["messages"][0]["metadata"]["truncated"] is True
             follow_up_prompt = "\n".join(
                 str(message.get("content", "")) for message in llm.calls[2]
             )
-            assert "FINDING-0" in follow_up_prompt and "FINDING-7" in follow_up_prompt
+            assert "FINDING-0" not in follow_up_prompt and "FINDING-7" not in follow_up_prompt
+            assert "## Historical evidence candidates" in follow_up_prompt
             assert wm.evicted_messages == 0
         finally:
             lt.close()
@@ -1215,6 +1221,7 @@ async def test_turn_cap_extension_and_halt_through_unified_loop(native, streamin
         try:
             engine._settings = replace(
                 engine._settings, native_tool_calling_enabled=native,
+                agent_admission_policy="legacy",  # Isolate the productive-call cap contract.
                 guardrail_calls_extension_step=2, llm_context_length=1_000_000,
             )
             engine._guardrail = CompositeGuardrail(max_calls_per_turn=2, max_calls_per_turn_hard=4)
@@ -1553,7 +1560,7 @@ async def test_app_connector_context_is_injected_without_extra_llm_call() -> Non
             return await super().achat(messages, stream=stream, enable_thinking=enable_thinking, **kwargs)
 
     with tempfile.TemporaryDirectory() as td:
-        settings = make_settings(td)
+        settings = replace(make_settings(td), agent_admission_policy="legacy")
         from leapflow.gateway.server import GatewayServer
         from leapflow.platform.mock import MockBridge
         from leapflow.tools.gateway_tool import set_gateway_approval_gate, set_gateway_server
@@ -1592,7 +1599,7 @@ async def test_app_connector_context_is_injected_without_extra_llm_call() -> Non
 async def test_app_connector_llm_tool_call_uses_same_unified_loop() -> None:
     tool_reply = '<tool_call>{"name": "platform_connect", "arguments": {"action": "guide", "platform": "telegram"}}</tool_call>'
     with tempfile.TemporaryDirectory() as td:
-        settings = make_settings(td)
+        settings = replace(make_settings(td), agent_admission_policy="legacy")
         from leapflow.gateway.server import GatewayServer
         from leapflow.platform.mock import MockBridge
         from leapflow.tools.gateway_tool import set_gateway_approval_gate, set_gateway_server
@@ -1611,6 +1618,7 @@ async def test_app_connector_llm_tool_call_uses_same_unified_loop() -> None:
             classifier = _FixedClassifier("complex")
             engine = AgentEngine(settings, rpc, llm, wm, lt, imm, reg, classifier)
 
+            engine._last_turn_tool_categories = frozenset({"gateway"})  # Explicit legacy continuity.
             events = [event async for event in engine.run_stream("配置 Telegram")]
 
             tool_events = [event for event in events if event.type in {"tool_start", "tool_complete"}]
@@ -1634,7 +1642,7 @@ async def test_app_connector_empty_final_uses_onboarding_recovery_state() -> Non
         '"options": {"binary": "definitely-missing-cli-for-onboarding-test"}}}</tool_call>'
     )
     with tempfile.TemporaryDirectory() as td:
-        settings = make_settings(td)
+        settings = replace(make_settings(td), agent_admission_policy="legacy")
         from leapflow.gateway.server import GatewayServer
         from leapflow.platform.mock import MockBridge
         from leapflow.tools.gateway_tool import set_gateway_approval_gate, set_gateway_server
@@ -1653,6 +1661,7 @@ async def test_app_connector_empty_final_uses_onboarding_recovery_state() -> Non
             classifier = _FixedClassifier("complex")
             engine = AgentEngine(settings, rpc, llm, wm, lt, imm, reg, classifier)
 
+            engine._last_turn_tool_categories = frozenset({"gateway"})  # Explicit legacy continuity.
             final = await engine.run("继续接入")
         finally:
             await server.stop()
@@ -2041,7 +2050,7 @@ async def test_permission_failure_hard_stops_text_tool_loop() -> None:
     }
 
     with tempfile.TemporaryDirectory() as td:
-        settings = make_settings(td)
+        settings = replace(make_settings(td), agent_admission_policy="legacy")
         from leapflow.platform.mock import MockBridge
 
         rpc = MockBridge()
@@ -2055,6 +2064,7 @@ async def test_permission_failure_hard_stops_text_tool_loop() -> None:
             engine = AgentEngine(settings, rpc, llm, wm, lt, imm, reg, classifier)
             engine._tool_dispatch._execute_general_tool = AsyncMock(return_value=failure_payload)  # type: ignore[method-assign]
 
+            engine._last_turn_tool_categories = frozenset({"gateway"})  # Isolate terminal authorization handling.
             out = await engine.run("列出飞书群聊")
 
             assert llm.call_count == 1
@@ -2063,6 +2073,8 @@ async def test_permission_failure_hard_stops_text_tool_loop() -> None:
             assert "im:chat:read" in out
             assert "Do NOT retry" in out
             assert "SHOULD NOT BE CALLED" not in out
+            assert engine._last_turn_outcome.final_answer == out
+            assert engine._last_turn_outcome.status == "refused"
         finally:
             lt.close()
 
@@ -2122,7 +2134,7 @@ async def test_permission_failure_hard_stops_native_tool_loop() -> None:
 
     with tempfile.TemporaryDirectory() as td:
         settings = make_settings(td)
-        settings = settings.__class__(**{**settings.__dict__, "native_tool_calling_enabled": True})
+        settings = replace(settings, native_tool_calling_enabled=True, agent_admission_policy="legacy")
         rpc = MockBridge()
         llm = PermissionLLM()
         wm = WorkingMemoryProvider(max_tokens=1024)
@@ -2134,6 +2146,7 @@ async def test_permission_failure_hard_stops_native_tool_loop() -> None:
             engine = AgentEngine(settings, rpc, llm, wm, lt, imm, reg, classifier)
             engine._tool_dispatch._execute_general_tool = AsyncMock(return_value=failure_payload)  # type: ignore[method-assign]
 
+            engine._last_turn_tool_categories = frozenset({"gateway"})  # Isolate terminal authorization handling.
             out = await engine.run("列出飞书群聊")
 
             assert llm.call_count == 1
@@ -2141,6 +2154,8 @@ async def test_permission_failure_hard_stops_native_tool_loop() -> None:
             assert "Authorization failed" in out
             assert "im:chat:read" in out
             assert "SHOULD NOT BE CALLED" not in out
+            assert engine._last_turn_outcome.final_answer == out
+            assert engine._last_turn_outcome.status == "refused"
         finally:
             lt.close()
 
@@ -2226,4 +2241,290 @@ def test_permission_override_message_empty_after_successful_followup() -> None:
     ]
 
     assert _permission_override_message(messages) == ""
+
+
+# ── Owned outcomes and demand-driven provider acceptance ────────────────────
+
+
+class _OwnedCaptureLLM(StubLLM):
+    def __init__(self, replies):
+        super().__init__(replies)
+        self.calls = []
+        self.schemas = []
+
+    async def achat(self, messages, **kwargs):
+        from copy import deepcopy
+        from leapflow.llm.base import LLMChatResponse
+
+        self.calls.append(deepcopy(messages))
+        self.schemas.append(deepcopy(kwargs.get("tools", [])))
+        reply = self._replies[min(self._call_count, len(self._replies) - 1)]
+        self._call_count += 1
+        return reply if isinstance(reply, LLMChatResponse) else LLMChatResponse(content=reply)
+
+
+def _owned_engine(tmp_path, llm, **services):
+    from leapflow.platform.mock import MockBridge
+
+    settings = replace(make_settings(str(tmp_path)), workspace_root=tmp_path,
+                       native_tool_calling_enabled=True, memory_integration_enabled=True)
+    rpc = MockBridge()
+    wm = WorkingMemoryProvider(max_tokens=16000)
+    semantic = SemanticMemoryProvider(source=settings.duckdb_path)
+    registry = build_default_registry(rpc, llm, wm, semantic)
+    return AgentEngine(settings, rpc, llm, wm, semantic, EpisodicMemoryProvider(),
+                       registry, _FixedClassifier("complex"), **services), semantic
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_owned_history_contains_complete_pairs_without_duplicate_current_input(tmp_path, streaming):
+    llm = _OwnedCaptureLLM(["answer one", "answer two", "answer three", "answer four"])
+    engine, semantic = _owned_engine(tmp_path, llm)
+    requests = ["same request", "same request", "third request", "fourth request"]
+    try:
+        outcomes = []
+        for request in requests:
+            if streaming:
+                events = [event async for event in engine.run_stream(request)]
+                final = next(event.content for event in events if event.type == "final")
+            else:
+                final = await engine.run(request)
+            outcome = engine._last_turn_outcome
+            outcomes.append(outcome)
+            assert outcome.request == request and outcome.final_answer == final
+            assert outcome.status == "completed"
+        assert len({outcome.turn_id for outcome in outcomes}) == 4
+        for index, call in enumerate(llm.calls):
+            users = [message["content"] for message in call if message["role"] == "user"]
+            assert users == requests[max(0, index - 2):index + 1]
+            for previous in range(max(0, index - 2), index):
+                assert sum(message.get("content") == outcomes[previous].final_answer
+                           for message in call) == 1
+        assert "answer one" not in str(llm.calls[-1])
+        assert len(engine._wm.completed_dialogue()) == 8
+        assert all("file_read" not in {tool["function"]["name"] for tool in tools}
+                   for tools in llm.schemas)
+    finally:
+        await engine.drain_background()
+        semantic.close()
+
+
+@pytest.mark.asyncio
+async def test_delayed_memory_sync_retains_originating_turn_and_workspace(tmp_path):
+    from leapflow.engine.session.session_factory import build_session_engine
+    from leapflow.memory.manager import MemoryManager
+    from leapflow.memory.protocol import MemoryKind, MemoryQuery
+
+    release = asyncio.Event()
+
+    class DelayedMemory(MemoryManager):
+        async def sync_turn(self, outcome):
+            await release.wait()
+            await super().sync_turn(outcome)
+
+    manager = DelayedMemory()
+    llm = _OwnedCaptureLLM(["first A answer", "second A answer", "private B answer"])
+    base, semantic = _owned_engine(tmp_path, llm, memory_manager=manager)
+    manager.add_provider(semantic)
+    await manager.initialize_all()
+    engines = [build_session_engine(base, session_id=f"session-{name}", workspace_root=tmp_path / name,
+                                   working_memory=WorkingMemoryProvider(max_tokens=16000))
+               for name in ("A", "B")]
+    try:
+        a, b = engines
+        await a.run("First A question")
+        first = a._last_turn_outcome
+        await a.run("Second A question")
+        await b.run("B question")
+        assert not release.is_set()
+        a._last_context_snapshot["mutated_after_schedule"] = True
+        assert "mutated_after_schedule" not in first.context_json
+        release.set()
+        await asyncio.gather(*(engine.drain_background() for engine in engines))
+        for engine, expected in ((a, {"first A answer", "second A answer"}), (b, {"private B answer"})):
+            entries = await manager.search(MemoryQuery(kinds=[MemoryKind.CONVERSATION],
+                workspace_root=str(engine._settings.workspace_root), session_scope=engine._current_session_id))
+            assert {entry.content for entry in entries} == expected
+            assert all(entry.metadata["verified_fact"] is False for entry in entries)
+            assert all(entry.metadata["terminal_status"] == "completed" for entry in entries)
+        assert not a._background_tasks and not b._background_tasks
+    finally:
+        release.set()
+        await asyncio.gather(*(engine.drain_background() for engine in engines))
+        semantic.close()
+
+
+@pytest.mark.asyncio
+async def test_delayed_review_and_event_use_captured_outcome_and_owned_lifecycle(tmp_path, monkeypatch):
+    from leapflow.llm.base import LLMChatResponse, ToolCallInfo
+    from leapflow.memory.providers.evolution import EvolutionMemoryProvider
+
+    release, event_started, event_release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    events = []
+    evolution = EvolutionMemoryProvider()
+    llm = _OwnedCaptureLLM([
+        LLMChatResponse(content="", tool_calls=[ToolCallInfo(id="read", name="time_get", arguments={})]),
+        "first answer", "later answer",
+    ])
+    engine, semantic = _owned_engine(tmp_path, llm, evolution=evolution)
+    engine._settings = replace(engine._settings, agent_admission_policy="legacy")
+    monkeypatch.setattr(type(engine._settings), "episode_emit_reward_threshold", 0.0, raising=False)
+
+    class Bus:
+        async def handle_event(self, name, payload):
+            events.append((name, payload))
+            event_started.set()
+            await event_release.wait()
+
+    engine.set_event_bus(Bus())
+    review = engine._learning_bridge._post_turn_review
+
+    async def delayed(outcome):
+        await release.wait()
+        await review(outcome)
+
+    monkeypatch.setattr(engine._learning_bridge, "_post_turn_review", delayed)
+    try:
+        assert await engine.run("Get the current time") == "first answer"
+        first = engine._last_turn_outcome
+        assert first.executions
+        assert await engine.run("Now greet me") == "later answer"
+        engine._last_context_snapshot["late_mutation"] = True
+        release.set()
+        await asyncio.wait_for(event_started.wait(), timeout=2)
+        assert engine._background_tasks  # Event emission is still inside the review task.
+        name, payload = events[0]
+        assert name == "learning.episode_recorded"
+        assert payload["turn_id"] == first.turn_id and payload["session_id"] == first.scope.session_id
+        assert payload["workspace_root"] == first.workspace_root
+        episode = next(iter(evolution._episodes.values()))
+        assert episode.reward == 0.0 and episode.context["task_usefulness"] == "unverified"
+        assert episode.context["final_content_preview"] == "first answer"
+        assert episode.context["turn_id"] == first.turn_id and "late_mutation" not in episode.context
+        count = len(evolution._episodes)
+        for status in ("failed", "refused", "cancelled"):
+            await review(replace(first, status=status))
+        assert len(evolution._episodes) == count
+        event_release.set()
+        await engine.drain_background()
+        assert not engine._background_tasks
+    finally:
+        release.set()
+        event_release.set()
+        await engine.drain_background()
+        semantic.close()
+
+
+@pytest.mark.asyncio
+async def test_forced_synthesis_is_captured_before_background_sync(tmp_path):
+    from leapflow.engine.budget import BudgetConfig
+    from leapflow.llm.base import LLMChatResponse, ToolCallInfo
+
+    llm = _OwnedCaptureLLM([LLMChatResponse(content="tool preamble", tool_calls=[
+        ToolCallInfo(id="describe", name="tool_describe", arguments={"tool_name": "file_read"})]),
+        "Visible forced answer"])
+    engine, semantic = _owned_engine(tmp_path, llm)
+    engine._budget_config = BudgetConfig(max_iterations=2)
+    try:
+        result = await engine.run("Read the fresh document")
+        assert result == "Visible forced answer"
+        assert engine._last_turn_outcome.final_answer == result
+        assert engine._last_turn_outcome.status == "failed", "Synthesis alone does not verify task completion"
+        assert "tool preamble" != engine._last_turn_outcome.final_answer
+        assert len(engine._last_turn_outcome.executions) == 1
+    finally:
+        await engine.drain_background()
+        semantic.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_pre_loop_exception_is_audited_once(tmp_path, monkeypatch, streaming):
+    from leapflow.storage.conversation_store import DuckDBConversationStore
+
+    engine, semantic = _owned_engine(tmp_path, _OwnedCaptureLLM(["unused"]))
+    store = DuckDBConversationStore(tmp_path / "audit.duckdb")
+    engine.set_conversation_store(store)
+
+    def broken_frame(*args, **kwargs):
+        raise TypeError("pre-loop defect")
+
+    monkeypatch.setattr(engine, "_build_root_frame", broken_frame)
+    try:
+        with pytest.raises(TypeError, match="pre-loop defect"):
+            if streaming:
+                _ = [event async for event in engine.run_stream("Owned failed request")]
+            else:
+                await engine.run("Owned failed request")
+        outcome = engine._last_turn_outcome
+        assert outcome.request == "Owned failed request" and outcome.status == "failed"
+        assert outcome.scope.session_id and outcome.scope.workspace_id
+        assert outcome.final_answer == ""
+        finals = [message for message in store.get_messages(outcome.scope.session_id)
+                  if message.metadata.get("message_kind") == "final"]
+        assert len(finals) == 1 and finals[0].metadata["turn_id"] == outcome.turn_id
+    finally:
+        await engine.drain_background()
+        store.close()
+        semantic.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_cancellation_is_audited_and_next_turn_can_complete(tmp_path):
+    from leapflow.llm.base import LLMChatResponse
+
+    entered = asyncio.Event()
+
+    class BlockingLLM(_OwnedCaptureLLM):
+        async def achat(self, messages, **kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+            return LLMChatResponse(content="unreachable")
+
+    engine, semantic = _owned_engine(tmp_path, BlockingLLM(["unused"]))
+    try:
+        async def consume():
+            return [event async for event in engine.run_stream("Cancel this turn")]
+
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        engine.cancel()
+        events = await asyncio.wait_for(task, timeout=2)
+        assert any(event.type == "error" and "Cancelled" in event.content for event in events)
+        cancelled = engine._last_turn_outcome
+        assert cancelled.status == "cancelled" and cancelled.request == "Cancel this turn"
+        engine._llm = _OwnedCaptureLLM(["next answer"])
+        assert await engine.run("Next request") == "next answer"
+        assert engine._last_turn_outcome.status == "completed"
+        assert engine._last_turn_outcome.turn_id != cancelled.turn_id
+    finally:
+        await engine.drain_background()
+        semantic.close()
+
+
+@pytest.mark.asyncio
+async def test_explicit_skill_preloads_only_resolved_document_dependencies(tmp_path):
+    from leapflow.skills.index import SkillIndex
+    from leapflow.skills.injector import SkillInjector
+
+    skills = tmp_path / "skills"
+    document = skills / "read-report"
+    document.mkdir(parents=True)
+    (document / "SKILL.md").write_text("---\nname: Report Reader\ndescription: Read a report\n"
+        "metadata:\n  hermes:\n    requires_tools: [file_read]\n---\nExplain the supplied report.", encoding="utf-8")
+    llm = _OwnedCaptureLLM(["Skill answer", "Greeting answer"])
+    engine, semantic = _owned_engine(tmp_path, llm, skill_index=SkillIndex(skills), skill_injector=SkillInjector(skills))
+    try:
+        request = "/read_report explain section 2"
+        assert await engine.run(request) == "Skill answer"
+        first_tools = {tool["function"]["name"] for tool in llm.schemas[0]}
+        assert "file_read" in first_tools and "file_write" not in first_tools
+        assert engine._last_turn_outcome.request == request
+        assert engine._active_capability_plan["source"] == "skill:Report Reader"
+        assert await engine.run("Hello") == "Greeting answer"
+        assert "file_read" not in {tool["function"]["name"] for tool in llm.schemas[1]}
+    finally:
+        await engine.drain_background()
+        semantic.close()
 

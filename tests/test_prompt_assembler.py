@@ -2,7 +2,6 @@
 """Unit tests for PromptAssembler — the engine's per-turn prompt/context assembly."""
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
@@ -27,12 +26,15 @@ def _stub_engine(
 ) -> SimpleNamespace:
     """Build a minimal engine-like object with only the attributes PromptAssembler reads."""
     settings = SimpleNamespace(
+        agent_admission_policy="legacy",
         workspace_root=workspace_root,
         research_protocol_length_threshold=120,
     )
-    wm = SimpleNamespace(
-        as_chat_messages=lambda: list(wm_messages or []),
-    )
+    from leapflow.memory.providers.working import WorkingMemoryProvider
+
+    wm = WorkingMemoryProvider()
+    for message in wm_messages or []:
+        wm.remember_chat(message)
     engine = SimpleNamespace(
         _settings=settings,
         _session_turn_count=turn_count,
@@ -65,7 +67,8 @@ class TestBuildTaskContract:
         engine = _stub_engine(workspace_root="/home/user/project", turn_count=3)
         assembler = PromptAssembler(engine)
         contract = assembler._build_task_contract("do something")
-        assert contract.task_id == "turn-3"
+        assert contract.task_id.startswith("turn-3-")
+        assert contract.task_id != assembler._build_task_contract("do something").task_id
         assert contract.original_request == "do something"
         assert "/home/user/project" in contract.workspace_root
         assert contract.allowed_roots == (contract.workspace_root,)
@@ -78,13 +81,15 @@ class TestBuildTaskContract:
 
     def test_short_text_no_research_protocol(self) -> None:
         protocol = PromptAssembler._research_protocol_for("short text")
-        assert protocol == ()
+        assert len(protocol) == 2
+        assert "missing fact" in protocol[0]
 
     def test_long_text_gets_research_protocol(self) -> None:
         long_text = "x" * 200
         protocol = PromptAssembler._research_protocol_for(long_text)
         assert len(protocol) > 0
-        assert any("DECOMPOSE" in line for line in protocol)
+        assert protocol == PromptAssembler._research_protocol_for("short")
+        assert not any("WRITE" in line for line in protocol)
 
 
 # ── Task contract block rendering ────────────────────────────────────
@@ -184,7 +189,7 @@ class TestBuildSessionSummaryContext:
         ]
         engine = _stub_engine(wm_messages=msgs)
         assembler = PromptAssembler(engine)
-        result = assembler._build_session_summary_context(max_messages=10)
+        result = assembler._build_session_summary_context(max_messages=0)
         assert "[user]" in result
         assert "What is Python?" in result
         assert "[assistant]" in result
@@ -197,18 +202,19 @@ class TestBuildSessionSummaryContext:
         engine = _stub_engine(wm_messages=msgs)
         assembler = PromptAssembler(engine)
         result = assembler._build_session_summary_context(max_messages=10)
-        assert "called:" in result
-        assert "shell" in result
+        assert result == ""
 
     def test_max_messages_respected(self) -> None:
-        msgs = [
-            {"role": "user", "content": f"Question {i}"} for i in range(20)
-        ]
+        msgs = [message for i in range(20) for message in (
+            {"role": "user", "content": f"Question {i}"},
+            {"role": "assistant", "content": f"Answer {i}"},
+        )]
         engine = _stub_engine(wm_messages=msgs)
         assembler = PromptAssembler(engine)
         result = assembler._build_session_summary_context(max_messages=3)
-        # Should only include the last 3
-        assert "Question 17" in result
+        # The most recent three pairs are replayed, never duplicated in the summary.
+        assert "Question 16" in result
+        assert "Question 17" not in result
         assert "Question 0" not in result
 
 
@@ -424,30 +430,65 @@ class TestProviderVolatileContext:
         assert result == ""
 
 
-# ── Auto-extract findings ────────────────────────────────────────────
+# ── Compression admission integrity ─────────────────────────────────
 
 
-class TestAutoExtractFindings:
-    def test_extracts_from_tool_result(self) -> None:
-        messages = [
-            {
-                "role": "tool",
-                "content": "/path/to/file.py\n" + "x" * 500,
-            }
-        ]
-        findings = PromptAssembler._auto_extract_findings(messages)
-        assert len(findings) == 1
-        assert "[auto-extracted]" in findings[0]
+class TestCompressionAdmission:
+    def test_raw_observation_is_not_adopted_as_a_finding(self, tmp_path) -> None:
+        from test_session_factory import _build_base_engine, _EchoLLM
 
-    def test_skips_short_content(self) -> None:
-        messages = [{"role": "tool", "content": "short"}]
-        assert PromptAssembler._auto_extract_findings(messages) == []
+        engine, memory = _build_base_engine(str(tmp_path), _EchoLLM())
+        try:
+            engine._prompt_assembler._begin_turn_context("Explain the requested section")
+            messages = [
+                {"role": "system", "content": "System"},
+                {"role": "user", "content": "Explain the requested section"},
+                {"role": "tool", "content": "Incidental first paragraph\n" + "x" * 20_000},
+            ]
+            prepared = engine._prompt_assembler._prepare_llm_messages(messages)
+            assert engine._research_ledger.is_empty
+            assert any("Explain the requested section" in str(m.get("content")) for m in prepared)
+            assert not any("auto-extracted" in str(m.get("content")) for m in prepared)
+        finally:
+            memory.close()
 
-    def test_skips_non_tool_messages(self) -> None:
-        messages = [{"role": "user", "content": "x" * 500}]
-        assert PromptAssembler._auto_extract_findings(messages) == []
+    def test_adopted_notes_survive_without_becoming_authority(self, tmp_path) -> None:
+        from test_session_factory import _build_base_engine, _EchoLLM
 
-    def test_skips_error_json(self) -> None:
-        payload = {"ok": False, "error": "something went wrong" + "x" * 400}
-        messages = [{"role": "tool", "content": json.dumps(payload)}]
-        assert PromptAssembler._auto_extract_findings(messages) == []
+        engine, memory = _build_base_engine(str(tmp_path), _EchoLLM())
+        try:
+            engine._prompt_assembler._begin_turn_context("Explain section 2")
+            engine._research_ledger.note("finding", "Section 2 reports the measured result (source: README:2)")
+            frozen = {"role": "assistant", "content": "Earlier frozen summary", "_compressed_summary": True}
+            prepared = engine._prompt_assembler._prepare_llm_messages([
+                {"role": "system", "content": "System"}, frozen,
+                {"role": "user", "content": "Explain section 2"},
+            ])
+            assert frozen in prepared
+            ledger_text = engine._research_ledger.render()
+            assert "README:2" in ledger_text
+            assert "authoritative" not in ledger_text
+            assert any(ledger_text in str(m.get("content")) for m in prepared)
+            engine._prompt_assembler._begin_turn_context("Hello")
+            assert engine._research_ledger.is_empty
+        finally:
+            memory.close()
+
+    def test_provenance_is_bounded_and_survives_state_roundtrip(self) -> None:
+        from leapflow.engine.research_ledger import ResearchLedger
+
+        ledger = ResearchLedger(max_total_chars=4000)
+        for index in range(32):
+            ledger.note("finding", f"Adopted finding {index}", source_ids=("README:2",),
+                        turn_id="origin", session_id="session", workspace_root="/workspace")
+        assert ledger._total_chars() <= ledger.max_total_chars
+        state = ledger.to_state()
+        restored = ResearchLedger(max_total_chars=3200)
+        restored.load_state(state)
+        assert restored._total_chars() <= restored.max_total_chars
+        assert restored.to_state()["provenance"]
+        assert "README:2" in restored.render()
+        for note, provenance in restored.to_state()["provenance"].items():
+            assert note in restored.to_state()["findings"]
+            assert provenance["turn_id"] == "origin"
+            assert provenance["adopted"] is True and provenance["verified_fact"] is False

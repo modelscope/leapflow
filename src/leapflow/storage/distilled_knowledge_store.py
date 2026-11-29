@@ -61,6 +61,10 @@ class DistilledKnowledge:
     #: filter: see the module docstring.
     environment_id: str = ""
     created_at: float = 0.0
+    workspace_id: str = ""
+    session_id: str = ""
+    turn_id: str = ""
+    privacy_class: str = "system"
 
 
 class EvolutionDistilledKnowledgeStore:
@@ -75,7 +79,7 @@ class EvolutionDistilledKnowledgeStore:
         self._event_store = event_store
         self._profile_id = str(profile_id)
         self._ttl = max(0.0, float(ttl_seconds))
-        self._entries: dict[str, DistilledKnowledge] = {}
+        self._entries: dict[tuple[str, str, str], DistilledKnowledge] = {}
         self._last_sequence = 0
         self._lock = threading.RLock()
 
@@ -103,24 +107,30 @@ class EvolutionDistilledKnowledgeStore:
             self._last_sequence = cursor
             return cursor
 
-    def live(self, *, now: float | None = None) -> tuple[DistilledKnowledge, ...]:
+    def live(self, *, now: float | None = None, workspace_id: str = "",
+             session_id: str = "") -> tuple[DistilledKnowledge, ...]:
         """Return the current projected knowledge without performing I/O.
 
         Expiry is applied on read rather than by a sweep, so a stale entry cannot be
         disclosed just because no write happened to trigger a cleanup.
         """
         with self._lock:
-            entries = list(self._entries.values())
+            entries = [entry for entry in self._entries.values()
+                       if (not entry.workspace_id or entry.workspace_id == workspace_id)
+                       and (entry.privacy_class != "session" or entry.session_id == session_id)]
         if self._ttl > 0.0:
             cutoff = (time.time() if now is None else now) - self._ttl
             entries = [entry for entry in entries if entry.created_at >= cutoff]
         return tuple(sorted(entries, key=lambda entry: entry.created_at, reverse=True))
 
-    def for_capability(self, capability: str) -> DistilledKnowledge | None:
+    def for_capability(self, capability: str, *, workspace_id: str = "",
+                       session_id: str = "") -> DistilledKnowledge | None:
         name = str(capability or "").strip()
-        return next((entry for entry in self.live() if entry.capability == name), None)
+        return next((entry for entry in self.live(workspace_id=workspace_id, session_id=session_id)
+                     if entry.capability == name), None)
 
-    def rebind_preferences(self) -> tuple[tuple[str, str], ...]:
+    def rebind_preferences(self, *, workspace_id: str = "",
+                           session_id: str = "") -> tuple[tuple[str, str], ...]:
         """``(capability, preferred provider)`` for every live ``rebind`` entry.
 
         Only ``rebind``, because only that action names a provider that should be chosen.
@@ -130,14 +140,15 @@ class EvolutionDistilledKnowledgeStore:
         """
         return tuple(
             (entry.capability, entry.target)
-            for entry in self.live()
+            for entry in self.live(workspace_id=workspace_id, session_id=session_id)
             if entry.action == "rebind" and entry.target
         )
 
     def count(self) -> int:
         return len(self.live())
 
-    def retract(self, capability: str, *, reason: str = "") -> bool:
+    def retract(self, capability: str, *, reason: str = "", workspace_id: str = "",
+                session_id: str = "") -> bool:
         """Record retirement as a fact, then update the local read model.
 
         The one retirement neither supersession nor expiry covers: no newer verdict is
@@ -147,19 +158,20 @@ class EvolutionDistilledKnowledgeStore:
         if not name:
             return False
         with self._lock:
-            current = self._entries.get(name)
+            current = self._entries.get((workspace_id, session_id, name))
         if current is None:
             return False
         event = EvolutionEvent.create(
             EvolutionEventType.KNOWLEDGE_RETRACTED,
             context=EvolutionContext(
                 profile_id=self._profile_id,
+                workspace_id=current.workspace_id, session_id=current.session_id,
                 decision_id=current.verdict_id,
                 correlation_id=current.verdict_id,
             ),
             payload={"capability": name, "reason": str(reason or "")},
             producer="evolution.knowledge_projection",
-            privacy_class="profile",
+            privacy_class=current.privacy_class,
             dedup_key=f"knowledge.retracted:{name}:{current.verdict_id}",
         )
         inserted = bool(self._event_store.append(event))
@@ -185,13 +197,25 @@ class EvolutionDistilledKnowledgeStore:
                 target=str(payload.get("target") or ""),
                 environment_id=str(payload.get("environment_id") or ""),
                 created_at=float(payload.get("created_at") or event.occurred_at),
+                workspace_id=event.context.workspace_id,
+                session_id=event.context.session_id,
+                turn_id=event.context.turn_id,
+                privacy_class=event.privacy_class,
             )
             if entry.capability and entry.knowledge:
                 # Supersession, not append: the teacher's latest conclusion about a
                 # capability is its conclusion, keyed by capability.
-                self._entries[entry.capability] = entry
+                # Workspace-private events without an owner are inadmissible.
+                if event.privacy_class in {"workspace", "session"} and not entry.workspace_id:
+                    return
+                if event.privacy_class == "session" and not entry.session_id:
+                    return
+                owner_session = entry.session_id if event.privacy_class == "session" else ""
+                self._entries[(entry.workspace_id, owner_session, entry.capability)] = entry
         elif event.event_type == EvolutionEventType.KNOWLEDGE_RETRACTED:
-            self._entries.pop(str(payload.get("capability") or ""), None)
+            owner_session = event.context.session_id if event.privacy_class == "session" else ""
+            self._entries.pop((event.context.workspace_id, owner_session,
+                               str(payload.get("capability") or "")), None)
 
 
 __all__ = [

@@ -177,6 +177,54 @@ def test_resolve_explicit_session_not_found_uses_base() -> None:
     assert engine is base
 
 
+@pytest.mark.asyncio
+async def test_resume_uses_owning_engine_and_serializes_with_its_turns(tmp_path: Path) -> None:
+    import asyncio
+    from leapflow.daemon.session_registry import WorkspaceMismatchError
+    from leapflow.storage.conversation_store import DuckDBConversationStore
+    from test_agent_execution import _owned_engine, _OwnedCaptureLLM
+
+    base, semantic = _owned_engine(tmp_path, _OwnedCaptureLLM(["unused"]))
+    store = DuckDBConversationStore(tmp_path / "resume.duckdb")
+    base.set_conversation_store(store)
+    coordinator = SessionCoordinator()
+    ctx = SimpleNamespace(engine=base, settings=base._settings, _conversation_store=store)
+    try:
+        for sid in ("a", "b"):
+            workspace = tmp_path / sid
+            workspace.mkdir()
+            store.create_session(sid, cwd=str(workspace))
+            store.append_message(sid, "user", f"request {sid}", metadata={"turn_id": sid})
+            store.append_message(sid, "assistant", f"answer {sid}", metadata={"turn_id": sid, "message_kind": "final"})
+            store.append_message(sid, "tool", f"private evidence {sid}", tool_name="file_read")
+        assert await coordinator.resume(ctx, "a") == {"found": True, "session_id": "a"}
+        assert await coordinator.resume(ctx, "b") == {"found": True, "session_id": "b"}
+        registry = coordinator.registry
+        a, b = registry.get("a"), registry.get("b")
+        assert a.engine is not b.engine and a.engine is not base
+        assert not base._current_session_id and not base._wm.as_chat_messages()
+        for owned, sid in ((a, "a"), (b, "b")):
+            assert owned.workspace_root == (tmp_path / sid).resolve()
+            assert [m["content"] for m in owned.engine._wm.completed_dialogue()] == [f"request {sid}", f"answer {sid}"]
+            assert [m["content"] for m in owned.engine._session_evidence.values()] == [f"private evidence {sid}"]
+        with pytest.raises(WorkspaceMismatchError):
+            await registry.acquire("a", workspace_root=tmp_path / "b")
+        async with a.lock:
+            resumed = asyncio.create_task(coordinator.resume(ctx, "a"))
+            await asyncio.sleep(0)
+            assert not resumed.done()
+        assert (await resumed)["found"] is True
+        store.create_session("unbound")
+        for sid in ("missing", "unbound", ""):
+            assert await coordinator.resume(ctx, sid) == {"found": False, "session_id": sid}
+            assert registry.get(sid) is None
+    finally:
+        if coordinator.registry is not None:
+            await coordinator.registry.drain_background()
+        store.close()
+        semantic.close()
+
+
 # ── get_detail: workspace mismatch ───────────────────────────────────────────
 
 
@@ -234,7 +282,7 @@ async def test_get_detail_store_unavailable() -> None:
 
     result = await coord.get_detail(ctx, settings, "s1")
     assert result["ok"] is False
-    assert result["code"] == "store_unavailable"
+    assert result["code"] == "not_found"  # Neither persisted nor exact local evidence exists.
 
 
 # ── _collect_session_artifacts ───────────────────────────────────────────────
@@ -335,3 +383,46 @@ def test_session_workspace_mismatch_detects_real_diff() -> None:
     result = coord._session_workspace_mismatch(session, workspace)
     assert result is not None
     assert result["session_id"] == "s1"
+
+
+@pytest.mark.asyncio
+async def test_exact_evidence_selection_preserves_scope_and_truncation(tmp_path):
+    from leapflow.storage.conversation_store import DuckDBConversationStore
+    from test_agent_execution import _owned_engine, _OwnedCaptureLLM
+
+    engine, semantic = _owned_engine(tmp_path, _OwnedCaptureLLM(["answer"]))
+    store = DuckDBConversationStore(tmp_path / "evidence.duckdb")
+    engine.set_conversation_store(store)
+    coordinator = SessionCoordinator()
+    ctx = SimpleNamespace(engine=engine, _conversation_store=store)
+    try:
+        await engine.run("Read the document")
+        session = engine._current_session_id
+        owned = store.append_message(session, "tool", "Section 2: retained result", tool_name="file_read",
+            metadata={"turn_id": engine._current_turn_id, "truncated": True, "result_status": "succeeded"})
+        store.create_session("foreign", cwd=str(tmp_path / "other"))
+        foreign = store.append_message("foreign", "tool", "Foreign secret", tool_name="file_read")
+        result = await coordinator.get_detail(ctx, engine._settings, session,
+            workspace_root=str(tmp_path), message_ids=[owned.message_id, foreign.message_id])
+        assert result["ok"]
+        assert [message["message_id"] for message in result["messages"]] == [owned.message_id]
+        assert result["missing_message_ids"] == [foreign.message_id]
+        assert result["messages"][0]["metadata"]["truncated"] is True
+        assert result["messages"][0]["metadata"]["result_status"] == "succeeded"
+        refused = await coordinator.get_detail(ctx, engine._settings, "foreign",
+            workspace_root=str(tmp_path), message_ids=[foreign.message_id])
+        assert refused["code"] == "workspace_mismatch"
+        assert "Foreign secret" not in str(result)
+        engine._session_persistence.retain_evidence(session, "Local-only excerpt", message_id="local-exact")
+        ctx._conversation_store = None
+        local = await coordinator.get_detail(ctx, engine._settings, session,
+            workspace_root=str(tmp_path), message_ids=["local-exact", "missing"])
+        assert local["ok"] and [m["content"] for m in local["messages"]] == ["Local-only excerpt"]
+        assert local["missing_message_ids"] == ["missing"]
+        absent = await coordinator.get_detail(ctx, engine._settings, "foreign",
+            workspace_root=str(tmp_path), message_ids=["local-exact"])
+        assert absent["code"] == "not_found"
+    finally:
+        await engine.drain_background()
+        store.close()
+        semantic.close()

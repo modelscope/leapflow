@@ -129,8 +129,8 @@ class NarrativeProvider:
         workspace_path: Optional[str] = None,
     ) -> None:
         self._memory_dir = memory_dir
-        self._workspace_path = workspace_path
-        self._workspace_hash = _workspace_hash(workspace_path) if workspace_path else None
+        self._workspace_path = str(Path(workspace_path).expanduser().resolve()) if workspace_path else None
+        self._workspace_hash = _workspace_hash(self._workspace_path) if self._workspace_path else None
 
     @property
     def name(self) -> str:
@@ -175,13 +175,14 @@ class NarrativeProvider:
 
     async def insert(self, entry: MemoryEntry) -> str:
         """Append entry as a bullet point to the appropriate MEMORY.md section."""
-        self._ensure_dirs()
         section_name = _KIND_SECTION.get(entry.kind, "Notes")
-        scope = entry.metadata.get("scope", "global")
-        target_dir = (
-            self._workspace_dir if scope == "workspace" and self._workspace_dir
-            else self._global_dir
-        )
+        metadata = entry.metadata or {}
+        root = str(metadata.get("workspace_root") or "")
+        scope = metadata.get("scope", "workspace" if root else "global")
+        target_dir = self._scope_directory(scope, root)
+        if scope == "workspace":
+            entry.metadata = {**metadata, "scope": scope,
+                              "workspace_root": str(Path(root or self._workspace_path).resolve())}
         index_path = target_dir / "MEMORY.md"
 
         section_header = f"## {section_name}"
@@ -223,13 +224,14 @@ class NarrativeProvider:
         seen_content: set = set()
 
         # Search index files first (higher priority)
-        for scope, directory in self._iter_scopes():
+        for scope, directory in self._iter_scopes(query.workspace_root):
             index_path = directory / "MEMORY.md"
             index_text = _read_text(index_path)
             if index_text:
                 self._search_text(
                     index_text, query.keywords, results, seen_content,
-                    source=f"{scope}/MEMORY.md",
+                    source=f"{scope}/MEMORY.md", workspace_root=query.workspace_root or self._workspace_path or "",
+                    scope=scope,
                 )
 
             # Search topic files (lazy load)
@@ -241,6 +243,7 @@ class NarrativeProvider:
                         self._search_text(
                             topic_text, query.keywords, results, seen_content,
                             source=f"{scope}/topics/{topic_file.name}",
+                            workspace_root=query.workspace_root or self._workspace_path or "", scope=scope,
                         )
 
         results.sort(key=lambda e: e.score, reverse=True)
@@ -267,6 +270,21 @@ class NarrativeProvider:
                 parts.append(f"## Project Memory\n{ws_index.strip()}")
 
         return "\n\n".join(parts)
+
+    def mandatory_context(self, *, workspace_root: str = "") -> str:
+        """Admit explicit preference/safety sections, not facts or task summaries."""
+        parts: list[str] = []
+        for scope, directory in self._iter_scopes(workspace_root):
+            admitted: list[str] = []
+            active = False
+            for line in _read_text(directory / "MEMORY.md").splitlines():
+                if line.startswith("## "):
+                    active = line[3:].strip() in {"User Preferences", "Safety Constraints"}
+                if active:
+                    admitted.append(line)
+            if admitted:
+                parts.append(f"### Applicable {scope} preferences and safety\n" + "\n".join(admitted))
+        return "\n\n".join(parts)[:8192]
 
     # ── Lifecycle hooks (no-op for narrative) ──
 
@@ -328,12 +346,16 @@ class NarrativeProvider:
         import asyncio
         import json
 
+        from leapflow.tools.execution_context import current_tool_context
+
+        context = current_tool_context()
+        root = str(getattr(context, "workspace_root", "") or self._workspace_path or "")
         if tool_name == "narrative_read":
             scope = args.get("scope", "global")
-            directory = (
-                self._workspace_dir if scope == "workspace" and self._workspace_dir
-                else self._global_dir
-            )
+            try:
+                directory = self._scope_directory(scope, root)
+            except ValueError as exc:
+                return json.dumps({"ok": False, "error": str(exc)})
             text = _read_text(directory / "MEMORY.md")
             return json.dumps({"content": text or "(empty)"}, ensure_ascii=False)
 
@@ -349,8 +371,12 @@ class NarrativeProvider:
             entry = MemoryEntry(
                 kind=kind,
                 content=content[:2000],
-                metadata={"scope": scope},
+                metadata={"scope": scope, **({"workspace_root": root} if scope == "workspace" else {})},
             )
+            try:
+                self._scope_directory(scope, root)
+            except ValueError as exc:
+                return json.dumps({"ok": False, "error": str(exc)})
             try:
                 loop = asyncio.get_running_loop()
                 loop.create_task(self.insert(entry))
@@ -362,11 +388,25 @@ class NarrativeProvider:
 
     # ── Internal ──
 
-    def _iter_scopes(self):
-        """Yield (scope_name, directory) pairs for search iteration."""
+    def _scope_directory(self, scope: str, workspace_root: str = "") -> Path:
+        """Resolve each caller's scope without mutating a shared provider binding."""
+        if scope == "global":
+            return self._global_dir
+        if scope != "workspace":
+            raise ValueError("scope must be global or workspace")
+        root = workspace_root or self._workspace_path
+        if not root:
+            raise ValueError("workspace scope requires an owning workspace")
+        root = str(Path(root).expanduser().resolve())
+        return self._memory_dir / "workspaces" / _workspace_hash(root)
+
+    def _iter_scopes(self, workspace_root: str = ""):
+        """Yield only global and the caller's workspace, never another binding."""
         yield "global", self._global_dir
-        if self._workspace_dir is not None and self._workspace_dir.exists():
-            yield "workspace", self._workspace_dir
+        if workspace_root or self._workspace_path:
+            directory = self._scope_directory("workspace", workspace_root)
+            if directory.exists():
+                yield "workspace", directory
 
     def _search_text(
         self,
@@ -376,6 +416,8 @@ class NarrativeProvider:
         seen: set,
         *,
         source: str,
+        workspace_root: str = "",
+        scope: str = "global",
     ) -> None:
         """Extract matching lines/paragraphs from text content."""
         text_lower = text.lower()
@@ -402,5 +444,6 @@ class NarrativeProvider:
                     kind=MemoryKind.FACT,
                     content=clean,
                     score=score,
-                    metadata={"source": source},
+                    metadata={"source": source, "scope": scope,
+                              **({"workspace_root": workspace_root} if scope == "workspace" else {})},
                 ))

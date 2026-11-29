@@ -955,8 +955,8 @@ def test_web_fetch_is_read_only_for_the_execution_ledger() -> None:
     assert policy not in _SIDE_EFFECT_STOP_POLICIES
 
 
-def test_web_fetch_is_disclosed_in_the_core_tier() -> None:
-    """A network capability the model cannot see is why it fell back to shell."""
+def test_web_fetch_is_discoverable_but_not_bootstrap_callable() -> None:
+    """The compact index exposes network capability without unconditional schemas."""
     from leapflow.engine.context.context_disclosure import DisclosurePlanner, DisclosureRuntimeState
     from leapflow.plugins import get_registry
     _tool_reg = get_registry()
@@ -967,7 +967,9 @@ def test_web_fetch_is_disclosed_in_the_core_tier() -> None:
         TOOL_DEFINITIONS, DisclosureRuntimeState(native_tools_enabled=True)
     )
     names = [item["function"]["name"] for item in plan.tool_definitions]
-    assert "web_fetch" in names
+    assert "web_fetch" not in names
+    assert "tool_describe" in names
+    assert "web_fetch" in {item["function"]["name"] for item in plan.catalog_definitions}
     assert "web_fetch" in TOOL_HANDLERS
 
 

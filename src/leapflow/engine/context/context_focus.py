@@ -291,31 +291,20 @@ class SessionFocusState:
         """Render a compact prompt block describing task focus and control events."""
         if self.active_focus is None and not self.recent_control_events and not resolution:
             return ""
-        lines = ["## Semantic Focus Plane"]
-        if self.active_focus is not None:
-            focus = self.active_focus
-            lines.append("Current task focus:")
-            lines.append(f"- Target: {focus.canonical_name}")
-            lines.append(f"- Type: {focus.kind}")
+        lines = ["## Historical resource candidates"]
+        for focus in self.task_focus_candidates()[:6]:
+            lines.append(f"- {focus.kind}: {focus.canonical_name} "
+                         f"(source_id={focus.entity_id}, turn={focus.last_task_turn})")
             if focus.evidence_refs:
-                lines.append(f"- Evidence refs: {', '.join(focus.evidence_refs[:4])}")
-        else:
-            lines.append("Current task focus: (none established)")
-        if resolution and resolution.target_id:
-            lines.append("Resolved user reference:")
-            lines.append(
-                f"- {resolution.target_kind or 'target'} -> {resolution.target_name} "
-                f"({resolution.plane.value}, confidence={resolution.confidence:.2f})"
-            )
-        elif resolution and resolution.needs_clarification:
-            lines.append(f"Reference ambiguity: {resolution.reason}")
+                lines.append(f"  Source references: {', '.join(focus.evidence_refs[:4])}")
         if self.recent_control_events:
             lines.append("Recent control-plane events (runtime settings, not task targets unless explicitly requested):")
             for event in self.recent_control_events[-3:]:
                 lines.append(f"- {event.user_visible_summary}")
         lines.append(
-            "Use Current task focus for deictic task references such as 'the above paper'; "
-            "use control-plane events only when the user explicitly asks about runtime settings."
+            "These are historical candidates, not resolved references or active-task evidence. "
+            "Interpret the current request independently; select a candidate only when warranted, "
+            "and clarify ambiguity. Runtime settings are not overridden by earlier task resources."
         )
         return "\n".join(lines)
 

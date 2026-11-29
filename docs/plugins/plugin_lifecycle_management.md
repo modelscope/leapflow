@@ -18,7 +18,8 @@
 | **Generation Counter** | Module-level monotonic integer; each new PluginFiber receives a unique generation. Engine caches key on `(id(plugin), generation)` to detect reloads. |
 | **ScopedRegistry** | Composition wrapper (`plugins/scoped_registry.py`) that binds PluginFibers to the underlying ToolPluginRegistry so dispose == unregister. |
 | **Publish** | `ToolPluginRegistry.publish_plugin_tools(plugin)` — how a plugin registered after boot (install, hot-reload) enters the live catalog and handler table without a full reassemble. |
-| **Per-turn snapshot** | Each engine turn copies `dict(registry.tool_handlers)` at turn start. Mid-turn reload/disable cannot disrupt in-flight execution. |
+| **Per-turn snapshot** | Each engine turn captures catalog and handlers at turn start. Discovery and exact schema activation resolve within that owning frame, including child restrictions; mid-turn reload/disable cannot replace in-flight handlers. |
+| **Callable disclosure** | Published tools remain in the compact index, but execution requires active schema disclosure. `tool_describe` activates the exact tool within the current turn; registration alone grants no callability. |
 | **ApprovalGate** | Security gate classifying mutation actions at `RiskLevel.HIGH` with `allow_permanent=False` (`security/risk.py`). |
 | **PluginHealthProducer** | Monitor-subsystem producer emitting `Finding` alerts on trust degradation or error-rate spike (advisory only). |
 | **PluginAdvisor** | Stateless scoring engine computing promote/investigate/demote recommendations from trust + stats. |
@@ -140,6 +141,26 @@ A plugin's state is the **composition** of three independent axes: Runtime, Trus
 | **Self-protection** | `self_management` plugin refuses self-disable | N/A |
 
 ---
+
+### 2.1 Demand-driven admission and cache integrity
+
+`agent.admission_policy` defaults to `demand_driven`; `legacy` is a disclosure-only rollback.
+`x_leapflow.disclosure` explicitly declares `bootstrap` or `on_demand` (default). Risk and
+schema cost do not imply bootstrap admission. Ordinary discovery exposes `self_describe`,
+`tool_search`, `tool_describe`, and `capability_expand`; policy-required emergency controls
+remain available and observation/reflex paths are unchanged. Activation never bypasses the
+approval or trust matrix below. A current validated plan or explicitly invoked skill may
+preload its exact dependencies, not tools merely used by a previous task.
+
+Native and text-fallback execution enforce the same callable set. An unloaded registered
+tool returns recoverable `capability_unavailable` feedback, not a provider failure. Genuine
+schema activation updates disclosure metadata and resume snapshots, and signals
+`schema_changed` to revoke prefix enforcement while commitment status remains monotonic.
+Catalog/prompt bytes remain stable absent structural mutations. Historical tool bodies and
+discretionary knowledge stay behind targeted, workspace/session-scoped retrieval; mandatory
+applicable safety/preferences remain independently available. Successful execution alone
+receives no task-benefit reward. Turn persistence and learning consume captured originating
+outcomes; refused, failed, and cancelled work is auditable, not completed work.
 
 ## 3. Governance Matrix
 

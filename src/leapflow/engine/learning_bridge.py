@@ -13,7 +13,11 @@ access reads the engine's *live* mutable state (stores injected at runtime via
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+
+from leapflow.engine.agent_loop import TurnOutcome
+from leapflow.engine.tools.tool_execution import result_tier
 import time
 from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List
 
@@ -174,7 +178,7 @@ class LearningBridge:
         except Exception:
             logger.debug("memory nudge check failed", exc_info=True)
 
-    async def _post_turn_review(self, messages: List[Dict[str, Any]], final_content: str) -> None:
+    async def _post_turn_review(self, outcome: TurnOutcome) -> None:
         """Background post-turn review: detect memorable patterns and persist episodes.
 
         Scans the turn's tool calls for interesting patterns (successes, failures)
@@ -186,51 +190,40 @@ class LearningBridge:
         # measures idle time from the end of this turn.
         self._last_turn_end = time.monotonic()
 
-        # Periodic memory nudge check.
-        await self._maybe_nudge(messages)
+        # Deferred review uses only captured turn identity and evidence.
+        if outcome.status != "completed":
+            return
         try:
             tool_actions: List[Dict[str, Any]] = []
-            for msg in messages:
-                if msg.get("role") == "assistant":
-                    for tc in msg.get("tool_calls") or []:
-                        fn = tc.get("function", {})
-                        tool_actions.append(
-                            {
-                                "tool": fn.get("name", ""),
-                                "args_preview": fn.get("arguments", "")[:100],
-                            }
-                        )
+            for record in outcome.executions:
+                tool_actions.append({
+                    "tool": record.tool_name,
+                    "args_preview": json.dumps(record.arguments, default=str)[:100],
+                    "result_tier": result_tier(record.result),
+                })
 
             if not tool_actions:
                 return
 
-            has_success = any(
-                '"ok": true' in m.get("content", "") or '"ok":true' in m.get("content", "")
-                for m in messages
-                if m.get("role") in ("tool", "user")
-            )
-            has_failure = any(
-                '"ok": false' in m.get("content", "") or '"ok":false' in m.get("content", "")
-                for m in messages
-                if m.get("role") in ("tool", "user")
-            )
-
-            reward = 0.5
-            if has_success and not has_failure:
-                reward = 1.0
-            elif has_failure and not has_success:
-                reward = -0.5
+            tiers = [action["result_tier"] for action in tool_actions]
+            has_success = "succeeded" in tiers
+            has_failure = "failed" in tiers
+            # Execution success is not evidence of task usefulness.
+            reward = -0.5 if has_failure and not has_success else 0.0
 
             skill_name = tool_actions[0]["tool"] if tool_actions else "unknown"
-            episode_context = {"final_content_preview": final_content[:200]}
-            episode_context.update(self._engine._usage_tracker.to_learning_signal())
-            episode_context.update(
-                build_adaptive_learning_signal(self._engine._last_context_snapshot or {})
-            )
+            episode_context = {
+                "final_content_preview": outcome.final_answer[:200],
+                "session_id": outcome.scope.session_id, "workspace_root": outcome.workspace_root,
+                "turn_id": outcome.turn_id, "terminal_status": outcome.status,
+                "task_usefulness": "unverified",
+            }
+            episode_context.update(json.loads(outcome.usage_json))
+            episode_context.update(build_adaptive_learning_signal(json.loads(outcome.context_json)))
             episode = self._engine._evolution.record_episode(
                 skill_name=f"turn_{skill_name}",
                 actions=tool_actions[:10],
-                outcome="completed" if has_success else "mixed",
+                outcome="executed" if has_success and not has_failure else "mixed",
                 reward=reward,
                 context=episode_context,
             )
@@ -239,7 +232,7 @@ class LearningBridge:
             self._bridge_to_experience_store(
                 episode, tool_actions, reward, has_success, has_failure
             )
-            self._emit_episode_event(episode, reward)
+            await self._emit_episode_event(episode, reward, outcome)
         except Exception:
             logger.debug("post_turn_review failed (episode)", exc_info=True)
 
@@ -279,30 +272,33 @@ class LearningBridge:
                 predicted_effect="",
                 actual_effect=episode.outcome,
                 delta=abs(reward),
-                grade_label="helpful" if has_success and not has_failure else "mixed",
+                grade_label="unverified" if has_success and not has_failure else "mixed",
             )
         except Exception:
             logger.debug("experience_store.store failed", exc_info=True)
 
-    def _emit_episode_event(self, episode: Any, reward: float) -> None:
-        """Emit high-value episodes to EventBus for active learning consumption."""
+    async def _emit_episode_event(self, episode: Any, reward: float, outcome: TurnOutcome) -> None:
+        """Emit within the owned review task, retaining the originating scope."""
         if episode is None or self._engine._event_bus is None:
             return
         threshold = getattr(self._engine._settings, "episode_emit_reward_threshold", 0.8)
         if abs(reward) < threshold:
             return
         try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(
-                self._engine._event_bus.handle_event(
-                    "learning.episode_recorded",
-                    {
-                        "skill_name": episode.skill_name,
-                        "reward": episode.reward,
-                        "actions": [a.get("tool", "") for a in episode.actions[:5]],
-                        "outcome": episode.outcome,
-                    },
-                )
+            await self._engine._event_bus.handle_event(
+                "learning.episode_recorded",
+                {
+                    "skill_name": episode.skill_name,
+                    "reward": episode.reward,
+                    "actions": [a.get("tool", "") for a in episode.actions[:5]],
+                    "outcome": episode.outcome,
+                    "profile_id": outcome.scope.profile_id,
+                    "workspace_id": outcome.scope.workspace_id,
+                    "workspace_root": outcome.workspace_root,
+                    "session_id": outcome.scope.session_id,
+                    "turn_id": outcome.turn_id,
+                    "terminal_status": outcome.status,
+                },
             )
         except RuntimeError:
             pass

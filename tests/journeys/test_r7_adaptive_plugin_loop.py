@@ -135,10 +135,13 @@ async def test_r7_adaptive_plugin_closed_loop(journeys: JourneyFactory) -> None:
         script=scripted(
             tool_call("missing_json_pretty_e2e", text='{"b":2,"a":1}'),
             answer("Observed the missing JSON pretty tool."),
+            tool_call("tool_describe", tool_name="plugin_install"),
             tool_call("plugin_install", plugin_id=PLUGIN_ID, code=PLUGIN_CODE, version_label="r7"),
             answer("Installed json pretty plugin."),
+            tool_call("tool_describe", tool_name=TOOL_NAME),
             tool_call(TOOL_NAME, text='{"b":2,"a":1}'),
             answer("Formatted JSON with the new plugin."),
+            tool_call("tool_describe", tool_name="plugin_remove"),
             tool_call("plugin_remove", plugin_id=PLUGIN_ID, delete_source=True),
             answer("Removed json pretty plugin."),
         ),
@@ -185,7 +188,9 @@ async def test_r7_adaptive_plugin_closed_loop(journeys: JourneyFactory) -> None:
             session_id=SESSION,
             workspace=str(workspace),
         )
-        assert _completed(events, TOOL_NAME), [event.type for event in events]
+        assert _completed(events, "tool_describe"), [event.type for event in events]
+        assert any(event.type == "tool_complete" and event.content == TOOL_NAME
+                   and (event.metadata or {}).get("ok") is True for event in events), events
 
     with journey.phase("disable: registry strategy removes the plugin from selection"):
         disabled = await client.command_execute(

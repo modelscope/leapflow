@@ -108,6 +108,11 @@ async def test_r6_daemon_lifecycle(journeys: JourneyFactory) -> None:
         deadline_s=120.0,
         max_llm_calls=10,
         max_llm_tokens=160_000,
+        skill_tools={
+            "r6-install": ("plugin_install",),
+            "r6-echo": ("fixture_echo",),
+            "r6-remove": ("plugin_remove",),
+        },
     )
     workspace_path = journey.workspace("life")
     workspace = str(workspace_path)
@@ -160,7 +165,7 @@ async def test_r6_daemon_lifecycle(journeys: JourneyFactory) -> None:
     with journey.phase("serving: install and invoke a restricted DSH plugin"):
         installed = await _turn(
             client,
-            "Install the hermetic DSH echo plugin from this workspace.",
+            "/r6-install Install the hermetic DSH echo plugin from this workspace.",
             workspace,
         )
         assert _completed(installed, "plugin_install"), [event.type for event in installed]
@@ -172,7 +177,7 @@ async def test_r6_daemon_lifecycle(journeys: JourneyFactory) -> None:
 
         invoked = await _turn(
             client,
-            "Invoke fixture_echo with the text before restart.",
+            "/r6-echo Invoke fixture_echo with the text before restart.",
             workspace,
         )
         assert _completed(invoked, "fixture_echo"), [event.type for event in invoked]
@@ -286,7 +291,7 @@ async def test_r6_daemon_lifecycle(journeys: JourneyFactory) -> None:
                 calls = journey.proxy.stats.call_count
                 invoked = await _turn(
                     fresh_client,
-                    "Invoke fixture_echo with the text after restart.",
+                    "/r6-echo Invoke fixture_echo with the text after restart.",
                     workspace,
                 )
                 assert _completed(invoked, "fixture_echo"), [
@@ -297,7 +302,10 @@ async def test_r6_daemon_lifecycle(journeys: JourneyFactory) -> None:
                 assert len(resumed_calls) == 2, "Rediscovery must not consume recovery attempts"
                 # Restart loads the persisted service declaration alongside the
                 # DSH wrapper. Both must be discoverable through the live catalog.
-                assert {"fixture_echo", "model_describe", "model_query"} <= set(resumed_calls[0]["tools"])
+                assert "fixture_echo" in resumed_calls[0]["tools"]
+                assert "plugin_install" not in resumed_calls[0]["tools"]
+                assert "model_query" not in resumed_calls[0]["tools"]
+                assert "model_query" in json.dumps(resumed_calls[0]["messages"])
 
             with journey.phase("specialist continuity: declaration reloads without carrying session consent"):
                 shown = await fresh_client.command_execute("config", "llm services show fixture", session_id=SESSION)
@@ -315,7 +323,7 @@ async def test_r6_daemon_lifecycle(journeys: JourneyFactory) -> None:
             with journey.phase("DSH cleanup: removal deletes wrapper and managed bundle"):
                 removed = await _turn(
                     fresh_client,
-                    "Remove the hermetic DSH echo plugin completely.",
+                    "/r6-remove Remove the hermetic DSH echo plugin completely.",
                     workspace,
                 )
                 assert _completed(removed, "plugin_remove"), [

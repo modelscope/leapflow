@@ -452,6 +452,7 @@ class CalibrationManager:
         tool_error: bool = False,
         slash_command: bool = False,
         transform_retry: bool = False,
+        schema_changed: bool = False,
     ) -> bool:
         """Break prefix-commitment enforcement on a structural prefix disruption.
 
@@ -468,6 +469,7 @@ class CalibrationManager:
             tool_error=tool_error,
             slash_command=slash_command,
             transform_retry=transform_retry,
+            schema_changed=schema_changed,
         ):
             return False
         self._engine._prefix_commitment.break_commitment()

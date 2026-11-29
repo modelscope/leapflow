@@ -47,7 +47,12 @@ class BridgePlugin:
     # ── Internal helpers ──
 
     def _capability_catalog(self) -> List[Dict[str, Any]]:
-        """Resolve the live tool catalog."""
+        """Resolve the owning frame snapshot before the live discovery fallback."""
+        from leapflow.tools.execution_context import current_tool_context
+
+        context = current_tool_context()
+        if context is not None and context.capability_catalog is not None:
+            return context.capability_catalog()
         if self._capability_catalog_provider is not None:
             try:
                 catalog = self._capability_catalog_provider()
@@ -67,13 +72,9 @@ class BridgePlugin:
         )
 
         catalog = self._capability_catalog()
-        current_hash = hash(
-            tuple(
-                sorted(
-                    str(td.get("function", {}).get("name", "")) for td in catalog
-                )
-            )
-        )
+        import json
+
+        current_hash = hash(json.dumps(catalog, sort_keys=True, default=str))
         if self._index is None or current_hash != self._index_hash:
             entries = entries_from_tool_definitions(catalog)
             idx = ToolSearchIndex()
@@ -121,8 +122,20 @@ class BridgePlugin:
             func = td.get("function", {})
             name = str(func.get("name") or td.get("name") or "")
             if name == tool_name:
+                observations = []
+                if params.get("include_observations") is True:
+                    from leapflow.tools.execution_context import current_tool_context
+
+                    context = current_tool_context()
+                    reader = context.capability_knowledge if context is not None else None
+                    metadata = func.get("x_leapflow") or td.get("x_leapflow") or {}
+                    capabilities = list(metadata.get("provides_capabilities", ()))
+                    if reader is not None:
+                        observations = reader([name, *capabilities])
                 return {
+                    **({"observations": observations} if params.get("include_observations") is True else {}),
                     "ok": True,
+                    "activate_tools": [name],
                     "tool": {
                         "name": name,
                         "description": func.get("description", ""),
@@ -173,6 +186,7 @@ class BridgePlugin:
                 },
                 handler=self._tool_search_handler,
                 x_leapflow={
+                    "disclosure": "bootstrap",
                     "category": "bridge",
                     "risk_level": "read_only",
                     "schema_cost": "low",
@@ -186,8 +200,8 @@ class BridgePlugin:
                 description=(
                     "Get the full callable schema of a single tool by exact name. "
                     "Returns the tool's description, parameters, and metadata. "
-                    "Use after tool_search to inspect a specific tool before "
-                    "calling it."
+                    "Activates exactly this schema for the current turn. Known names "
+                    "can be described directly; use tool_search only when the name is unknown."
                 ),
                 parameters_schema={
                     "type": "object",
@@ -196,11 +210,16 @@ class BridgePlugin:
                             "type": "string",
                             "description": "Exact tool name to describe.",
                         },
+                        "include_observations": {
+                            "type": "boolean",
+                            "description": "Retrieve scoped historical capability observations for this exact tool (default false).",
+                        },
                     },
                     "required": ["tool_name"],
                 },
                 handler=self._tool_describe_handler,
                 x_leapflow={
+                    "disclosure": "bootstrap",
                     "category": "bridge",
                     "risk_level": "read_only",
                     "schema_cost": "low",

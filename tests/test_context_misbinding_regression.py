@@ -79,12 +79,12 @@ async def test_prompt_assembly_keeps_paper_focus_across_model_config_events(tmp_
         # Focus context is assembled into volatile_context (separated from
         # the byte-stable system prompt to preserve prefix-cache hits).
         ctx = assembly.volatile_context
-        assert "## Semantic Focus Plane" in ctx
-        assert "Current task focus" in ctx
+        assert "## Historical resource candidates" in ctx
+        assert "Current task focus" not in ctx
         assert "MiniCPM-O 4.5 Technical Report" in ctx
         assert "llm.model -> qwen3.8-max" in ctx
-        assert "Resolved user reference" in ctx
-        assert engine._last_disclosure_metadata["reference_resolution"]["target_name"] == "MiniCPM-O 4.5 Technical Report"
+        assert "Resolved user reference" not in ctx
+        assert engine._last_disclosure_metadata["reference_resolution"]["target_name"] == ""
     finally:
         lt.close()
 
@@ -118,11 +118,11 @@ async def test_full_turn_exposes_task_focus_not_control_model_to_provider(tmp_pa
         )
 
         assert answer == "MiniCPM deployment answer"
-        assert "## Semantic Focus Plane" in provider_context
+        assert "## Historical resource candidates" in provider_context
         assert "MiniCPM-O 4.5 Technical Report" in provider_context
         assert "Recent control-plane events" in provider_context
         assert "llm.model -> qwen3.8-max" in provider_context
-        assert "Use Current task focus for deictic task references" in provider_context
+        assert "Use Current task focus for deictic task references" not in provider_context
     finally:
         lt.close()
 
@@ -160,18 +160,14 @@ async def test_focus_block_survives_provider_message_preparation(tmp_path) -> No
         prepared = engine._prompt_assembler._prepare_llm_messages(messages, tools=None)
         joined = "\n".join(str(msg.get("content") or "") for msg in prepared)
 
-        assert "## Semantic Focus Plane" in joined
+        assert "## Historical resource candidates" in joined
         assert "MiniCPM-O 4.5 Technical Report" in joined
     finally:
         lt.close()
 
 
-async def test_prompt_assembly_resolves_to_task_entity_even_with_control_events(tmp_path) -> None:
-    """When task entities exist, they always take priority over control events.
-
-    The resolver no longer parses user text for keywords — it relies on
-    structured focus state priority: task_semantic > control_plane.
-    """
+async def test_model_setting_question_is_not_bound_to_historical_paper(tmp_path) -> None:
+    """Historical availability does not establish the current request's target."""
     engine, lt = _engine(tmp_path)
     try:
         engine._focus_state.record_focus(FocusEntity(
@@ -197,9 +193,7 @@ async def test_prompt_assembly_resolves_to_task_entity_even_with_control_events(
         )
 
         resolution = engine._last_disclosure_metadata["reference_resolution"]
-        # Task entity takes priority; control events are surfaced in prompt
-        # context but not as the resolution target when task entities exist.
-        assert resolution["plane"] == ContextPlane.TASK_SEMANTIC.value
-        assert resolution["target_name"] == "MiniCPM-O 4.5 Technical Report"
+        assert resolution["target_name"] == ""
+        assert resolution["confidence"] == 0.0
     finally:
         lt.close()

@@ -358,46 +358,78 @@ class TestCountConsecutiveToolFailures:
 
 
 class TestMergeExpandedToolSchemas:
+    def _dispatch(self):
+        disruptions = []
+        engine = _stub_engine()
+        engine._current_session_id = "own"
+        engine._calibration_manager = SimpleNamespace(
+            _maybe_break_commitment=lambda **flags: disruptions.append(flags))
+        engine._safe_tools_json = json.dumps
+        engine._last_disclosure_metadata = {}
+        dispatch = ToolDispatchEngine(engine)
+        catalog = [{"function": {"name": name, "parameters": {"type": "object"}}}
+                   for name in ("tool_describe", "file_read", "file_write")]
+        dispatch.bind_disclosure(catalog, catalog[:1])
+        return dispatch, catalog, disruptions
+
     def test_no_expansions_unchanged(self) -> None:
-        tools_kwarg = {"tools": [{"function": {"name": "shell"}}]}
-        result = ToolDispatchEngine._merge_expanded_tool_schemas(tools_kwarg, [])
-        assert result == tools_kwarg
+        dispatch, catalog, disruptions = self._dispatch()
+        existing = {"tools": catalog[:1]}
+        assert dispatch._merge_expanded_tool_schemas(existing, []) is existing
+        assert not disruptions
 
-    def test_adds_new_tool(self) -> None:
-        existing = {"tools": [{"function": {"name": "shell"}}]}
-        results = [
-            {
-                "result": {
-                    "ok": True,
-                    "expanded_tools": [{"function": {"name": "new_tool"}}],
-                }
-            }
-        ]
-        merged = ToolDispatchEngine._merge_expanded_tool_schemas(existing, results)
-        names = {td.get("function", {}).get("name") for td in merged["tools"]}
-        assert "shell" in names
-        assert "new_tool" in names
+    def test_exact_activation_uses_catalog_not_returned_schema(self) -> None:
+        dispatch, catalog, disruptions = self._dispatch()
+        result = [{"name": "tool_describe", "result": {
+            "ok": True, "activate_tools": ["file_read", "filtered_out"],
+            "expanded_tools": [{"function": {"name": "file_write"}}],
+        }}]
+        merged = dispatch._merge_expanded_tool_schemas({"tools": catalog[:1]}, result)
+        assert merged["tools"] == catalog[:2]
+        assert dispatch._capability_unavailable("file_read") is None
+        assert dispatch._capability_unavailable("file_write")["discovery"] == {
+            "tool": "tool_describe", "arguments": {"tool_name": "file_write"}}
+        assert disruptions == [{"schema_changed": True}]
+        assert dispatch._engine._last_disclosure_metadata["tools"] == ["tool_describe", "file_read"]
+        assert json.loads(dispatch._engine._last_tool_definitions_json) == catalog[:2]
 
-    def test_does_not_duplicate_existing(self) -> None:
-        existing = {"tools": [{"function": {"name": "shell"}}]}
-        results = [
-            {
-                "result": {
-                    "ok": True,
-                    "expanded_tools": [{"function": {"name": "shell"}}],
-                }
-            }
-        ]
-        merged = ToolDispatchEngine._merge_expanded_tool_schemas(existing, results)
-        assert len(merged["tools"]) == 1
+    def test_unloaded_known_tool_is_not_an_unknown_capability_observation(self) -> None:
+        from leapflow.learning.capability_observation import CapabilityObservationBuffer
 
-    def test_skips_failed_expand_results(self) -> None:
-        existing = {"tools": [{"function": {"name": "shell"}}]}
+        dispatch, _, _ = self._dispatch()
+        known = dispatch._capability_unavailable("file_read")
+        unknown = dispatch._capability_unavailable("missing_json_pretty_e2e")
+        buffer = CapabilityObservationBuffer()
+        assert not buffer.add_result(known)
+        assert buffer.add_result(unknown)
+        assert buffer.requirements()[0].capability == "missing_json_pretty_e2e"
+        assert unknown["failure_envelope"]["category"] == "capability_unavailable"
+        assert unknown["counts_as_failure"] is False
+        assert unknown["discovery"] == {"tool": "tool_search", "arguments": {"query": "missing_json_pretty_e2e"}}
+
+    def test_duplicate_activation_does_not_break_stable_schema(self) -> None:
+        dispatch, catalog, disruptions = self._dispatch()
+        existing = {"tools": catalog[:1]}
+        result = [{"name": "tool_describe", "result": {
+            "ok": True, "activate_tools": ["tool_describe"]}}]
+        assert dispatch._merge_expanded_tool_schemas(existing, result) is existing
+        assert not disruptions
+
+    def test_failed_and_untrusted_producers_do_not_activate(self) -> None:
+        dispatch, catalog, disruptions = self._dispatch()
+        existing = {"tools": catalog[:1]}
         results = [
-            {"result": {"ok": False, "error": "failed"}},
+            {"name": "tool_describe", "result": {"ok": False, "activate_tools": ["file_read"]}},
+            {"name": "file_read", "result": {"ok": True, "activate_tools": ["file_write"]}},
         ]
-        merged = ToolDispatchEngine._merge_expanded_tool_schemas(existing, results)
-        assert len(merged["tools"]) == 1
+        assert dispatch._merge_expanded_tool_schemas(existing, results) is existing
+        assert not disruptions
+
+    def test_category_expansion_is_filtered_to_frame_catalog(self) -> None:
+        dispatch, catalog, _ = self._dispatch()
+        results = [{"name": "capability_expand", "result": {"ok": True,
+            "expanded_tools": [catalog[1], {"function": {"name": "foreign"}}]}}]
+        assert dispatch._merge_expanded_tool_schemas({"tools": catalog[:1]}, results)["tools"] == catalog[:2]
 
 
 # ── _expand_tools_kwarg_full ─────────────────────────────────────────
@@ -608,7 +640,7 @@ def test_admission_and_transcript_retention_use_real_engine_and_store(tmp_path):
         engine, memory = await _collaboration_engine(tmp_path)
         store = DuckDBConversationStore(tmp_path / "transcript.duckdb")
         engine.set_conversation_store(store)
-        store.create_session("own")
+        store.create_session("own", cwd=str(engine._settings.workspace_root))
         broadcasts = []
         engine._event_bus.subscribe(broadcasts.append)
         try:
@@ -622,7 +654,7 @@ def test_admission_and_transcript_retention_use_real_engine_and_store(tmp_path):
             engine._session_persistence._persist_message("own", "tool", "x" * 20_000,
                 tool_name="model_query", metadata=metadata)
             persisted = store.get_messages("own")[0]
-            assert len(persisted.content) == 8000
+            assert len(persisted.content) == 20_000
             assert persisted.metadata["collaboration_signal_receipts"] == rows
             from leapflow.engine.turn_usage import TurnUsageTracker
             engine._usage_tracker = TurnUsageTracker()

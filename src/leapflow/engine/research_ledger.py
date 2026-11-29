@@ -14,6 +14,7 @@ truncation + dedupe) so it stays small and high-signal.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
@@ -40,6 +41,7 @@ class ResearchLedger:
         self._decisions: List[str] = []
         self._next_step: str = ""
         self._on_change: Optional[Callable[[], None]] = None
+        self._provenance: Dict[str, Dict[str, Any]] = {}
 
     def set_change_listener(self, callback: Optional[Callable[[], None]]) -> None:
         """Install a listener fired after each successful note (e.g. persist)."""
@@ -51,8 +53,10 @@ class ResearchLedger:
         self._open_questions.clear()
         self._decisions.clear()
         self._next_step = ""
+        self._provenance.clear()
 
-    def note(self, kind: str, text: str) -> bool:
+    def note(self, kind: str, text: str, *, source_ids: tuple[str, ...] = (),
+             turn_id: str = "", session_id: str = "", workspace_root: str = "") -> bool:
         """Record a structured note. Returns False for invalid kind/empty text."""
         text = (text or "").strip()[: self.max_chars]
         if not text:
@@ -70,6 +74,14 @@ class ResearchLedger:
             self._next_step = text
         else:
             return False
+        if source_ids or turn_id or session_id or workspace_root:
+            self._provenance[text] = {
+                "source_ids": [str(source)[:200] for source in source_ids[:16]],
+                "turn_id": str(turn_id)[:200], "session_id": str(session_id)[:200],
+                "workspace_root": str(workspace_root)[:1024],
+                "adopted": True, "verified_fact": False,
+            }
+        self._enforce_total_capacity()
         if self._on_change is not None:
             self._on_change()
         return True
@@ -91,16 +103,17 @@ class ResearchLedger:
                 continue
             # No list buckets to evict; truncate next_step as last resort
             if self._next_step:
-                self._next_step = self._next_step[:self.max_chars]
+                self._provenance.pop(self._next_step, None)
+                self._next_step = self._next_step[:min(self.max_chars, self.max_total_chars)]
             break
+        retained = {*self._findings, *self._open_questions, *self._decisions, self._next_step}
+        self._provenance = {key: value for key, value in self._provenance.items() if key in retained}
 
     def _total_chars(self) -> int:
-        return (
-            sum(len(n) for n in self._findings)
-            + sum(len(n) for n in self._open_questions)
-            + sum(len(n) for n in self._decisions)
-            + len(self._next_step)
-        )
+        notes = [*self._findings, *self._open_questions, *self._decisions, self._next_step]
+        # Provenance is context too: budget it before persistence or rendering.
+        return sum(len(note) + len(json.dumps(self._provenance[note], ensure_ascii=False))
+                   if note in self._provenance else len(note) for note in notes)
 
     def _largest_bucket(self) -> List[str] | None:
         buckets = [self._findings, self._open_questions, self._decisions]
@@ -128,24 +141,34 @@ class ResearchLedger:
             self._findings or self._open_questions or self._decisions or self._next_step
         )
 
+    def _render_note(self, text: str) -> str:
+        provenance = self._provenance.get(text, {})
+        sources = provenance.get("source_ids", ())
+        owner = provenance.get("turn_id", "")
+        suffix = "; ".join(part for part in (
+            f"sources={', '.join(sources)}" if sources else "",
+            f"turn_id={owner}" if owner else "",
+        ) if part)
+        return f"{text} [{suffix}]" if suffix else text
+
     def render(self) -> str:
         """Compact, injectable block. Empty ledger renders to an empty string."""
         if self.is_empty:
             return ""
         lines = [
-            "## Research Ledger (task state; authoritative and preserved across compression)"
+            "## Research Ledger (explicitly adopted task notes; preserve sources, not independently verified facts)"
         ]
         if self._findings:
             lines.append("Findings:")
-            lines.extend(f"- {item}" for item in self._findings)
+            lines.extend(f"- {self._render_note(item)}" for item in self._findings)
         if self._open_questions:
             lines.append("Open questions:")
-            lines.extend(f"- {item}" for item in self._open_questions)
+            lines.extend(f"- {self._render_note(item)}" for item in self._open_questions)
         if self._decisions:
             lines.append("Decisions / excluded paths:")
-            lines.extend(f"- {item}" for item in self._decisions)
+            lines.extend(f"- {self._render_note(item)}" for item in self._decisions)
         if self._next_step:
-            lines.append(f"Next step: {self._next_step}")
+            lines.append(f"Next step: {self._render_note(self._next_step)}")
         return "\n".join(lines)
 
     def as_dict(self) -> Dict[str, Any]:
@@ -164,6 +187,8 @@ class ResearchLedger:
             "open_questions": list(self._open_questions),
             "decisions": list(self._decisions),
             "next_step": self._next_step,
+            "provenance": {key: {**value, "source_ids": list(value["source_ids"])}
+                           for key, value in self._provenance.items()},
         }
 
     def load_state(self, state: Optional[Dict[str, Any]]) -> None:
@@ -171,7 +196,19 @@ class ResearchLedger:
         self.reset()
         if not state:
             return
-        self._findings = [str(x) for x in state.get("findings", []) if str(x).strip()][-self.max_items:]
-        self._open_questions = [str(x) for x in state.get("open_questions", []) if str(x).strip()][-self.max_items:]
-        self._decisions = [str(x) for x in state.get("decisions", []) if str(x).strip()][-self.max_items:]
-        self._next_step = str(state.get("next_step", ""))
+        self._findings = [str(x)[:self.max_chars] for x in state.get("findings", []) if str(x).strip()][-self.max_items:]
+        self._open_questions = [str(x)[:self.max_chars] for x in state.get("open_questions", []) if str(x).strip()][-self.max_items:]
+        self._decisions = [str(x)[:self.max_chars] for x in state.get("decisions", []) if str(x).strip()][-self.max_items:]
+        self._next_step = str(state.get("next_step", ""))[:self.max_chars]
+        self._enforce_total_capacity()
+        retained = {*self._findings, *self._open_questions, *self._decisions, self._next_step}
+        for text, value in state.get("provenance", {}).items():
+            if text in retained and isinstance(value, dict):
+                self._provenance[text] = {
+                    "source_ids": [str(source)[:200] for source in value.get("source_ids", ())[:16]],
+                    "turn_id": str(value.get("turn_id", ""))[:200],
+                    "session_id": str(value.get("session_id", ""))[:200],
+                    "workspace_root": str(value.get("workspace_root", ""))[:1024],
+                    "adopted": True, "verified_fact": False,
+                }
+        self._enforce_total_capacity()

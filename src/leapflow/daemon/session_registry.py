@@ -105,6 +105,7 @@ class SessionRegistry:
         self._contexts: Dict[str, SessionExecutionContext] = {}
         self._primary_session_id: Optional[str] = None
         self._lock = asyncio.Lock()  # guards registry mutation
+        self._cleanup_tasks: set[asyncio.Task[Any]] = set()
 
     def _default_workspace_root(self) -> Path:
         settings = getattr(self._base, "_settings", None)
@@ -129,6 +130,8 @@ class SessionRegistry:
             if workspace_root else None
         )
         async with self._lock:
+            if len(self._cleanup_tasks) >= self._max_sessions:
+                await asyncio.gather(*tuple(self._cleanup_tasks), return_exceptions=True)
             self._evict_idle()
             existing = self._contexts.get(sid)
             if existing is not None:
@@ -139,8 +142,10 @@ class SessionRegistry:
             root = requested_root or self._default_workspace_root()
             if self._primary_session_id is None:
                 self._primary_session_id = sid
-            elif len(self._contexts) >= self._max_sessions:
+            if len(self._contexts) >= self._max_sessions:
                 self._evict_oldest()
+                if len(self._contexts) >= self._max_sessions:
+                    raise RuntimeError("All live sessions are busy; retry when a turn finishes")
             engine = self._build_engine(self._base, sid, self._build_wm(), root)
             ctx = SessionExecutionContext(sid, engine, root)
             self._contexts[sid] = ctx
@@ -151,18 +156,34 @@ class SessionRegistry:
             return
         now = time.monotonic()
         for sid in [s for s, c in self._contexts.items()
-                    if s != self._primary_session_id and (now - c.last_active) > self._idle_ttl_s]:
-            del self._contexts[sid]
+                    if s != self._primary_session_id and not c.lock.locked()
+                    and (now - c.last_active) > self._idle_ttl_s]:
+            self._dispose(self._contexts.pop(sid))
 
     def _evict_oldest(self) -> None:
         # Never evict the primary (base-engine) session.
         candidates: List[SessionExecutionContext] = [
-            c for s, c in self._contexts.items() if s != self._primary_session_id
+            c for s, c in self._contexts.items()
+            if s != self._primary_session_id and not c.lock.locked()
         ]
         if not candidates:
             return
         oldest = min(candidates, key=lambda c: (c.last_active, c.activity_seq))
-        del self._contexts[oldest.session_id]
+        self._dispose(self._contexts.pop(oldest.session_id))
+
+    def _dispose(self, context: SessionExecutionContext) -> None:
+        """Track bounded finalization cleanup when an idle engine leaves the registry."""
+        drain = getattr(context.engine, "drain_background", None)
+        if callable(drain):
+            task = asyncio.create_task(drain(timeout=0.1))
+            self._cleanup_tasks.add(task)
+            task.add_done_callback(self._cleanup_tasks.discard)
+
+    async def drain_background(self) -> None:
+        """Complete owned turn consumers before shared persistence is closed."""
+        drains = [ctx.engine.drain_background() for ctx in self._contexts.values()
+                  if callable(getattr(ctx.engine, "drain_background", None))]
+        await asyncio.gather(*drains, *tuple(self._cleanup_tasks), return_exceptions=True)
 
     def active_count(self) -> int:
         return len(self._contexts)

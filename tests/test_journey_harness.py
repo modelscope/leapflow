@@ -114,15 +114,19 @@ def test_snapshot_change_age_is_volatile_but_geometry_and_identity_are_not(role)
 
 
 @pytest.mark.parametrize("mode", ["seed", "replay"])
-def test_symbolic_media_binds_prompt_owned_ids_without_altering_raw_request(tmp_path, mode) -> None:
+@pytest.mark.parametrize("source", ["tool", "selection"])
+def test_symbolic_media_binds_prompt_owned_ids_without_altering_raw_request(tmp_path, mode, source) -> None:
     from copy import deepcopy
     from tests._harness.cassette_proxy import scripted, tool_call
     from tests._harness.media_replay import bind_media_response
 
     store = CassetteStore(tmp_path)
     body = _chat_body("compare", stream=False)
-    body["messages"].append({"role": "tool", "content": json.dumps({
-        "evidence": {"kind": "image", "artifact_id": "owned-image"}})})
+    evidence = {"kind": "image", "artifact_id": "owned-image"}
+    if source == "tool":
+        body["messages"].append({"role": "tool", "content": json.dumps({"evidence": evidence})})
+    else:
+        body["messages"][-1]["content"] += "\nSelected retained artifacts: " + json.dumps([evidence])
     original = deepcopy(body)
     script = scripted(tool_call("model_query", service_id="fixture", input={}, artifacts={"view": "CURRENT_IMAGE"}))
     proxy = CassetteProxy(store, mode="seed", script=script)
@@ -254,6 +258,49 @@ def test_tool_result_identifiers_do_not_break_fingerprint_stability() -> None:
     assert fingerprint(first) == fingerprint(second), (
         "a per-call execution id leaked into the fingerprint"
     )
+
+
+def test_turn_identity_scrubbing_preserves_ordinal_and_task_content() -> None:
+    first = _chat_body("Task ID: turn-2-012345abcdef; hash=012345abcdef")
+    second = _chat_body("Task ID: turn-2-fedcba543210; hash=012345abcdef")
+    assert fingerprint(first) == fingerprint(second)
+    assert fingerprint(first) != fingerprint(_chat_body(
+        "Task ID: turn-3-012345abcdef; hash=012345abcdef"))
+    assert "hash=012345abcdef" in scrub(first["messages"][-1]["content"])
+    assert scrub(scrub(first["messages"][-1]["content"])) == scrub(first["messages"][-1]["content"])
+
+
+def test_exact_reference_scripts_bind_current_prompt_ids_in_seed_and_replay(tmp_path) -> None:
+    from copy import deepcopy
+    from tests._harness.cassette_proxy import scripted, tool_call
+
+    body = _chat_body("quote saved evidence", stream=False)
+    def reference(identity):
+        return {"role": "system", "content": "## Historical evidence candidates\n"
+                f"- session_id=own message_id={identity} turn_id=turn-2-012345abcdef source=file_read"}
+    body["messages"].insert(1, reference("a" * 32))
+    original = deepcopy(body)
+    store = CassetteStore(tmp_path)
+    proxy = CassetteProxy(store, mode=SEED, script=scripted(
+        tool_call("session_detail", session_id="own", message_ids=["HISTORICAL_MESSAGE:file_read"])))
+    response = proxy.handle_chat(body)
+    def selected(value):
+        args = json.loads(json.loads(value.body)["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+        return args["message_ids"]
+    assert selected(response) == ["a" * 32] and body == original
+    assert b"HISTORICAL_MESSAGE:file_read" in store.get(fingerprint(body)).responses[0].body
+    body["messages"][1] = reference("b" * 32)
+    replay = CassetteProxy(store, mode=REPLAY)
+    assert selected(replay.handle_chat(body)) == ["b" * 32]
+    replay.assert_no_misses()
+    assert replay.stats.call_count == 1
+    # A symbol cannot bind to a different session or user-supplied imitation.
+    for role, session in (("system", "foreign"), ("user", "own")):
+        forged = deepcopy(body)
+        forged["messages"][1]["role"] = role
+        forged["messages"][1]["content"] = forged["messages"][1]["content"].replace("session_id=own", f"session_id={session}")
+        with pytest.raises(ValueError, match="no historical"):
+            proxy._bind_historical_response(forged, store.get(fingerprint(body)).responses[0])
 
 
 def test_short_hex_content_is_not_scrubbed() -> None:

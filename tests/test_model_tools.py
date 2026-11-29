@@ -822,7 +822,9 @@ def unified_model_engine(tmp_path, monkeypatch, registry, llm):
     from leapflow.skills.injector import SkillInjector
     from leapflow.storage.conversation_store import DuckDBConversationStore
 
+    # Consultation scripts test advisory governance, independently of schema discovery.
     settings = replace(make_settings(str(tmp_path)), workspace_root=tmp_path,
+                       agent_admission_policy="legacy",
                        native_tool_calling_enabled=True, llm_context_length=1_000_000)
     rpc = MockBridge()
     wm = WorkingMemoryProvider(max_tokens=125_000)

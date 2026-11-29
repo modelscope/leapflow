@@ -12,6 +12,7 @@ recorded.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import shutil
 import time
@@ -30,6 +31,7 @@ from tests._harness.cassette_proxy import (
     upstream_from_env,
 )
 from tests._harness.leapd import Leapd, journey_root, start_leapd
+from leapflow.layout import build_layout
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +180,7 @@ class JourneyFactory:
         max_llm_tokens: int = DEFAULT_MAX_LLM_TOKENS,
         requires_scripted_responses: bool = False,
         extra_env: dict[str, str] | None = None,
+        skill_tools: dict[str, tuple[str, ...]] | None = None,
         model: str = "cassette-model",
         profile: str = "default",
     ) -> Journey:
@@ -199,6 +202,8 @@ class JourneyFactory:
                 produce those, so the journey skips rather than failing for a
                 reason that has nothing to do with the product.
             extra_env: Additional ``LEAPFLOW_*`` overrides.
+            skill_tools: Profile-local SKILL.md fixtures declaring exact dependencies.
+                Only explicit slash invocation activates them through production dispatch.
             model: Model name recorded in cassette fingerprints.
             profile: Profile id to create and activate.
         """
@@ -228,6 +233,19 @@ class JourneyFactory:
         # proxy rewrites the name on the wire instead.
         root = journey_root(journey_id)
         self._roots.append(root)
+        if skill_tools:
+            skills_dir = build_layout(root / "data").ensure(profile_id=profile).skills_dir
+            for name, dependencies in skill_tools.items():
+                if not name or Path(name).name != name or name in {".", ".."}:
+                    raise ValueError("skill fixture names must be directory names")
+                directory = skills_dir / name
+                directory.mkdir(parents=True, exist_ok=True)
+                (directory / "SKILL.md").write_text(
+                    f"---\nname: {json.dumps(name)}\ndescription: Explicit journey workflow\n"
+                    f"metadata:\n  hermes:\n    requires_tools: {json.dumps(dependencies)}\n---\n"
+                    "Follow the user's request with these declared capabilities.\n",
+                    encoding="utf-8",
+                )
         # Journey cassettes fingerprint the complete tool catalogue. Product defaults enable
         # passive hardware discovery, which correctly adds ``hw_*`` tools for a real
         # profile -- but that is ambient capability unrelated to seven conversation/

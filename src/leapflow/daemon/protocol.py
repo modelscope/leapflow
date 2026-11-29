@@ -241,8 +241,9 @@ class LeapService(Protocol):
         offset: int = 0,
         include_inactive: bool = True,
         workspace_root: str = "",
+        message_ids: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Return a persisted historical session transcript by id."""
+        """Return a workspace-scoped transcript or exact selected messages."""
         ...
 
     async def session_execution_detail(

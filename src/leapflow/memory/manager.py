@@ -12,7 +12,10 @@ import logging
 import math
 import re as _re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+if TYPE_CHECKING:
+    from leapflow.engine.agent_loop import TurnOutcome
 
 from leapflow.memory.protocol import (
     MemoryEntry,
@@ -215,8 +218,11 @@ class MemoryManager:
                 " ".join(query.keywords),
                 time_window_s=self._cross_domain_window_s,
                 limit=query.limit,
+                workspace_root=query.workspace_root,
+                session_scope=query.session_scope,
             )
-            return self._isolate_by_workspace(correlated, query.workspace_root)
+            return self._isolate_by_session(
+                self._isolate_by_workspace(correlated, query.workspace_root), query.session_scope)
 
         candidates = self._route_search(query)
         all_results: List[MemoryEntry] = []
@@ -238,6 +244,7 @@ class MemoryManager:
         # surface another workspace's tagged memories. Untagged entries are
         # global (user prefs, cross-project facts, legacy) and always pass.
         unique = self._isolate_by_workspace(unique, query.workspace_root)
+        unique = self._isolate_by_session(unique, query.session_scope)
         return unique[:query.limit]
 
     async def search_cross_domain(
@@ -246,6 +253,8 @@ class MemoryManager:
         *,
         time_window_s: float = 300.0,
         limit: int = 10,
+        workspace_root: str = "",
+        session_scope: str = "",
     ) -> List[MemoryEntry]:
         """Cross-domain correlation: find related entries across signal domains within a time window.
 
@@ -265,6 +274,8 @@ class MemoryManager:
             keywords=keywords,
             limit=limit * 5,  # Over-fetch for correlation analysis
             min_score=0.0,
+            workspace_root=workspace_root,
+            session_scope=session_scope,
         )
         all_entries: List[MemoryEntry] = []
         for name in self._provider_order:
@@ -274,6 +285,8 @@ class MemoryManager:
             except Exception:
                 pass
 
+        all_entries = self._isolate_by_workspace(all_entries, workspace_root)
+        all_entries = self._isolate_by_session(all_entries, session_scope)
         if not all_entries:
             return []
 
@@ -423,19 +436,33 @@ class MemoryManager:
     ) -> List[MemoryEntry]:
         """Drop entries whose workspace tag belongs to a different workspace.
 
-        Entries without a workspace tag are treated as global (user prefs,
-        cross-project facts, legacy records) and always pass. This enforces
-        per-workspace isolation on a daemon shared across concurrent projects
-        without hiding genuinely global knowledge.
+        Untagged global and legacy entries remain visible. Explicit workspace
+        and session records require a workspace owner and cannot become global
+        merely because their metadata is incomplete.
         """
         root = cls._normalize_workspace(workspace_root)
-        if not root:
-            return entries
         kept: List[MemoryEntry] = []
         for entry in entries:
             tag = cls._entry_workspace_tag(entry)
-            if not tag or tag == root:
+            metadata = entry.metadata or {}
+            scope = metadata.get("scope") or metadata.get("privacy_class")
+            if not tag and scope in {"workspace", "session"}:
+                continue
+            if not root or tag == root or not tag:
                 kept.append(entry)
+        return kept
+
+    @staticmethod
+    def _isolate_by_session(entries: List[MemoryEntry], session_scope: str) -> List[MemoryEntry]:
+        """Enforce session-private admission even for providers with broad searches."""
+        kept: List[MemoryEntry] = []
+        for entry in entries:
+            metadata = entry.metadata or {}
+            scope = metadata.get("scope") or metadata.get("privacy_class")
+            owner = str(metadata.get("_session_id") or metadata.get("session_id") or "")
+            if scope == "session" and (not session_scope or owner != session_scope):
+                continue
+            kept.append(entry)
         return kept
 
     @classmethod
@@ -446,21 +473,20 @@ class MemoryManager:
             entry.metadata = {**(entry.metadata or {}), "workspace_root": root}
         return entry
 
-    async def sync_turn(
-        self, messages: List[Dict[str, Any]], *, workspace_root: str = "", session_id: str = ""
-    ) -> None:
-        """Background sync of conversation turn (fire-and-forget safe)."""
-        # Extract last assistant message for storage
-        for msg in reversed(messages):
-            if msg.get("role") == "assistant" and msg.get("content"):
-                entry = MemoryEntry(
-                    kind=MemoryKind.CONVERSATION,
-                    domain=SignalDomain.SYSTEM,
-                    content=msg["content"][:500],
-                )
-                self.tag_entry_workspace(entry, workspace_root)
-                await self.insert(entry, session_id=session_id)
-                break
+    async def sync_turn(self, outcome: TurnOutcome) -> None:
+        """Store the captured answer as conversation, never as an adopted fact."""
+        if not outcome.final_answer:
+            return
+        entry = MemoryEntry(
+            kind=MemoryKind.CONVERSATION,
+            domain=SignalDomain.SYSTEM,
+            content=outcome.final_answer[:500],
+            metadata={"role": "assistant", "turn_id": outcome.turn_id,
+                      "terminal_status": outcome.status, "verified_fact": False,
+                      "scope": "workspace", "message_kind": "conversation_record"},
+        )
+        self.tag_entry_workspace(entry, outcome.workspace_root)
+        await self.insert(entry, session_id=outcome.scope.session_id)
 
     # ═══════════════ Promotion ═══════════════
 

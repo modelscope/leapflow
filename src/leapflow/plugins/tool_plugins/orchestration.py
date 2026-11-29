@@ -48,7 +48,12 @@ class OrchestrationPlugin:
     # ── Internal helpers ──
 
     def _capability_catalog(self) -> List[Dict[str, Any]]:
-        """Resolve the live tool catalog for capability discovery."""
+        """Resolve the frame-filtered catalog before the live fallback."""
+        from leapflow.tools.execution_context import current_tool_context
+
+        context = current_tool_context()
+        if context is not None and context.capability_catalog is not None:
+            return context.capability_catalog()
         if self._capability_catalog_provider is not None:
             try:
                 catalog = self._capability_catalog_provider()
@@ -140,10 +145,9 @@ class OrchestrationPlugin:
                     "Fetch the full callable schema for every tool in a capability category "
                     "(e.g. 'hub', 'gateway', 'desktop', 'delegate', 'file', 'memory', 'skill'). The compact "
                     "tool index always lists every registered tool by name and a one-line summary, "
-                    "but only a static low-risk subset is directly callable each turn. If you need a "
-                    "tool from the index that is not yet callable, call capability_expand with its "
-                    "category first; the matching tools become callable in this turn. Never invent a "
-                    "tool name \u2014 expand the category instead."
+                    "but schemas load on demand. Prefer tool_describe for one known tool; "
+                    "use category expansion for genuinely broad work. Matching schemas "
+                    "become callable only within the current frame's allowed catalog."
                 ),
                 parameters_schema={
                     "type": "object",
@@ -157,6 +161,7 @@ class OrchestrationPlugin:
                 },
                 handler=self._capability_expand_handler,
                 x_leapflow={
+                    "disclosure": "bootstrap",
                     "category": "system",
                     "risk_level": "read_only",
                     "schema_cost": "low",

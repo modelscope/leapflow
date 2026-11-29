@@ -36,14 +36,17 @@ def test_disclosure_planner_core_is_never_empty_and_excludes_heavy_categories() 
     assert plan.catalog_definitions == tuple(TOOL_DEFINITIONS)
     assert plan.native_tools is True
     assert plan.context_planes == ("task_semantic", "control_plane")
-    assert plan.max_prior_turns == 4
+    assert plan.max_prior_turns == 2
+    assert plan.memory.value == "none"
+    assert plan.reasoning.value == "on"
 
-    # Always-on low-risk, cheap-schema tools.
-    for expected in ("file_list", "file_read", "text_search", "memory_search", "capability_expand"):
+    # Bootstrap eligibility is explicit, never inferred from read-only risk.
+    for expected in ("self_describe", "tool_search", "tool_describe", "capability_expand"):
         assert expected in names
 
     # Mutating / heavy / sensitive tools must never be in the static core whitelist.
     for excluded in (
+        "file_list", "file_read", "text_search", "memory_search",
         "shell_run",
         "file_write",
         "memory_add",
@@ -72,13 +75,11 @@ def test_disclosure_planner_expands_via_last_turn_tool_category_continuity() -> 
     )
 
     names = _tool_names(plan)
-    assert plan.level == DisclosureLevel.EXPANDED
-    assert "hub" in plan.expanded_categories
-    for expected in ("hub_push", "hub_pull", "hub_search", "hub_sync"):
-        assert expected in names
-    # Gateway tools were not part of the continuity signal, so they stay closed.
+    assert plan.level == DisclosureLevel.CORE
+    assert not plan.expanded_categories
+    assert "hub_push" not in names
     assert "gateway_send" not in names
-    assert plan.max_prior_turns == 12
+    assert plan.max_prior_turns == 2
 
 
 def test_full_disclosure_keeps_enough_tool_evidence_for_follow_up_turns() -> None:
@@ -86,8 +87,8 @@ def test_full_disclosure_keeps_enough_tool_evidence_for_follow_up_turns() -> Non
         TOOL_DEFINITIONS,
         DisclosureRuntimeState(context_posture="research", native_tools_enabled=True),
     )
-    assert plan.level == DisclosureLevel.FULL
-    assert plan.max_prior_turns == 24
+    assert plan.level == DisclosureLevel.CORE
+    assert plan.max_prior_turns == 2
 
 
 def test_disclosure_planner_expands_tools_from_capability_plan() -> None:
@@ -113,13 +114,15 @@ def test_disclosure_planner_expands_tools_from_capability_plan() -> None:
         TOOL_DEFINITIONS,
         DisclosureRuntimeState(
             native_tools_enabled=True,
-            active_capability_plan=plan_hint,
+            active_capability_plan={"validated": True, "turn_id": "turn-own", "session_id": "session-own",
+                                    "steps": plan_hint.steps},
+            turn_id="turn-own", session_id="session-own",
         ),
     )
 
     names = _tool_names(plan)
     assert plan.level == DisclosureLevel.EXPANDED
-    assert plan.reason == "plan: capability_plan"
+    assert "bound plan" in plan.reason
     assert "shell_run" in names
 
 
@@ -139,11 +142,11 @@ def test_disclosure_planner_uses_full_context_for_structural_gates() -> None:
         DisclosureRuntimeState(context_posture="research", native_tools_enabled=True),
     )
 
-    assert slash_plan.level == DisclosureLevel.FULL
+    assert slash_plan.level == DisclosureLevel.CORE
     assert slash_plan.native_tools is True
-    assert slash_plan.tool_definitions == tuple(TOOL_DEFINITIONS)
-    assert failure_plan.level == DisclosureLevel.FULL
-    assert posture_plan.level == DisclosureLevel.FULL
+    assert "file_read" not in _tool_names(slash_plan)
+    assert failure_plan.level == DisclosureLevel.CORE
+    assert posture_plan.level == DisclosureLevel.CORE
 
 
 def test_disclosure_planner_never_performs_text_fitting() -> None:
@@ -184,12 +187,14 @@ def test_capability_manifest_prefers_explicit_tool_metadata() -> None:
     assert manifest.is_core is False
 
 
-def test_capability_manifest_is_core_property_reflects_risk_and_cost() -> None:
+def test_capability_manifest_core_requires_explicit_disclosure() -> None:
     read_only_cheap = CapabilityManifest(name="a", category="general", summary="", risk_level="read_only", schema_cost="medium")
     read_only_heavy = CapabilityManifest(name="b", category="hub", summary="", risk_level="read_only", schema_cost="high")
     mutating_cheap = CapabilityManifest(name="c", category="write", summary="", risk_level="high", schema_cost="medium")
 
-    assert read_only_cheap.is_core is True
+    assert read_only_cheap.is_core is False
+    bootstrap = CapabilityManifest(name="stop", category="safety", summary="", disclosure="bootstrap")
+    assert bootstrap.is_core is True
     assert read_only_heavy.is_core is False
     assert mutating_cheap.is_core is False
 
@@ -249,8 +254,9 @@ def test_config_tools_are_core_and_writes_are_not() -> None:
     )
     names = _tool_names(plan)
 
-    assert "config_get" in names
-    assert "config_list" in names
+    assert "config_get" not in names
+    assert "config_list" not in names
+    assert "tool_describe" in names
     assert "config_set" not in names
 
 
@@ -294,9 +300,9 @@ def test_desktop_tools_are_non_core_and_expandable_by_continuity() -> None:
             last_turn_tool_categories=frozenset({"desktop"}),
         ),
     )
-    assert expanded_plan.level == DisclosureLevel.EXPANDED
-    assert {"click", "observe_ui", "list_apps"} <= _tool_names(expanded_plan)
-    assert "desktop" in expanded_plan.expanded_categories
+    assert expanded_plan.level == DisclosureLevel.CORE
+    assert not {"click", "observe_ui", "list_apps"}.intersection(_tool_names(expanded_plan))
+    assert not expanded_plan.expanded_categories
 
 
 def test_desktop_tools_included_in_full_plan() -> None:

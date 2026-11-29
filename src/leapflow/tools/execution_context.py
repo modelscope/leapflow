@@ -31,6 +31,17 @@ class ToolExecutionContext:
         default=None, compare=False, hash=False, repr=False,
     )
 
+    capability_catalog: Callable[[], list[dict[str, Any]]] | None = field(
+        default=None, compare=False, hash=False, repr=False,
+    )
+    evidence_detail: Callable[..., dict[str, Any]] | None = field(
+        default=None, compare=False, hash=False, repr=False,
+    )
+    research_ledger: Any = field(default=None, compare=False, hash=False, repr=False)
+    capability_knowledge: Callable[[list[str]], list[dict[str, Any]]] | None = field(
+        default=None, compare=False, hash=False, repr=False,
+    )
+
     @classmethod
     def from_strings(
         cls,
@@ -42,6 +53,10 @@ class ToolExecutionContext:
         approval_bypass: bool = False,
         orchestrator: Any = None,
         run_subagent: Callable[..., Awaitable[Any]] | None = None,
+        capability_catalog: Callable[[], list[dict[str, Any]]] | None = None,
+        evidence_detail: Callable[..., dict[str, Any]] | None = None,
+        research_ledger: Any = None,
+        capability_knowledge: Callable[[list[str]], list[dict[str, Any]]] | None = None,
     ) -> "ToolExecutionContext":
         root = Path(workspace_root).expanduser().resolve()
         roots = tuple(Path(item).expanduser().resolve() for item in allowed_roots if item)
@@ -53,6 +68,10 @@ class ToolExecutionContext:
             approval_bypass=approval_bypass,
             orchestrator=orchestrator,
             run_subagent=run_subagent,
+            capability_catalog=capability_catalog,
+            evidence_detail=evidence_detail,
+            research_ledger=research_ledger,
+            capability_knowledge=capability_knowledge,
         )
 
 

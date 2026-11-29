@@ -163,6 +163,7 @@ class SelfAwarenessPlugin:
                 },
                 handler=self._handle_self_describe,
                 x_leapflow={
+                    "disclosure": "bootstrap",
                     "category": "system",
                     "risk_level": "read_only",
                     "schema_cost": "low",

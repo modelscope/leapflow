@@ -142,8 +142,8 @@ class TestDisclosurePlannerSoftActivation:
         assert plan.level in (DisclosureLevel.CORE, DisclosureLevel.EXPANDED)
         assert plan.cache_boundary is CacheBoundary.SOFT
 
-    def test_soft_on_full_plan_posture(self) -> None:
-        """SOFT applies even when PCD decides FULL (e.g. research posture)."""
+    def test_soft_posture_does_not_escalate_demand_disclosure(self) -> None:
+        """Cache benefit and research posture do not authorize schema expansion."""
         planner = DisclosurePlanner()
         plan = planner.plan(
             _TOOL_CATALOG,
@@ -154,7 +154,7 @@ class TestDisclosurePlannerSoftActivation:
             commitment_status=CommitmentStatus.UNCOMMITTED,
             cache_benefit=True,
         )
-        assert plan.level is DisclosureLevel.FULL
+        assert plan.level is DisclosureLevel.CORE
         assert plan.cache_boundary is CacheBoundary.SOFT
 
     def test_default_no_params_backward_compat(self) -> None:

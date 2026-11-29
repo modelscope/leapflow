@@ -622,8 +622,9 @@ class DaemonClient:
         offset: int = 0,
         include_inactive: bool = True,
         workspace_root: str = "",
+        message_ids: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Return a persisted historical session transcript by id."""
+        """Return a persisted transcript or exact evidence messages by id."""
         return dict(await self.request(
             "session.detail",
             {
@@ -632,6 +633,7 @@ class DaemonClient:
                 "offset": offset,
                 "include_inactive": include_inactive,
                 "workspace_root": workspace_root,
+                "message_ids": message_ids,
             },
         ) or {})
 

@@ -15,6 +15,8 @@ What only this layer can observe:
 
 from __future__ import annotations
 
+import json
+
 from typing import Any
 
 import pytest
@@ -64,18 +66,19 @@ def _text_of(events: list[Any], *types: str) -> str:
 @pytest.mark.asyncio
 async def test_r1_conversation_main_line(journeys: JourneyFactory) -> None:
     """A full conversation: stream, call a tool, answer, persist, continue."""
+    script = scripted(
+        answer("Hello from LeapFlow."),
+        tool_call("tool_describe", tool_name="file_read"),
+        tool_call("file_read", path=WORKSPACE_FILE),
+        answer("The invoice total is 128.50 USD."),
+        answer("Hello again."),
+    )
     journey = journeys(
         "r1_conversation",
-        script=scripted(
-            answer("Hello from LeapFlow."),
-            tool_call("file_read", path=WORKSPACE_FILE),
-            answer("The invoice total is 128.50 USD."),
-            answer("Yes, that is the same invoice."),
-        ),
+        script=script,
         deadline_s=90.0,
-        # Four turns. Observed against a real provider: 4 calls when the model
-        # went straight to file_read, 7 when it globbed first. The ceiling leaves
-        # room for that swing without leaving room for a runaway loop.
+        # Discovery, greeting, and exact historical retrieval share the original
+        # ceiling; do not hide extra provider rounds by widening the budget.
         max_llm_calls=12,
         # Observed 36k-65k tokens across real runs; ~9k prompt tokens per call is
         # the floor set by the system prompt plus tool schemas. A jump past this
@@ -138,6 +141,9 @@ async def test_r1_conversation_main_line(journeys: JourneyFactory) -> None:
         else:
             assert "file_read" in started, f"tool was never started: {[e.type for e in events]}"
             assert "file_read" in completed, f"tool never completed: {started}"
+            assert any(e.type == "tool_complete" and e.content == "file_read"
+                       and (e.metadata or {}).get("ok") is True for e in events), events
+            assert "tool_describe" in started
             fed_back = journey.proxy.stats.prompts_containing("128.50")
             assert fed_back, (
                 "the file content never reached a subsequent model call — the tool "
@@ -157,14 +163,46 @@ async def test_r1_conversation_main_line(journeys: JourneyFactory) -> None:
         usage = await client.usage_summary()
         assert usage, "usage summary is empty"
 
-    with journey.phase("continuation: the same session keeps its context"):
-        events = await _drive(
-            client,
-            "Is that the same invoice?",
-            session_id=session_id,
-            workspace=str(workspace),
-        )
+    with journey.phase("task switch: greeting retains dialogue but not tool bodies or schemas"):
+        before = journey.proxy.stats.call_count
+        events = await _drive(client, "Hello again.", session_id=session_id, workspace=str(workspace))
         assert not [e for e in events if e.type == "error"]
+        calls = journey.proxy.stats.requests[before:]
+        assert calls
+        first = calls[0]
+        assert "file_read" not in first.get("tools", [])
+        prompt = json.dumps(first.get("messages", []))
+        assert "Invoice 42" not in prompt
+        assert "Resolved user reference" not in prompt
+        if not journey.is_live:
+            assert len(calls) == 1 and not [e for e in events if e.type == "tool_start"]
+
+    with journey.phase("continuation: exact historical evidence avoids a filesystem reread"):
+        detail = await client.session_detail(session_id, workspace_root=str(workspace))
+        assert detail.get("ok"), detail
+        evidence = next(message for message in detail["messages"]
+                        if message.get("role") == "tool" and message.get("tool_name") == "file_read")
+        identity = evidence["message_id"]
+        script.turns.extend([
+            tool_call("tool_describe", tool_name="session_detail"),
+            tool_call("session_detail", session_id=session_id, message_ids=["HISTORICAL_MESSAGE:file_read"]),
+            answer("The saved first line is Invoice 42."),
+        ])
+        before = journey.proxy.stats.call_count
+        events = await _drive(client, "Quote the first line of that invoice from the saved evidence, without rereading the file.",
+                              session_id=session_id, workspace=str(workspace))
+        assert not [e for e in events if e.type == "error"]
+        if not journey.is_live:
+            assert any(e.type == "tool_complete" and e.content == "session_detail"
+                       and (e.metadata or {}).get("ok") is True for e in events), events
+            assert not [e for e in events if e.type == "tool_start" and e.content == "file_read"]
+            calls = journey.proxy.stats.requests[before:]
+            assert "Invoice 42" not in json.dumps(calls[0]["messages"])
+            assert "Invoice 42" in json.dumps(calls[-1]["messages"])
+        selected = await client.session_detail(session_id, workspace_root=str(workspace), message_ids=[identity])
+        assert selected.get("ok"), selected
+        assert [message["message_id"] for message in selected["messages"]] == [identity]
+        assert "Invoice 42" in selected["messages"][0]["content"]
         final_status = await client.status(session_id)
         assert final_status["session_id"] == session_id
         assert final_status["context_used"] >= scoped["context_used"], (

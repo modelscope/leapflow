@@ -44,6 +44,8 @@ _SCRUBBERS: tuple[tuple[re.Pattern[str], str], ...] = (
     # unfingerprintable and no tool-using journey could ever replay. Bounded at 24
     # chars so ordinary hex-looking content (short hashes, colours) is untouched.
     (re.compile(r"\b[0-9a-f]{24,}\b"), "<HEX>"),
+    # Turn ordinal is meaningful; only its freshly generated ownership suffix varies.
+    (re.compile(r"\b(turn-\d+)-[0-9a-f]{12}\b"), r"\1-<ID>"),
     (re.compile(r"\b(?:sess|ws|req|traj|ep|skill|watch|call)-[0-9a-zA-Z]{6,}\b"), "<ID>"),
     (re.compile(r"\bcall_[0-9a-zA-Z]{6,}\b"), "<ID>"),
     (re.compile(r"/(?:private/)?(?:var|tmp)/[^\s\"',)\]]*"), "<TMP>"),
