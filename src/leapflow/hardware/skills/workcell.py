@@ -25,7 +25,7 @@ live registry:
       bootstrap_box: {x: [150, 400], y: [-200, 200], z: [120, 400]}
     home: {joint.j1.position: 0.0}        # default: arm kinematics.home_joint_targets
     gripper_spec: {max_width_mm: 70, min_hold_width_mm: 3}   # max defaults to the envelope
-    limits: {speed_pct_max: 30, default_speed_pct: 20, move_timeout_s: 20, max_steps: 16}
+    limits: {speed_pct_max: 30, default_speed_pct: 20, move_timeout_s: 20, max_steps: 64}
     freshness: {drift_planar_mm: 8}       # plan->execute drift tolerances (see tuning)
     calibration: {max_tool_length_mm: 400} # calib.* acceptance thresholds (see tuning)
     models: {locator: grounding_sam}      # model name -> model-service device id

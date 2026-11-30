@@ -923,6 +923,16 @@ class RuntimeLeapService:
                     self._active_engines.pop(request_id, None)
                     self._active_engine_request_id = previous_request_id
                     self._end_engine_turn_route(request_id, route_token)
+            except (asyncio.CancelledError, GeneratorExit):
+                # The daemon ended the turn itself (detach grace over, grace off, or
+                # leapd stopping; GeneratorExit is the generator being closed at a
+                # yield, CancelledError is a step being cancelled at an await). Record
+                # it so a re-attach replays what it did and then says it was
+                # cancelled, instead of reporting it as still running.
+                request_record["status"] = "cancelled"
+                request_record["completed_at"] = time.time()
+                self._prune_engine_request_ledger()
+                raise
             except Exception:
                 request_record["status"] = "failed"
                 request_record["completed_at"] = time.time()
@@ -968,6 +978,42 @@ class RuntimeLeapService:
                     await result
                 cancelled = True
         return cancelled
+
+    async def engine_attach(self, request_id: str = "", after: int = 0) -> AsyncIterator[StreamChunk]:
+        """Replay what an ended turn produced, from event ``after`` onwards.
+
+        Only the ledger answers here. A live turn is served by the server's pump, so
+        reaching the service means the turn has ended; one this leapd never saw --
+        or lost with a restart -- is refused, so a client re-attaching to it never
+        re-runs a turn that may already have had side effects.
+        """
+        self._prune_engine_request_ledger()
+        record = self._engine_request_ledger.get(request_id)
+        if record is None:
+            raise ValueError(
+                f"Turn {request_id} is not on this leapd: it ended with an earlier "
+                "daemon process or never arrived."
+            )
+        for chunk in record.get("chunks", [])[max(0, int(after)):]:
+            if isinstance(chunk, StreamChunk):
+                metadata = dict(chunk.metadata or {})
+                metadata["replayed_request"] = True
+                yield StreamChunk(
+                    request_id=request_id, content=chunk.content,
+                    done=chunk.done, event_type=chunk.event_type,
+                    metadata=metadata,
+                )
+        if record.get("status") != "completed":
+            yield StreamChunk(
+                request_id=request_id,
+                content=(
+                    f"Turn {request_id} is no longer running on leapd (status: "
+                    f"{record.get('status')}). Check what it changed before continuing."
+                ),
+                event_type="status",
+                metadata={"request_id": request_id, "turn_ended": record.get("status")},
+            )
+        return
 
     # ── Stream event fusion ──────────────────────────────────────────
 

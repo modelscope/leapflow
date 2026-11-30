@@ -115,6 +115,34 @@ def test_no_hard_cap_means_no_progress_extension() -> None:
     assert budget.effective_max == 80            # no-op past the ceiling
 
 
+def test_hard_cap_is_a_stricter_gate_not_a_stop() -> None:
+    """P1: once the cap sits at the hard cap, a turn still producing new work
+    every step continues past it (gated by the engine's progress marker), but
+    only to an absolute backstop: "productive" is a fingerprint signal a loop
+    over fresh-looking arguments can satisfy forever. Without a configured hard
+    cap nothing extends at all."""
+    budget = IterationBudget.for_react(
+        BudgetConfig(max_iterations=12, iter_ceiling=80, hard_cap=200, scale_k=1.0)
+    )
+    assert budget.at_hard_cap is False
+    budget.retarget(999)
+    budget.grant_extension(25)
+    budget.grant_extension(200)                 # saturates at the hard cap
+    assert budget.effective_max == 200
+    assert budget.at_hard_cap is True and budget.can_extend is False
+    budget.grant_extension(25, beyond_cap=True)
+    assert budget.effective_max == 225           # past the hard cap
+    assert budget.at_hard_cap is True            # and still reported as past it
+    budget.grant_extension(175, beyond_cap=True)
+    assert budget.effective_max == 400           # one more cap's worth, then a stop
+    budget.grant_extension(25, beyond_cap=True)
+    assert budget.effective_max == 400           # the backstop is absolute
+
+    fixed = IterationBudget.for_react(BudgetConfig(max_iterations=12, iter_ceiling=80))
+    fixed.retarget(999)
+    assert fixed.at_hard_cap is False            # no hard cap configured
+
+
 def test_status_is_side_effect_free_and_extension_clears_exhaustion() -> None:
     budget = IterationBudget.for_react(
         BudgetConfig(max_iterations=5, iter_ceiling=40, hard_cap=100, scale_k=1.0)

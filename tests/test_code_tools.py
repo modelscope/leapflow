@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import PurePath
+from typing import Any, Dict
 
 from leapflow.tools import file_operations as fo
 from leapflow.tools.file_operations import code_search, edit_file, file_find, file_write
@@ -111,6 +113,63 @@ def test_code_search_patterns_only_without_primary_pattern(tmp_path, monkeypatch
     (tmp_path / "a.py").write_text("needle\n")
     result = _run(code_search({"patterns": ["needle"], "path": str(tmp_path)}))
     assert result["ok"] is True and result["match_count"] == 1
+
+
+def test_code_search_python_fallback_honors_gitignore_and_size_cap(tmp_path, monkeypatch) -> None:
+    """Without ripgrep the walk prunes what <base>/.gitignore names and skips huge files.
+
+    A GB-scale gitignored scratch tree searched anyway is what made one search
+    take minutes; ripgrep already honors both, so the fallback must agree."""
+    monkeypatch.setattr(fo.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(fo, "_SEARCH_MAX_FILE_BYTES", 100)
+    (tmp_path / ".gitignore").write_text("scratch/\n*.log\n!/keep.txt\n")
+    (tmp_path / "src.py").write_text("needle in source\n")
+    (tmp_path / "scratch").mkdir()
+    (tmp_path / "scratch" / "dump.txt").write_text("needle in gitignored dir\n")
+    (tmp_path / "app.log").write_text("needle in gitignored file\n")
+    (tmp_path / "big.txt").write_text("needle\n" * 100)
+
+    result = _run(code_search({"pattern": "needle", "path": str(tmp_path)}))
+
+    assert result["ok"] is True and result["backend"] == "python"
+    assert [PurePath(m["path"]).name for m in result["matches"]] == ["src.py"]
+
+
+def test_code_search_runs_off_event_loop_and_times_out_as_typed_error(tmp_path, monkeypatch) -> None:
+    """A slow backend must not freeze the loop, and must end in a typed timeout.
+
+    Synchronously, a two-minute walk blocked every heartbeat and the client
+    dropped the hosted turn as "leapd timed out". Ticks are asserted inside the
+    search's own window (a count after the fact passes vacuously once the loop
+    resumes)."""
+    monkeypatch.setattr(fo.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(fo, "_SEARCH_TIMEOUT_S", 0.4)
+    ticks: list[float] = []
+
+    def _blocking_search(*_args):
+        time.sleep(1.0)  # what a GB-scale synchronous walk looks like
+        return [], False
+
+    monkeypatch.setattr(fo, "_code_search_python", _blocking_search)
+
+    async def _ticker() -> None:
+        while True:
+            ticks.append(time.monotonic())
+            await asyncio.sleep(0.05)
+
+    async def _scenario() -> Dict[str, Any]:
+        ticker = asyncio.create_task(_ticker())
+        try:
+            return await code_search({"pattern": "needle", "path": str(tmp_path)})
+        finally:
+            ticker.cancel()
+
+    result = asyncio.run(_scenario())
+    # The loop stayed responsive for the whole 0.4 s wait: at 50 ms per tick a
+    # blocked loop would have produced at most one.
+    assert len(ticks) >= 4
+    assert result["ok"] is False and result["error_type"] == "timeout"
+    assert "narrow" in result["error"]
 
 
 # ── ripgrep provisioning persistence (P0-B1) ───────────────────────

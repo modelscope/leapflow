@@ -13,6 +13,7 @@ Safety layers:
 from __future__ import annotations
 
 import ast
+import asyncio
 import fnmatch
 import json
 import logging
@@ -42,7 +43,15 @@ _SEARCH_SKIP_DIRS = frozenset({
 _CODE_SEARCH_MAX_RESULTS = 200
 _CODE_SEARCH_LINE_CHARS = 500
 _FILE_FIND_MAX_RESULTS = 500
+# One search's time budget, on both backends. The search runs off the event
+# loop (see ``code_search``), so this bounds how long the model waits, not the
+# daemon: a search that outlives it returns a typed error instead of a result.
 _SEARCH_TIMEOUT_S = 30
+# Files the Python fallback refuses to read. ripgrep skips binary files by
+# itself; the fallback read every file line by line, and a multi-hundred-MB text
+# dump in the tree is what made one search take two minutes. Source never lives
+# in files this large.
+_SEARCH_MAX_FILE_BYTES = 2_000_000
 _SYMBOL_PREFIXES = (
     "class ", "def ", "async def ", "function ", "const ", "let ", "var ",
     "interface ", "type ", "enum ", "struct ", "trait ", "impl ",
@@ -600,21 +609,58 @@ def ensure_ripgrep_available(
 
 # ── code_search: regex search across a directory tree (ripgrep-backed) ──
 
-def _iter_search_files(base: Path, glob: str | None) -> Iterable[Path]:
-    """Yield candidate files under ``base``, skipping VCS/dep/build/cache dirs."""
+class _SearchTimeout(Exception):
+    """The search outlived its time budget."""
+
+
+def _gitignore_matchers(base: Path) -> tuple[list[str], list[str]]:
+    """Name patterns from ``<base>/.gitignore`` that prune a walk: ``(dirs, files)``.
+
+    ripgrep honors ignore files; the Python fallback must too, or a gitignored
+    scratch tree (GBs of dumps) is searched anyway. Only plain name patterns
+    are understood (``name``, ``name/``, ``*.ext``); negated or anchored lines
+    are left to ripgrep rather than approximated wrongly.
+    """
+    try:
+        lines = (base / ".gitignore").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return [], []
+    dirs: list[str] = []
+    files: list[str] = []
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith(("#", "!")) or "/" in line.rstrip("/"):
+            continue
+        if line.endswith("/"):
+            dirs.append(line[:-1])
+        elif "/" not in line:
+            files.append(line)
+    return dirs, files
+
+
+def _iter_search_files(
+    base: Path, glob: str | None, ignore_dirs: list[str], ignore_files: list[str],
+) -> Iterable[Path]:
+    """Yield candidate files under ``base``, skipping VCS/dep/build/cache and gitignored entries."""
     if base.is_file():
         yield base
         return
     for root, dirs, filenames in os.walk(base):
-        dirs[:] = [d for d in dirs if d not in _SEARCH_SKIP_DIRS]
+        dirs[:] = [
+            d for d in dirs
+            if d not in _SEARCH_SKIP_DIRS and not any(fnmatch.fnmatch(d, p) for p in ignore_dirs)
+        ]
         for name in filenames:
             if glob and not fnmatch.fnmatch(name, glob):
+                continue
+            if any(fnmatch.fnmatch(name, p) for p in ignore_files):
                 continue
             yield Path(root) / name
 
 
 def _code_search_rg(
     pattern: str, base: Path, glob: str | None, ignore_case: bool, multiline: bool, max_results: int,
+    deadline: float,
 ) -> Tuple[List[Dict[str, Any]], bool]:
     args = ["rg", "--json"]
     if ignore_case:
@@ -628,7 +674,12 @@ def _code_search_rg(
     for skip in _SEARCH_SKIP_DIRS:
         args += ["-g", f"!{skip}"]
     args += ["--", pattern, str(base)]
-    proc = subprocess.run(args, capture_output=True, text=True, timeout=_SEARCH_TIMEOUT_S)
+    try:
+        proc = subprocess.run(
+            args, capture_output=True, text=True, timeout=max(0.1, deadline - time.monotonic()),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise _SearchTimeout from exc
     results: List[Dict[str, Any]] = []
     for line in proc.stdout.splitlines():
         if len(results) >= max_results:
@@ -653,6 +704,7 @@ def _code_search_rg(
 
 def _code_search_python(
     pattern: str, base: Path, glob: str | None, ignore_case: bool, multiline: bool, max_results: int,
+    deadline: float,
 ) -> Tuple[List[Dict[str, Any]], bool]:
     flags = re.MULTILINE
     if ignore_case:
@@ -661,10 +713,15 @@ def _code_search_python(
         flags |= re.DOTALL
     rx = re.compile(pattern, flags)
     results: List[Dict[str, Any]] = []
-    for fp in _iter_search_files(base, glob):
+    ignore_dirs, ignore_files = _gitignore_matchers(base)
+    for fp in _iter_search_files(base, glob, ignore_dirs, ignore_files):
         if len(results) >= max_results:
             return results, True
+        if time.monotonic() > deadline:
+            raise _SearchTimeout
         try:
+            if fp.stat().st_size > _SEARCH_MAX_FILE_BYTES:
+                continue
             text = fp.read_text(encoding="utf-8", errors="replace")
         except (OSError, UnicodeDecodeError):
             continue
@@ -706,9 +763,14 @@ def _enrich_context(matches: List[Dict[str, Any]], context_lines: int) -> None:
 
 async def code_search(params: Dict[str, Any]) -> Dict[str, Any]:
     """Search file *contents* by regex across a directory tree (ripgrep-backed,
-    Python fallback). Read-only; VCS/dependency/build/cache dirs are skipped and
-    results are redacted. Multiple patterns are OR-combined into one pass so a
-    batched query costs a single process spawn."""
+    Python fallback). Read-only; VCS/dependency/build/cache and gitignored entries
+    are skipped and results are redacted. Multiple patterns are OR-combined into
+    one pass so a batched query costs a single process spawn.
+
+    Both backends run on a worker thread under one deadline. Synchronously, a
+    two-minute Python walk over a GB-scale tree froze the whole daemon: no
+    heartbeat could be written, every client timed out and the hosted turn was
+    dropped. Off the loop, a slow search is only a slow tool call."""
     pattern = str(params.get("pattern", "") or "")
     extra_raw = params.get("patterns") or []
     extra = [str(item) for item in extra_raw if str(item or "").strip()] if isinstance(extra_raw, (list, tuple)) else []
@@ -735,15 +797,23 @@ async def code_search(params: Dict[str, Any]) -> Dict[str, Any]:
     )
     context_lines = _safe_int(params.get("context_lines", 0), 0, minimum=0, maximum=10)
     rg = ripgrep_path()
+    backend = _code_search_rg if rg else _code_search_python
+    deadline = time.monotonic() + _SEARCH_TIMEOUT_S
     try:
-        if rg:
-            results, truncated = _code_search_rg(pattern, base, glob, ignore_case, multiline, max_results)
-        else:
-            results, truncated = _code_search_python(pattern, base, glob, ignore_case, multiline, max_results)
+        results, truncated = await asyncio.wait_for(
+            asyncio.to_thread(
+                backend, pattern, base, glob, ignore_case, multiline, max_results, deadline,
+            ),
+            timeout=_SEARCH_TIMEOUT_S,
+        )
     except re.error as exc:
         return {"ok": False, "error": f"Invalid regex: {exc}", "error_type": "invalid_regex"}
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": f"Search timed out after {_SEARCH_TIMEOUT_S}s"}
+    except (TimeoutError, _SearchTimeout):
+        return {
+            "ok": False,
+            "error": f"Search timed out after {_SEARCH_TIMEOUT_S}s; narrow the path or glob",
+            "error_type": "timeout",
+        }
     except Exception as exc:  # noqa: BLE001 - surface as structured error
         return {"ok": False, "error": str(exc)}
     if context_lines > 0:

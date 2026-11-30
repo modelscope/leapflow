@@ -17,6 +17,8 @@ PCD integration: the uplink respects Progressive Context Disclosure --
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import time
 from dataclasses import dataclass, field
@@ -234,6 +236,22 @@ class HardwareContextSnapshot:
             "timestamp": self.timestamp,
             "token_estimate": self.token_estimate,
         }
+
+    def content_digest(self) -> str:
+        """Identity of what the snapshot says about device state, not when it was taken.
+
+        Serves as the ``task_progress`` key of ``hw_context_snapshot``: a snapshot
+        whose device state differs from the previous one is new evidence for the
+        agent loop, an unchanged one is a repeat. Sensor readings are left out on
+        purpose: temperature, voltage or a live sample count move on their own, so
+        polling the snapshot would read as progress forever.
+        """
+        payload = self.to_dict()
+        for device in payload["devices"]:
+            device.pop("full_readings", None)
+        payload.pop("timestamp", None)
+        canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
 
 
 @dataclass(frozen=True)

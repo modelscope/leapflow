@@ -862,6 +862,49 @@ def test_convergence_posture_delayed_for_hard_tasks() -> None:
         assert snap_at_base.posture != "converging" or snap_at_base.dominant_signal != "long-exploration"
 
 
+def test_declared_task_progress_counts_once_per_program() -> None:
+    """A tool result's ``task_progress`` declaration is evidence once per key, whatever the tool.
+
+    Two runs of the same robot program with different step arguments are one piece
+    of work; a failed run declares nothing; a consent outcome is not a tool failure.
+    """
+    controller = ContextGovernanceController(evidence_builder=ToolEvidenceBuilder())
+    run = {"ok": True, "task_progress": {"key": "yahboom/piper_cell:grasp.tries:abc"}}
+    controller.compact_tool_result("hw_skill_run", {"args": {"speed": 0.3}}, run)
+    controller.compact_tool_result("hw_skill_run", {"args": {"speed": 0.6}}, run)
+    failed = {"ok": False, "status": "failed", "failure_code": "skill_failed"}
+    controller.compact_tool_result("hw_skill_run", {}, failed)
+    denied = {"ok": False, "failure_code": "approval_denied"}
+    controller.compact_tool_result("hw_skill_run", {}, denied)
+    pending = {"ok": False, "requires_approval": True}
+    controller.compact_tool_result("file_write", {"path": "/tmp/out.md"}, pending)
+
+    snapshot = controller.snapshot()
+    assert snapshot.evidence_count == 1
+    assert snapshot.tool_calls == 5
+    assert controller._tool_failures == 1
+
+    assert controller.tool_metadata("hw_skill_run", {}, run)["task_progress"] == "yahboom/piper_cell:grasp.tries:abc"
+
+
+def test_long_exploration_converges_only_when_no_new_evidence_arrives() -> None:
+    """Past the convergence round, a turn still declaring new progress keeps its posture."""
+    controller = ContextGovernanceController(evidence_builder=ToolEvidenceBuilder(), convergence_round=2)
+    progress = {"ok": True, "task_progress": {"key": ""}}
+    for round_number in range(1, 9):
+        # The same program from round 5 on: no new work, only rounds passing.
+        progress["task_progress"]["key"] = f"program-{min(round_number, 5)}"
+        controller.compact_tool_result("hw_skill_run", {}, progress)
+        snapshot = controller.snapshot(round_number=round_number)
+        if round_number < 8:
+            assert snapshot.dominant_signal != "long-exploration", snapshot
+    # The whole evidence window (3 rounds) shows no new evidence.
+    assert snapshot.posture == "converging" and snapshot.dominant_signal == "long-exploration"
+
+    controller.reset_turn_scope()
+    assert controller.snapshot(round_number=8).evidence_count == 0
+
+
 # ── P1-4: shell timeout configurable ────────────────────────────────────────
 
 

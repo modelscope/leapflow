@@ -76,10 +76,12 @@ from leapflow.hardware.skill_results import (
     SkillRefusal,
     as_mapping,
     audit_outcome,
+    declare_task_progress,
     next_step,
     outcome_result,
     plan_mismatch,
     plan_view,
+    program_identity,
     refusal_result,
     run_view,
     runs_of,
@@ -320,6 +322,7 @@ class SkillService:
         except SkillRefusal as refusal:
             return refusal_result(refusal.failure_code, refusal.message, skill=skill)
         result = await self._run(target, request, planned, started_at=started_at)
+        declare_task_progress(result, program_identity(target.qualified, skill, planned, request))
         if "batch" in planned:
             result["batch"] = dict(as_mapping(planned["batch"]))
         if request.lifted:

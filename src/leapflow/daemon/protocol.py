@@ -182,6 +182,10 @@ class LeapService(Protocol):
         """Cancel the currently running engine task (optionally a specific request)."""
         ...
 
+    async def engine_attach(self, request_id: str = "", after: int = 0) -> AsyncIterator[StreamChunk]:
+        """Re-attach to a turn: a live one streams on, an ended one replays from event ``after``."""
+        ...
+
     async def skill_execute(self, skill_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
         """Execute a skill by name."""
         ...
@@ -518,6 +522,7 @@ METHOD_REGISTRY: Dict[str, str] = {
     "session.resume": "session_resume",
     "engine.chat": "engine_chat",
     "engine.cancel": "engine_cancel",
+    "engine.attach": "engine_attach",
     "skill.execute": "skill_execute",
     "scheduler.arm": "scheduler_arm",
     "watch.arm": "watch_arm",

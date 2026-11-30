@@ -753,6 +753,10 @@ async def cmd_interactive(ctx: "Context", *, resume_id: Optional[str] = None) ->
                 _render_banner()
                 return
 
+            if canonical == "attach":
+                console.system("/attach resumes a turn that outlived a lost leapd connection; in-process turns have none.")
+                return
+
             if canonical == "tool":
                 handle_tool(ctx, console, cmd_args)
                 return
@@ -1269,14 +1273,35 @@ async def cmd_interactive_daemon(
         )
         app.spinner_text = "Thinking…"
 
-    async def _stream_response(
+    # The turn this client lost its connection to and could not resume, with the
+    # number of its events already rendered; `/attach` without an argument resumes it.
+    interrupted_turn: tuple[str, int] | None = None
+
+    async def _render_turn(
+        source: Any,
+        turn_request_id: str,
         prompt_text: str,
         *,
-        allow_retry: bool = True,
-        record_user: bool = True,
+        record_user: bool,
+        allow_retry: bool,
+        offset: int = 0,
     ) -> None:
-        nonlocal turn_count, active_turn_request_id
-        from leapflow.daemon.client import DaemonRpcError, DaemonShutdownError, DaemonUnavailableError
+        """Render one turn to its end, resuming it if the connection drops.
+
+        A read timeout or a dropped socket ends the connection, not the turn: leapd
+        keeps running it (it may be moving an arm). So the client reconnects and
+        resumes it from the last event rendered here rather than reporting the
+        turn lost. ``offset`` is how many events of this turn were rendered before
+        this call; only a turn the daemon never received is sent again.
+        """
+        nonlocal turn_count, interrupted_turn
+        from leapflow.daemon.client import (
+            DaemonRpcError,
+            DaemonShutdownError,
+            DaemonUnavailableError,
+            DaemonUnreachable,
+        )
+        from leapflow.daemon.protocol import ErrorCode
 
         if record_user:
             exit_stats.record_user_message()
@@ -1287,81 +1312,105 @@ async def cmd_interactive_daemon(
 
         renderer = StreamRenderer(console)
         renderer.start()
-        retry_error: DaemonUnavailableError | None = None
-        saw_real_event = False
+        seen = {"real_event": False, "events": 0}
         turn_completed = False
-        turn_request_id = uuid.uuid4().hex[:12]
-        active_turn_request_id = turn_request_id
-        try:
-            async for event in bridge.client.engine_chat(
-                prompt_text,
-                session_id=active_session_id,
-                workspace_root=str(Path.cwd().resolve()),
-                enable_thinking=settings.show_thinking,
-                request_id=turn_request_id,
-            ):
-                metadata = event.metadata or {}
-                is_heartbeat = event.type == "status" and metadata.get("heartbeat")
+        resend = False
+
+        async def _consume(event: StreamEvent) -> None:
+            metadata = event.metadata or {}
+            is_heartbeat = event.type == "status" and metadata.get("heartbeat")
+            # A "still waiting" notice is the client's own, not turn output: a
+            # turn that never produced anything may still be replayed safely.
+            if not is_heartbeat and not metadata.get("stalled"):
+                seen["real_event"] = True
+                seen["events"] += 1
+            _apply_daemon_runtime_metadata(metadata)
+            if event.type == "chunk":
+                renderer.feed(event.content)
+            elif event.type == "thinking":
+                renderer.feed_thinking(event.content)
+                # Phase 2: route thinking to spinner for in-place display
+                _preview = (event.content or "").strip().replace("\n", " ")[:80]
+                if _preview:
+                    app.spinner_text = f"💭 {_preview}"
+            elif event.type == "tool_start":
+                app.spinner_text = renderer.tool_started(
+                    event.content,
+                    metadata=metadata,
+                )
+            elif event.type == "tool_complete":
+                renderer.tool_finished(event.content, metadata=metadata)
+                app.spinner_text = "Thinking…"
+            elif event.type == "final":
+                if not renderer.text:
+                    renderer.feed(event.content)
+            elif event.type == "error":
+                renderer.feed(event.content)
+            elif event.type == "approval_request":
+                await client_lease.touch(state="approval", session_id=active_session_id)
+                await _handle_daemon_approval(event)
+                await client_lease.touch(state="streaming", session_id=active_session_id)
+            elif event.type == "status":
                 if not is_heartbeat:
-                    saw_real_event = True
-                _apply_daemon_runtime_metadata(metadata)
-                if event.type == "chunk":
-                    renderer.feed(event.content)
-                elif event.type == "thinking":
-                    renderer.feed_thinking(event.content)
-                    # Phase 2: route thinking to spinner for in-place display
-                    _preview = (event.content or "").strip().replace("\n", " ")[:80]
-                    if _preview:
-                        app.spinner_text = f"💭 {_preview}"
-                elif event.type == "tool_start":
-                    app.spinner_text = renderer.tool_started(
-                        event.content,
-                        metadata=metadata,
+                    console.system(event.content)
+
+        try:
+            try:
+                async for event in source(bridge.client, offset):
+                    await _consume(event)
+            except DaemonUnavailableError as exc:
+                if isinstance(exc, DaemonShutdownError):
+                    # A deliberate stop is not a transport fault: replaying the turn would
+                    # restart a daemon the user just stopped and could repeat side effects.
+                    interrupted_turn = None
+                    console.warning(
+                        f"{exc.describe()}; this turn was interrupted and may have left "
+                        "partial side effects. Check what it changed, then re-issue the "
+                        "instruction (the TUI reconnects to leapd and keeps this session)."
                     )
-                elif event.type == "tool_complete":
-                    renderer.tool_finished(event.content, metadata=metadata)
-                    app.spinner_text = "Thinking…"
-                elif event.type == "final":
-                    if not renderer.text:
-                        renderer.feed(event.content)
-                elif event.type == "error":
-                    renderer.feed(event.content)
-                elif event.type == "approval_request":
-                    await client_lease.touch(state="approval", session_id=active_session_id)
-                    await _handle_daemon_approval(event)
-                    await client_lease.touch(state="streaming", session_id=active_session_id)
-                elif event.type == "status":
-                    if not metadata.get("heartbeat"):
-                        console.system(event.content)
-            turn_completed = True
-        except DaemonRpcError:
+                    raise
+                # The turn keeps running on leapd for its detach grace: reconnect and
+                # resume it right after the last event rendered here.
+                # Only a request that could not be handed to leapd at all is known never
+                # to have run; one written and then lost may already be moving the arm.
+                never_sent = (
+                    isinstance(exc, DaemonUnreachable) and allow_retry and not seen["real_event"]
+                )
+                await bridge.recover(f"chat stream lost: {exc}")
+                console.system(
+                    f"Resuming turn {turn_request_id} after {offset + seen['events']} event(s)."
+                )
+                try:
+                    async for event in bridge.client.engine_attach(
+                        turn_request_id, after=offset + seen["events"],
+                    ):
+                        await _consume(event)
+                except DaemonRpcError:
+                    if not never_sent:
+                        # leapd has no such turn although the request may have reached it
+                        # (a leapd restart loses the ledger): sending it again blind could
+                        # repeat what it already did.
+                        interrupted_turn = None
+                        raise
+                    resend = True
+            turn_completed = not resend
+        except DaemonRpcError as exc:
+            if exc.code == ErrorCode.CANCELLED:
+                console.warning("Turn cancelled on leapd.")
+            else:
+                console.warning(
+                    f"leapd returned a request error, not a connection loss: {exc} "
+                    "The command was not replayed; inspect the error before trying again."
+                )
+                raise
+        except DaemonUnavailableError as exc:
+            interrupted_turn = (turn_request_id, offset + seen["events"])
             console.warning(
-                "leapd returned a request error, not a connection loss. "
-                "The command was not replayed; inspect the error before trying again."
+                f"Could not resume the turn yet ({exc}); leapd keeps it running for its "
+                "detach grace period. Run `/attach` once reconnected to keep receiving it."
             )
             raise
-        except DaemonUnavailableError as exc:
-            if isinstance(exc, DaemonShutdownError):
-                # A deliberate stop is not a transport fault: replaying the turn would
-                # restart a daemon the user just stopped and could repeat side effects.
-                console.warning(
-                    f"{exc.describe()}; this turn was interrupted and may have left "
-                    "partial side effects. Check what it changed, then re-issue the "
-                    "instruction (the TUI reconnects to leapd and keeps this session)."
-                )
-                raise
-            if allow_retry and not saw_real_event:
-                retry_error = exc
-            else:
-                progress = "after receiving turn output" if saw_real_event else "again before output"
-                console.warning(
-                    f"Lost connection to leapd {progress}; "
-                    "the command was not replayed to avoid duplicate side effects."
-                )
-                raise
         finally:
-            if active_turn_request_id == turn_request_id:
-                active_turn_request_id = ""
             if turn_completed and renderer.permission_blocked:
                 command = app.block_active_command_in_response(renderer.permission_block_reason)
             elif turn_completed:
@@ -1380,10 +1429,66 @@ async def cmd_interactive_daemon(
             await client_lease.touch(state="idle", session_id=active_session_id)
             _update_status()
 
-        if retry_error is not None:
-            await bridge.recover(f"chat stream failed before output: {retry_error}")
-            console.system("Retrying the interrupted request once after reconnecting to leapd.")
+        if resend:
+            console.system("The interrupted request never reached leapd; sending it once more.")
             await _stream_response(prompt_text, allow_retry=False, record_user=False)
+
+    async def _stream_response(
+        prompt_text: str,
+        *,
+        allow_retry: bool = True,
+        record_user: bool = True,
+    ) -> None:
+        nonlocal active_turn_request_id, interrupted_turn
+        turn_request_id = uuid.uuid4().hex[:12]
+        active_turn_request_id = turn_request_id
+        interrupted_turn = None
+
+        def _source(current_client: Any, _after: int) -> Any:
+            return current_client.engine_chat(
+                prompt_text,
+                session_id=active_session_id,
+                workspace_root=str(Path.cwd().resolve()),
+                enable_thinking=settings.show_thinking,
+                request_id=turn_request_id,
+            )
+
+        try:
+            await _render_turn(
+                _source, turn_request_id, prompt_text,
+                record_user=record_user, allow_retry=allow_retry,
+            )
+        finally:
+            if active_turn_request_id == turn_request_id:
+                active_turn_request_id = ""
+
+    async def _attach_command(args: str) -> None:
+        """Resume receiving a turn that outlived its connection."""
+        nonlocal active_turn_request_id, interrupted_turn
+        from leapflow.daemon.client import DaemonRpcError, DaemonUnavailableError
+
+        args = args.strip()
+        request_id, seen = interrupted_turn or ("", 0)
+        if args:
+            request_id, seen = args, 0
+        if not request_id:
+            console.system(
+                "No interrupted turn to resume. `/attach <request_id>` names one; "
+                "`/status` lists the daemon's active turn request ids."
+            )
+            return
+        active_turn_request_id = request_id
+        try:
+            await _render_turn(
+                lambda current_client, after: current_client.engine_attach(request_id, after=after),
+                request_id, "", record_user=False, allow_retry=False, offset=seen,
+            )
+            interrupted_turn = None  # delivered to its end: a bare /attach must not replay it again
+        except (DaemonRpcError, DaemonUnavailableError) as exc:
+            console.warning(f"/attach failed: {exc}")
+        finally:
+            if active_turn_request_id == request_id:
+                active_turn_request_id = ""
 
     # Session mode tracking for teaching — daemon-side state mirrored here
     daemon_session_mode = "idle"
@@ -1419,6 +1524,9 @@ async def cmd_interactive_daemon(
                 if canonical == "clear":
                     app.clear_screen()
                     _render_banner()
+                    return
+                if canonical == "attach":
+                    await _attach_command(cmd_args)
                     return
                 # Task control commands are handled by the existing _handle_task_control
                 _handle_task_control(text)

@@ -135,15 +135,21 @@ class ToolDispatchEngine:
         return None
 
     def _try_extend_turn_cap(self, violation: Any) -> bool:
-        """Lift a productive soft turn-cap halt while resource budgets allow it.
+        """Lift a productive turn-cap halt while resource budgets allow it.
 
         Nothing is appended to the conversation: the extension is invisible to
-        the model, so the cached prompt prefix is unaffected.
+        the model, so the cached prompt prefix is unaffected. Past the hard cap
+        (``strict``) the productive window is not enough on its own: the engine's
+        own marker must agree that this round still executed new actions.
         """
         if not getattr(violation, "extendable", False):
             return False
         if not self._engine._within_resource_limits():
             return False
+        frame = self._engine._active_frame
+        if getattr(violation, "strict", False) and frame is not None:
+            if frame.stalled_rounds != 0 or not self._engine._execution_progressing(frame):
+                return False
         extend = getattr(self._engine._guardrail, "extend_turn_cap", None)
         if not callable(extend):
             return False

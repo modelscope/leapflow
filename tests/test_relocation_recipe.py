@@ -182,12 +182,12 @@ def test_a_phase_longer_than_the_step_limit_is_refused() -> None:
     (_listing(), (16, 30, 20, True)),
     (_listing(max_steps=24.0, speed_pct_max=50.0, default_speed_pct=50.0), (24, 50, 50, True)),
     (_listing(default_speed_pct=40.0), (16, 30, 30, True)),
-    ({"ok": True, "workcells": [{"workcell": WORKCELL, "limits": None}]}, (16, 25, 25, False)),
-    ({"ok": True, "workcells": [{"workcell": "other/cell", "limits": {"max_steps": 64}}]}, (16, 25, 25, False)),
-    (_listing(max_steps=True, speed_pct_max=float("nan")), (16, 25, 20, True)),
-    (_UNLISTED, (16, 25, 25, False)),
+    ({"ok": True, "workcells": [{"workcell": WORKCELL, "limits": None}]}, (64, 25, 25, False)),
+    ({"ok": True, "workcells": [{"workcell": "other/cell", "limits": {"max_steps": 8}}]}, (64, 25, 25, False)),
+    (_listing(max_steps=True, speed_pct_max=float("nan")), (64, 25, 20, True)),
+    (_UNLISTED, (64, 25, 25, False)),
 ])
-def test_workcell_limits_fall_back_to_conservative_defaults(listing: dict[str, Any],
+def test_unpublished_limits_fall_back_to_the_node_defaults(listing: dict[str, Any],
                                                             expected: tuple[Any, ...]) -> None:
     limits = recipe.workcell_limits(listing, WORKCELL)
     assert (limits.max_steps, limits.speed_pct_max, limits.default_speed_pct, limits.published) == expected
@@ -367,12 +367,12 @@ def test_a_bare_workcell_is_listed_without_a_node_filter() -> None:
 
 
 def test_unreadable_limits_fall_back_to_the_reviewed_defaults() -> None:
-    invoker = _Invoker(listing=_UNLISTED)
+    invoker = _Invoker(runs=[_run_result((0, 1, 2))], listing=_UNLISTED)
 
     result = _run(invoker, _arguments(speed_pct=60))
 
-    assert result["ok"] is True and len(invoker.run_calls()) == 2
-    assert result["limits"] == {"max_steps": 16, "published": False}
+    assert result["ok"] is True and len(invoker.run_calls()) == 1, "one run, one approval"
+    assert result["limits"] == {"max_steps": 64, "published": False}
     assert result["speed_pct"] == recipe.DEFAULT_SPEED_PCT and result["speed_capped"] is True
 
 

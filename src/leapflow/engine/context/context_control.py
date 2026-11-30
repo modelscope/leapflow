@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Protocol, Sequence, runtime_checkable
 
 from leapflow.engine.context.context_compressor import estimate_text_tokens as _estimate_text_tokens
+from leapflow.engine.tools.tool_execution import result_is_consent_outcome, result_progress_key
 from leapflow.llm.image_tokens import IMAGE_PART_TYPES, image_part_tokens
 
 logger = logging.getLogger(__name__)
@@ -824,6 +825,13 @@ class ContextGovernanceController:
         self._evidence_round_hwm = -1
         self._last_tool_name: str = ""
         self._last_tool_path: str = ""
+        # Convergence notices already delivered this turn, by signal. The same
+        # nudge repeated every round reads to the model as "stop now" however
+        # productive the round was; one delivery per signal lets it judge.
+        self._notices_sent: set[str] = set()
+        # Declared task progress (``task_progress`` on a tool result) already
+        # counted as evidence, keyed by the producer's own identity of the work.
+        self._progress_seen: set[str] = set()
 
     def reset_turn_scope(self) -> None:
         """Clear per-turn exploration state so posture never leaks across tasks."""
@@ -838,6 +846,8 @@ class ContextGovernanceController:
         self._evidence_round_hwm = -1
         self._last_tool_name = ""
         self._last_tool_path = ""
+        self._notices_sent.clear()
+        self._progress_seen.clear()
 
     reset_task_scope = reset_turn_scope
 
@@ -867,14 +877,26 @@ class ContextGovernanceController:
         - Repeated reads beyond the limit are hard-gated: tool result is replaced
           with an instruction to use research_note, unless the immediately preceding
           tool call was a write/edit to the same path (post-edit verification is OK).
+        - A successful result that declares ``task_progress`` (a robot run, a
+          camera snapshot, a model query) counts as evidence once per declared
+          key: the tool says what it produced, so a repeat of the same program is
+          not new work and no tool-name list is needed.
+        - A consent outcome (approval refused or required) executed nothing: it is
+          the user's decision, not a tool failure.
         """
         self._tool_counts[tool_name] = self._tool_counts.get(tool_name, 0) + 1
-        if isinstance(result, dict) and result.get("ok") is False:
+        if isinstance(result, dict) and result.get("ok") is False and not result_is_consent_outcome(result):
             self._tool_failures += 1
 
         gated_result: Any = None
+        progress_key = result_progress_key(result)
 
-        if tool_name in {"file_read", "gp_file_read"}:
+        if progress_key:
+            scoped = f"{tool_name}:{progress_key}"
+            if scoped not in self._progress_seen:
+                self._progress_seen.add(scoped)
+                self._evidence_count += 1
+        elif tool_name in {"file_read", "gp_file_read"}:
             path = str((arguments or {}).get("path") or (result.get("path") if isinstance(result, dict) else ""))
             if path:
                 key = str(Path(path).expanduser())
@@ -933,8 +955,12 @@ class ContextGovernanceController:
     def tool_metadata(self, tool_name: str, arguments: Dict[str, Any] | None, result: Any) -> Dict[str, Any]:
         """Build UX metadata about adaptive context handling."""
         metadata: Dict[str, Any] = {}
+        progress_key = result_progress_key(result)
         if tool_name in self.evidence_tools:
             metadata["context_evidence"] = True
+        if progress_key:
+            metadata["context_evidence"] = True
+            metadata["task_progress"] = progress_key
         if tool_name in {"file_read", "gp_file_read"}:
             path = str((arguments or {}).get("path") or "")
             if path:
@@ -1060,7 +1086,7 @@ class ContextGovernanceController:
         if context_ratio >= cfg.finalizing_ratio:
             posture = _POSTURE_FINALIZING
             dominant_signal = "context-critical"
-            convergence_reason = "context budget is critical"
+            convergence_reason = f"the context window is {context_ratio:.0%} full"
             guidance = "finalize with existing evidence"
         elif repeated_reads > 0:
             posture = _POSTURE_CONVERGING
@@ -1071,7 +1097,9 @@ class ContextGovernanceController:
             posture = _POSTURE_EXPANDING
             dominant_signal = "high-difficulty"
             guidance = "broaden investigation, decompose, or delegate; iteration budget widened"
-        elif round_number >= self._effective_convergence_round(difficulty):
+        elif round_number >= self._effective_convergence_round(difficulty) and marginal <= 0.0:
+            # Rounds alone are not a stall: a turn still surfacing new evidence
+            # (declared progress, fresh sources) keeps its posture.
             effective_round = self._effective_convergence_round(difficulty)
             posture = _POSTURE_CONVERGING
             dominant_signal = "long-exploration"
@@ -1124,10 +1152,21 @@ class ContextGovernanceController:
         )
 
     def convergence_notice(self, round_number: int, *, open_questions: int | None = None) -> str:
-        """Return a notice that nudges synthesis after excessive exploration."""
+        """Return a notice that nudges synthesis after excessive exploration.
+
+        The text names the signal that fired and leaves the next step to the
+        model: a hardware cycle that spent 6% of its context read the old
+        "governance is converging ... synthesize the final answer" as a budget
+        cutoff and told the user the budget was exhausted. Each signal is
+        delivered once per turn; a repeat is not new information.
+        """
         snapshot = self.snapshot(round_number=round_number, open_questions=open_questions)
         if not snapshot.should_converge:
             return ""
+        signal = snapshot.dominant_signal or snapshot.convergence_reason or "context pressure"
+        if signal in self._notices_sent:
+            return ""
+        self._notices_sent.add(signal)
         if snapshot.dominant_signal == "repeat-read":
             return (
                 "SYSTEM: Adaptive context governance detected repeated reads. "
@@ -1140,11 +1179,15 @@ class ContextGovernanceController:
                 "SYSTEM: You likely have enough evidence to answer. If the user's request is "
                 "already addressed, provide the final answer now instead of gathering more."
             )
-        reason = snapshot.convergence_reason or snapshot.dominant_signal or "context pressure"
+        if snapshot.dominant_signal == "context-critical":
+            return (
+                f"SYSTEM: {snapshot.convergence_reason.capitalize()}. Further tool calls risk "
+                "exceeding the window; use the evidence already gathered and provide the final answer now."
+            )
         return (
-            "SYSTEM: Adaptive context governance is converging "
-            f"({reason}). Stop broad reading, deduplicate evidence already gathered, "
-            "prefer targeted reads, and synthesize the final answer."
+            f"SYSTEM: This turn has run {round_number} rounds ({snapshot.convergence_reason}). "
+            "If the user's request is complete, provide the final answer now. If concrete work "
+            "remains, continue with the next step; do not stop to report partial progress."
         )
 
     def checkpoint_notice(self, round_number: int) -> str | None:
@@ -1163,7 +1206,7 @@ class ContextGovernanceController:
             "Persist your current findings NOW. "
             "(1) Call research_note to record key conclusions that should survive context compression. "
             "(2) Write intermediate results to a file if the task requires a deliverable. "
-            "(3) If you can answer partially, provide it now. "
+            "(3) Then continue the remaining work; do not stop to report partial progress. "
             "Remaining work should be declared as open_questions via research_note."
         )
 

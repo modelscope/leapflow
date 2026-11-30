@@ -8,6 +8,8 @@ import json
 import logging
 import os
 import signal
+import time
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -15,12 +17,26 @@ from typing import Any
 from leapflow.daemon._transport import get_transport
 from leapflow.daemon.lease import default_lease_ttl_s, read_active_client_leases
 from leapflow.daemon.lifecycle import cleanup_runtime_dir, write_pid_file
-from leapflow.daemon.protocol import ErrorCode, METHOD_REGISTRY, RpcRequest, RpcResponse, StreamChunk
+from leapflow.daemon.protocol import (
+    ErrorCode,
+    METHOD_REGISTRY,
+    RpcNotification,
+    RpcRequest,
+    RpcResponse,
+    StreamChunk,
+)
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_STREAM_HEARTBEAT_S = 10.0
 _DEFAULT_IDLE_TIMEOUT_S = 600.0
+_DEFAULT_TURN_DETACH_GRACE_S = 120.0
+# The heartbeat and every reply are written from the one event loop, so a handler
+# that blocks it freezes all clients at once and they only see simultaneous read
+# timeouts. A lag warning naming the RPCs in flight is the evidence that points
+# at the handler.
+_LOOP_LAG_CHECK_S = 1.0
+_LOOP_LAG_WARN_S = 5.0
 
 _APPROVAL_ROUTED_METHODS = frozenset({
     "command.execute",
@@ -56,6 +72,241 @@ class _ClientDisconnected(ConnectionResetError):
     """
 
 
+# Log entries that carry the turn's final reply; nothing after them is delivered.
+_TURN_TERMINAL = frozenset({"ok", "error", "cancelled"})
+
+
+class _TurnPump:
+    """One ``engine.chat`` turn, pumped independently of the connection that asked.
+
+    A long turn may be moving an arm, so a TUI read timeout or a dropped socket
+    must not cancel it. The pump owns the generator; a connection is only a
+    subscriber receiving what the turn produced. When the subscriber goes away
+    the turn is *detached*: it keeps running, its output is kept in a log, and
+    ``engine.attach`` resumes delivery from any position. After ``grace_s`` with
+    no subscriber the turn is cancelled exactly as a disconnect used to cancel
+    it at once.
+    """
+
+    def __init__(
+        self,
+        server: "UnixRpcServer",
+        method: Callable[..., Any],
+        params: dict[str, Any],
+        request_id: str,
+        *,
+        grace_s: float,
+    ) -> None:
+        self._server = server
+        self._method = method
+        self._params = params
+        self.request_id = request_id
+        self._grace_s = max(0.0, float(grace_s))
+        # Every step of the generator and its close run in this one Context, so a
+        # ContextVar set inside the turn can be reset by a later step of it.
+        self._ctx = contextvars.copy_context()
+        self._lock = asyncio.Lock()
+        # (kind, payload) of everything the turn produced, in order. A subscriber
+        # that names how many events it already saw resumes right after them.
+        self._log: list[tuple[str, Any]] = []
+        self._delivered = 0
+        self._subscriber: asyncio.StreamWriter | None = None
+        self._rpc_id = ""
+        self._detached_at: float | None = None
+        self._released = asyncio.Event()
+        self._pending: asyncio.Task[Any] | None = None
+        self._closing = False
+        self.finished = False
+        self._task: asyncio.Task[None] | None = None
+
+    @property
+    def detached(self) -> bool:
+        """Whether the turn is running with nobody receiving it."""
+        return self._subscriber is None and not self.finished
+
+    def start(self) -> None:
+        self._task = asyncio.create_task(self._run(), context=self._ctx)
+
+    async def wait(self) -> None:
+        if self._task is not None:
+            await self._task
+
+    def shutdown(self) -> None:
+        """End the turn through the ordinary cancellation path (leapd is stopping)."""
+        self._closing = True
+        if self._pending is not None and not self._pending.done():
+            self._pending.cancel()
+
+    async def subscribe(self, writer: asyncio.StreamWriter, rpc_id: str, *, after: int = 0) -> None:
+        """Deliver this turn to ``writer`` from event ``after`` until it detaches or ends."""
+        self._server._streams[writer] = (rpc_id, "engine.chat")
+        try:
+            async with self._lock:
+                self._released.clear()
+                self._subscriber = writer
+                self._rpc_id = rpc_id
+                self._detached_at = None
+                self._delivered = min(max(0, int(after)), len(self._log))
+                await self._flush_locked()
+            if self._subscriber is writer:
+                await self._released.wait()
+        finally:
+            self._server._streams.pop(writer, None)
+            async with self._lock:
+                if self._subscriber is writer:
+                    self._detach_locked()
+
+    async def _run(self) -> None:
+        stream: Any = None
+        completed = False
+        cancelled = False
+        try:
+            stream = self._method(**self._params)
+            self._pending = asyncio.create_task(anext(stream), context=self._ctx)
+            while True:
+                done, _ = await asyncio.wait(
+                    {self._pending},
+                    timeout=self._wake_s(),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if self._pending not in done:
+                    if not await self._idle():
+                        cancelled = True  # ran its whole detach grace without a client
+                        break
+                    continue
+                try:
+                    chunk = self._pending.result()
+                except StopAsyncIteration:
+                    completed = True
+                    break
+                except asyncio.CancelledError:
+                    # engine.cancel() ends a turn by cancelling the task stepping its
+                    # generator; shutdown() and an expired grace do the same.
+                    cancelled = not self._closing
+                    break
+                await self._emit("chunk", {
+                    "content": chunk.content,
+                    "done": chunk.done,
+                    "event_type": chunk.event_type,
+                    "metadata": dict(chunk.metadata) if chunk.metadata else None,
+                })
+                if self._closing:
+                    # shutdown() landed while this chunk was being delivered; the
+                    # generator must not take one more step after that.
+                    cancelled = True
+                    break
+                self._pending = asyncio.create_task(anext(stream), context=self._ctx)
+        except asyncio.CancelledError:
+            self._closing = True
+            raise
+        except Exception as exc:
+            logger.exception("daemon: stream failed method=engine.chat")
+            await self._emit("error", {
+                "code": int(ErrorCode.INTERNAL_ERROR),
+                "message": "Daemon stream failed",
+                "data": str(exc),
+            })
+        finally:
+            self._closing = True
+            pending = self._pending
+            if pending is not None and not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+            if stream is not None and hasattr(stream, "aclose"):
+                await self._server._close_stream_in_context(stream, self._ctx, "engine.chat")
+        if completed:
+            await self._emit("done", None)
+            await self._emit("ok", None)
+        elif cancelled:
+            await self._emit("cancelled", None)
+        async with self._lock:
+            self.finished = True
+            self._released.set()
+        if self._server._turns.get(self.request_id) is self:
+            self._server._turns.pop(self.request_id, None)
+
+    def _wake_s(self) -> float:
+        """When the loop must look at the turn even though no chunk arrived.
+
+        An attached turn needs a heartbeat; a detached one must also be looked at
+        when its grace runs out, even if the turn itself is streaming chunks and
+        so would otherwise never reach the check.
+        """
+        if self._subscriber is not None or self._detached_at is None:
+            return self._server._stream_heartbeat_s
+        remaining = self._grace_s - (time.monotonic() - self._detached_at)
+        return max(0.0, min(self._server._stream_heartbeat_s, remaining))
+
+    async def _idle(self) -> bool:
+        """No chunk arrived in one heartbeat window; False once the detach grace is over."""
+        async with self._lock:
+            if self._subscriber is None:
+                if self._detached_at is None:
+                    return True
+                if time.monotonic() - self._detached_at < self._grace_s:
+                    return True
+                logger.warning(
+                    "daemon: turn %s ran %.0fs without a client; cancelling it",
+                    self.request_id, self._grace_s,
+                )
+                return False
+            try:
+                await self._server._write_stream_heartbeat(self._rpc_id, self._subscriber)
+            except _ClientDisconnected:
+                self._detach_locked()
+            return True
+
+    async def _emit(self, kind: str, payload: Any) -> None:
+        async with self._lock:
+            self._log.append((kind, payload))
+            await self._flush_locked()
+
+    async def _flush_locked(self) -> None:
+        """Deliver what the subscriber has not seen; a dead socket detaches the turn."""
+        if self._subscriber is None:
+            return
+        try:
+            for entry in self._log[self._delivered:]:
+                await _write_json(self._subscriber, self._render(entry))
+        except _ClientDisconnected:
+            self._detach_locked()
+            return
+        self._delivered = len(self._log)
+        if self._log and self._log[-1][0] in _TURN_TERMINAL:
+            # The reply ends the request; the connection is free to send the next one.
+            self._subscriber = None
+            self._released.set()
+
+    def _detach_locked(self) -> None:
+        self._subscriber = None
+        self._detached_at = time.monotonic()
+        self._released.set()
+        if self._grace_s <= 0:
+            self.shutdown()  # no grace configured: a disconnect still ends the turn at once
+
+    def _render(self, entry: tuple[str, Any]) -> str:
+        kind, payload = entry
+        if kind == "chunk":
+            return RpcNotification(method="stream.chunk", params={"id": self._rpc_id, **payload}).to_json()
+        if kind == "done":
+            return StreamChunk(request_id=self._rpc_id, content="", done=True).to_notification().to_json()
+        if kind == "ok":
+            return RpcResponse.success(self._rpc_id, {"ok": True}).to_json()
+        if kind == "cancelled":
+            return RpcResponse.fail(self._rpc_id, ErrorCode.CANCELLED, "Turn cancelled").to_json()
+        return RpcResponse.fail(
+            self._rpc_id, payload["code"], payload["message"], payload.get("data"),
+        ).to_json()
+
+
+def _turn_detach_grace() -> float:
+    raw = os.getenv("LEAPFLOW_DAEMON_TURN_DETACH_GRACE_S", str(_DEFAULT_TURN_DETACH_GRACE_S)).strip()
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return _DEFAULT_TURN_DETACH_GRACE_S
+
+
 def _stream_heartbeat_interval() -> float:
     raw = os.getenv("LEAPFLOW_DAEMON_STREAM_HEARTBEAT", str(_DEFAULT_STREAM_HEARTBEAT_S)).strip()
     try:
@@ -82,12 +333,16 @@ class UnixRpcServer:
         sock_path: Path,
         runtime_dir: Path,
         stream_heartbeat_s: float | None = None,
+        turn_detach_grace_s: float | None = None,
         on_shutdown: Callable[[], None] | None = None,
     ) -> None:
         self._service = service
         self._sock_path = sock_path
         self._runtime_dir = runtime_dir
         self._stream_heartbeat_s = stream_heartbeat_s or _stream_heartbeat_interval()
+        self._turn_detach_grace_s = (
+            _turn_detach_grace() if turn_detach_grace_s is None else max(0.0, float(turn_detach_grace_s))
+        )
         self._on_shutdown = on_shutdown
         self._server: asyncio.AbstractServer | None = None
         self._active_connections = 0
@@ -98,6 +353,15 @@ class UnixRpcServer:
         # RPC ids are connection-local; key by writer to preserve every client.
         self._streams: dict[asyncio.StreamWriter, tuple[str, str]] = {}
         self._shutdown_announced = False
+        # rpc method -> number of requests currently being served
+        self._inflight: dict[str, int] = {}
+        # (method, started, finished) of the most recently served requests: the
+        # handler that stalled the loop has usually returned by the time the
+        # watcher is scheduled, so its exit time is what names it.
+        self._recent: deque[tuple[str, float, float]] = deque(maxlen=32)
+        self._lag_watcher: asyncio.Task[None] | None = None
+        # Live engine.chat turns by request id, attached or detached (see _TurnPump).
+        self._turns: dict[str, _TurnPump] = {}
         if hasattr(service, "set_shutdown_notifier"):
             service.set_shutdown_notifier(self.announce_shutdown)
         if hasattr(service, "set_client_count_provider"):
@@ -119,8 +383,11 @@ class UnixRpcServer:
         """Return True when the service has work that must keep the daemon alive.
 
         Persistent monitor watches must survive client disconnects, so an armed
-        watch counts as activity for the idle-shutdown watchdog.
+        watch counts as activity for the idle-shutdown watchdog; so does a turn
+        running detached while its client is away, for as long as its grace lasts.
         """
+        if self._turns:
+            return True
         checker = getattr(self._service, "has_active_watches", None)
         if not callable(checker):
             return False
@@ -139,12 +406,38 @@ class UnixRpcServer:
             self._runtime_dir,
         )
         write_pid_file(self._runtime_dir)
+        self._lag_watcher = asyncio.create_task(self._watch_loop_lag())
         try:
             await self._server.serve_forever()
         except asyncio.CancelledError:
             raise
         finally:
+            if self._lag_watcher is not None:
+                self._lag_watcher.cancel()
+                self._lag_watcher = None
             transport.cleanup(self._runtime_dir)
+
+    async def _watch_loop_lag(self) -> None:
+        """Log event-loop stalls longer than the warning threshold.
+
+        This task wakes on the same loop it measures: a stall delays its own
+        ``sleep``, and the delay *is* the lag. The RPCs served across the stall
+        window are the ones that blocked everything else.
+        """
+        while True:
+            before = time.monotonic()
+            await asyncio.sleep(_LOOP_LAG_CHECK_S)
+            lag = time.monotonic() - before - _LOOP_LAG_CHECK_S
+            if lag < _LOOP_LAG_WARN_S:
+                continue
+            suspects = sorted(set(self._inflight) | {
+                method for method, _started, finished in self._recent if finished >= before
+            })
+            logger.warning(
+                "daemon: event loop stalled for %.1fs; rpcs in flight: %s",
+                lag,
+                ", ".join(suspects) or "none",
+            )
 
     async def announce_shutdown(
         self, reason: str, requested_by: dict[str, Any] | None = None
@@ -163,9 +456,10 @@ class UnixRpcServer:
         by = dict(requested_by or {})
         streams = list(self._streams.items())
         active_turns = sum(1 for _, (_, method) in streams if method == "engine.chat")
+        detached_turns = sum(1 for pump in self._turns.values() if pump.detached)
         logger.info(
-            "daemon: shutting down reason=%s requested_by=%s open_streams=%d active_turns=%d",
-            reason, by or "-", len(streams), active_turns,
+            "daemon: shutting down reason=%s requested_by=%s open_streams=%d active_turns=%d detached_turns=%d",
+            reason, by or "-", len(streams), active_turns, detached_turns,
         )
         sent = 0
         for writer, (request_id, method) in streams:
@@ -204,6 +498,17 @@ class UnixRpcServer:
                 tasks.append(task)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        # A turn detached from its client is ended like every other: leapd is going away.
+        pumps = list(self._turns.values())
+        for pump in pumps:
+            pump.shutdown()
+        if pumps:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*(pump.wait() for pump in pumps)), timeout=5.0,
+                )
+            except (TimeoutError, asyncio.TimeoutError):
+                logger.warning("daemon: %d turn(s) did not finish closing", len(pumps))
         if self._server is not None:
             await self._server.wait_closed()
         get_transport().cleanup(self._runtime_dir)
@@ -269,7 +574,33 @@ class UnixRpcServer:
             )
             await _write_json(writer, response.to_json())
 
+    @staticmethod
+    def _label(request: RpcRequest) -> str:
+        """Name what a request is serving, not only its method.
+
+        Every long turn enters as ``engine.chat``; the session it names is what
+        tells one hardware task from another in a stall report.
+        """
+        session = str((request.params or {}).get("session_id") or "")
+        if not session:
+            return request.method
+        return f"{request.method}[session={session[:32]}]"
+
     async def _dispatch(self, request: RpcRequest, writer: asyncio.StreamWriter) -> None:
+        started = time.monotonic()
+        label = self._label(request)
+        self._inflight[label] = self._inflight.get(label, 0) + 1
+        try:
+            await self._dispatch_request(request, writer)
+        finally:
+            remaining = self._inflight[label] - 1
+            if remaining > 0:
+                self._inflight[label] = remaining
+            else:
+                self._inflight.pop(label, None)
+            self._recent.append((label, started, time.monotonic()))
+
+    async def _dispatch_request(self, request: RpcRequest, writer: asyncio.StreamWriter) -> None:
         attr = METHOD_REGISTRY.get(request.method)
         if attr is None:
             response = RpcResponse.fail(
@@ -280,13 +611,21 @@ class UnixRpcServer:
             await _write_json(writer, response.to_json())
             return
 
-        method = getattr(self._service, attr)
         params = dict(request.params or {})
         if request.method == "engine.chat":
+            method = getattr(self._service, attr)
             params.setdefault("request_id", request.id)
-        if request.method in ("engine.chat", "events.subscribe", "hardware.preview.stream"):
+            await self._dispatch_turn(request, method, params, writer)
+            return
+        if request.method == "engine.attach":
+            await self._dispatch_attach(request, writer)
+            return
+        if request.method in ("events.subscribe", "hardware.preview.stream"):
+            method = getattr(self._service, attr)
             await self._dispatch_stream(request, method, params, writer)
             return
+
+        method = getattr(self._service, attr)
 
         result = method(**params)
         if hasattr(result, "__await__"):
@@ -378,6 +717,42 @@ class UnixRpcServer:
                     child.cancel()
             await asyncio.gather(*children, return_exceptions=True)
 
+    async def _dispatch_turn(
+        self,
+        request: RpcRequest,
+        method: Callable[..., Any],
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        """Serve ``engine.chat`` through a :class:`_TurnPump`, so the turn outlives this socket.
+
+        A request id already running is a client retry: the service answers it from
+        its ledger (duplicate), and the live turn keeps its pump.
+        """
+        if request.id in self._turns:
+            await self._dispatch_stream(request, method, params, writer)
+            return
+        pump = _TurnPump(self, method, params, request.id, grace_s=self._turn_detach_grace_s)
+        self._turns[request.id] = pump
+        pump.start()
+        await pump.subscribe(writer, request.id)
+
+    async def _dispatch_attach(self, request: RpcRequest, writer: asyncio.StreamWriter) -> None:
+        """Serve ``engine.attach``: resume a live turn, or replay one that already ended."""
+        params = dict(request.params or {})
+        pump = self._turns.get(str(params.get("request_id") or ""))
+        if pump is not None:
+            await pump.subscribe(writer, request.id, after=int(params.get("after") or 0))
+            return
+        replay = getattr(self._service, "engine_attach", None)
+        if replay is None:
+            response = RpcResponse.fail(
+                request.id, ErrorCode.INVALID_PARAMS, "No such turn on this leapd",
+            )
+            await _write_json(writer, response.to_json())
+            return
+        await self._dispatch_stream(request, replay, params, writer)
+
     async def _dispatch_stream(
         self,
         request: RpcRequest,
@@ -385,7 +760,11 @@ class UnixRpcServer:
         params: dict[str, Any],
         writer: asyncio.StreamWriter,
     ) -> None:
-        """Forward one async generator while preserving its approval route and context."""
+        """Forward one async generator while preserving its approval route and context.
+
+        Used for the streams whose life *is* their connection (preview, event
+        subscription, ledger replay); a live turn goes through :class:`_TurnPump`.
+        """
         stream: Any = None
         pending: asyncio.Task[Any] | None = None
         approval_get: asyncio.Task[Any] | None = None
@@ -455,7 +834,9 @@ class UnixRpcServer:
             logger.exception("daemon: stream failed method=%s", request.method)
             response = RpcResponse.fail(
                 request.id,
-                ErrorCode.INTERNAL_ERROR,
+                # A handler refusing its arguments (an unknown turn to replay) is
+                # the caller's request, not a daemon fault.
+                ErrorCode.INVALID_PARAMS if isinstance(exc, ValueError) else ErrorCode.INTERNAL_ERROR,
                 "Daemon stream failed",
                 data=str(exc),
             )
@@ -547,6 +928,7 @@ async def serve_daemon(settings: Any, *, mock_host: bool = False) -> int:
         service,
         sock_path=sock_path,
         runtime_dir=runtime_dir,
+        turn_detach_grace_s=getattr(settings, "daemon_turn_detach_grace_s", None),
         on_shutdown=_request_stop,
     )
 

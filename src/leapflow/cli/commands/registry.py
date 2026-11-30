@@ -128,6 +128,7 @@ COMMAND_REGISTRY: Tuple[CommandDef, ...] = (
     CommandDef("resume", "Resume queued task execution", "Task Control", client_local=True, effect=CommandEffect.SESSION, execution=CommandExecution.INSTANT),
     CommandDef("queue", "Show or clear queued tasks", "Task Control", args_hint="[clear]", client_local=True, effect=CommandEffect.READ_ONLY),
     CommandDef("drop", "Remove a queued task by id", "Task Control", args_hint="<id>", client_local=True, effect=CommandEffect.SESSION),
+    CommandDef("attach", "Resume receiving a turn that outlived a lost leapd connection", "Task Control", args_hint="[request_id]", client_local=True, effect=CommandEffect.READ_ONLY, execution=CommandExecution.STREAMING),
 
     # Chat
     CommandDef("model", "Show or switch active model", "Chat", args_hint="[model_name]", requires_llm=True),

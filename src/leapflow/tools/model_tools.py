@@ -66,6 +66,11 @@ def failure_payload(exc: ServiceError) -> dict[str, Any]:
             "retryable": failure.recoverable, "side_effect_state": failure.side_effect_state}
 
 
+def _asked_digest(service_id: str, asked: Any) -> str:
+    """Identity of what a consultation asked a specialist, independent of its answer."""
+    return hashlib.sha256(canonical([service_id, asked]).encode()).hexdigest()[:32]
+
+
 async def authorize_endpoint(spec: ServiceSpec, gate: Any, *, sensitive: bool,
                              budget: ActiveCallBudget | None = None,
                              check_admission: Callable[[], None] | None = None) -> None:
@@ -239,6 +244,7 @@ class ModelTools:
             return {**failure, "completed": len(results),
                     "consultations": [item.get("consultation", {}) for item in results]}
         return {"ok": True, "service_id": service_id,
+                "task_progress": {"key": _asked_digest(service_id, requests)},
                 "results": {item["id"]: {key: value for key, value in item.items()
                     if key not in {"id", "_context_fields"}} for item in results},
                 "elapsed_ms": (time.monotonic() - started) * 1000,
@@ -269,6 +275,9 @@ class ModelTools:
             finally:
                 self._finish_consultation(capture, consultation_id, service_id, status, started, payload)
         if payload.get("ok") is True:
+            # The agent loop counts a ``task_progress`` key it has not seen as new
+            # work: the same question about the same artifacts again is a repeat.
+            payload["task_progress"] = {"key": _asked_digest(service_id, [input, artifacts])}
             # The tool owns what constitutes sufficient advisory context. Budget
             # shaping selects these existing fields atomically; audit stays full.
             payload["_context_fields"] = {

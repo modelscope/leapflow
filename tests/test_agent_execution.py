@@ -765,6 +765,84 @@ def test_progress_gated_budget_extension_decision() -> None:
             lt.close()
 
 
+def test_soft_limit_notice_names_real_signals_and_is_sent_once() -> None:
+    """The soft-limit nudge states rounds used/cap and the condition that refused
+    an extension; it is injected once per turn, never claims the budget or the
+    context window is exhausted, and leaves continuation to the model."""
+    from leapflow.engine.agent_loop import AgentLoopFrame
+    from leapflow.engine.budget import BudgetConfig, IterationBudget
+
+    with tempfile.TemporaryDirectory() as td:
+        engine, lt, settings = _adaptive_engine(td)
+        try:
+            frame = AgentLoopFrame(user_text="x")
+            budget = IterationBudget(BudgetConfig(max_iterations=8, soft_limit=6, warning_threshold=4))
+            for _ in range(6):
+                budget.consume()
+            assert budget.status().value == "soft_limit"
+            frame.stalled_rounds = settings.agent_stall_rounds
+            notice = engine._soft_limit_notice(budget, frame)
+            assert "6 of 8 reasoning rounds" in notice
+            assert f"{settings.agent_stall_rounds} consecutive rounds" in notice
+            assert "exhaust" not in notice and "context" not in notice
+            assert "continue with the next step" in notice
+            # Ledger-complete and cost-limited refusals name their own condition.
+            frame.stalled_rounds = 0
+            assert "no open questions" in engine._soft_limit_notice(budget, frame)
+            engine._within_resource_limits = lambda: False
+            assert "cost budget is spent" in engine._soft_limit_notice(budget, frame)
+        finally:
+            lt.close()
+
+
+@pytest.mark.asyncio
+async def test_soft_limit_nudge_is_injected_once_per_turn() -> None:
+    """Once the soft limit is hit without an extension the nudge is appended once,
+    not after every remaining round: per-round re-injection is what made the model
+    report a budget that was never exhausted."""
+    import json
+    from dataclasses import replace
+    from leapflow.llm.base import LLMChatResponse
+
+    class LoopLLM(StubLLM):
+        def __init__(self) -> None:
+            super().__init__()
+            self.prompts = []
+
+        async def achat(self, messages, **kwargs):
+            self._call_count += 1
+            self.prompts.append(list(messages))
+            if self._call_count <= 3:
+                call = {"name": "time_get", "arguments": {"step": self._call_count}}
+                return LLMChatResponse(content="\u27e6" + json.dumps(call) + "\u27e7")
+            return LLMChatResponse(content="Finished the readings.")
+
+        async def achat_stream(self, messages, **kwargs):
+            yield (await self.achat(messages, **kwargs)).content
+
+    with tempfile.TemporaryDirectory() as td:
+        engine, lt, _ = _adaptive_engine(td)
+        try:
+            # Soft limit at round 2; rounds 2-3 run under it before the cap ends the turn.
+            engine._budget_config = replace(
+                engine._budget_config, max_iterations=4, soft_limit=2, warning_threshold=1, iter_ceiling=0,
+            )
+            engine._settings = replace(engine._settings, native_tool_calling_enabled=False)
+            engine._within_resource_limits = lambda: False
+            llm = LoopLLM()
+            engine._llm = llm
+            answer = await engine._unified_tool_loop("Collect several distinct readings")
+            assert answer == "Finished the readings."
+            nudges = [
+                sum("reasoning rounds" in str(msg.get("content", "")) for msg in prompt)
+                for prompt in llm.prompts
+            ]
+            # Round 1 precedes the soft limit; rounds 2-3 and the finalization see exactly one.
+            assert nudges == [0, 0, 1, 1]
+        finally:
+            lt.close()
+
+
 def test_update_progress_and_stall_tracks_progress() -> None:
     """P0: stall counter increments when the progress marker is unchanged and
     resets when new evidence/ledger progress appears."""
@@ -785,6 +863,122 @@ def test_update_progress_and_stall_tracks_progress() -> None:
             engine._last_context_snapshot = {"context_governance": {"evidence_count": 9, "sources_seen": 3}}
             engine._update_progress_and_stall(frame)
             assert frame.stalled_rounds == 0
+        finally:
+            lt.close()
+
+
+def test_record_executed_calls_counts_only_new_successful_actions() -> None:
+    """Successful executions advance the stall marker; failures do not, and an
+    identical successful call adds nothing new (a polling loop is not progress)."""
+    from leapflow.engine.agent_loop import AgentLoopFrame
+
+    with tempfile.TemporaryDirectory() as td:
+        engine, lt, _ = _adaptive_engine(td)
+        try:
+            frame = AgentLoopFrame(user_text="x")
+            engine._record_executed_calls(frame, [
+                {"name": "hw_skill_run", "arguments": {"skill": "motion.sequence", "steps": [1]},
+                 "result": {"ok": False, "error": "unreachable"}},
+                {"name": "hw_skill_run", "arguments": {"steps": [2], "skill": "motion.sequence"},
+                 "result": {"ok": True}},
+                {"name": "hw_skill_run", "arguments": '{"skill": "motion.sequence", "steps": [2]}',
+                 "result": {"ok": True}},
+                {"name": "hw_skill_run", "arguments": {"skill": "motion.sequence", "steps": [3]},
+                 "result": {"ok": True}},
+            ])
+            assert len(frame.executed_calls) == 2
+            assert all(name.startswith("hw_skill_run:") for name in frame.executed_calls)
+            # The execution breadth is part of the stall marker.
+            engine._update_progress_and_stall(frame)
+            engine._update_progress_and_stall(frame)
+            assert frame.stalled_rounds == 1
+            frame.executed_calls.add("hw_skill_run:{\"skill\":\"motion.sequence\",\"steps\":[4]}")
+            engine._update_progress_and_stall(frame)
+            assert frame.stalled_rounds == 0 and frame.execution_progress is True
+            # New actions outweigh a ledger that already reports no open questions.
+            engine._research_ledger.note("open_question", "Where is the block?")
+            engine._research_ledger.note("resolved", "Where is the block")
+            assert engine._should_extend_budget(frame) is True
+            engine._update_progress_and_stall(frame)
+            assert frame.execution_progress is False
+            assert engine._should_extend_budget(frame) is False
+        finally:
+            lt.close()
+
+
+def test_record_executed_calls_follows_a_declared_progress_key() -> None:
+    """A result that declares task_progress is keyed by that declaration: the same
+    program with different arguments is one action, a different program is new, and
+    a failed run's declaration counts for nothing."""
+    from leapflow.engine.agent_loop import AgentLoopFrame
+
+    with tempfile.TemporaryDirectory() as td:
+        engine, lt, _ = _adaptive_engine(td)
+        try:
+            frame = AgentLoopFrame(user_text="x")
+            engine._record_executed_calls(frame, [
+                {"name": "hw_skill_run", "arguments": {"speed": 0.3},
+                 "result": {"ok": True, "task_progress": {"key": "wc:grasp:d1"}}},
+                {"name": "hw_skill_run", "arguments": {"speed": 0.6},
+                 "result": {"ok": True, "task_progress": {"key": "wc:grasp:d1"}}},
+                {"name": "hw_context_snapshot", "arguments": {},
+                 "result": {"ok": True, "task_progress": {"key": "snap-a"}}},
+                {"name": "hw_context_snapshot", "arguments": {},
+                 "result": {"ok": True, "task_progress": {"key": "snap-b"}}},
+                {"name": "hw_skill_run", "arguments": {"speed": 0.9},
+                 "result": {"ok": False, "task_progress": {"key": "wc:grasp:d2"}}},
+            ])
+            assert frame.executed_calls == {
+                "hw_skill_run:progress:wc:grasp:d1",
+                "hw_context_snapshot:progress:snap-a",
+                "hw_context_snapshot:progress:snap-b",
+            }
+        finally:
+            lt.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repeat_same_call", [False, True])
+async def test_execution_only_turn_is_not_misread_as_stalled(repeat_same_call) -> None:
+    """A hardware-style turn gathers no file/shell evidence; each new successful
+    action is progress, while the same successful call repeated is a stall."""
+    import json
+    from dataclasses import replace
+    from leapflow.llm.base import LLMChatResponse
+
+    class ActionLLM(StubLLM):
+        def __init__(self) -> None:
+            super().__init__()
+
+        async def achat(self, messages, **kwargs):
+            self._call_count += 1
+            if self._call_count <= 4:
+                step = 1 if repeat_same_call else self._call_count
+                call = {"name": "time_get", "arguments": {"step": step}}
+                return LLMChatResponse(content="\u27e6" + json.dumps(call) + "\u27e7")
+            return LLMChatResponse(content="Sequence complete.")
+
+        async def achat_stream(self, messages, **kwargs):
+            yield (await self.achat(messages, **kwargs)).content
+
+    with tempfile.TemporaryDirectory() as td:
+        engine, lt, _ = _adaptive_engine(td)
+        try:
+            engine._budget_config = replace(
+                engine._budget_config, max_iterations=6, soft_limit=5, warning_threshold=3, iter_ceiling=0,
+            )
+            engine._settings = replace(engine._settings, native_tool_calling_enabled=False)
+            engine._llm = ActionLLM()
+            answer = await engine._unified_tool_loop("Run the whole sequence")
+            frame = engine._active_frame
+            if repeat_same_call:
+                # Four identical successful calls: new evidence never arrives, so the
+                # stall counter climbs (and the repetition guardrail may halt sooner).
+                assert frame.stalled_rounds >= 2
+            else:
+                assert answer == "Sequence complete."
+                assert frame.stalled_rounds == 0
+                assert engine._should_extend_budget(frame) is True
         finally:
             lt.close()
 
@@ -1054,9 +1248,46 @@ def test_turn_cap_extension_uses_only_current_window_and_resets() -> None:
     assert not guard.check(history).violated
     history += _turn_cap_history([{"ok": True}] * 4, start=126)
     assert guard.check(history).extendable
-    assert guard.extend(100) == 8
+    assert guard.extend(100) == 104  # Past the hard cap the guard never clamps; the engine gates.
     history += _turn_cap_history([{"ok": True}] * 4, start=130)
-    assert not guard.check(history).extendable  # Absolute ceiling.
+    assert not guard.check(history).violated
+
+
+def test_turn_cap_hard_cap_is_a_stricter_gate_not_a_stop() -> None:
+    from leapflow.engine.tools.tool_guardrails import TurnCapGuard
+
+    guard = TurnCapGuard(max_calls=4, hard_max_calls=6)
+    guard.check([])
+    history = _turn_cap_history([{"ok": True}] * 4)
+    soft = guard.check(history)
+    assert soft.violated and soft.extendable and not soft.strict
+    assert guard.extend(2) == 6
+    history += _turn_cap_history([{"ok": True}] * 2, start=4)
+    hard = guard.check(history)
+    assert hard.violated and hard.extendable and hard.strict  # the engine's marker must now agree
+    assert hard.reason.endswith("(6/6)")
+    assert guard.extend(2) == 8
+    history += _turn_cap_history([{"ok": True}] * 2, start=6)
+    assert guard.check(history).strict  # and stays strict past the hard cap
+
+    # A rerun of the same declared program is not distinct work, whatever its arguments.
+    repeated = TurnCapGuard(max_calls=4, hard_max_calls=6)
+    repeated.check([])
+    same = _turn_cap_history([{"ok": True, "task_progress": {"key": "program-1"}}] * 4)
+    assert not repeated.check(same).extendable
+
+
+def test_turn_cap_window_ignores_consent_outcomes() -> None:
+    from leapflow.engine.tools.tool_guardrails import TurnCapGuard
+
+    guard = TurnCapGuard(max_calls=4, hard_max_calls=6)
+    guard.check([])
+    # Two approvals refused by the user are not failed attempts: the two runs decide.
+    history = _turn_cap_history(
+        [{"ok": True}] * 2 + [{"ok": False, "failure_code": "approval_denied"}, {"ok": False, "requires_approval": True}])
+    assert guard.check(history).extendable
+    only_consent = _turn_cap_history([{"ok": False, "failure_code": "approval_denied"}] * 4)
+    assert not guard.check(only_consent).extendable  # nothing executed, nothing to judge
 
 
 @pytest.mark.parametrize("results,distinct,extendable", [
@@ -1082,13 +1313,16 @@ def test_turn_cap_window_productivity(results, distinct, extendable) -> None:
 
 
 @pytest.mark.parametrize("hard_cap,count", [(None, 4), (4, 4), (2, 4), (6, 6), (6, 9)])
-def test_turn_cap_absolute_ceiling_including_batch_overshoot(hard_cap, count) -> None:
+def test_turn_cap_hard_cap_reports_the_limit_even_on_batch_overshoot(hard_cap, count) -> None:
+    """A batch may overshoot the cap; the halt names the hard limit and, being a
+    productive window, remains extendable -- the engine decides past the cap."""
     from leapflow.engine.tools.tool_guardrails import TurnCapGuard
 
     guard = TurnCapGuard(max_calls=4, hard_max_calls=hard_cap)
     guard.check([])
     violation = guard.check(_turn_cap_history([{"ok": True}] * count))
-    assert violation.violated and not violation.extendable
+    assert violation.violated and violation.extendable
+    assert violation.strict is (max(4, hard_cap or 4) == 4)  # strict only once the hard cap is the cap in force
     expected_limit = max(4, hard_cap or 4)
     assert violation.reason.endswith(f"({count}/{expected_limit})")
 
@@ -1138,6 +1372,33 @@ def test_dispatch_turn_cap_extension_obeys_resources_not_coarse_stall(within_lim
         assert engine._last_guardrail_halt.reason.endswith("(2/2)")
 
 
+@pytest.mark.parametrize("stalled_rounds,new_actions,extends", [(0, True, True), (1, True, False), (0, False, False)])
+def test_dispatch_past_hard_cap_needs_the_engine_progress_marker(stalled_rounds, new_actions, extends) -> None:
+    """Past the hard cap a productive window is not enough: the turn must be free of
+    any stalled round and still executing new actions since its last marker."""
+    from types import SimpleNamespace
+    from leapflow.engine.tools.tool_guardrails import CompositeGuardrail, TurnCapGuard
+
+    cap = TurnCapGuard(max_calls=2, hard_max_calls=2)
+    executed = {"hw_skill_run:progress:a", "hw_skill_run:progress:b"}
+    frame = SimpleNamespace(
+        stalled_rounds=stalled_rounds, executed_calls=executed,
+        progress_marker=() if new_actions else (0, 0, len(executed)),
+    )
+    progress = AgentEngine._execution_progressing
+    engine = SimpleNamespace(
+        _guardrail=CompositeGuardrail(guards=[cap]), _active_frame=frame,
+        _settings=SimpleNamespace(guardrail_calls_extension_step=3),
+        _within_resource_limits=lambda: True,
+        _execution_progressing=lambda f: progress(None, f),
+        _last_guardrail_halt=None,
+    )
+    engine._guardrail.check([])
+    verdict = ToolDispatchEngine(engine)._check_guardrail(_turn_cap_history([{"ok": True}] * 2))
+    assert (verdict is None) is extends
+    assert cap.cap == (5 if extends else 2)
+
+
 def test_repetition_halt_cannot_be_lifted_by_productive_turn_cap() -> None:
     from leapflow.engine.tools.tool_guardrails import CompositeGuardrail
 
@@ -1176,7 +1437,9 @@ def test_guardrail_finalize_prompt_and_fallback_are_actionable(monkeypatch) -> N
             assert "reasoning step limit" not in fallback
             engine._prompt_assembler._begin_turn_context("continue")
             assert engine._last_guardrail_halt is None
-            assert "reasoning step limit" in engine._budget_exhausted_response(messages)
+            plain = engine._budget_exhausted_response(messages)
+            assert "reasoning step limit" in plain and "not the context window" in plain
+            assert "Reply 'continue'" in plain
         finally:
             lt.close()
 
@@ -1184,20 +1447,16 @@ def test_guardrail_finalize_prompt_and_fallback_are_actionable(monkeypatch) -> N
 @pytest.mark.asyncio
 @pytest.mark.parametrize("native", [True, False])
 @pytest.mark.parametrize("streaming", [True, False])
-@pytest.mark.parametrize("synthesis_fails", [True, False])
-async def test_turn_cap_extension_and_halt_through_unified_loop(native, streaming, synthesis_fails) -> None:
+async def test_turn_cap_extension_through_unified_loop_passes_the_hard_cap(native, streaming) -> None:
+    """A turn executing new actions every round is extended past the hard cap rather
+    than halted; only a repeating turn stops there (next test)."""
     from dataclasses import replace
     from leapflow.engine.tools.tool_guardrails import CompositeGuardrail
     from leapflow.llm.base import LLMChatResponse, ToolCallInfo
 
     class CapLLM(StubLLM):
-        def __init__(self) -> None:
-            super().__init__()
-            self.prompts = []
-
         async def achat(self, messages, **kwargs):
             self._call_count += 1
-            self.prompts.append((list(messages), kwargs))
             if self._call_count <= 4:
                 args = {"step": self._call_count}
                 if native:
@@ -1205,11 +1464,9 @@ async def test_turn_cap_extension_and_halt_through_unified_loop(native, streamin
                         ToolCallInfo(id=str(self._call_count), name="time_get", arguments=args),
                     ])
                 import json
-                return LLMChatResponse(content='<tool_call>' + json.dumps({
+                return LLMChatResponse(content='⟦' + json.dumps({
                     "name": "time_get", "arguments": args,
-                }) + '</tool_call>')
-            if synthesis_fails:
-                raise RuntimeError("final synthesis unavailable")
+                }) + '⟧')
             return LLMChatResponse(content="Partially complete. Reply 'continue' for the remaining work.")
 
         async def achat_stream(self, messages, **kwargs):
@@ -1234,13 +1491,51 @@ async def test_turn_cap_extension_and_halt_through_unified_loop(native, streamin
                 assert len([event for event in events if event.type == "tool_complete"]) == 4
             else:
                 answer = await engine._unified_tool_loop("Collect several distinct readings")
-            assert llm.call_count == 5  # Four real calls, then one tool-free finalization.
+            assert llm.call_count == 5  # Four real calls, then the model's own finalization.
+            assert engine._last_guardrail_halt is None  # productive window passed the hard cap
+            assert "continue" in answer and "(4/4)" not in answer
+        finally:
+            lt.close()
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+async def test_turn_cap_past_hard_cap_still_halts_a_repeating_turn(streaming) -> None:
+    """Past the hard cap the engine's progress marker decides: a turn repeating
+    the same action is not producing new work and halts at the cap."""
+    from dataclasses import replace
+    from leapflow.engine.tools.tool_guardrails import CompositeGuardrail, TurnCapGuard
+    from leapflow.llm.base import LLMChatResponse, ToolCallInfo
+
+    class RepeatLLM(StubLLM):
+        async def achat(self, messages, **kwargs):
+            self._call_count += 1
+            if self._call_count <= 6:
+                return LLMChatResponse(content="", tool_calls=[
+                    ToolCallInfo(id=str(self._call_count), name="time_get", arguments={"step": 1}),
+                ])
+            return LLMChatResponse(content="Partially complete. Reply 'continue' for the remaining work.")
+
+        async def achat_stream(self, messages, **kwargs):
+            response = await self.achat(messages, **kwargs)
+            yield response.content
+
+    with tempfile.TemporaryDirectory() as td:
+        engine, lt, _ = _adaptive_engine(td)
+        try:
+            engine._settings = replace(
+                engine._settings, native_tool_calling_enabled=True,
+                agent_admission_policy="legacy", guardrail_calls_extension_step=2, llm_context_length=1_000_000,
+            )
+            engine._guardrail = CompositeGuardrail(guards=[TurnCapGuard(max_calls=2, hard_max_calls=4)])
+            llm = RepeatLLM()
+            engine._llm = llm
+            if streaming:
+                answer = [event async for event in engine.run_stream("Poll the clock")][-1].content
+            else:
+                answer = await engine._unified_tool_loop("Poll the clock")
+            assert llm.call_count == 5  # four polls, then the halted turn's tool-free synthesis
             assert engine._last_guardrail_halt.reason.endswith("(4/4)")
-            assert "continue" in answer
-            if synthesis_fails:
-                assert "(4/4)" in answer and "reasoning step limit" not in answer
-            assert "(4/4)" in str(llm.prompts[-1][0])
-            assert "tools" not in llm.prompts[-1][1]
+            assert "(4/4)" in answer
         finally:
             lt.close()
 

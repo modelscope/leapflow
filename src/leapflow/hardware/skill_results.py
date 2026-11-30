@@ -518,6 +518,37 @@ def outcome_result(workcell: str, skill: str, outcome: Mapping[str, Any]) -> dic
     return {"workcell": workcell, "skill": skill, **outcome_fields(outcome)}
 
 
+def program_identity(workcell: str, skill: str, planned: Mapping[str, Any], request: Any) -> str:
+    """The program one ``hw_skill_run`` call asked for, whatever became of it.
+
+    The program is what the agent asked the skill to do -- the workcell, skill,
+    version and arguments -- not the node's plan digest: that also covers the
+    resolved targets and the basis (where the arm is now), so the same program
+    run twice from a different pose digests differently while being the same
+    piece of work. A READ skill answers without a plan; its program is the
+    request itself. """
+    plan = as_mapping(planned.get("plan"))
+    payload: dict[str, Any] = (
+        {name: plan.get(name) for name in ("workcell", "skill_id", "version", "args")}
+        if plan else {"args": request.args, "candidates": request.candidates, "selection": request.selection}
+    )
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str, separators=(",", ":"))
+    return f"{workcell}:{skill}:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]}"
+
+
+def declare_task_progress(result: dict[str, Any], program: str) -> dict[str, Any]:
+    """Mark a run that succeeded as one piece of task progress for the harness.
+
+    The engine's stall detection and context governance count a ``task_progress``
+    key they have not seen as new work. Keyed by the program, a rerun of the same
+    program is a repeat rather than progress; a dry run, a failure, or a run the
+    host stopped declares nothing, since none completed its work. """
+    if not isinstance(result, dict) or result.get("ok") is not True or result.get("dry_run") or result.get("timed_out"):
+        return result
+    result["task_progress"] = {"key": program}
+    return result
+
+
 def refusal_result(
     failure_code: str,
     message: str,

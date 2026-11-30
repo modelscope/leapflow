@@ -198,7 +198,7 @@ async def test_sequence_plan_is_sealed_digested_and_cached(tmp_path: Path) -> No
         "fk_tolerance_deg": 2.0,
         "joint_path_step_deg": 2.0,
         "max_duration_s": 120.0,
-        "max_steps": 16.0,
+        "max_steps": 64.0,
         "max_wait_s": 10.0,
         "reach_step_mm": 10.0,
         "reach_joint_step_deg": 10.0,
@@ -252,7 +252,7 @@ _UP = {"op": "move", "relative": {"dz": 10}}
         (WORKCELL_ID, SEQUENCE, _steps({**_UP, "width_mm": 3}), FAILURE_INVALID_ARGS),
         (WORKCELL_ID, SEQUENCE, _steps({**_UP, "expect": "released"}), FAILURE_INVALID_ARGS),
         (WORKCELL_ID, SEQUENCE, _steps({"op": "move", "ref": "thing:o1"}), FAILURE_INVALID_ARGS),
-        (WORKCELL_ID, SEQUENCE, _steps(*[_UP] * 17), FAILURE_INVALID_ARGS),
+        (WORKCELL_ID, SEQUENCE, _steps(*[_UP] * 65), FAILURE_INVALID_ARGS),
         (WORKCELL_ID, SEQUENCE, _steps({"op": "wait", "seconds": 11}), FAILURE_INVALID_ARGS),
         (WORKCELL_ID, SEQUENCE, move_by(300), FAILURE_OUT_OF_WORKSPACE),
         (WORKCELL_ID, SEQUENCE, _steps(_UP, {"op": "move", "relative": {"dz": 300}}), FAILURE_OUT_OF_WORKSPACE),
@@ -949,3 +949,20 @@ async def test_close_stops_every_running_run(tmp_path: Path) -> None:
     await runtime.close()
     assert run.outcome is not None and run.outcome.failure_code == FAILURE_STOPPED
     assert registry.sim.halts == 1
+
+
+def test_default_step_limit_is_the_schema_ceiling() -> None:
+    """An unpublished workcell must not be narrower than the skill accepts.
+
+    A declared default below ``steps.maxItems`` split one 17-step cycle into two
+    separately approved runs; a run's real bound is its ``timeout_s``, not a count."""
+    from leapflow.hardware.skills.tuning import DEFAULT_LIMITS
+
+    schema = sequence_skills()[0].spec.args_schema["properties"]["steps"]
+    assert DEFAULT_LIMITS["max_steps"] == schema["maxItems"]
+
+
+async def test_a_whole_pick_and_place_cycle_fits_in_one_run(tmp_path: Path) -> None:
+    """Twenty steps plan under the default limits: one run, one approval."""
+    plan = await _runtime(tmp_path, _registry(tmp_path)).plan(WORKCELL_ID, SEQUENCE, _steps(*[_UP] * 20))
+    assert isinstance(plan, SkillPlan), plan

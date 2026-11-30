@@ -86,6 +86,7 @@ from leapflow.engine.tools.action_executor import ActionExecutor, RecordedAction
 from leapflow.engine.tools.tool_attachments import retire_tool_images
 from leapflow.engine.tools.tool_execution import (
     ToolExecutionLedger,
+    result_progress_key,
 )
 from leapflow.engine.task_planning.graph_planner import GraphPlanner
 from leapflow.engine.task_planning.scheduler import TaskScheduler
@@ -1023,8 +1024,14 @@ class AgentEngine:
         self._calibration_event_store = store
 
     def _update_progress_and_stall(self, frame: AgentLoopFrame) -> None:
-        """Advance the frame's stall counter: reset on progress, else increment."""
-        marker = self._calibration_manager._task_progress_marker()
+        """Advance the frame's stall counter: reset on progress, else increment.
+
+        Progress is the research/evidence marker plus the breadth of successful
+        executions this turn, so an execution task counts as advancing when it
+        runs new actions, not only when it gathers evidence."""
+        executions = len(frame.executed_calls)
+        marker = self._calibration_manager._task_progress_marker() + (executions,)
+        frame.execution_progress = self._execution_progressing(frame)
         if marker == frame.progress_marker:
             frame.stalled_rounds += 1
         else:
@@ -1036,6 +1043,53 @@ class AgentEngine:
             # one-shots stay strict (bounded by the RecoveryBudget instead).
             if frame.recovery is not None:
                 frame.recovery.rearm_after_progress()
+
+    def _execution_progressing(self, frame: AgentLoopFrame) -> bool:
+        """Whether actions were executed since the last recorded progress marker.
+
+        Read directly from the frame, so it is current between rounds -- the
+        stall counter only advances at the top of the next round."""
+        executions = len(frame.executed_calls)
+        return executions != (frame.progress_marker[-1] if frame.progress_marker else 0)
+
+    def _should_extend_past_hard_cap(self, frame: AgentLoopFrame) -> bool:
+        """Whether a turn may keep going past the iteration hard cap.
+
+        The hard cap is a stricter gate, not a stop: the turn must be within
+        resource limits, free of any stalled round, and still executing new
+        actions this very round. A turn that merely has open questions, or that
+        repeats known actions, stops at the cap.
+        """
+        if frame.stalled_rounds != 0 or not self._execution_progressing(frame):
+            return False
+        return self._within_resource_limits()
+
+    def _record_executed_calls(self, frame: AgentLoopFrame, results: List[Dict[str, Any]]) -> None:
+        """Fingerprint the successful tool executions of one round as task progress.
+
+        A failure is not execution progress (its recovery is tracked separately)
+        and repeating an identical successful call adds nothing new; both leave
+        the stall marker unchanged so a spinning turn still converges. A result
+        that declares ``task_progress`` is keyed by that declaration rather than
+        by its arguments: two runs of the same program with different step counts
+        or observation arguments are one piece of work.
+        """
+        for item in results:
+            result = item.get("result")
+            if isinstance(result, dict) and _tool_result_counts_as_failure(result):
+                continue
+            declared = result_progress_key(result)
+            if declared:
+                frame.executed_calls.add(f"{item.get('name')}:progress:{declared}")
+                continue
+            args = item.get("arguments")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    pass
+            canonical = json.dumps(args, sort_keys=True, default=str, separators=(",", ":"))
+            frame.executed_calls.add(f"{item.get('name')}:{canonical}")
 
     def _within_resource_limits(self) -> bool:
         """Whether real resource budgets (cost) still allow continuation.
@@ -1057,19 +1111,48 @@ class AgentEngine:
         Extend the iteration budget past the elastic ceiling only when the task
         is *productively unfinished*: within resource limits, still making
         progress (not stalled), and not already signalled complete by the ledger
-        (zero open questions). A stalled, complete, or resource-exhausted task is
-        allowed to converge and stop — so a productive long task continues while a
-        spinning one halts.
+        (zero open questions) unless the turn is still executing new actions.
+        A stalled, complete, or resource-exhausted task is allowed to converge
+        and stop — so a productive long task continues while a spinning one halts.
         """
         if not self._within_resource_limits():
             return False
-        stall_rounds = int(getattr(self._settings, "agent_stall_rounds", 6) or 6)
-        if frame.stalled_rounds >= stall_rounds:
+        if frame.stalled_rounds >= self._stall_round_limit():
             return False
         open_q = self._ledger_open_questions()
-        if open_q is not None and open_q == 0:
+        if open_q is not None and open_q == 0 and not frame.execution_progress:
             return False
         return True
+
+    def _stall_round_limit(self) -> int:
+        """Consecutive no-progress rounds after which a turn counts as stalled."""
+        return int(getattr(self._settings, "agent_stall_rounds", 6) or 6)
+
+    def _soft_limit_notice(self, budget: IterationBudget, frame: AgentLoopFrame) -> str:
+        """Nudge injected once when the soft limit is hit without an extension.
+
+        Names the real signals — rounds used versus the effective cap, and the
+        condition that refused an extension — instead of a bare "provide final
+        answer now": told only that a limit approaches, a model reports the
+        budget as exhausted while the window is mostly empty, and a task still
+        doing concrete work wraps up instead of continuing.
+        """
+        if not self._within_resource_limits():
+            why = "the turn's cost budget is spent"
+        elif frame.stalled_rounds >= self._stall_round_limit():
+            why = (
+                f"no new evidence or artifacts were produced for "
+                f"{frame.stalled_rounds} consecutive rounds"
+            )
+        else:
+            why = "the task ledger shows no open questions"
+        return (
+            f"SYSTEM: This turn has used {budget.used} of {budget.effective_max} reasoning rounds; "
+            f"no budget extension was granted because {why}. "
+            "If the user's request is complete, provide the final answer now. "
+            "If concrete work remains, continue with the next step; "
+            "do not stop to report partial progress."
+        )
 
     def _ledger_open_questions(self) -> int | None:
         """Ledger sufficiency signal for convergence: None when the ledger is
@@ -1841,6 +1924,7 @@ class AgentEngine:
         result_budget = self._effective_tool_result_budget()
         unknown_tool_retry_used = False
         empty_response_retry_used = False
+        soft_limit_notice_sent = False
 
         tools_kwarg: Dict[str, Any] = self._prompt_assembler._planned_tools_kwarg(assembly.plan)
         self._tool_dispatch.bind_disclosure(tool_defs, assembly.plan.tool_definitions)
@@ -1864,18 +1948,24 @@ class AgentEngine:
                 # (open ledger work, still progressing, within resource limits)
                 # extends past the elastic ceiling toward the hard cap instead of
                 # terminating; a stalled/complete/over-budget task stops here.
+                # At the hard cap itself only a turn still executing new actions
+                # every round goes on: the cap gates more strictly, it does not
+                # end a task that is verifiably advancing.
+                step = self._settings.agent_iter_extension_step
                 if budget.can_extend and self._should_extend_budget(frame):
-                    budget.grant_extension(self._settings.agent_iter_extension_step)
-                    if budget.status() == BudgetStatus.EXHAUSTED:
-                        break  # absolute hard cap reached
-                    logger.info(
-                        "unified_loop: budget extended (progress-gated) to %d (stalled=%d)",
-                        budget.effective_max,
-                        frame.stalled_rounds,
-                    )
-                    status = budget.status()
+                    budget.grant_extension(step)
+                elif budget.at_hard_cap and self._should_extend_past_hard_cap(frame):
+                    budget.grant_extension(step, beyond_cap=True)
                 else:
                     break
+                if budget.status() == BudgetStatus.EXHAUSTED:
+                    break  # absolute backstop (twice the hard cap) reached
+                logger.info(
+                    "unified_loop: budget extended (progress-gated) to %d (stalled=%d)",
+                    budget.effective_max,
+                    frame.stalled_rounds,
+                )
+                status = budget.status()
 
             self._inject_live_signals(messages, _signal_watermark)
 
@@ -2006,6 +2096,11 @@ class AgentEngine:
 
                     # Emit tool_complete events
                     result_by_id = {str(item.get("id")): item for item in results}
+                    self._record_executed_calls(frame, [
+                        {"name": _normalize_tool_name(tc.name), "arguments": tc.arguments,
+                         "result": result_by_id.get(str(tc.id), {}).get("result")}
+                        for tc in native_calls
+                    ])
                     for tc in native_calls:
                         item = result_by_id.get(str(tc.id), {})
                         normalized_name = str(item.get("name") or _normalize_tool_name(tc.name))
@@ -2093,12 +2188,13 @@ class AgentEngine:
 
                     # Prior results are persisted reference records, not assistant speech.
 
-                    if status == BudgetStatus.SOFT_LIMIT and not self._should_extend_budget(frame):
-                        messages.append(
-                            build_user_message_text(
-                                "SYSTEM: Approaching limit. Provide final answer now."
-                            )
-                        )
+                    if (
+                        status == BudgetStatus.SOFT_LIMIT
+                        and not soft_limit_notice_sent
+                        and not self._should_extend_budget(frame)
+                    ):
+                        soft_limit_notice_sent = True
+                        messages.append(build_user_message_text(self._soft_limit_notice(budget, frame)))
                     elif _has_completed_side_effect(results):
                         messages.append(
                             build_user_message_text(
@@ -2305,6 +2401,9 @@ class AgentEngine:
                 tool_call_id=f"text-{budget.used}",
             )
             _clear_indicator()
+            self._record_executed_calls(
+                frame, [{"name": tool_name, "arguments": tool_arguments, "result": result}],
+            )
             self._learning_bridge._emit_chat_event(
                 "tool_result",
                 {
@@ -2404,12 +2503,13 @@ class AgentEngine:
                 content = ""  # A text tool request is not a final answer.
                 break
 
-            if status == BudgetStatus.SOFT_LIMIT and not self._should_extend_budget(
-                self._active_frame
+            if (
+                status == BudgetStatus.SOFT_LIMIT
+                and not soft_limit_notice_sent
+                and not self._should_extend_budget(frame)
             ):
-                messages.append(
-                    build_user_message_text("SYSTEM: Approaching limit. Provide final answer now.")
-                )
+                soft_limit_notice_sent = True
+                messages.append(build_user_message_text(self._soft_limit_notice(budget, frame)))
 
         # ── Post-loop finalization ──────────────────────────────────────
         # Persistence and deferred consumers receive only the selected visible answer.
@@ -2636,7 +2736,9 @@ class AgentEngine:
             )
         else:
             base = (
-                "I've reached my reasoning step limit. Here's my best answer based on progress so far."
+                "I've reached this turn's reasoning step limit — the round cap, not the "
+                "context window. Here's my best answer based on progress so far. "
+                "Reply 'continue' to resume the remaining work in a new turn."
             )
         led = self._research_ledger
         if led.is_empty or led.open_question_count == 0:

@@ -27,6 +27,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
 from leapflow.hardware.skills.episodes import MAX_INTENT_CHARS
+from leapflow.hardware.skills.tuning import DEFAULT_LIMITS
 from leapflow.llm.services.codec import validate_schema
 
 RECIPE_ID = "relocation.v1"
@@ -38,7 +39,7 @@ PHASE_LABELS = ("grasp and display", "place and regrasp", "return, release and a
 # Used when the workcell does not publish its limits: the reviewed speed and the
 # node's default step limit. A published workcell limit always wins.
 DEFAULT_SPEED_PCT = 25
-DEFAULT_MAX_STEPS = 16
+DEFAULT_MAX_STEPS = int(DEFAULT_LIMITS["max_steps"])
 SPEED_PCT_CEILING = 100
 TRANSITS = ("linear", "joint")
 DEFAULT_PHASE_TIMEOUT_S = 120.0

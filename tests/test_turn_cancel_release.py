@@ -24,7 +24,7 @@ from typing import Any
 import pytest
 
 from leapflow.daemon._transport import get_transport
-from leapflow.daemon.client import DaemonClient
+from leapflow.daemon.client import DaemonClient, DaemonRpcError
 from leapflow.daemon.server import UnixRpcServer
 from leapflow.daemon.service import RuntimeLeapService
 from leapflow.daemon.session_registry import SessionExecutionContext
@@ -36,11 +36,14 @@ def _short_tempdir() -> str:
     return tempfile.gettempdir() if sys.platform == "win32" else "/tmp"
 
 
-async def _start_server(runtime_dir: Path, service: Any) -> tuple[UnixRpcServer, asyncio.Task[Any]]:
+async def _start_server(
+    runtime_dir: Path, service: Any, *, turn_detach_grace_s: float | None = None,
+) -> tuple[UnixRpcServer, asyncio.Task[Any]]:
     server = UnixRpcServer(
         service,
         sock_path=get_transport().readiness_path(runtime_dir),
         runtime_dir=runtime_dir,
+        turn_detach_grace_s=turn_detach_grace_s,
     )
     task = asyncio.create_task(server.serve_forever())
     readiness = get_transport().readiness_path(runtime_dir)
@@ -53,7 +56,7 @@ async def _start_server(runtime_dir: Path, service: Any) -> tuple[UnixRpcServer,
 
 
 class _StreamingEngine:
-    """First turn streams tokens until closed; later turns answer at once."""
+    """First turn streams tokens until cancelled; later turns answer at once."""
 
     def __init__(self) -> None:
         self._current_session_id = "S"
@@ -68,9 +71,11 @@ class _StreamingEngine:
         self.turns += 1
         if self.turns == 1:
             try:
-                while True:
+                while self.cancel_calls == 0:
                     await asyncio.sleep(0.005)
                     yield StreamEvent(type="chunk", content="tok")
+                yield StreamEvent(type="error", content="Cancelled by user.")
+                return
             finally:
                 self.first_turn_closed.set()
         yield StreamEvent(type="final", content=f"turn{self.turns}-done")
@@ -106,8 +111,12 @@ def _assert_released(service: RuntimeLeapService, session: SessionExecutionConte
 
 
 @pytest.mark.asyncio
-async def test_client_disconnect_mid_stream_releases_turn_and_next_turn_runs() -> None:
-    """The live incident, end to end over the real socket and ``_dispatch_stream``."""
+async def test_client_disconnect_detaches_the_turn_until_it_is_cancelled() -> None:
+    """A dropped socket must not stop a turn that may be moving an arm.
+
+    End to end over the real socket and ``_TurnPump``: the disconnect detaches the
+    turn, ``engine.attach`` replays what the client missed and streams on, and an
+    explicit ``engine.cancel`` -- the TUI's ``/cancel`` -- releases everything."""
     engine = _StreamingEngine()
     service, session = _service_for(engine)
     with tempfile.TemporaryDirectory(prefix="lfd-", dir=_short_tempdir()) as root:
@@ -115,10 +124,14 @@ async def test_client_disconnect_mid_stream_releases_turn_and_next_turn_runs() -
         server, serve_task = await _start_server(runtime_dir, service)
         client = DaemonClient(get_transport().readiness_path(runtime_dir))
         try:
+            request_id = "turn-1"
+            seen = 0
+
             async def first_turn() -> None:
-                async for event in client.engine_chat("one", session_id="S"):
-                    if event.type == "chunk":
-                        await asyncio.Event().wait()  # user is reading; then /cancel
+                nonlocal seen
+                async for event in client.engine_chat("one", session_id="S", request_id=request_id):
+                    seen += 1
+                    await asyncio.Event().wait()  # user is reading; then the socket drops
 
             first = asyncio.create_task(first_turn())
             await asyncio.sleep(0.2)
@@ -126,12 +139,30 @@ async def test_client_disconnect_mid_stream_releases_turn_and_next_turn_runs() -
             with pytest.raises(asyncio.CancelledError):
                 await first
 
+            await asyncio.sleep(0.1)
+            assert not engine.first_turn_closed.is_set(), "a lost socket cancelled the turn"
+            assert server._turns[request_id].detached
+            assert server.has_keepalive_work()
+            assert session.lock.locked()
+
+            # Re-attach from where the client got to: the backlog, then live chunks.
+            attach = client.engine_attach(request_id, after=seen)
+            replayed = [await asyncio.wait_for(anext(attach), 2.0) for _ in range(3)]
+            assert [e.content for e in replayed] == ["tok"] * 3
+            assert not engine.first_turn_closed.is_set()
+
+            assert await client.engine_cancel(request_id) is True
+            tail = [e async for e in attach]
+            # Backlog first, then the cancellation notice the engine itself produced.
+            assert [e.content for e in tail if e.type == "error"] == ["Cancelled by user."]
+            assert all(e.type != "final" for e in tail)
             await asyncio.wait_for(engine.first_turn_closed.wait(), 2.0)
             for _ in range(50):
                 if not session.lock.locked() and not service._active_engines:
                     break
                 await asyncio.sleep(0.02)
             _assert_released(service, session)
+            assert not server._turns
 
             async def second_turn() -> list[str]:
                 return [e.content async for e in client.engine_chat("two", session_id="S") if e.type == "final"]
@@ -141,6 +172,143 @@ async def test_client_disconnect_mid_stream_releases_turn_and_next_turn_runs() -
             serve_task.cancel()
             await server.stop()
     _assert_released(service, session)
+
+
+@pytest.mark.asyncio
+async def test_detached_turn_is_cancelled_once_its_grace_runs_out() -> None:
+    """Nobody came back: the turn ends through the cancellation path, not by leaking."""
+    engine = _StreamingEngine()
+    service, session = _service_for(engine)
+    with tempfile.TemporaryDirectory(prefix="lfd-", dir=_short_tempdir()) as root:
+        runtime_dir = Path(root) / "runtime"
+        server, serve_task = await _start_server(runtime_dir, service, turn_detach_grace_s=0.3)
+        client = DaemonClient(get_transport().readiness_path(runtime_dir))
+        try:
+            request_id = "turn-grace"
+
+            async def first_turn() -> None:
+                async for event in client.engine_chat("one", session_id="S", request_id=request_id):
+                    await asyncio.Event().wait()
+
+            first = asyncio.create_task(first_turn())
+            await asyncio.sleep(0.2)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+
+            await asyncio.wait_for(engine.first_turn_closed.wait(), 5.0)
+            for _ in range(50):
+                if not session.lock.locked() and not service._active_engines:
+                    break
+                await asyncio.sleep(0.02)
+            _assert_released(service, session)
+            assert not server.has_keepalive_work()
+
+            # A late /attach replays the cancelled turn and says how it ended.
+            tail = [e async for e in client.engine_attach(request_id)]
+            assert tail[-1].type == "status" and tail[-1].metadata["turn_ended"] == "cancelled"
+
+            async def second_turn() -> list[str]:
+                return [e.content async for e in client.engine_chat("two", session_id="S") if e.type == "final"]
+
+            assert await asyncio.wait_for(second_turn(), 3.0) == ["turn2-done"]
+        finally:
+            serve_task.cancel()
+            await server.stop()
+    _assert_released(service, session)
+
+
+@pytest.mark.asyncio
+async def test_duplicate_request_id_keeps_the_live_turn_attached() -> None:
+    """A client retry with the same id gets the ledger's duplicate answer; the live turn keeps its pump."""
+    engine = _StreamingEngine()
+    service, session = _service_for(engine)
+    with tempfile.TemporaryDirectory(prefix="lfd-", dir=_short_tempdir()) as root:
+        runtime_dir = Path(root) / "runtime"
+        server, serve_task = await _start_server(runtime_dir, service)
+        client = DaemonClient(get_transport().readiness_path(runtime_dir))
+        request_id = "turn-dup"
+        try:
+            async def first_turn() -> None:
+                async for event in client.engine_chat("one", session_id="S", request_id=request_id):
+                    await asyncio.Event().wait()
+
+            first = asyncio.create_task(first_turn())
+            await asyncio.sleep(0.2)
+            retry = [e async for e in client.engine_chat("one", session_id="S", request_id=request_id)]
+            assert [e.type for e in retry] == ["status"]
+            assert retry[0].metadata["duplicate_request"] is True
+            assert request_id in server._turns, "the retry displaced the live turn's pump"
+
+            attach = client.engine_attach(request_id)
+            assert (await asyncio.wait_for(anext(attach), 2.0)).content == "tok"
+            assert await client.engine_cancel(request_id) is True
+            _ = [e async for e in attach]
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            for _ in range(50):
+                if not session.lock.locked() and not service._active_engines:
+                    break
+                await asyncio.sleep(0.02)
+            _assert_released(service, session)
+        finally:
+            serve_task.cancel()
+            await server.stop()
+    _assert_released(service, session)
+
+
+@pytest.mark.asyncio
+async def test_zero_grace_keeps_the_old_disconnect_behaviour() -> None:
+    """With the grace configured off, a disconnect cancels the turn at once."""
+    engine = _StreamingEngine()
+    service, session = _service_for(engine)
+    with tempfile.TemporaryDirectory(prefix="lfd-", dir=_short_tempdir()) as root:
+        runtime_dir = Path(root) / "runtime"
+        server, serve_task = await _start_server(runtime_dir, service, turn_detach_grace_s=0.0)
+        client = DaemonClient(get_transport().readiness_path(runtime_dir))
+        request_id = "turn-nograce"
+        try:
+            async def first_turn() -> None:
+                async for event in client.engine_chat("one", session_id="S", request_id=request_id):
+                    await asyncio.Event().wait()
+
+            first = asyncio.create_task(first_turn())
+            await asyncio.sleep(0.2)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            await asyncio.wait_for(engine.first_turn_closed.wait(), 2.0)
+            for _ in range(50):
+                if not session.lock.locked() and not service._active_engines:
+                    break
+                await asyncio.sleep(0.02)
+            _assert_released(service, session)
+            tail = [e async for e in client.engine_attach(request_id)]
+            assert tail[-1].metadata["turn_ended"] == "cancelled"
+        finally:
+            serve_task.cancel()
+            await server.stop()
+    _assert_released(service, session)
+
+
+@pytest.mark.asyncio
+async def test_attach_refuses_a_turn_this_daemon_never_ran() -> None:
+    """Re-attaching must never re-run a turn with side effects; unknown is an error."""
+    engine = _StreamingEngine()
+    service, session = _service_for(engine)
+    with tempfile.TemporaryDirectory(prefix="lfd-", dir=_short_tempdir()) as root:
+        runtime_dir = Path(root) / "runtime"
+        server, serve_task = await _start_server(runtime_dir, service)
+        client = DaemonClient(get_transport().readiness_path(runtime_dir))
+        try:
+            with pytest.raises(DaemonRpcError) as info:
+                _ = [e async for e in client.engine_attach("never-ran")]
+            assert engine.turns == 0
+            assert "never-ran" in str(info.value)
+        finally:
+            serve_task.cancel()
+            await server.stop()
 
 
 @pytest.mark.asyncio

@@ -42,8 +42,10 @@ from leapflow.hardware.skill_results import (
     FAILURE_PLAN_UNVERIFIED,
     FAILURE_STATUS_UNAVAILABLE,
     FAILURE_WRITES_DISABLED,
+    declare_task_progress,
     next_step,
     outcome_fields,
+    program_identity,
     stopped_run_note,
 )
 from leapflow.hardware.skill_tools import SkillService, build_skill_tools
@@ -372,6 +374,56 @@ async def test_dry_run_returns_the_plan_and_moves_nothing(tmp_path: Path, rigs: 
     assert result["side_effect_state"] == SIDE_EFFECT_NONE
     assert rig.gate.seen == [] and rig.sim.batches == []
 
+
+async def test_a_successful_run_declares_its_program_as_task_progress(tmp_path: Path, rigs: Any) -> None:
+    """The agent loop learns from the result, not a tool list: one key per program.
+
+    The same program run again from where the arm now stands (a different plan
+    digest, a different basis) is the same piece of work; other arguments are not."""
+    rig = rigs(tmp_path)
+    preview = await rig.service.hw_skill_run(**MOVE, dry_run=True)
+    assert "task_progress" not in preview
+
+    result = await rig.service.hw_skill_run(**MOVE)
+    again = await rig.service.hw_skill_run(**{**MOVE, "intent": "again, for the label"})
+    other = await rig.service.hw_skill_run(**{**MOVE, "args": move_by(5)})
+
+    assert again["plan"]["digest"] != result["plan"]["digest"]
+    assert result["task_progress"] == again["task_progress"]
+    assert result["task_progress"]["key"].startswith(f"{QUALIFIED}:{SEQUENCE}:")
+    assert other["task_progress"] != result["task_progress"]
+
+
+def test_declared_progress_needs_a_completed_success() -> None:
+    """Nothing that failed, was stopped, or only planned declares progress."""
+    for result in (
+        {"ok": False, "status": "failed"},
+        {"ok": True, "dry_run": True},
+        {"ok": True, "timed_out": True},
+        {"status": "interrupted"},
+    ):
+        assert declare_task_progress(result, "p") == result and "task_progress" not in result
+    assert declare_task_progress({"ok": True}, "p")["task_progress"] == {"key": "p"}
+
+
+def test_program_identity_ignores_where_the_arm_is() -> None:
+    """The plan digest covers the resolved basis; the program does not."""
+    request = SimpleNamespace(args={"steps": [1]}, candidates=None, selection=None)
+    one = {"plan": {"workcell": "wc", "skill_id": "s", "version": "1", "args": {"steps": [1]},
+                    "basis": {"start": "a"}, "digest": "d1"}}
+    two = {"plan": {**one["plan"], "basis": {"start": "b"}, "digest": "d2"}}
+    assert program_identity("n/wc", "s", one, request) == program_identity("n/wc", "s", two, request)
+    assert program_identity("n/wc", "s", {"plan": {**two["plan"], "args": {"steps": [2]}}}, request) \
+        != program_identity("n/wc", "s", two, request)
+
+
+def test_read_program_identity_comes_from_the_request() -> None:
+    request = SimpleNamespace(args={"scope": "table"}, candidates=None, selection=None)
+    planned = {"outcome": {"status": STATUS_SUCCEEDED}}
+    first = program_identity("n/wc", "perceive.survey", planned, request)
+    assert first.startswith("n/wc:perceive.survey:") and len(first) > len("n/wc:perceive.survey:")
+    request.args = {"scope": "floor"}
+    assert program_identity("n/wc", "perceive.survey", planned, request) != first
 
 async def test_envelope_fields_nested_in_args_are_lifted_and_reported(
     tmp_path: Path, rigs: Any

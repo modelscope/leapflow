@@ -562,6 +562,9 @@ class HardwareContextPlugin:
                     "text": snapshot.to_prompt_text(),
                     "data": snapshot.to_dict(),
                     "token_estimate": snapshot.token_estimate,
+                    # A snapshot of changed device state is new evidence for the
+                    # agent loop; an unchanged one is a repeat.
+                    "task_progress": {"key": snapshot.content_digest()},
                 }
             except Exception as exc:  # noqa: BLE001
                 return {"ok": False, "error": str(exc)}
