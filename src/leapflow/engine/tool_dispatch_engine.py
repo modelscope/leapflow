@@ -32,7 +32,7 @@ import time
 import uuid
 import logging
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional
 
 from leapflow.llm.message_builder import build_user_message_text
 from leapflow.engine.context.context_disclosure import build_capability_manifests
@@ -1087,15 +1087,37 @@ class ToolDispatchEngine:
             return list(self._turn_catalog.values())
         return self._unified_tool_catalog()
 
+    def _tool_definition(self, name: str) -> Mapping[str, Any] | None:
+        """One tool's definition as the current frame sees it, without copying the catalog."""
+        if self._active_tool_names is not None:
+            return self._turn_catalog.get(name)
+        return next((item for item in self._unified_tool_catalog()
+                     if item.get("function", {}).get("name") == name), None)
+
+    def _tool_timeout(self, name: str) -> float:
+        """A tool's execution budget in seconds.
+
+        A per-tool override wins; then the budget a composite declares in
+        ``x_leapflow["timeout_s"]`` for its children; else the engine default.
+        """
+        from leapflow.domain.tool_invoker import declared_timeout
+
+        override = self._engine._tool_timeouts.get(name)
+        if override is not None:
+            return override
+        declared = declared_timeout(self._tool_definition(name))
+        return declared if declared is not None else self._engine._default_tool_timeout_s
+
     def _child_invoker(
         self, tool_call: Dict[str, Any], handlers: Dict[str, Any], tool_call_id: str
     ) -> Any | None:
         """A caller-bound child invoker when the tool declares children, else ``None``."""
+        from leapflow.domain.tool_invoker import declared_child_tools
         from leapflow.engine.tools.tool_invoker import ScopedToolInvoker
 
-        name = str(tool_call.get("name") or "")
-        definition = next((item for item in self._frame_catalog()
-                           if item.get("function", {}).get("name") == name), None)
+        definition = self._tool_definition(str(tool_call.get("name") or ""))
+        if definition is None or not declared_child_tools(definition):
+            return None
 
         async def dispatch(call: Dict[str, Any], child_id: str) -> Dict[str, Any]:
             return await self._execute_tool_with_ledger(call, handlers, tool_call_id=child_id)
@@ -1174,7 +1196,7 @@ class ToolDispatchEngine:
             if capture is not None and (capture.attempts or capture.consultations or capture.plans):
                 try:
                     await self._engine._learning_bridge._admit_collaboration_records(result, capture)
-                    if not completed:
+                    if not completed and result.get("failure_code") != "tool_cancelled":
                         self._engine._session_persistence._persist_message(
                             scope.session_id, "tool", "Inference tool terminated without a delivered result",
                             tool_name=str(tool_call.get("name") or ""), tool_call_id=tool_call_id,
@@ -1187,6 +1209,21 @@ class ToolDispatchEngine:
         if attachments:
             self._attachments[tool_call_id] = attachments
         return result
+
+    def _persist_cancelled_record(self, tool_name: str, tool_call_id: str, record: Dict[str, Any]) -> None:
+        """Write a cancelled call's verdict where its result would have stood.
+
+        The call returns no result, so without this row the transcript keeps an
+        unanswered tool call and says nothing about what the call left behind.
+        The row is the ledger's own record: the account a later reader (history,
+        resume, evidence lookup) finds is the one the ledger settled on.
+        """
+        self._engine._session_persistence._persist_message(
+            self._engine._current_session_id, "tool",
+            json.dumps(record, ensure_ascii=False, default=str),
+            tool_name=tool_name, tool_call_id=tool_call_id, metadata=self._tool_execution_metadata(record),
+        )
+
     async def _execute_tool_with_ledger(
         self,
         tool_call: Dict[str, Any],
@@ -1270,7 +1307,7 @@ class ToolDispatchEngine:
             if existing.status == "running":
                 existing = await self._engine._tool_execution_ledger.wait_for_completion(
                     existing,
-                    timeout_s=self._engine._tool_timeouts.get(tool_name, self._engine._default_tool_timeout_s),
+                    timeout_s=self._tool_timeout(tool_name),
                 )
             duplicate = ToolExecutionLedger.duplicate_result(existing)
             duplicate.update(
@@ -1302,8 +1339,15 @@ class ToolDispatchEngine:
                     "execution_id": record.execution_id, "idempotency_key": record.idempotency_key,
                     "execution_policy": policy, "tool_call_id": tool_call_id,
                 }
+                # What the tool saw while unwinding: the cancelled call returns no
+                # result, so this is the only account of the state it left behind.
+                from leapflow.tools.execution_context import take_cancellation_notes
+
+                if notes := take_cancellation_notes():
+                    cancelled["cancellation_notes"] = list(notes)
                 _annotate_uncertain_effect(cancelled, policy)
                 self._engine._tool_execution_ledger.complete(record, cancelled)
+                self._persist_cancelled_record(tool_name, tool_call_id, cancelled)
                 raise
             except Exception as exc:
                 failed_result: Dict[str, Any] = {
@@ -1430,7 +1474,7 @@ class ToolDispatchEngine:
 
         result: Dict[str, Any]
 
-        timeout = self._engine._tool_timeouts.get(name, self._engine._default_tool_timeout_s)
+        timeout = self._tool_timeout(name)
         t0 = time.perf_counter()
 
         try:

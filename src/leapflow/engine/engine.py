@@ -112,6 +112,7 @@ from leapflow.engine._stream_helpers import (
     StreamEvent,
     StreamSink,
     TaskContract,
+    cancelled_turn_notice,
 )
 from leapflow.engine._tool_helpers import (
     _normalize_tool_name,
@@ -370,6 +371,10 @@ class AgentEngine:
         # so this dedicated, reset-per-turn attribute is the actual source of
         # truth — never derived from re-parsing text.
         self._last_turn_tool_categories: frozenset[str] = frozenset()
+        # Tools this session has actually called. A session that disclosed a tool
+        # once keeps it: re-hiding it would spend a discovery round trip on every
+        # turn of the same work. Exact names only, never a whole category.
+        self._session_tool_names: frozenset[str] = frozenset()
         from leapflow.learning.capability_observation import CapabilityObservationBuffer
 
         self._capability_observation_buffer = CapabilityObservationBuffer()
@@ -1388,8 +1393,12 @@ class AgentEngine:
             except BaseException as exc:
                 loop_error = exc
                 cancelled = isinstance(exc, asyncio.CancelledError) and self._cancel_requested
+                notice, metadata = (
+                    cancelled_turn_notice(self._tool_execution_ledger, self._current_turn_id)
+                    if cancelled else (str(exc), None)
+                )
                 try:
-                    await sink.emit_error("Cancelled by user." if cancelled else str(exc))
+                    await sink.emit_error(notice, metadata=metadata)
                 except Exception:
                     pass  # Sink might already be closed
             finally:
@@ -1726,8 +1735,14 @@ class AgentEngine:
         try:
             return await self._run_agent_loop_body(frame, sink=sink)
         except BaseException as exc:
-            status = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
-            self._session_persistence.finalize_turn(frame.user_text, "", status=status)
+            cancelled = isinstance(exc, asyncio.CancelledError)
+            # The stopped turn's last word goes into history too: the text the stream
+            # carries is what a resumed session and the next turn read back.
+            self._session_persistence.finalize_turn(
+                frame.user_text,
+                cancelled_turn_notice(self._tool_execution_ledger, self._current_turn_id)[0] if cancelled else "",
+                status="cancelled" if cancelled else "failed",
+            )
             raise
 
     async def _run_agent_loop_body(

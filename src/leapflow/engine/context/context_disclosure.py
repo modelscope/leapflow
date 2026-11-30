@@ -202,6 +202,7 @@ class DisclosureRuntimeState:
     a settings flag, slash_command/context_posture/recent_failure are
     structured session state, and last_turn_tool_categories is derived from
     the prior turn's actual tool_calls (not from re-reading its text).
+    session_tool_names are the exact tools the session has called so far.
     """
 
     enable_thinking: bool = False
@@ -210,6 +211,7 @@ class DisclosureRuntimeState:
     context_posture: str = "baseline"
     recent_failure: bool = False
     last_turn_tool_categories: frozenset[str] = field(default_factory=frozenset)
+    session_tool_names: frozenset[str] = field(default_factory=frozenset)
     active_capability_plan: Any | None = None
     admission_policy: str = "demand_driven"
     session_id: str = ""
@@ -349,7 +351,12 @@ class DisclosurePlanner:
         self, tool_definitions: Sequence[Mapping[str, Any]], runtime: DisclosureRuntimeState,
         *, cache_benefit: bool = False,
     ) -> PromptAssemblyPlan:
-        """Discovery availability, retrieval, dialogue, and reasoning are independent."""
+        """Discovery availability, retrieval, dialogue, and reasoning are independent.
+
+        Besides the discovery bootstrap and a bound plan, the session's own called
+        tools stay disclosed: a tool a session disclosed once is re-hidden on the
+        next turn only at the price of another discovery round trip.
+        """
         manifests = self.manifests or build_capability_manifests(tool_definitions)
         by_name = {m.name: m for m in manifests}
         bootstrap, names = _core_whitelist(tool_definitions, by_name)
@@ -361,7 +368,7 @@ class DisclosurePlanner:
                 and value("turn_id") == runtime.turn_id and value("session_id") == runtime.session_id):
             planned.update(_planned_tool_names(bound))
             planned.update(value("tool_names", ()) or ())
-        selected = set(names) | planned
+        selected = set(names) | planned | (runtime.session_tool_names & by_name.keys())
         definitions = tuple(td for td in tool_definitions if _tool_name(td) in selected)
         actual = tuple(_tool_name(td) for td in definitions)
         return PromptAssemblyPlan(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any, Mapping
 
 import pytest
@@ -12,6 +13,7 @@ from leapflow.domain.tool_invoker import (
     admit_children,
     current_child_admission,
     declared_child_tools,
+    declared_timeout,
 )
 from leapflow.engine.tools.tool_invoker import ScopedToolInvoker
 
@@ -71,6 +73,17 @@ def test_declared_children_are_read_from_tool_metadata() -> None:
     assert declared_child_tools(None) == frozenset()
     assert ScopedToolInvoker.for_parent(_definition("plain"), dispatch=_Dispatch(), catalog=list,
                                         parent_call_id="c") is None
+
+
+def test_declared_timeout_is_read_from_tool_metadata() -> None:
+    definition = _definition("recipe", children=("act",))
+    assert declared_timeout(definition) is None and declared_timeout(None) is None
+    function = definition["function"]
+    function["x_leapflow"]["timeout_s"] = 1860
+    assert declared_timeout(definition) == 1860.0 and declared_timeout(function) == 1860.0
+    for invalid in (0, -5, True, float("nan"), float("inf"), "30"):
+        function["x_leapflow"]["timeout_s"] = invalid
+        assert declared_timeout(definition) is None
 
 
 @pytest.mark.asyncio
@@ -186,6 +199,7 @@ class _CompositeProbe:
         self.child_calls = 0
         self.child: str = "probe_act"
         self.block: asyncio.Event | None = None
+        self.note = ""  # what the child reports while its call is cancelled
         self.retained: Any = None
 
     plugin_id = "composite_probe"
@@ -220,9 +234,16 @@ class _CompositeProbe:
         return {"ok": True, "side_effect_state": "committed"}
 
     async def act(self, **kwargs: Any) -> dict[str, Any]:
+        from leapflow.tools.execution_context import note_cancellation
+
         self.child_calls += 1
-        if self.block is not None:
-            await self.block.wait()
+        try:
+            if self.block is not None:
+                await self.block.wait()
+        except asyncio.CancelledError:
+            if self.note:
+                note_cancellation(self.note)
+            raise
         return {"ok": True, "side_effect_state": "committed", "admitted": sorted(current_child_admission())}
 
     async def plain(self, **kwargs: Any) -> dict[str, Any]:
@@ -335,3 +356,111 @@ async def test_engine_settles_the_ledger_when_a_composite_is_cancelled(probe_eng
     assert again["already_executed"] is True, "a settled verdict, not an in-flight wait until timeout"
     assert again["original_result"]["failure_code"] == "tool_cancelled"
     assert probe.child_calls == 1
+    records = {record.tool_call_id: record
+               for record in engine._tool_execution_ledger.snapshot(turn_id=engine._current_turn_id)}
+    child = records["call-1/step-1"]
+    assert child.status == "failed_final" and child.result["failure_code"] == "tool_cancelled"
+
+
+def _tool_rows(engine: Any) -> dict[str, Any]:
+    return {row.tool_call_id: row for row in engine._conversation_store.get_messages("own") if row.role == "tool"}
+
+
+@pytest.mark.asyncio
+async def test_engine_writes_a_cancelled_call_verdict_where_its_result_would_stand(probe_engine) -> None:
+    """The call returns no result: history must not keep an unanswered call that says nothing."""
+    engine, handlers, probe = probe_engine
+    dispatch = engine._tool_dispatch
+    probe.block = asyncio.Event()
+    probe.note = "probe_act holds its position; check it before repeating"
+    parent = asyncio.create_task(dispatch._execute_tool_with_ledger(_call("probe_recipe"), handlers,
+                                                                   tool_call_id="call-1"))
+    while not probe.child_calls:
+        await asyncio.sleep(0)
+
+    parent.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await parent
+
+    rows = _tool_rows(engine)
+    parent_row, child_row = (json.loads(rows[call_id].content) for call_id in ("call-1", "call-1/step-1"))
+    assert rows["call-1"].tool_name == "probe_recipe" and rows["call-1/step-1"].tool_name == "probe_act"
+    assert parent_row["failure_code"] == "tool_cancelled" and parent_row["side_effect_uncertain"] is True
+    assert child_row["cancellation_notes"] == [probe.note]
+    (record,) = [record for record in engine._tool_execution_ledger.snapshot(turn_id=engine._current_turn_id)
+                 if record.tool_call_id == "call-1"]
+    assert rows["call-1"].metadata["idempotency_key"] == record.idempotency_key
+
+
+@pytest.mark.asyncio
+async def test_engine_a_cancelled_turn_ends_history_with_what_the_calls_left(probe_engine, monkeypatch) -> None:
+    """The stopped turn's last word is the same text the stream carries, persisted."""
+    engine, handlers, probe = probe_engine
+    probe.block = asyncio.Event()
+    parent = asyncio.create_task(engine._tool_dispatch._execute_tool_with_ledger(
+        _call("probe_recipe"), handlers, tool_call_id="call-1"))
+    while not probe.child_calls:
+        await asyncio.sleep(0)
+
+    parent.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await parent
+
+    async def _interrupted_body(frame: Any, *, sink: Any = None) -> str:
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(engine, "_run_agent_loop_body", _interrupted_body)
+    with pytest.raises(asyncio.CancelledError):
+        await engine._run_agent_loop(engine._build_root_frame("move it"))
+
+    final = engine._conversation_store.get_messages("own")[-1]
+    assert final.role == "assistant" and final.metadata["terminal_status"] == "cancelled"
+    # Each cancelled call that may have landed is named, the composite and its child alike.
+    assert final.content == ("Cancelled by user. `probe_recipe` may already have taken effect; "
+                             "check its state before repeating it. `probe_act` may already have taken "
+                             "effect; check its state before repeating it.")
+    assert engine._last_turn_outcome.final_answer == final.content
+
+
+@pytest.mark.asyncio
+async def test_engine_budget_prefers_the_override_then_the_declaration_then_the_default(probe_engine) -> None:
+    engine, _, _ = probe_engine
+    dispatch = engine._tool_dispatch
+
+    assert dispatch._tool_timeout("probe_plain") == engine._default_tool_timeout_s
+    dispatch._turn_catalog["probe_recipe"]["function"]["x_leapflow"]["timeout_s"] = 1860.0
+    assert dispatch._tool_timeout("probe_recipe") == 1860.0
+    engine.set_tool_timeouts({"probe_recipe": 7.0})
+    assert dispatch._tool_timeout("probe_recipe") == 7.0
+
+
+@pytest.mark.asyncio
+async def test_engine_gives_a_composite_the_budget_it_declares(probe_engine) -> None:
+    engine, handlers, probe = probe_engine
+    dispatch = engine._tool_dispatch
+    engine._default_tool_timeout_s = 0.05
+    engine.set_tool_timeouts({"probe_act": 5.0})  # the child keeps a budget of its own
+    metadata = dispatch._turn_catalog["probe_recipe"]["function"]["x_leapflow"]
+    metadata["timeout_s"] = 5.0
+
+    async def start(call_id: str, tag: str) -> asyncio.Task:
+        """Start a composite and return once its child is blocked inside it."""
+        probe.block = asyncio.Event()
+        before = probe.child_calls
+        task = asyncio.create_task(dispatch._execute_tool_with_ledger(_call("probe_recipe", tag=tag), handlers,
+                                                                       tool_call_id=call_id))
+        while probe.child_calls == before:
+            assert not task.done(), "the composite ended before its child ran"
+            await asyncio.sleep(0.001)
+        return task
+
+    declared = await start("call-1", "a")
+    await asyncio.sleep(0.15)
+    assert not declared.done(), "a composite outlives the default sized for single tools"
+    probe.block.set()
+    assert (await asyncio.wait_for(declared, 2))["ok"] is True
+
+    metadata.pop("timeout_s")
+    default = await start("call-2", "b")
+    result = await asyncio.wait_for(default, 2)
+    assert result["ok"] is False and "timed out" in result["error"]

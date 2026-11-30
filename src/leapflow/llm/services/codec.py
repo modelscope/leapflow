@@ -178,6 +178,28 @@ def media_kind(mime: Any) -> str:
     return "image" if mime in IMAGE_TYPES else "video" if mime in VIDEO_TYPES else ""
 
 
+# What a caller should send instead when a service lacks a modality entirely.
+MEDIA_SUBSTITUTES = {"video": "attach a snapshot image and keep temporal facts as text in state",
+                     "image": "describe the observation as text in observations"}
+
+
+def media_capacity_error(spec: ServiceSpec, kind: str, count: int) -> ServiceError | None:
+    """Refuse media the service did not declare, before any byte leaves the host.
+
+    A declared capacity of zero is a modality the service lacks, not a sizing
+    mistake, so that refusal names a substitute the caller can still perceive
+    with; a positive capacity over the count is an ordinary sizing refusal.
+    """
+    capacity = spec.media.capacity(kind)
+    if not count or count <= capacity:
+        return None
+    detail = (f"accepts at most {capacity} {kind}(s) per request; got {count}" if capacity else
+              f"does not accept {kind} input (model_describe media.max_{kind}s is 0); "
+              f"{MEDIA_SUBSTITUTES[kind]}")
+    return ServiceError(f"Service {spec.service_id} {detail}. See model_describe media capacity",
+                        service_id=spec.service_id, code="media_unsupported", category="validation")
+
+
 def media_block(item: Mapping[str, Any], provider: str, *, service_id: str = "") -> dict[str, Any]:
     """Only embedded, declared media are portable; never dereference media URLs."""
     mime, data = item.get("media_type"), item.get("data")
@@ -218,10 +240,9 @@ class JsonCodec:
                                service_id=spec.service_id, code="model_privacy_unknown", category="security")
         kinds = [media_kind(item.get("media_type")) if isinstance(item, Mapping) else "" for item in media]
         for kind in ("image", "video"):
-            if kinds.count(kind) > spec.media.capacity(kind):
-                raise ServiceError(f"Service {spec.service_id} accepts at most {spec.media.capacity(kind)} "
-                                   f"{kind}(s) per request", service_id=spec.service_id,
-                                   code="media_unsupported", category="validation")
+            refusal = media_capacity_error(spec, kind, kinds.count(kind))
+            if refusal is not None:
+                raise refusal
         content = [{"type": "text", "text": canonical(body)}]
         content.extend(media_block(item, spec.provider, service_id=spec.service_id) for item in media)
         messages: list[dict[str, Any]] = []

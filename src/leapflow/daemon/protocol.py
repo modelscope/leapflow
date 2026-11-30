@@ -372,6 +372,7 @@ class LeapService(Protocol):
         quality: int = 0,
         fps: float = 0.0,
         viewer_id: str = "",
+        session_id: str = "",
     ) -> Dict[str, Any]:
         """Return one base64 frame from a previewable channel.
 
@@ -385,7 +386,9 @@ class LeapService(Protocol):
         Routed (see ``_APPROVAL_ROUTED_METHODS``): the prompt is delivered as an
         interleaved ``stream.chunk`` notification on this request's own socket, so a
         caller that passes ``on_stream_event`` can present it and answer via
-        ``approval.resolve`` while this call is still waiting.
+        ``approval.resolve`` while this call is still waiting. ``session_id`` is the
+        sitting a "session" consent is stored under; the three observation methods
+        (frame, read, preview stream) share it, so one answer covers a whole preview.
         """
         ...
 
@@ -397,6 +400,7 @@ class LeapService(Protocol):
         quality: int = 0,
         fps: float = 0.0,
         viewer_id: str = "",
+        session_id: str = "",
     ) -> AsyncIterator[StreamChunk]:
         """Yield latest-only preview frames over one daemon stream connection."""
         ...
@@ -411,7 +415,9 @@ class LeapService(Protocol):
         """Return in-memory active preview metrics without image bytes."""
         ...
 
-    async def hardware_read(self, device: str = "", channel: str = "", viewer_id: str = "") -> Dict[str, Any]:
+    async def hardware_read(
+        self, device: str = "", channel: str = "", viewer_id: str = "", session_id: str = ""
+    ) -> Dict[str, Any]:
         """Read one channel's current value through the approval chain.
 
         A fresh transport read, unlike the sampled value on the device page -- which is why

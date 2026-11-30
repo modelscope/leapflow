@@ -1439,6 +1439,9 @@ def test_one_session_consent_covers_two_local_cameras_but_not_the_microphone() -
     the reusable *session* key is the declared consent family. The audit still names each
     real device (covered in the descriptor test above); this checks the orchestrator
     actually reuses it.
+
+    The key is bound to the sitting that answered (the Board passes its own id): a second
+    sitting is a second person at the machine and is asked, not covered.
     """
     from dataclasses import replace
 
@@ -1491,12 +1494,15 @@ def test_one_session_consent_covers_two_local_cameras_but_not_the_microphone() -
     })()
 
     async def _run() -> None:
-        assert await _consent_for_observation(ctx, registry, "cam", FRAME_CHANNEL) is None
-        assert await _consent_for_observation(ctx, registry, "desk_cam", FRAME_CHANNEL) is None
-        assert await _consent_for_observation(ctx, registry, "mic", LEVEL_CHANNEL) is None
+        assert await _consent_for_observation(ctx, registry, "cam", FRAME_CHANNEL, session_id="board") is None
+        assert await _consent_for_observation(ctx, registry, "desk_cam", FRAME_CHANNEL, session_id="board") is None
+        assert await _consent_for_observation(ctx, registry, "mic", LEVEL_CHANNEL, session_id="board") is None
+        assert await _consent_for_observation(ctx, registry, "cam", FRAME_CHANNEL, session_id="next-board") is None
 
     asyncio.run(_run())
 
-    assert len(gate.requests) == 2
+    assert len(gate.requests) == 3
     assert gate.requests[0].action.resource == "observation:local-environment:camera"
     assert gate.requests[1].action.resource == "observation:local-environment:microphone"
+    assert gate.requests[2].action.resource == "observation:local-environment:camera"
+    assert gate.requests[2].action.session_id == "next-board"

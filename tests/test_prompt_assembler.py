@@ -23,6 +23,7 @@ def _stub_engine(
     knowledge_store: Any = None,
     environment_fingerprint_id: str = "",
     last_turn_tool_categories: frozenset[str] = frozenset(),
+    session_tool_names: frozenset[str] = frozenset(),
 ) -> SimpleNamespace:
     """Build a minimal engine-like object with only the attributes PromptAssembler reads."""
     settings = SimpleNamespace(
@@ -45,6 +46,7 @@ def _stub_engine(
         _knowledge_store_unavailable=False,
         _environment_fingerprint_id=environment_fingerprint_id,
         _last_turn_tool_categories=last_turn_tool_categories,
+        _session_tool_names=session_tool_names,
         _manifests_by_name=None,
         _focus_state=SimpleNamespace(
             render_prompt_context=lambda _res: "",
@@ -267,6 +269,7 @@ class TestRecordToolCallCategories:
         call = SimpleNamespace(name="shell")
         assembler._record_tool_call_categories([call])
         assert "execution" in engine._last_turn_tool_categories
+        assert engine._session_tool_names == frozenset({"shell"})
 
     def test_skips_system_and_general_categories(self) -> None:
         manifest = SimpleNamespace(name="internal", category="system", is_core=True)
@@ -276,6 +279,7 @@ class TestRecordToolCallCategories:
         call = SimpleNamespace(name="internal")
         assembler._record_tool_call_categories([call])
         assert len(engine._last_turn_tool_categories) == 0
+        assert engine._session_tool_names == frozenset()
 
     def test_accumulates_across_calls(self) -> None:
         m1 = SimpleNamespace(name="shell", category="execution", is_core=False)
@@ -287,6 +291,18 @@ class TestRecordToolCallCategories:
         assembler._record_tool_call_categories([call])
         assert "execution" in engine._last_turn_tool_categories
         assert "filesystem" in engine._last_turn_tool_categories
+
+    def test_session_tool_names_outlive_the_per_turn_categories(self) -> None:
+        manifest = SimpleNamespace(name="shell", category="execution", is_core=False)
+        engine = _stub_engine(session_tool_names=frozenset({"text_replace"}))
+        engine._manifests_by_name = {"shell": manifest}
+        assembler = PromptAssembler(engine)
+
+        assembler._record_tool_call_categories([SimpleNamespace(name="shell")])
+        engine._last_turn_tool_categories = frozenset()  # the next turn resets its categories
+        assembler._record_tool_call_categories([])
+
+        assert engine._session_tool_names == frozenset({"shell", "text_replace"})
 
 
 # ── Task scope keywords ──────────────────────────────────────────────

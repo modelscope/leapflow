@@ -103,6 +103,29 @@ def reset_tool_context(token: contextvars.Token[ToolExecutionContext | None] | N
         _current_context.reset(token)
 
 
+_cancellation_notes: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
+    "leapflow_tool_cancellation_notes", default=(),
+)
+
+
+def note_cancellation(note: str) -> None:
+    """Record what a tool observed while its call was being cancelled.
+
+    A cancelled call returns no result, so what it left behind -- a device holding
+    in place, an effect that may have landed -- would be lost with it. The
+    dispatcher attaches the notes to the cancelled record and the final notice.
+    """
+    if note:
+        _cancellation_notes.set((*_cancellation_notes.get(), note))
+
+
+def take_cancellation_notes() -> tuple[str, ...]:
+    """Return and clear the notes recorded by the call that was just cancelled."""
+    notes = _cancellation_notes.get()
+    _cancellation_notes.set(())
+    return notes
+
+
 def resolve_workspace_path(value: Any, *, default: str = ".") -> Path:
     """Resolve a tool path under the active workspace when it is relative."""
     raw = str(value if value not in (None, "") else default)

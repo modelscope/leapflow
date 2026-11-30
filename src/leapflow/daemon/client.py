@@ -363,6 +363,7 @@ class DaemonClient:
         quality: int = 0,
         fps: float = 0.0,
         viewer_id: str = "",
+        session_id: str = "",
         on_stream_event: Callable[[StreamEvent], Any] | None = None,
     ) -> dict[str, Any]:
         """Return one base64 preview frame, or a structured refusal.
@@ -372,6 +373,8 @@ class DaemonClient:
         while the caller presents the prompt and answers it through ``approval.resolve``.
         Omitting the callback is what makes an unattended caller fail closed -- the prompt
         is raised, nobody sees it, and the request is denied when the connection ends.
+        ``session_id`` names who is asking, so a "session" consent covers this caller's
+        later frame, read and stream requests instead of being honored once.
         """
         result = await self.request(
             "hardware.frame",
@@ -382,6 +385,7 @@ class DaemonClient:
                 "quality": quality,
                 "fps": fps,
                 "viewer_id": viewer_id,
+                "session_id": session_id,
             },
             on_stream_event=on_stream_event,
         )
@@ -396,6 +400,7 @@ class DaemonClient:
         quality: int = 0,
         fps: float = 0.0,
         viewer_id: str = "",
+        session_id: str = "",
         on_stream_event: Callable[[StreamEvent], Any] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Yield daemon preview-frame metadata over one socket until cancelled.
@@ -413,6 +418,7 @@ class DaemonClient:
                 "quality": quality,
                 "fps": fps,
                 "viewer_id": viewer_id,
+                "session_id": session_id,
             },
         )
         reader, writer = await self._open()
@@ -471,15 +477,16 @@ class DaemonClient:
         channel: str,
         *,
         viewer_id: str = "",
+        session_id: str = "",
         on_stream_event: Callable[[StreamEvent], Any] | None = None,
     ) -> dict[str, Any]:
         """Read one channel's current value, or return a structured refusal.
 
-        Same approval routing as ``hardware_frame``; see its note on ``on_stream_event``.
+        Same approval routing and same ``session_id`` meaning as ``hardware_frame``.
         """
         result = await self.request(
             "hardware.read",
-            {"device": device, "channel": channel, "viewer_id": viewer_id},
+            {"device": device, "channel": channel, "viewer_id": viewer_id, "session_id": session_id},
             on_stream_event=on_stream_event,
         )
         return dict(result or {})

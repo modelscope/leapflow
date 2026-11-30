@@ -233,6 +233,8 @@ async def test_engine_cancel_interrupts_an_in_flight_loop_await() -> None:
     class _Stub:
         _active_task = None
         _cancel_requested = False
+        _current_turn_id = ""
+        _tool_execution_ledger = None
 
         def __init__(self) -> None:
             self._child_tasks = set()
@@ -256,3 +258,26 @@ async def test_engine_cancel_interrupts_an_in_flight_loop_await() -> None:
     with pytest.raises(StopAsyncIteration):
         await anext(stream)
     assert stub._active_task is None
+
+
+def test_cancelled_turn_notice_says_what_the_interrupted_calls_left() -> None:
+    """A cancellation is the last thing a stopped turn says: it carries the tools' own account."""
+    from leapflow.engine._stream_helpers import cancelled_turn_notice
+
+    def _ledger(*records: SimpleNamespace) -> SimpleNamespace:
+        return SimpleNamespace(snapshot=lambda *, turn_id: records if turn_id else ())
+
+    note = "yahboom/piper_cell motion.sequence run 58dbb49b halted (arm: holding). Re-check the scene."
+    ledger = _ledger(
+        SimpleNamespace(tool_name="hw_recipe_relocate", result={"cancellation_notes": [note]}),
+        SimpleNamespace(tool_name="web_fetch", result={"side_effect_uncertain": True}),
+        SimpleNamespace(tool_name="file_read", result={"ok": False}),
+    )
+
+    notice, metadata = cancelled_turn_notice(ledger, "turn-3")
+
+    uncertain = "`web_fetch` may already have taken effect; check its state before repeating it."
+    assert notice == "Cancelled by user. " + note + " " + uncertain
+    assert metadata == {"cancelled": True, "cancellation_notes": [note, uncertain]}
+    assert cancelled_turn_notice(_ledger(), "turn-3") == ("Cancelled by user.", None)
+    assert cancelled_turn_notice(ledger, "") == ("Cancelled by user.", None)

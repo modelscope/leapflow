@@ -15,6 +15,7 @@ from leapflow.hardware.write_governor import (
     execute_sequential_batch,
 )
 from leapflow.hardware.transport import TransportError, WriteOutcome
+from leapflow.security.actions import ActionDescriptor
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────
@@ -26,9 +27,9 @@ def _descriptor(
     channel_id: str = "power",
     reversible: bool = True,
     kind: str = "hw_actuate",
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        kind=kind,
+) -> ActionDescriptor:
+    return ActionDescriptor(
+        kind=kind, summary="", detail="", effect="write",
         metadata={
             "device_id": device_id,
             "channel_id": channel_id,
@@ -106,6 +107,28 @@ class TestGateEvaluation:
         decision = await gov.evaluate(_request())
         assert not decision.allowed
         assert "failed" in decision.denial
+
+    @pytest.mark.asyncio
+    async def test_gate_sees_the_callers_session_bound_into_the_descriptor(self) -> None:
+        """A session-scoped consent must key on the session that granted it."""
+        seen: list[Any] = []
+
+        async def _evaluate(descriptor: Any) -> SimpleNamespace:
+            seen.append(descriptor)
+            return SimpleNamespace(approved=True, user_consent=True)
+
+        decision = await WriteGovernor(gate=SimpleNamespace(evaluate=_evaluate)).evaluate(_request())
+        assert decision.allowed
+        assert decision.prompted is True
+        assert seen[0].session_id == "session-1"
+        assert _descriptor().session_id == ""  # the caller's descriptor is not mutated
+
+    @pytest.mark.asyncio
+    async def test_an_existing_grant_is_not_a_prompt(self) -> None:
+        gov = WriteGovernor(gate=_async_gate(approved=True))
+        decision = await gov.evaluate(_request())
+        assert decision.allowed
+        assert decision.prompted is False
 
 
 # ── Trust-based skip ─────────────────────────────────────────────────────

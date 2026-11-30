@@ -1,0 +1,20 @@
+{
+  "id": "chatcmpl-cassette",
+  "object": "chat.completion",
+  "model": "cassette-model",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Hello from LeapFlow."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 64,
+    "completion_tokens": 16,
+    "total_tokens": 80
+  }
+}

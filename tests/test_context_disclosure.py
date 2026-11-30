@@ -82,6 +82,22 @@ def test_disclosure_planner_expands_via_last_turn_tool_category_continuity() -> 
     assert plan.max_prior_turns == 2
 
 
+def test_demand_plan_keeps_the_tools_the_session_called() -> None:
+    """A session keeps the exact tools it called; a name that left the catalog is ignored."""
+    plan = DisclosurePlanner().plan(
+        TOOL_DEFINITIONS,
+        DisclosureRuntimeState(
+            native_tools_enabled=True,
+            session_tool_names=frozenset({"hub_push", "no_longer_registered"}),
+        ),
+    )
+
+    names = _tool_names(plan)
+    assert "hub_push" in names
+    assert plan.level == DisclosureLevel.CORE
+    assert not {name for name in names if name.startswith("gateway_")}
+
+
 def test_full_disclosure_keeps_enough_tool_evidence_for_follow_up_turns() -> None:
     plan = DisclosurePlanner().plan(
         TOOL_DEFINITIONS,

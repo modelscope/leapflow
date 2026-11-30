@@ -268,3 +268,25 @@ class StreamSink:
         if event is self._SENTINEL:
             raise StopAsyncIteration
         return event
+
+
+def cancelled_turn_notice(ledger: Any, turn_id: str) -> tuple[str, Optional[Dict[str, Any]]]:
+    """``Cancelled by user.`` and what the interrupted calls left behind.
+
+    A cancellation is the last thing a stopped turn says. The calls it
+    interrupted return no result, so their own account of the state they left
+    (a device holding in place, an effect that may have landed) travels from
+    the turn's ledger records into this notice, with the step to take before
+    repeating. A record that only knows its effect may have landed says so.
+    """
+    notes: List[str] = []
+    for record in ledger.snapshot(turn_id=turn_id) if turn_id else ():
+        result = record.result if isinstance(record.result, dict) else {}
+        own = [str(note) for note in result.get("cancellation_notes") or ()]
+        notes.extend(own or (
+            [f"`{record.tool_name}` may already have taken effect; check its state before "
+             "repeating it."] if result.get("side_effect_uncertain") else []
+        ))
+    if not notes:
+        return "Cancelled by user.", None
+    return "Cancelled by user. " + " ".join(notes), {"cancelled": True, "cancellation_notes": notes}

@@ -13,7 +13,7 @@ from dataclasses import asdict, replace
 from functools import partial
 from typing import Any, Callable, Mapping
 
-from leapflow.llm.services.codec import media_kind, validate_schema
+from leapflow.llm.services.codec import media_capacity_error, media_kind, validate_schema
 from leapflow.llm.services.protocol import (
     ActiveCallBudget, ServiceError, ServiceHandle, ServiceSpec, StructuredModelClient, canonical,
 )
@@ -136,10 +136,9 @@ def check_media_capacity(spec: ServiceSpec, media: list[dict[str, str]]) -> dict
     """Refuse media the service did not declare, before any byte leaves the host."""
     counts = {kind: sum(media_kind(item["media_type"]) == kind for item in media) for kind in ("image", "video")}
     for kind, count in counts.items():
-        if count > spec.media.capacity(kind):
-            raise ServiceError(f"Service {spec.service_id} accepts at most {spec.media.capacity(kind)} {kind}(s) "
-                               f"per request; got {count}. See model_describe media capacity",
-                               service_id=spec.service_id, code="media_unsupported", category="validation")
+        refusal = media_capacity_error(spec, kind, count)
+        if refusal is not None:
+            raise refusal
     return counts
 
 

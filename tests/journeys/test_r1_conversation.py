@@ -163,14 +163,17 @@ async def test_r1_conversation_main_line(journeys: JourneyFactory) -> None:
         usage = await client.usage_summary()
         assert usage, "usage summary is empty"
 
-    with journey.phase("task switch: greeting retains dialogue but not tool bodies or schemas"):
+    with journey.phase("task switch: greeting retains dialogue and the session's tool schemas, not tool bodies"):
         before = journey.proxy.stats.call_count
         events = await _drive(client, "Hello again.", session_id=session_id, workspace=str(workspace))
         assert not [e for e in events if e.type == "error"]
         calls = journey.proxy.stats.requests[before:]
         assert calls
         first = calls[0]
-        assert "file_read" not in first.get("tools", [])
+        # A tool the session has called stays disclosed for the rest of the session --
+        # re-hiding it would cost another discovery round trip on the next use. What a
+        # greeting must not carry is the *evidence* that tool produced.
+        assert "file_read" in first.get("tools", [])
         prompt = json.dumps(first.get("messages", []))
         assert "Invoice 42" not in prompt
         assert "Resolved user reference" not in prompt

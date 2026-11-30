@@ -2875,10 +2875,10 @@ async def _execute_board_device(
 
     The two verbs differ in one step, and that step is the reason ``preview`` exists.
     Opening the page is enough for an ordinary channel. For a privacy-gated one the
-    browser cannot obtain consent -- an RPC carries no approval route, so the daemon
-    denies it -- so ``preview`` requests one frame *from here*, where the route does
-    exist, and the prompt appears in this TUI. The grant that answer mints is what the
-    browser's stream is then covered by.
+    browser obtains consent only through a prompt the Board forwards to it; ``preview``
+    instead requests one frame *from here*, where the prompt appears in this TUI and the
+    answer is stored under this session, so this session's own later frame requests are
+    covered by it.
     """
     registry = _hardware_registry(ctx)
     if registry is None:
@@ -2926,8 +2926,8 @@ async def _execute_board_preview(
 
     One frame is requested rather than none, and that is the whole mechanism: the request
     goes through the ordinary approval chain, so the prompt appears here and the grant it
-    produces covers the browser's later stream. Requesting zero frames would open a page
-    whose Start button is refused with no way to answer.
+    produces is keyed to the current session. Requesting zero frames would leave a session
+    that later asks for a frame from here with no answer on record.
 
     A refusal is reported and the board is *not* opened. Opening it anyway would show a
     preview panel that cannot work, which is exactly the "terminal decision with no next
@@ -2948,7 +2948,7 @@ async def _execute_board_preview(
 
     from leapflow.daemon.service import request_hardware_frame
 
-    reply = await request_hardware_frame(ctx, registry, device_id, target_channel)
+    reply = await request_hardware_frame(ctx, registry, device_id, target_channel, session_id=session_id)
     if not reply.get("ok"):
         return {
             "ok": False,

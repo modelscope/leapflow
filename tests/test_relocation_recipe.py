@@ -10,7 +10,7 @@ from typing import Any, Mapping
 
 import pytest
 
-from leapflow.domain.tool_invoker import current_child_admission
+from leapflow.domain.tool_invoker import current_child_admission, declared_timeout
 from leapflow.engine.tools.tool_invoker import ScopedToolInvoker
 from leapflow.hardware import relocation_recipe as recipe
 from leapflow.hardware.recipe_plugin import CHILD_TOOLS, HardwareRecipePlugin, RelocationRunner
@@ -58,7 +58,7 @@ def _step(blocked: bool | None = None, width: float | None = None) -> dict[str, 
 def _phase_steps(index: int) -> list[dict[str, Any]]:
     steps = [_step() for _ in range(recipe.PHASE_STEPS[index])]
     if index == 0:
-        steps[2] = _step(True, 52.0)
+        steps[3] = _step(True, 52.0)
     elif index == 1:
         steps[2], steps[5] = _step(False, 69.0), _step(True, 52.0)
     else:
@@ -131,17 +131,18 @@ def _bound(**overrides: Any) -> recipe.RelocationRequest:
     return request
 
 
-def test_phases_keep_the_reviewed_5_7_5_sequences_with_attitude_on_the_first_move_only() -> None:
+def test_phases_keep_the_reviewed_6_7_5_sequences_with_attitude_on_the_first_move_only() -> None:
     phases = recipe.build_phases(_bound(), {"display": "a", "place": "b", "return_height": "a"})
 
     assert [len(phase["steps"]) for phase in phases] == list(recipe.PHASE_STEPS)
     assert all(phase["speed_pct"] == recipe.DEFAULT_SPEED_PCT for phase in phases)
     poses = [step["pose"] for phase in phases for step in phase["steps"] if step["op"] == "move_linear"]
-    assert poses[0] == {"x": 339.8, "y": 61.0, "z": 17.7, "rx": 178.0, "ry": 1.0, "rz": 169.9}
+    assert poses[0] == {"x": 339.8, "y": 61.0, "z": 110.0, "rx": 178.0, "ry": 1.0, "rz": 169.9}
+    assert poses[1] == {"x": 339.8, "y": 61.0, "z": 17.7}, "the approach descends from the hover"
     assert all(set(pose) == {"x", "y", "z"} for pose in poses[1:])
     first, second, third = (phase["steps"] for phase in phases)
-    assert [step["op"] for step in first] == ["gripper", "move_linear", "gripper", "move_linear", "wait"]
-    assert first[2] == {"op": "gripper", "width_mm": 0, "expect": "held"} and first[4]["seconds"] == 2.0
+    assert [step["op"] for step in first] == ["gripper", "move_linear", "move_linear", "gripper", "move_linear", "wait"]
+    assert first[3] == {"op": "gripper", "width_mm": 0, "expect": "held"} and first[5]["seconds"] == 2.0
     assert second[0]["pose"] == {"x": 304.0, "y": 246.0, "z": 145.0}
     assert second[3]["pose"]["z"] == pytest.approx(17.7 + 45.0) and second[6]["expect"] == "held"
     assert third[3]["pose"] == {"x": 339.8, "y": 61.0, "z": 110.0} and third[4] == {"op": "gripper", "width_mm": 0}
@@ -161,7 +162,8 @@ def test_joint_transit_frees_only_the_two_cross_area_moves() -> None:
 
 
 @pytest.mark.parametrize(("max_steps", "groups"), [
-    (16, ((0, 1), (2,))), (17, ((0, 1, 2),)), (24, ((0, 1, 2),)), (12, ((0, 1), (2,))), (7, ((0,), (1,), (2,))),
+    (16, ((0, 1), (2,))), (13, ((0, 1), (2,))), (17, ((0, 1), (2,))), (18, ((0, 1, 2),)), (24, ((0, 1, 2),)),
+    (12, ((0,), (1, 2))), (7, ((0,), (1,), (2,))),
 ])
 def test_phases_pack_greedily_into_the_fewest_runs(max_steps: int, groups: tuple[tuple[int, ...], ...]) -> None:
     assert recipe.pack_runs(max_steps) == groups
@@ -189,6 +191,18 @@ def test_workcell_limits_fall_back_to_conservative_defaults(listing: dict[str, A
                                                             expected: tuple[Any, ...]) -> None:
     limits = recipe.workcell_limits(listing, WORKCELL)
     assert (limits.max_steps, limits.speed_pct_max, limits.default_speed_pct, limits.published) == expected
+
+
+def test_a_bare_workcell_name_is_the_one_node_that_offers_it() -> None:
+    two_nodes = {"ok": True, "workcells": [
+        {"workcell": WORKCELL, "limits": {"max_steps": 16.0}},
+        {"workcell": "other/piper_cell", "limits": {"max_steps": 64.0}},
+    ]}
+
+    assert recipe.workcell_limits(two_nodes, "piper_cell").published is False, "an ambiguous name"
+    assert recipe.workcell_limits(two_nodes, WORKCELL).max_steps == 16
+    single = recipe.workcell_limits(_listing(), "piper_cell")
+    assert single.published is True and single.max_steps == 16
 
 
 def test_speed_binds_to_the_workcell_cap() -> None:
@@ -268,12 +282,12 @@ def test_run_checks_slice_telemetry_and_locate_the_failing_logical_phase() -> No
     assert check(request, (0, 1), _run_result((0, 1), timed_out=True, result={}))[0] == 0
     failed = _run_result((0, 1), status="failed", ok=False)
     failed["result"] = {"step": 7, "completed": 6}
-    assert check(request, (0, 1), failed)[0] == 1, "step 7 of a 5+7 run belongs to phase 2"
+    assert check(request, (0, 1), failed)[0] == 1, "step 7 of a 6+7 run belongs to phase 2"
     short = _run_result((0, 1))
-    short["result"]["steps"] = short["result"]["steps"][:11]
+    short["result"]["steps"] = short["result"]["steps"][:12]
     assert "step count" in check(request, (0, 1), short)[1]
     dropped = _run_result((0, 1))
-    dropped["result"]["steps"][5 + 5] = _step(True, 30.0)
+    dropped["result"]["steps"][6 + 5] = _step(True, 30.0)
     assert check(request, (0, 1), dropped) == (1, "grasp presence evidence failed")
     stuck = _run_result((2,))
     stuck["result"]["steps"][2] = _step(True, 52.0)
@@ -295,7 +309,7 @@ def test_supplied_mode_packs_two_governed_runs_without_any_model_call() -> None:
     assert invoker.names() == ["hw_skill_list", "hw_skill_run", "hw_skill_run"]
     assert [call_id for _, _, call_id in invoker.calls] == ["limits-1", "run-1", "run-2"]
     assert invoker.calls[0][1] == {"node": "yahboom", "skill": recipe.DEFAULT_SKILL}
-    for (_, arguments, _), steps, span in zip(invoker.run_calls(), (12, 5), ("1-2", "3")):
+    for (_, arguments, _), steps, span in zip(invoker.run_calls(), (13, 5), ("1-2", "3")):
         assert arguments["wait"] is True and arguments["workcell"] == WORKCELL and "dry_run" not in arguments
         assert arguments["skill"] == recipe.DEFAULT_SKILL and "consultation_refs" not in arguments
         assert len(arguments["args"]["steps"]) == steps and arguments["args"]["speed_pct"] == 20
@@ -318,7 +332,7 @@ def test_a_workcell_allowing_24_steps_runs_the_whole_task_once() -> None:
 
     assert result["ok"] is True and [run["phases"] for run in result["runs"]] == [[1, 2, 3]]
     ((_, arguments, call_id),) = invoker.run_calls()
-    assert call_id == "run-1" and len(arguments["args"]["steps"]) == 17 and "phase 1-3/3" in arguments["intent"]
+    assert call_id == "run-1" and len(arguments["args"]["steps"]) == 18 and "phase 1-3/3" in arguments["intent"]
 
 
 def test_a_step_limit_below_one_phase_refuses_before_any_decision_or_motion() -> None:
@@ -337,6 +351,19 @@ def test_requested_speed_is_capped_by_the_workcell_and_reported() -> None:
 
     assert result["speed_pct"] == 30 and result["speed_capped"] is True
     assert {call[1]["args"]["speed_pct"] for call in invoker.run_calls()} == {30}
+
+
+def test_a_bare_workcell_is_listed_without_a_node_filter() -> None:
+    arguments = _arguments()
+    arguments["workcell"] = "piper_cell"
+    invoker = _Invoker(listing={"ok": True, "workcells": [
+        {"workcell": WORKCELL, "limits": _listing()["workcells"][0]["limits"], "skills": []}]})
+
+    result = _run(invoker, arguments)
+
+    assert result["ok"] is True and result["limits"] == {"max_steps": 16, "published": True}
+    assert invoker.calls[0][1] == {"skill": recipe.DEFAULT_SKILL}
+    assert all(arguments["workcell"] == "piper_cell" for _, arguments, _ in invoker.run_calls())
 
 
 def test_unreadable_limits_fall_back_to_the_reviewed_defaults() -> None:
@@ -392,7 +419,7 @@ def test_service_mode_consults_once_over_eligible_candidates_and_attributes_adop
     assert [ref["call_id"] for ref in refs[0]] == ["c-display", "c-place", "c-return_height"]
     assert refs[1] == [{"call_id": "c-return_height", "disposition": "adopted"}]
     assert result["decision"]["advisory"] is True
-    assert invoker.run_calls()[0][1]["args"]["steps"][3]["pose"]["z"] == 132.0
+    assert invoker.run_calls()[0][1]["args"]["steps"][4]["pose"]["z"] == 132.0
 
 
 @pytest.mark.parametrize("advice", [
@@ -413,7 +440,7 @@ def test_rejected_or_refused_advice_fails_closed_before_any_motion(advice: dict[
 
 def test_a_check_failure_inside_a_packed_run_names_its_own_logical_phase() -> None:
     dropped = _run_result((0, 1))
-    dropped["result"]["steps"][5 + 5] = _step(True, 30.0)
+    dropped["result"]["steps"][6 + 5] = _step(True, 30.0)
     invoker = _Invoker([dropped, _run_result((2,), "run-2")])
 
     result = _run(invoker, _arguments())
@@ -477,6 +504,31 @@ def test_cancellation_during_a_run_propagates_after_earlier_runs() -> None:
     assert len(invoker.run_calls()) == 2
 
 
+def test_approvals_requested_counts_runs_a_human_was_asked_about() -> None:
+    asked = _run_result((0, 1), approval={"prompted": True})
+    covered = _run_result((2,), "run-2", approval={"prompted": False})
+
+    result = _run(_Invoker([asked, covered]), _arguments())
+
+    assert result["approvals_requested"] == 1
+    assert [run["approval"] for run in result["runs"]] == [{"prompted": True}, {"prompted": False}]
+    failed = _run_result((2,), "run-2", ok=False, status="failed", failure_code="phase_unverified")
+    halted = _run(_Invoker([asked, failed]), _arguments())
+
+    assert halted["ok"] is False and halted["approvals_requested"] == 1
+    # The real-machine case: the run a person just approved is itself the one that halts.
+    # It never reaches ``runs``, yet it was a prompt -- a count of 0 would under-report what
+    # the person was asked to judge.
+    asked_then_failed = _run_result((0, 1), "run-1", ok=False, status="halted", failure_code="guard_failed",
+                                   approval={"prompted": True})
+    halted_first = _run(_Invoker([asked_then_failed]), _arguments())
+
+    assert halted_first["ok"] is False and halted_first["runs"] == []
+    assert halted_first["approvals_requested"] == 1 and halted_first["child"]["approval"] == {"prompted": True}
+    previewed = _run(_Invoker([_preview("d1"), _preview("d2")]), _arguments(dry_run=True))
+    assert previewed["approvals_requested"] == 0
+
+
 def test_revoked_plugin_refuses_every_later_child_call() -> None:
     plugin = HardwareRecipePlugin()
     generation = plugin._generation
@@ -531,6 +583,9 @@ def test_plugin_publishes_nothing_until_a_fleet_is_configured(monkeypatch: pytes
     assert tool.x_leapflow["child_tools"] == list(CHILD_TOOLS) == ["hw_skill_run", "model_query_batch",
                                                                     "hw_skill_list"]
     assert tool.x_leapflow["execution_policy"] == "external_side_effect"
+    declared = tool.x_leapflow["timeout_s"]
+    assert declared == recipe.TOOL_TIMEOUT_S >= len(recipe.PHASE_STEPS) * recipe.MAX_PHASE_TIMEOUT_S
+    assert declared_timeout({"function": {"x_leapflow": tool.x_leapflow}}) == declared
     assert tool.x_leapflow.get("disclosure") != "bootstrap"
 
 

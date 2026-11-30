@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from leapflow.domain.tool_invoker import TIMEOUT_KEY
 from leapflow.hardware.skills.episodes import MAX_INTENT_CHARS, MAX_LABEL_NOTE_CHARS
 from leapflow.plugins.protocol import ToolMetadata
 
@@ -13,6 +14,9 @@ if TYPE_CHECKING:
 
 DEFAULT_RUN_TIMEOUT_S = 120.0
 MAX_RUN_TIMEOUT_S = 600.0
+# The run's own ``timeout_s`` stops it and returns a typed outcome; the engine's
+# deadline is only a backstop and must sit beyond the longest governed wait.
+RUN_TOOL_TIMEOUT_S = MAX_RUN_TIMEOUT_S + 30.0
 
 _WRITE_METADATA: dict[str, Any] = {
     "category": "hardware",
@@ -57,10 +61,13 @@ _RUN_SCHEMA: dict[str, Any] = {
         "export_evidence": {
             "type": "boolean",
             "description": (
-                "Opt-in only for a fresh passive perceive.snapshot. Ask before retaining the "
-                "shared image in this private session cache (TTL at most 300s, capped by native "
-                "validity; quota 64 MiB). Returns opaque artifact IDs for model_query; never "
-                "sends an image to the primary chat model. Both frame-sharing switches required."
+                "Opt-in for a fresh passive read skill that declares evidence_media: "
+                "perceive.snapshot (image) or perceive.clip (video). Retains the shared media "
+                "in this private session cache (TTL at most 300s, capped by native validity; "
+                "quota 64 MiB) and returns opaque artifact IDs for model_query. A snapshot is "
+                "also shown to you under frame-sharing consent; clip bytes are never shown to "
+                "you, only their metadata. Attach a clip only to a service whose model_describe "
+                "media.max_videos is above zero. Both frame-sharing switches required."
             ),
         },
         "candidates": {
@@ -160,6 +167,7 @@ def build_skill_tools(service: "SkillService") -> list[ToolMetadata]:
                 "mutates_state": True,
                 "execution_policy": "external_side_effect",
                 "payload_parameter": "args",
+                TIMEOUT_KEY: RUN_TOOL_TIMEOUT_S,
             },
             mutates_state=True,
             execution_policy="external_side_effect",
@@ -221,4 +229,4 @@ def build_skill_tools(service: "SkillService") -> list[ToolMetadata]:
     ]
 
 
-__all__ = ["DEFAULT_RUN_TIMEOUT_S", "MAX_RUN_TIMEOUT_S", "build_skill_tools"]
+__all__ = ["DEFAULT_RUN_TIMEOUT_S", "MAX_RUN_TIMEOUT_S", "RUN_TOOL_TIMEOUT_S", "build_skill_tools"]

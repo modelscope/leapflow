@@ -129,8 +129,9 @@ async def test_concurrent_capture_and_broken_sink_do_not_share_or_fail_results()
 
 
 def recorded_response(payload):
-    cassette = Path(__file__).parent / "_fixtures/cassettes/r1_conversation/cassette-model-a9f2f46c8b5fb77c.cassette.json"
-    body = json.loads(json.loads(cassette.read_text())["responses"][0]["body"])
+    # A named fixture rather than one journey cassette: a hash-named cassette is rebuilt
+    # whenever its journey's requests change, and a unit test must not break with it.
+    body = json.loads((Path(__file__).parent / "_fixtures/llm_responses/recorded_chat_completion.json").read_text())
     body["choices"][0]["message"]["content"] = json.dumps(payload)
     return body
 
@@ -181,12 +182,23 @@ def test_media_codec_and_capacity():
         media_block(item, "anthropic")
     assert error.value.failure.code == "media_unsupported"
     default = parse_services({"test": declaration()})[0]
-    with pytest.raises(ServiceError):
+    # A declared zero is a missing modality: the refusal names a substitute, not a count.
+    with pytest.raises(ServiceError) as unsupported:
         check_media_capacity(default, [item])
+    assert "does not accept video input" in str(unsupported.value)
+    assert "snapshot image" in str(unsupported.value)
+    with pytest.raises(ServiceError) as unsupported_images:
+        check_media_capacity(replace(default, media=ServiceMedia(0, 1)), [{**item, "media_type": "image/jpeg"}])
+    assert "describe the observation as text" in str(unsupported_images.value)
     video_spec = replace(default, media=ServiceMedia(4, 1))
     assert check_media_capacity(video_spec, [item]) == {"image": 0, "video": 1}
-    with pytest.raises(ServiceError):
+    with pytest.raises(ServiceError) as oversized:
         check_media_capacity(video_spec, [item, item])
+    assert "accepts at most 1 video(s) per request; got 2" in str(oversized.value)
+    # The codec is the second gate and refuses the same way after locality is declared.
+    with pytest.raises(ServiceError) as encoded:
+        JsonCodec().encode(replace(video_spec, processing_location="local"), {"_media": [item, item]}, {"type": "object"})
+    assert str(encoded.value) == str(oversized.value)
 
 
 def test_v2_state_and_score_identity_bounds():

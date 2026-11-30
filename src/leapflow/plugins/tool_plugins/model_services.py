@@ -55,11 +55,16 @@ class ModelServicesPlugin:
             ),
             ToolMetadata(
                 name="model_query",
-                description=("Read-only typed specialist query. Use model_describe for schemas and media capacity. "
-                             "Artifacts map viewpoint labels (scene, wrist, scene_clip) to caller-owned session "
-                             "cache IDs, never paths/URLs/base64. Measurements can go in decision.state. "
-                             "Concrete eligible alternatives support meaningful comparison; clips support temporal "
-                             "questions. Candidate scores/margins are uncalibrated advice, not measured outcomes. "
+                description=("Read-only typed specialist query. Use model_describe for schemas and per-kind "
+                             "image/video capacity. Artifacts map viewpoint labels (scene, wrist, scene_clip) "
+                             "to caller-owned session cache IDs from hw_skill_run export_evidence, never "
+                             "paths/URLs/base64. Check media before attaching: max_videos 0 means the service "
+                             "cannot take clips, so attach a snapshot image and keep temporal facts as text; "
+                             "a refused clip never reaches the model. Measurements (poses, gripper, "
+                             "depth_range_mm, progress) go in decision.state; raw depth is not a decision "
+                             "modality. Concrete, mutually exclusive eligible alternatives support meaningful "
+                             "comparison; clips support temporal questions. Candidate scores/margins are "
+                             "uncalibrated advice, not measured outcomes. "
                              "Call directly; runtime requests any necessary service consent. Do not ask for duplicate consent in dialogue. "
                              "Decisions are advisory, predictions hypothetical, evaluations teacher assessments. "
                              "Physical actions require hw_skill_* / policy.run; generated calls never execute."),

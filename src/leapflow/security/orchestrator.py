@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from leapflow.security.actions import ActionDescriptor
@@ -105,6 +105,7 @@ class ApprovalOrchestrator:
         """Return an approval result, prompting only when policy requires it."""
         from leapflow.security.approval import ApprovalDecision, ApprovalRequest
 
+        action = self._bind_session(action)
         risk = self._risk.assess(action)
         policy = self._policy.evaluate(action, risk)
         if policy.verdict == PolicyVerdict.ALLOW:
@@ -168,6 +169,11 @@ class ApprovalOrchestrator:
         }:
             self._denial_breaker.record_approval()
             scope = self._scope_from_decision(decision)
+            if scope == ApprovalScope.SESSION.value and not action.session_id:
+                # Session consent must be keyed to the session that granted it. An
+                # action that names no session cannot carry it, so honor it once
+                # instead of storing a grant that would cover every later session.
+                scope = ApprovalScope.ONCE.value
             if scope in {ApprovalScope.SESSION.value, ApprovalScope.PROFILE.value}:
                 return await self._remember(action, risk, decision.value, scope, revision)
             return await asyncio.to_thread(self._approved, action, risk, actor="user", scope=scope, reason=decision.value)
@@ -177,6 +183,23 @@ class ApprovalOrchestrator:
             return await self._remember(action, risk, decision.value, ApprovalScope.SESSION.value, revision)
         self._denial_breaker.record_denial()
         return await asyncio.to_thread(self._denied, action, risk, actor="user", reason=decision.value)
+
+    @staticmethod
+    def _bind_session(action: ActionDescriptor) -> ActionDescriptor:
+        """Key an action that names no session on the turn that is asking.
+
+        Session consent is stored under the session that granted it. Nearly every
+        caller runs inside a tool turn whose context already names that session,
+        so binding it here means no caller has to remember -- and a caller with
+        no turn (an RPC, a dashboard preview) still cannot mint a grant that
+        would cover every later session.
+        """
+        if action.session_id:
+            return action
+        from leapflow.tools.execution_context import current_tool_context  # leaf module, no cycle
+
+        session_id = str(getattr(current_tool_context(), "session_id", "") or "")
+        return replace(action, session_id=session_id) if session_id else action
 
     async def _remember(
         self, action: ActionDescriptor, risk: RiskAssessment, decision: str,

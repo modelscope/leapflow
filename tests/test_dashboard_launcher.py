@@ -707,6 +707,7 @@ class _GatedFrameClient:
         max_width: int = 0,
         quality: int = 0,
         fps: float = 0.0,
+        session_id: str = "",
         on_stream_event: object = None,
     ) -> dict:
         import base64
@@ -734,7 +735,8 @@ class _GatedFrameClient:
         return {"ok": True, "pending_id": pending_id, "decision": decision}
 
     async def hardware_read(
-        self, device: str, channel: str, *, viewer_id: str = "", on_stream_event: object = None
+        self, device: str, channel: str, *, viewer_id: str = "", session_id: str = "",
+        on_stream_event: object = None,
     ) -> dict:
         return {"ok": True, "value": -32.5, "unit": "dBFS", "channel_id": channel}
 
@@ -1056,6 +1058,13 @@ async def test_preview_profile_values_reach_the_daemon_but_are_bounded_on_the_pa
     assert forwarded["fps"] == 30.0
     assert forwarded["max_width"] == 4096
     assert forwarded["quality"] == 100
+
+    # The Board names who is asking: one sitting id for every frame of this run, so a
+    # "session" consent the browser gives is stored under it instead of being honored once.
+    assert forwarded["session_id"] == server._sitting_id
+    assert await server._handle_media_frame(request)
+    assert client.frame_requests[-1]["session_id"] == server._sitting_id
+    assert DashboardServer(client=client, token="t")._sitting_id != server._sitting_id
 
 
 def test_preview_options_reject_non_numbers_and_negative_values() -> None:

@@ -140,6 +140,11 @@ async def test_engine_executes_plugin_list_with_empty_native_arguments() -> None
     engine = AgentEngine.__new__(AgentEngine)
     engine._tool_timeouts = {}
     engine._default_tool_timeout_s = 2.0
+    engine._unified_catalog_key = None
+    # Both catalog caches are initialised in AgentEngine.__init__; a leaked active
+    # desktop plugin from an earlier test makes tool execution resolve them.
+    engine._semantic_plugin_key = None
+    engine._semantic_schemas = []
     engine._usage_tracker = _UsageTracker()
     engine._tool_dispatch = ToolDispatchEngine(engine)
 
@@ -171,6 +176,11 @@ async def test_engine_executes_handlers_through_interceptor_pipeline() -> None:
     engine = AgentEngine.__new__(AgentEngine)
     engine._tool_timeouts = {}
     engine._default_tool_timeout_s = 2.0
+    engine._unified_catalog_key = None
+    # Both catalog caches are initialised in AgentEngine.__init__; a leaked active
+    # desktop plugin from an earlier test makes tool execution resolve them.
+    engine._semantic_plugin_key = None
+    engine._semantic_schemas = []
     engine._usage_tracker = _UsageTracker()
     engine._tool_dispatch = ToolDispatchEngine(engine)
     try:

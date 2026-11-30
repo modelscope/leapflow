@@ -396,6 +396,33 @@ def run_view(node_id: str, run: Mapping[str, Any]) -> dict[str, Any]:
     return view
 
 
+def stopped_run_note(node_id: str, runs: list[Mapping[str, Any]], *, run_id: str) -> str:
+    """What a cancelled wait left on the node, in the node's own words.
+
+    A stopped run carries the halt each actuator reported. No run in the answer
+    means the stop itself was not confirmed and only the node's deadman ends it.
+    """
+    if not runs:
+        return (
+            f"The stop of run {run_id[:8]} on {node_id} was not confirmed: its lease lapses "
+            "within seconds and the node halts it. Check hw_skill_status before anything else."
+        )
+    notes: list[str] = []
+    for run in runs:
+        view = run_view(node_id, run)
+        stops = as_mapping(run.get("stops")) or as_mapping(as_mapping(view.get("evidence")).get("stops"))
+        halted = "; ".join(
+            f"{device}: {as_mapping(stop).get('detail') or as_mapping(stop).get('stop_effect')}"
+            for device, stop in stops.items()
+        )
+        notes.append(
+            f"{view['workcell']} {view.get('skill_id')} run {str(view.get('run_id') or run_id)[:8]} "
+            f"{view.get('status')}" + (f" ({halted})" if halted else "")
+            + f". {view.get('next_step') or _RECHECK}".rstrip(".") + "."
+        )
+    return " ".join(notes)
+
+
 # ── Results ─────────────────────────────────────────────────────────────────
 
 

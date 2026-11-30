@@ -626,6 +626,9 @@ async def test_cancelled_persistence_cannot_resurrect_revoked_consent(settings, 
     gate = ApprovalOrchestrator(SessionAwareGate(human),
         grants=DelayedStore(settings.profile_layout.approval.grants_path), audit=ApprovalAuditLog())
     spec = parse_services({"specialist": declaration(processing_location="local")})[0]
+    # Production reaches this through a tool turn, which binds the session the consent is keyed to.
+    token = set_tool_context(ToolExecutionContext.from_strings(
+        workspace_root=str(settings.workspace_root), session_id="consent", task_id="turn", orchestrator=gate))
     task = asyncio.create_task(authorize_endpoint(spec, gate, sensitive=False))
     try:
         assert await asyncio.to_thread(entered.wait, 5)
@@ -638,6 +641,8 @@ async def test_cancelled_persistence_cannot_resurrect_revoked_consent(settings, 
         release.set()
         await asyncio.wait_for(asyncio.gather(*gate._persistence_tasks), 5)
         assert not gate.grants.list()
+        reset_tool_context(token)  # the refusal below is a fresh call with its own gate
+        token = None
         assert gate.audit.entries[-1]["decision"] == "deny"
         assert gate.audit.entries[-1]["reason"] == "consent_revoked_during_approval"
         denying = ChoosingHuman(ApprovalDecision.DENY)
@@ -650,6 +655,8 @@ async def test_cancelled_persistence_cannot_resurrect_revoked_consent(settings, 
         if not task.done():
             task.cancel()
         await asyncio.gather(task, *gate._persistence_tasks, return_exceptions=True)
+        if token is not None:
+            reset_tool_context(token)
 
 
 @pytest.mark.asyncio

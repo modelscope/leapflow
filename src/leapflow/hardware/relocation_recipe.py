@@ -3,7 +3,7 @@
 
 One task family: grasp an object at a known origin, show it at a display height,
 place it at a chosen spot, regrasp it, carry it back at a chosen height, release
-it and close the gripper in the air at hover. Three logical phases of 5, 7 and 5
+it and close the gripper in the air at hover. Three logical phases of 6, 7 and 5
 steps, packed into as few governed ``motion.sequence`` runs as the workcell's
 step limit allows (one approval each; a session consent covers the rest).
 
@@ -33,7 +33,7 @@ RECIPE_ID = "relocation.v1"
 TOOL_NAME = "hw_recipe_relocate"
 DEFAULT_SKILL = "motion.sequence"
 DECISIONS = ("display", "place", "return_height")
-PHASE_STEPS = (5, 7, 5)
+PHASE_STEPS = (6, 7, 5)
 PHASE_LABELS = ("grasp and display", "place and regrasp", "return, release and air-close")
 # Used when the workcell does not publish its limits: the reviewed speed and the
 # node's default step limit. A published workcell limit always wins.
@@ -43,6 +43,12 @@ SPEED_PCT_CEILING = 100
 TRANSITS = ("linear", "joint")
 DEFAULT_PHASE_TIMEOUT_S = 120.0
 MAX_PHASE_TIMEOUT_S = 600.0
+# Budget declared to the engine for one whole invocation: every run may spend its
+# full phase timeout, and the decision call and the plan round-trips need room.
+# The engine must never cut the recipe before its own governed bound does, or the
+# checkpointed halt naming the phase would be replaced by an opaque timeout.
+DECISION_MARGIN_S = 60.0
+TOOL_TIMEOUT_S = len(PHASE_STEPS) * MAX_PHASE_TIMEOUT_S + DECISION_MARGIN_S
 _MOVES = frozenset({"move", "move_linear"})
 
 _GOALS = {
@@ -274,11 +280,25 @@ def travel_mm(phases: tuple[Mapping[str, Any], ...]) -> float:
     return sum(math.dist(a, b) for a, b in zip(points, points[1:]))
 
 
+def _names_cell(listed: Any, workcell: str) -> bool:
+    """Whether a listed ``node/cell`` id names *workcell* (itself, or its bare ``cell``)."""
+    if not isinstance(listed, str):
+        return False
+    if "/" in workcell:
+        return listed == workcell
+    return listed.rpartition("/")[2] == workcell
+
+
 def workcell_limits(listing: Mapping[str, Any], workcell: str) -> WorkcellLimits:
-    """The workcell's published limits from ``hw_skill_list``, else conservative defaults."""
+    """The workcell's published limits from ``hw_skill_list``, else conservative defaults.
+
+    A bare ``cell`` name is the caller's workcell only while exactly one node
+    offers it; an ambiguous name publishes nothing.
+    """
     cells = listing.get("workcells") if listing.get("ok") is True else None
-    cell = next((item for item in cells or () if isinstance(item, Mapping)
-                 and item.get("workcell") == workcell), None)
+    matches = [item for item in cells or () if isinstance(item, Mapping)
+               and _names_cell(item.get("workcell"), workcell)]
+    cell = matches[0] if len(matches) == 1 else None
     raw = cell.get("limits") if isinstance(cell, Mapping) else None
     raw = raw if isinstance(raw, Mapping) else {}
 
@@ -375,7 +395,9 @@ def build_phases(request: RelocationRequest, choices: Mapping[str, str]) -> tupl
         return {"op": "gripper", "width_mm": width, **({"expect": expect} if expect else {})}
 
     runs = (
-        [grip(opened), move(ox, oy, gz, first=True), grip(0, "held"),
+        # The approach always passes through the hover above the origin: a linear move
+        # straight to grasp depth would sweep across the table from wherever the arm is.
+        [grip(opened), move(ox, oy, g["hover_z_mm"], first=True), move(ox, oy, gz), grip(0, "held"),
          move(ox, oy, display["z_mm"], "held"),
          {"op": "wait", "seconds": display["dwell_s"], "expect": "held"}],
         [move(px, py, display["z_mm"], transit=True), move(px, py, gz), grip(opened, "released"),
@@ -437,7 +459,7 @@ def _phase_problem(
     """Terminal presence evidence of logical phase *index* from its own steps."""
     p = request.presence
     if index in (0, 1):
-        grasp = steps[2 if index == 0 else 5]
+        grasp = steps[3 if index == 0 else 5]
         width = grasp.get("gripper_mm")
         if grasp.get("blocked") is not True or not _finite(width) or not p["held_min_mm"] <= width <= p["held_max_mm"]:
             return "grasp presence evidence failed"

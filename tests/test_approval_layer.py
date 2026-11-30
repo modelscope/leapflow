@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import builtins
+from dataclasses import replace
 from pathlib import Path
 import sys
 
@@ -12,6 +13,7 @@ from leapflow.security.approval import ApprovalDecision, ApprovalRequest, Sessio
 from leapflow.security.grants import ApprovalAuditLog, ApprovalGrant, ApprovalScope, JsonApprovalGrantStore, grant_key
 from leapflow.security.orchestrator import ApprovalOrchestrator
 from leapflow.security.risk import DefaultRiskClassifier, RiskAssessment, RiskLevel
+from leapflow.tools.execution_context import ToolExecutionContext, reset_tool_context, set_tool_context
 
 
 class _Gate:
@@ -30,7 +32,7 @@ async def test_orchestrator_prompts_once_then_reuses_session_grant(tmp_path: Pat
     grants = JsonApprovalGrantStore(tmp_path / "grants.json")
     audit = ApprovalAuditLog(tmp_path / "audit.jsonl")
     orchestrator = ApprovalOrchestrator(gate, grants=grants, audit=audit)
-    action = ActionDescriptor.shell("python << 'EOF'\nprint('hello')\nEOF")
+    action = replace(ActionDescriptor.shell("python << 'EOF'\nprint('hello')\nEOF"), session_id="session-1")
 
     first = await orchestrator.evaluate(action)
     second = await orchestrator.evaluate(action)
@@ -40,6 +42,58 @@ async def test_orchestrator_prompts_once_then_reuses_session_grant(tmp_path: Pat
     assert len(gate.requests) == 1
     assert grants.list()
     assert [entry["actor"] for entry in audit.entries] == ["user", "grant"]
+
+
+@pytest.mark.asyncio
+async def test_session_consent_on_a_session_less_action_is_honored_once_and_not_stored(tmp_path: Path) -> None:
+    """An action that names no session cannot carry a grant that would cover every later session."""
+    gate = _Gate(ApprovalDecision.ALLOW_SESSION)
+    grants = JsonApprovalGrantStore(tmp_path / "grants.json")
+    orchestrator = ApprovalOrchestrator(gate, grants=grants)
+    action = ActionDescriptor.shell("python << 'EOF'\nprint('once')\nEOF")
+
+    first = await orchestrator.evaluate(action)
+    second = await orchestrator.evaluate(action)
+
+    assert first.approved is True and second.approved is True
+    assert len(gate.requests) == 2
+    assert not grants.list()
+
+
+@pytest.mark.asyncio
+async def test_a_session_grant_does_not_cover_another_session(tmp_path: Path) -> None:
+    gate = _Gate(ApprovalDecision.ALLOW_SESSION)
+    orchestrator = ApprovalOrchestrator(gate, grants=JsonApprovalGrantStore(tmp_path / "grants.json"))
+    command = "python << 'EOF'\nprint('bound')\nEOF"
+
+    assert (await orchestrator.evaluate(replace(ActionDescriptor.shell(command), session_id="a"))).approved
+    assert (await orchestrator.evaluate(replace(ActionDescriptor.shell(command), session_id="b"))).approved
+    assert len(gate.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_an_action_inside_a_tool_turn_is_keyed_to_that_turns_session(tmp_path: Path) -> None:
+    """Callers need not bind the session themselves: the asking turn already names it."""
+    grants = JsonApprovalGrantStore(tmp_path / "grants.json")
+    gate = _Gate(ApprovalDecision.ALLOW_SESSION)
+    orchestrator = ApprovalOrchestrator(gate, grants=grants)
+    command = "python << 'EOF'\nprint('in a turn')\nEOF"
+
+    async def in_turn(session: str) -> bool:
+        token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path), session_id=session))
+        try:
+            return (await orchestrator.evaluate(ActionDescriptor.shell(command))).approved
+        finally:
+            reset_tool_context(token)
+
+    assert await in_turn("a") and await in_turn("a")
+    assert await in_turn("b")
+
+    assert len(gate.requests) == 2
+    assert {grant.key for grant in grants.list()} == {
+        grant_key(replace(ActionDescriptor.shell(command), session_id=session), ApprovalScope.SESSION)
+        for session in ("a", "b")
+    }
 
 
 @pytest.mark.asyncio

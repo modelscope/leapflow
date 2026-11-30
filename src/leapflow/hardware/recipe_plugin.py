@@ -26,8 +26,9 @@ from __future__ import annotations
 import time
 from typing import Any, Callable, Mapping
 
-from leapflow.domain.tool_invoker import CHILD_TOOLS_KEY, ToolInvoker
+from leapflow.domain.tool_invoker import CHILD_TOOLS_KEY, TIMEOUT_KEY, ToolInvoker
 from leapflow.hardware import relocation_recipe as recipe
+from leapflow.hardware.skill_results import as_mapping
 from leapflow.hardware.skill_tool_defs import _WRITE_METADATA
 from leapflow.plugins.protocol import ToolMetadata
 
@@ -72,6 +73,7 @@ class RelocationRunner:
         self._progress = progress
         self._events: list[dict[str, Any]] = []
         self._runs: list[dict[str, Any]] = []
+        self._approvals_requested = 0  # counted when a run answers, so a run that then halts still counts
         self._decision: dict[str, Any] = {}
         self._phase = 0  # the 1-based logical phase in flight, or the one a check located
         self._moved = False  # a run executed (previews never move)
@@ -99,6 +101,7 @@ class RelocationRunner:
             "decision": self._decision, "runs": self._runs, "speed_pct": request.speed_pct,
             "limits": {"max_steps": limits.max_steps, "published": limits.published},
             "evidence_refs": [run["run_id"] for run in self._runs if run.get("run_id")],
+            "approvals_requested": self._approvals_requested,
             "side_effect_state": "none" if request.dry_run else "committed",
             "elapsed_s": round(time.monotonic() - started, 3), "progress": self._events,
         }
@@ -111,8 +114,9 @@ class RelocationRunner:
 
     async def _limits(self, request: recipe.RelocationRequest) -> recipe.WorkcellLimits:
         """The workcell's published limits; an unreadable listing falls back to safe defaults."""
-        listing = await self._child(LIMITS_TOOL, {"node": request.workcell.split("/", 1)[0],
-                                                  "skill": request.skill}, call_id="limits-1", required=False)
+        node, _, _ = request.workcell.rpartition("/")
+        listing = await self._child(LIMITS_TOOL, {"skill": request.skill, **({"node": node} if node else {})},
+                                    call_id="limits-1", required=False)
         return recipe.workcell_limits(listing, request.workcell)
 
     async def _decide(
@@ -159,6 +163,8 @@ class RelocationRunner:
         self._phase = phases[0]
         self._emit("run_started", run=number, phases=phases)
         result = await self._child(RUN_TOOL, arguments, call_id=f"run-{number}")
+        # The human was asked before the run could fail; a halted run is still a run they approved.
+        self._approvals_requested += bool(as_mapping(result.get("approval")).get("prompted"))
         if request.dry_run:
             plan = result.get("plan") if isinstance(result.get("plan"), Mapping) else {}
             if result.get("ok") is not True or result.get("dry_run") is not True:
@@ -209,6 +215,7 @@ class RelocationRunner:
             "halted_phase": self._phase,
             "decision": self._decision, "runs": self._runs,
             "evidence_refs": [run["run_id"] for run in self._runs if run.get("run_id")],
+            "approvals_requested": self._approvals_requested,
             "elapsed_s": round(time.monotonic() - started, 3), "progress": self._events,
             "next_step": _NO_REPLAY if state != "none" else "Nothing moved. Adjust the request and try again.",
         }
@@ -242,7 +249,7 @@ def _aggregate_effect(completed_any: bool, current: str) -> str:
 def _brief(result: Mapping[str, Any]) -> dict[str, Any]:
     """A compact child reference; full payloads stay in the ledger and session evidence."""
     keys = ("run_id", "status", "elapsed_s", "side_effect_state", "failure_code", "execution_id",
-            "execution_status", "plan_digest", "error_type")
+            "execution_status", "plan_digest", "error_type", "approval")
     return {key: result[key] for key in keys if result.get(key) not in (None, "")}
 
 
@@ -297,7 +304,8 @@ class HardwareRecipePlugin:
             name=recipe.TOOL_NAME, description=_DESCRIPTION,
             parameters_schema=recipe.PARAMETERS_SCHEMA, handler=self.relocate,
             x_leapflow={**_WRITE_METADATA, "mutates_state": True, "execution_policy": "external_side_effect",
-                        CHILD_TOOLS_KEY: list(CHILD_TOOLS), "recipe": recipe.RECIPE_ID,
+                        CHILD_TOOLS_KEY: list(CHILD_TOOLS), TIMEOUT_KEY: recipe.TOOL_TIMEOUT_S,
+                        "recipe": recipe.RECIPE_ID,
                         "summary": "governed multi-phase relocation in one call"},
             provides_capabilities=("hardware.recipe.relocation",),
         )]
