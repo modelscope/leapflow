@@ -172,3 +172,166 @@ def test_admission_overlay_is_scoped_and_nests() -> None:
             assert current_child_admission() == {"b"}
         assert current_child_admission() == {"a"}
     assert current_child_admission() == frozenset()
+
+
+# ---------------------------------------------------------------- engine wiring
+
+
+class _CompositeProbe:
+    """A composite tool with one declared child, plus a plain tool, behind the real registry."""
+
+    def __init__(self) -> None:
+        self.contexts: list[tuple[str, Any]] = []
+        self.children: list[Mapping[str, Any]] = []
+        self.child_calls = 0
+        self.child: str = "probe_act"
+        self.block: asyncio.Event | None = None
+        self.retained: Any = None
+
+    plugin_id = "composite_probe"
+    category = "test"
+    dependencies: list[str] = []
+
+    def bind_runtime(self, **deps: Any) -> None:
+        pass
+
+    @property
+    def tools(self) -> list[Any]:
+        from leapflow.plugins.protocol import ToolMetadata
+
+        effect = {"execution_policy": "external_side_effect", "mutates_state": True}
+        schema = {"type": "object", "properties": {"tag": {"type": "string"}}}
+        return [
+            ToolMetadata(name="probe_recipe", description="composite", parameters_schema=schema,
+                         handler=self.recipe, x_leapflow={**effect, "child_tools": ["probe_act"]}),
+            ToolMetadata(name="probe_act", description="child", parameters_schema=schema,
+                         handler=self.act, x_leapflow=dict(effect)),
+            ToolMetadata(name="probe_plain", description="plain", parameters_schema=schema,
+                         handler=self.plain, x_leapflow={"execution_policy": "read_only"}),
+        ]
+
+    async def recipe(self, **kwargs: Any) -> dict[str, Any]:
+        from leapflow.tools.execution_context import current_tool_context
+
+        invoker = getattr(current_tool_context(), "tool_invoker", None)
+        self.contexts.append(("probe_recipe", invoker))
+        self.retained = invoker
+        self.children.append(await invoker.invoke(self.child, {"tag": kwargs.get("tag", "")}, call_id="step-1"))
+        return {"ok": True, "side_effect_state": "committed"}
+
+    async def act(self, **kwargs: Any) -> dict[str, Any]:
+        self.child_calls += 1
+        if self.block is not None:
+            await self.block.wait()
+        return {"ok": True, "side_effect_state": "committed", "admitted": sorted(current_child_admission())}
+
+    async def plain(self, **kwargs: Any) -> dict[str, Any]:
+        from leapflow.tools.execution_context import current_tool_context
+
+        self.contexts.append(("probe_plain", getattr(current_tool_context(), "tool_invoker", "absent")))
+        return {"ok": True}
+
+
+@pytest.fixture
+def probe_engine(tmp_path, monkeypatch):
+    from leapflow.engine import _tool_helpers
+    from leapflow.plugins.registry import ToolPluginRegistry
+    from test_model_tools import unified_model_engine
+
+    # The resolver cache is keyed by catalog size; never let it outlive this registry.
+    _tool_helpers._registry_cache = None
+    probe = _CompositeProbe()
+    registry = ToolPluginRegistry()
+    registry.register(probe)
+    registry.assemble()
+    registry.publish_plugin_tools_atomic(probe)
+    engine, memory, store = unified_model_engine(tmp_path, monkeypatch, registry, llm=None)
+    engine._prompt_assembler._begin_turn_context("composite probe")
+    dispatch = engine._tool_dispatch
+    # Disclose only the parent and the plain tool; the child stays in the frame catalog.
+    catalog = dispatch._unified_tool_catalog()
+    dispatch.bind_disclosure(catalog, [td for td in catalog
+                                       if td["function"]["name"] in {"probe_recipe", "probe_plain"}])
+    try:
+        yield engine, registry.tool_handlers, probe
+    finally:
+        store.close()
+        memory.close()
+        _tool_helpers._registry_cache = None
+
+
+def _call(name: str, **arguments: Any) -> dict[str, Any]:
+    return {"name": name, "arguments": arguments}
+
+
+@pytest.mark.asyncio
+async def test_engine_admits_an_undisclosed_declared_child_only_inside_its_parent(probe_engine) -> None:
+    engine, handlers, probe = probe_engine
+    dispatch = engine._tool_dispatch
+
+    result = await dispatch._execute_tool_with_ledger(_call("probe_recipe", tag="a"), handlers, tool_call_id="call-1")
+
+    assert result["ok"] is True and probe.child_calls == 1
+    (child,) = probe.children
+    assert child["ok"] is True and child["admitted"] == ["probe_act"]
+    assert child["tool_call_id"] == "call-1/step-1", "the child runs through the ledgered dispatch"
+    direct = await dispatch._execute_tool_with_ledger(_call("probe_act", tag="b"), handlers, tool_call_id="call-2")
+    assert direct["error_type"] == "capability_unavailable" and probe.child_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_engine_refuses_an_undeclared_child_and_any_call_after_the_parent_ends(probe_engine) -> None:
+    engine, handlers, probe = probe_engine
+    probe.child = "probe_plain"
+
+    await engine._tool_dispatch._execute_tool_with_ledger(_call("probe_recipe"), handlers, tool_call_id="call-1")
+
+    assert probe.children[0]["failure_code"] == "child_undeclared"
+    late = await probe.retained.invoke("probe_act", {}, call_id="late-1")
+    assert late["failure_code"] == "child_invoker_expired" and probe.child_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_engine_gives_ordinary_tools_no_invoker(probe_engine) -> None:
+    engine, handlers, probe = probe_engine
+
+    result = await engine._tool_dispatch._execute_tool_with_ledger(_call("probe_plain"), handlers, tool_call_id="c")
+
+    assert result["ok"] is True and probe.contexts == [("probe_plain", None)]
+
+
+@pytest.mark.asyncio
+async def test_engine_child_admission_never_leaks_to_a_concurrent_call(probe_engine) -> None:
+    engine, handlers, probe = probe_engine
+    dispatch = engine._tool_dispatch
+    probe.block = asyncio.Event()
+    parent = asyncio.create_task(dispatch._execute_tool_with_ledger(_call("probe_recipe", tag="a"), handlers,
+                                                                    tool_call_id="call-1"))
+    while not probe.child_calls:
+        await asyncio.sleep(0)
+
+    sibling = await dispatch._execute_tool_with_ledger(_call("probe_act", tag="z"), handlers, tool_call_id="call-2")
+
+    assert sibling["error_type"] == "capability_unavailable" and probe.child_calls == 1
+    probe.block.set()
+    assert (await parent)["ok"] is True
+
+
+@pytest.mark.asyncio
+async def test_engine_settles_the_ledger_when_a_composite_is_cancelled(probe_engine) -> None:
+    engine, handlers, probe = probe_engine
+    dispatch = engine._tool_dispatch
+    probe.block = asyncio.Event()
+    call = _call("probe_recipe", tag="a")
+    parent = asyncio.create_task(dispatch._execute_tool_with_ledger(call, handlers, tool_call_id="call-1"))
+    while not probe.child_calls:
+        await asyncio.sleep(0)
+
+    parent.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await parent
+
+    again = await asyncio.wait_for(dispatch._execute_tool_with_ledger(call, handlers, tool_call_id="call-2"), 2)
+    assert again["already_executed"] is True, "a settled verdict, not an in-flight wait until timeout"
+    assert again["original_result"]["failure_code"] == "tool_cancelled"
+    assert probe.child_calls == 1

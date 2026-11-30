@@ -20,6 +20,8 @@ Attachment inference shares live caller accounting, with description reuse
 bounded to the current session/task rather than a process-global visual cache.
 Demand-driven activation and callable enforcement share this dispatch boundary;
 returned schemas cannot grant access outside the frame's catalog snapshot.
+Composite tools reuse it too: their caller-bound child invoker re-enters the
+same ledgered dispatch, so a child cannot bypass validation or governance.
 """
 
 from __future__ import annotations
@@ -366,6 +368,12 @@ class ToolDispatchEngine:
 
     def _capability_unavailable(self, name: str) -> Dict[str, Any] | None:
         if self._active_tool_names is None or name in self._active_tool_names:
+            return None
+        from leapflow.domain.tool_invoker import current_child_admission
+
+        # A composite tool's declared child is callable for its one dispatch even
+        # when its schema was not disclosed, but never outside the frame catalog.
+        if name in current_child_admission() and name in self._turn_catalog:
             return None
         from dataclasses import asdict
         from leapflow.engine.recovery.failure_envelope import (
@@ -1073,7 +1081,31 @@ class ToolDispatchEngine:
             tool_name=tool_name,
             tool_call_id=str(tool_call_id),
         )
-    def _tool_execution_context(self) -> Any | None:
+    def _frame_catalog(self) -> List[Dict[str, Any]]:
+        """The tool definitions visible in the current frame."""
+        if self._active_tool_names is not None:
+            return list(self._turn_catalog.values())
+        return self._unified_tool_catalog()
+
+    def _child_invoker(
+        self, tool_call: Dict[str, Any], handlers: Dict[str, Any], tool_call_id: str
+    ) -> Any | None:
+        """A caller-bound child invoker when the tool declares children, else ``None``."""
+        from leapflow.engine.tools.tool_invoker import ScopedToolInvoker
+
+        name = str(tool_call.get("name") or "")
+        definition = next((item for item in self._frame_catalog()
+                           if item.get("function", {}).get("name") == name), None)
+
+        async def dispatch(call: Dict[str, Any], child_id: str) -> Dict[str, Any]:
+            return await self._execute_tool_with_ledger(call, handlers, tool_call_id=child_id)
+
+        return ScopedToolInvoker.for_parent(
+            definition, dispatch=dispatch, catalog=self._frame_catalog,
+            parent_call_id=tool_call_id, session_id=str(self._engine._current_session_id or ""),
+        )
+
+    def _tool_execution_context(self, *, tool_invoker: Any = None) -> Any | None:
         """Build the tool context from the current task contract, if any."""
         contract = self._engine._current_task_contract
         if contract is None:
@@ -1095,10 +1127,11 @@ class ToolDispatchEngine:
             approval_bypass=getattr(self._engine._settings, "approval_bypass", False),
             orchestrator=orchestrator,
             run_subagent=self._engine._run_subagent_goal,
-            capability_catalog=lambda: list(self._turn_catalog.values()) if self._active_tool_names is not None else self._unified_tool_catalog(),
+            capability_catalog=self._frame_catalog,
             evidence_detail=self._engine._session_persistence.evidence_detail,
             research_ledger=self._engine._research_ledger,
             capability_knowledge=self._engine._prompt_assembler.targeted_capability_knowledge,
+            tool_invoker=tool_invoker,
         )
     async def _execute_tool_scoped(
         self,
@@ -1117,7 +1150,8 @@ class ToolDispatchEngine:
         from leapflow.llm.services.telemetry import InferenceCapture, capture_inference
         from leapflow.tools.execution_context import reset_tool_context, set_tool_context
 
-        context = self._tool_execution_context()
+        invoker = self._child_invoker(tool_call, handlers, tool_call_id)
+        context = self._tool_execution_context(tool_invoker=invoker)
         scope = RecordScope(str(getattr(self._engine._settings, "profile", "") or ""),
             workspace_id_for_path(context.workspace_root) if context else "",
             context.session_id if context else "")
@@ -1134,6 +1168,8 @@ class ToolDispatchEngine:
             result["failure_code"] = "tool_cancelled"
             raise
         finally:
+            if invoker is not None:
+                invoker.close()
             reset_tool_context(token)
             if capture is not None and (capture.attempts or capture.consultations or capture.plans):
                 try:
@@ -1257,6 +1293,18 @@ class ToolDispatchEngine:
                 result = await self._execute_tool_scoped(
                     normalized_call, handlers, tool_call_id=tool_call_id
                 )
+            except asyncio.CancelledError:
+                # Settle the record so a later identical call reads a verdict
+                # instead of waiting on an in-flight future that never resolves.
+                cancelled: Dict[str, Any] = {
+                    "ok": False, "error": "Tool execution was cancelled.",
+                    "failure_code": "tool_cancelled", "retryable": False,
+                    "execution_id": record.execution_id, "idempotency_key": record.idempotency_key,
+                    "execution_policy": policy, "tool_call_id": tool_call_id,
+                }
+                _annotate_uncertain_effect(cancelled, policy)
+                self._engine._tool_execution_ledger.complete(record, cancelled)
+                raise
             except Exception as exc:
                 failed_result: Dict[str, Any] = {
                     "ok": False,

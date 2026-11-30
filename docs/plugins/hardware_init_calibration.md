@@ -545,22 +545,33 @@ runner behind these primitives yet.
 3. In the TUI, request `calib.bringup` → `calib.tcp` → `calib.workspace` using measured
    tool/table dimensions. Every physical run retains its own preview and approval.
 4. Request `calib.handeye camera=<role>`. For a wrist camera, keep the board still
-   in the cell; for a fixed camera, mount it rigidly to the flange/gripper. Center
-   it in the image and clear the approved motion area. The preview includes the
-   fit ring, separate verification grid, speed, and return. Both fit and depth
-   checks must pass before new records are written. `calib.verify` later rechecks
-   a valid version with the same board mounting.
-5. A board-free `calib.screws` estimate does not prove accuracy. `calib.attest` can
-   check it against an independently verified camera; alternatively use hand-eye.
-   `calib.bridge` creates a shadow candidate, not a live frame. Promotion remains
-   explicitly governed; neither promotion nor approval bypasses accuracy requirements.
+   in the cell; for a fixed camera whose board can ride the flange, mount it
+   rigidly to the flange/gripper. Center it in the image and clear the approved
+   motion area. The preview includes the fit ring, separate verification grid,
+   speed, and return. Both fit and depth checks must pass before new records are
+   written. `calib.verify` later rechecks a valid version with the same board mounting.
+5. A fixed camera whose board must stay stationary uses three motion-free steps
+   with the board seen by both cameras: `calib.bridge` (both camera ROIs) fits a
+   base-to-fixed-camera candidate and scores it on held-out pairs — `numerical_pass`
+   means every held-out bound is inside the declared budget; `calib.promote
+   frame=<role>` installs it, recorded as `insufficient_accuracy` because that bound
+   is tens of millimetres; `calib.attest frame=<role> reference=camera.wrist` then
+   measures the fixed camera against the verified wrist camera and, on a pass, the
+   frame becomes `valid`. A board-free `calib.screws` estimate is an alternative
+   first step that moves the arm and yields no bound; it too needs `calib.attest`.
+   The paired observation excludes only a missing sheet or a genuinely ambiguous
+   planar pose; the bound adds the declared systematic prior (FK, wrist mount, board
+   scale, intrinsics) to the measured held-out scatter without double counting. If the
+   attested bound exceeds the required accuracy, re-attest with a frontal,
+   unoccluded wrist view before suspecting the fixed camera.
 
 | Refusal | Next step |
 |---|---|
 | Board scale disagreement | Measure the board; reprint or correct dimensions and govern a reload. Check depth alignment/intrinsics too. |
 | Board scale unchecked | No usable depth was available during preview; depth verification must still pass before installation. |
 | Too few reachable poses | Planning tries bounded smaller rings/grids; if still refused, reposition nearer the safe region center. No exploratory motion occurs. |
-| `insufficient_accuracy` / accuracy never checked | Re-run combined hand-eye or attest against a verified reference. Old records without a bound/check no longer enable metric perception. |
+| `insufficient_accuracy` / accuracy never checked | Re-run combined hand-eye, or attest against a verified reference. Old records without a bound/check no longer enable metric perception. |
+| Bridge: owner restarted, wrist record changed, or live wrist identity disagrees | Nothing was captured. Confirm the wrist camera is still mounted as recorded, copy the values printed by the refusal into `calibration_bridge`, and govern a reload. |
 | Stale dependency or changed intrinsics | Re-measure the changed component, then restore dependent calibration. A missing result is not replaced by nominal geometry. |
 
 Workcell `calibration` controls `max_target_scale_error` (default 0.05),

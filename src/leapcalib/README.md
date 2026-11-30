@@ -63,7 +63,15 @@ device IDs, arm/gripper/camera roles, `tcp` and camera frame procedures, workspa
 procedure, measured `workspace.bootstrap_box`, and task acceptance limits. Camera
 parent: `flange` for wrist-mounted; `base` for fixed. Add `calibration_target`
 with the board's square/marker dimensions, counts, dictionary, and legacy layout.
-Never copy another robot's physical limits. On the node:
+Never copy another robot's physical limits. To calibrate a fixed camera from a
+board that stays stationary in the cell, also declare `calibration_bridge`:
+`fixed_role`, `wrist_role`, `target_id`, `stationary_epoch`, the wrist camera's
+`wrist_record_digest` / `wrist_verification_digest`, `freshness` (`node_session_id`,
+`mount_digest`, `source_profile_digest`, `confirmation_id`), `budget`,
+`min_pose_gap_px`, `tolerance_ms`, `attempts`, `training`, `holdout`
+([BridgePolicy](../leapflow/hardware/calibration/bridge_policy.py) validates the exact
+field set). The digests and current session id are printed by the bridge refusals below,
+so a first declaration may use placeholders and be completed from its preview. On the node:
 
 ```sh
 leap hw validate --workcells
@@ -89,7 +97,9 @@ hardware is opened or existing file overwritten. Print at **100% / actual size**
 not fit-to-page. Measure the ruler and a square; mount on rigid, flat backing.
 
 - Wrist camera: keep the board stationary in the workcell.
-- Fixed camera: attach the board rigidly to the flange/gripper.
+- Fixed camera with `calib.handeye`: attach the board rigidly to the flange/gripper.
+  If the board cannot ride the arm, keep it stationary where both cameras see it
+  and use the bridge route in step 4 instead.
 
 Keep the board centered in view and the entire planned motion area clear.
 
@@ -106,16 +116,25 @@ Submit one step at a time; review each preview before approving.
 | TCP | "Run calib.tcp with method=declared and offset=[X,Y,Z] mm from my measured flange-to-tool offset." | Versioned TCP transform; this step does not move. |
 | Workspace | "Run calib.workspace with my measured x/y bounds, table_z, clearance_mm, and z_max; preview verification first." | Workspace record tied to the TCP; verification visits eight corners. |
 | Camera | "Run calib.handeye for YOUR_WORKCELL with camera=CAMERA_ROLE; show the complete plan before approval." | Camera transform **and** exact-version held-out verification. |
+| Fixed camera (board stationary) | "Run calib.bridge for YOUR_WORKCELL with fixed_region=[x,y,w,h] and wrist_region=[x,y,w,h]." → "Run calib.promote with frame=CAMERA_ROLE." → "Run calib.attest with frame=CAMERA_ROLE reference=camera.wrist." | Bridge candidate on `numerical_pass`; promote installs it as `insufficient_accuracy`; attest measures the bound and makes it `valid`. No motion; keep the board and arm still across the three runs. |
 
 Replace TCP/workspace placeholders with measurements; stop and measure if unknown.
 Hand-eye previews the fit ring, held-out depth grid, and return. Both checks must
 pass before writes. Keep the board in the same mount. After failure, inspect arm
 state before another run: motion may already have occurred.
 
-**Stored output:** node profile `db/instrument.duckdb`, keyed by workcell/procedure.
-Camera records contain transform, intrinsics, target mount, training poses, and
-fit residuals; verification contains p95/RMS/max depth errors and the exact camera
-version. No manual matrix import or automatic `result.json` export is needed.
+Bridge ROIs are `[x, y, width, height]` pixels and must contain every corner each
+camera detects; the result reports corners, reprojection and pose gap per camera
+per capture. The attestation compares the board pose both cameras imply in the base
+frame, so the wrist camera must see the whole board frontally; an oblique or
+occluded wrist view fails the check even when the fixed camera is fine.
+
+**Artifacts:** versioned records in the node profile `db/instrument.duckdb`,
+keyed by workcell/procedure — `tcp`, `workspace`, `camera.<role>` (transform,
+intrinsics, target mount, training poses, fit residuals) and its `.verify` /
+`.attestation` checks (p95/RMS/max errors against the exact version).
+`hw_skill_list` reports each frame as `valid`, `insufficient_accuracy` or
+`drifted`. No manual matrix import or `result.json` export is needed.
 
 ## 5. Use the result for real-hardware tasks
 
@@ -140,8 +159,9 @@ needs multiple cameras and separate grasp qualification. Re-observe expired IDs.
 
 Later, request `calib.verify camera=CAMERA_ROLE` with the original board mounting.
 After mount/intrinsics/TCP changes, restore affected calibration before precision
-use. Measured p95 is setup-specific, not a universal guarantee. Fixed-camera
-attestation/bridge details: [operator guide](../../docs/plugins/hardware_init_calibration.md#8-calibration-quickstart-operator).
+use. Measured p95 is setup-specific, not a universal guarantee. A board-free
+`calib.screws` estimate moves the arm and gives no accuracy bound; it is usable only
+after `calib.attest` passes against a verified camera.
 
 ## Optional: offline estimates
 
@@ -189,7 +209,16 @@ candidate into active records.
   declaration and depth alignment; usable depth is required for verification.
 - **Unreachable poses / poor fit:** reposition within the safe area, improve
   visibility/rigidity, and follow the reported bounded parameter advice.
-- **`insufficient_accuracy` / stale dependencies:** repeat combined hand-eye or
-  use an independently verified reference; approval cannot bypass these checks.
+- **Bridge refused: owner restarted / wrist record changed / live wrist identity
+  disagrees:** nothing was captured. Confirm the wrist camera is still mounted as
+  recorded, copy the values the message prints into `calibration_bridge.freshness`
+  or `wrist_*_digest`, and govern a workcell reload.
+- **Bridge `insufficient_evidence` / `rejected`:** read `detections` per capture —
+  few corners means that camera's ROI or view is poor; move the arm so the wrist
+  camera sees the whole board frontally, then run again. Limits are not relaxed.
+- **Attest `drifted`:** usually the wrist view, not the fixed camera. Re-attest at a
+  pose with a frontal, unoccluded wrist view of the whole board.
 - **Unverified device / missing permit:** fix declaration verification and the
   host public-key installation; never weaken safety or accuracy limits to pass.
+
+Declaration and refusal semantics: [operator guide](../../docs/plugins/hardware_init_calibration.md#8-calibration-quickstart-operator).

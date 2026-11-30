@@ -84,8 +84,14 @@ def wrist_dependency(registry: Any, spec: Any, policy: BridgePolicy, *, node_ses
     store = registry.calibration_store
     record = store.latest(spec.workcell_id, spec.frames[policy.wrist_role].procedure) if store else None
     verification = store.latest(spec.workcell_id, f"{policy.wrist_role}.verify") if store else None
-    if record is None or verification is None or digest_of(vars(record)) != policy.wrist_record_digest or digest_of(vars(verification)) != policy.wrist_verification_digest:
-        raise ValueError("wrist calibration or verification changed/missing; refresh before bridge acquisition")
+    current = (digest_of(vars(record)) if record else None, digest_of(vars(verification)) if verification else None)
+    if current != (policy.wrist_record_digest, policy.wrist_verification_digest):
+        missing = [step for step, found in (("calib.handeye", record), ("calib.verify", verification)) if not found]
+        action = f"run {missing[0]} camera={policy.wrist_role} first; " if missing else "reconfirm that the wrist camera is still mounted as recorded; "
+        raise ValueError(
+            action + "set calibration_bridge.wrist_record_digest to "
+            f"{current[0]!r} and wrist_verification_digest to {current[1]!r} "
+            f"(declared {policy.wrist_record_digest!r}, {policy.wrist_verification_digest!r}) and govern a workcell reload")
     parameters, checked = record.parameters, verification.parameters
     if parameters.get("mounting") != "eye_in_hand" or parameters.get("camera_role") != policy.wrist_role or parameters.get("camera_device") != spec.role(policy.wrist_role) or parameters.get("target_mount") is None or parameters.get("units") != "mm" or parameters.get("orientation_convention") != "Rz@Ry@Rx;degrees":
         raise ValueError("wrist record is not a measured eye-in-hand flange mount")
@@ -113,7 +119,10 @@ def wrist_dependency(registry: Any, spec: Any, policy: BridgePolicy, *, node_ses
     if floor[0] < max(translation, checked["rms_mm"]) / 1000 or floor[1] < math.radians(rotation):
         raise ValueError("bridge budget understates measured wrist dependency residual floors")
     if policy.freshness["node_session_id"] != node_session_id:
-        raise ValueError("owner restarted; reconfirm mounting freshness for this acquisition session")
+        raise ValueError(
+            "owner restarted; reconfirm that the wrist camera is still mounted as recorded, then set "
+            f"calibration_bridge.freshness.node_session_id to the current {node_session_id!r} "
+            f"(declared {policy.freshness['node_session_id']!r}) and govern a workcell reload")
     transform = si_transform(Transform.from_matrix(record.matrix), parent="flange", child="wrist")
     lineage = [parameters.get("source_ids", []), checked.get("source_ids", [])]
     if any(not isinstance(ids, (list, tuple)) for ids in lineage):

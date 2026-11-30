@@ -111,7 +111,9 @@ class BridgeShadowCandidates:
             tuple(float(v) * (1000.0 if column == 3 and row < 3 else 1.0) for column, v in enumerate(cells))
             for row, cells in enumerate(transform.to_matrix())
         )
-        translation_m, rotation_rad = evaluation["uncertainty_m_rad"]
+        # A numerical pass is only admissible; the frame's accuracy is the bound
+        # its held-out pairs actually carried, not the declared prior alone.
+        translation_m, rotation_rad = evaluation["achieved_bound_m_rad"]
         return FrameCandidate(
             digest=identity,
             frame=fixed,
@@ -322,7 +324,8 @@ class WorkcellFrameLifecycle:
             )
             raise SkillError(
                 FAILURE_CHECK_FAILED,
-                f"{reason}; {frame} has moved or was mis-measured -- recalibrate it",
+                f"{reason}; {frame} has moved or was mis-measured -- recalibrate it. "
+                f"If either camera sees the board obliquely or partly, re-attest with a whole frontal view first",
                 side_effect_state=SIDE_EFFECT_COMMITTED,
                 result=common,
             )

@@ -14,10 +14,12 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping
 
 from leapcalib.contracts.identity import digest_of
+from leapcalib.geometry.se3 import rotation_angle_rad
 from leapflow.hardware.calibration.acquisition import (
     FeedbackSource, MetricCapture, SettledObservation, SettledObservationSource, SettledProfile,
 )
 from leapflow.hardware.calibration.measurements import metric_roi
+from leapflow.hardware.skills.geometry import mat_mul, transpose
 from leapflow.hardware.skills.protocol import (
     FAILURE_CHECK_FAILED, FAILURE_SKILL_UNAVAILABLE, FAILURE_STOPPED, FAILURE_TIMEOUT, SkillError,
 )
@@ -25,7 +27,10 @@ from leapflow.hardware.skills.vision import BoardDetection, CharucoTarget, detec
 from leapflow.hardware.vision.group import CaptureGroup
 
 SCHEMA = "leapflow.paired_target.v1"
-EXCLUSIONS = frozenset({"target_not_found", "ambiguous_planar_pose", "insufficient_correspondence"})
+# The planar solver always returns a second solution. A near-frontal sheet makes it
+# a sub-degree flip that both views reproduce equally well, so only a materially
+# different alternative leaves the chosen pose genuinely undecidable.
+AMBIGUOUS_ROTATION_RAD = math.radians(5.0)
 
 
 @dataclass(frozen=True)
@@ -62,12 +67,8 @@ class PairedObservation:
                 expected.append("target_not_found")
                 continue
             validate_detection(detection, target, view)
-            if detection.pose_gap_px < self.min_pose_gap_px:
+            if ambiguous_pose(detection, self.min_pose_gap_px):
                 expected.append("ambiguous_planar_pose")
-        if self.fixed_detection and self.wrist_detection:
-            common = set(self.fixed_detection.corner_ids) & set(self.wrist_detection.corner_ids)
-            if len(common) < target.min_corners or not observable_corners(common, target):
-                expected.append("insufficient_correspondence")
         object.__setattr__(self, "exclusions", tuple(self.exclusions))
         if self.exclusions != tuple(sorted(set(expected))):
             raise ValueError("paired exclusion reasons must be recomputed from retained evidence")
@@ -128,6 +129,19 @@ def observable_corners(ids: Iterable[int], target: CharucoTarget) -> bool:
     return any(dx * (py - y) != dy * (px - x) for px, py in points[2:])
 
 
+def alternative_separation_rad(detection: BoardDetection) -> float:
+    """Rotation between the chosen board pose and the solver's alternative."""
+    alternative = detection.alternative_transform
+    if alternative is None:
+        return 0.0
+    return rotation_angle_rad(mat_mul(transpose(detection.transform.rotation), alternative.rotation))
+
+
+def ambiguous_pose(detection: BoardDetection, min_pose_gap_px: float) -> bool:
+    """Undecidable only when the alternative reprojects almost as well and is far away."""
+    return detection.pose_gap_px < min_pose_gap_px and alternative_separation_rad(detection) > AMBIGUOUS_ROTATION_RAD
+
+
 def validate_detection(detection: BoardDetection, target: CharucoTarget, view: SettledObservation) -> None:
     """Validate IDs, board convention and lossless ROI support before indexing."""
     if not isinstance(detection, BoardDetection) or type(detection.corners) is not int:
@@ -160,6 +174,8 @@ def validate_detection(detection: BoardDetection, target: CharucoTarget, view: S
     si_transform(detection.transform, parent="camera", child="board")
     if any(detection.transform.apply(p)[2] <= 0 for p in points):
         raise ValueError("target is behind the camera")
+    if detection.alternative_transform is not None:
+        si_transform(detection.alternative_transform, parent="camera", child="board")
 
 
 class _CaptureDip(SkillError):
@@ -271,12 +287,8 @@ class PairedObservationSource:
             detections[role] = await asyncio.to_thread(detect_board, frame, self._target)
             if detections[role] is None:
                 reasons.append("target_not_found")
-            elif detections[role].pose_gap_px < self._gap:
+            elif ambiguous_pose(detections[role], self._gap):
                 reasons.append("ambiguous_planar_pose")
-        if all(detections.values()):
-            common = set(detections["fixed"].corner_ids) & set(detections["wrist"].corner_ids)
-            if len(common) < self._target.min_corners or not observable_corners(common, self._target):
-                reasons.append("insufficient_correspondence")
         self._check_authority()
         import json
         return PairedObservation(views["fixed"], views["wrist"], json.dumps(self._target.to_dict(), sort_keys=True),

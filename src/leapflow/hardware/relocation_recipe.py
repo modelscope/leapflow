@@ -3,8 +3,9 @@
 
 One task family: grasp an object at a known origin, show it at a display height,
 place it at a chosen spot, regrasp it, carry it back at a chosen height, release
-it and close the gripper in the air at hover. Three governed ``motion.sequence``
-phases of 5, 7 and 5 steps -- never joined across the node's step limit.
+it and close the gripper in the air at hover. Three logical phases of 5, 7 and 5
+steps, packed into as few governed ``motion.sequence`` runs as the workcell's
+step limit allows (one approval each; a session consent covers the rest).
 
 This module is pure: it builds arguments and checks results but executes nothing.
 Three explicit decision modes bind the same eligible candidate domain:
@@ -13,7 +14,7 @@ Three explicit decision modes bind the same eligible candidate domain:
 - ``native``: minimum Cartesian travel (plus an optional declared dwell cost);
 - ``supplied``: validated caller choices (primary-only and fixed comparisons).
 
-None of them grants authority: every phase still gets a fresh node plan,
+None of them grants authority: every run still gets a fresh node plan,
 approval, permit and freshness check. Advice can only name an eligible ID; it
 cannot add tools, coordinates outside the candidates, speed or control flow.
 """
@@ -22,7 +23,7 @@ from __future__ import annotations
 import itertools
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
 from leapflow.hardware.skills.episodes import MAX_INTENT_CHARS
@@ -34,10 +35,15 @@ DEFAULT_SKILL = "motion.sequence"
 DECISIONS = ("display", "place", "return_height")
 PHASE_STEPS = (5, 7, 5)
 PHASE_LABELS = ("grasp and display", "place and regrasp", "return, release and air-close")
-# The recipe's reviewed speed ceiling; node policy and caps stay authoritative.
-MAX_SPEED_PCT = 25
+# Used when the workcell does not publish its limits: the reviewed speed and the
+# node's default step limit. A published workcell limit always wins.
+DEFAULT_SPEED_PCT = 25
+DEFAULT_MAX_STEPS = 16
+SPEED_PCT_CEILING = 100
+TRANSITS = ("linear", "joint")
 DEFAULT_PHASE_TIMEOUT_S = 120.0
 MAX_PHASE_TIMEOUT_S = 600.0
+_MOVES = frozenset({"move", "move_linear"})
 
 _GOALS = {
     "display": "Choose a display height and dwell: clear display, safe reachable motion, low cycle cost.",
@@ -101,7 +107,11 @@ PARAMETERS_SCHEMA: dict[str, Any] = _object({
     "goals": _object({name: _TEXT for name in DECISIONS}),
     "observations": {"type": "array", "maxItems": 8, "items": _TEXT},
     "artifacts": {"type": "object", "additionalProperties": {"type": "string"}},
-    "speed_pct": {"type": "integer", "minimum": 1, "maximum": MAX_SPEED_PCT},
+    "speed_pct": {"type": "integer", "minimum": 1, "maximum": SPEED_PCT_CEILING,
+                  "description": "Capped by the workcell's speed_pct_max (default: its default_speed_pct)"},
+    "transit": {"type": "string", "enum": list(TRANSITS),
+                "description": "linear: straight-line transits; joint: free point-to-point transits"},
+    "dry_run": {"type": "boolean", "description": "Preview every run's node plan without moving"},
     "phase_timeout_s": _number(1.0, MAX_PHASE_TIMEOUT_S),
 }, ("workcell", "decision_mode", "attitude", "geometry", "candidates", "workspace", "presence"))
 
@@ -132,8 +142,18 @@ class RelocationRequest:
     goals: Mapping[str, str]
     observations: tuple[str, ...]
     artifacts: Mapping[str, str]
-    speed_pct: int
+    speed_pct: int  # 0 until bound to the workcell's limits
+    transit: str
+    dry_run: bool
     phase_timeout_s: float
+
+
+@dataclass(frozen=True)
+class WorkcellLimits:
+    max_steps: int
+    speed_pct_max: int
+    default_speed_pct: int
+    published: bool
 
 
 def parse_request(arguments: Mapping[str, Any]) -> RelocationRequest:
@@ -184,7 +204,9 @@ def parse_request(arguments: Mapping[str, Any]) -> RelocationRequest:
         goals={**_GOALS, **dict(arguments.get("goals") or {})},
         observations=tuple(arguments.get("observations") or ()),
         artifacts=dict(arguments.get("artifacts") or {}),
-        speed_pct=int(arguments.get("speed_pct") or MAX_SPEED_PCT),
+        speed_pct=int(arguments.get("speed_pct") or 0),
+        transit=str(arguments.get("transit") or TRANSITS[0]),
+        dry_run=bool(arguments.get("dry_run")),
         phase_timeout_s=float(arguments.get("phase_timeout_s") or DEFAULT_PHASE_TIMEOUT_S),
     )
     _check_fixed_geometry(request)
@@ -248,8 +270,49 @@ def native_choices(
 def travel_mm(phases: tuple[Mapping[str, Any], ...]) -> float:
     """Cartesian TCP travel across all phase moves (a declared, computable objective)."""
     points = [(step["pose"]["x"], step["pose"]["y"], step["pose"]["z"])
-              for phase in phases for step in phase["steps"] if step["op"] == "move_linear"]
+              for phase in phases for step in phase["steps"] if step["op"] in _MOVES]
     return sum(math.dist(a, b) for a, b in zip(points, points[1:]))
+
+
+def workcell_limits(listing: Mapping[str, Any], workcell: str) -> WorkcellLimits:
+    """The workcell's published limits from ``hw_skill_list``, else conservative defaults."""
+    cells = listing.get("workcells") if listing.get("ok") is True else None
+    cell = next((item for item in cells or () if isinstance(item, Mapping)
+                 and item.get("workcell") == workcell), None)
+    raw = cell.get("limits") if isinstance(cell, Mapping) else None
+    raw = raw if isinstance(raw, Mapping) else {}
+
+    def whole(key: str, default: int) -> int:
+        value = raw.get(key)
+        return int(value) if _finite(value) and value >= 1 else default
+
+    speed_max = whole("speed_pct_max", DEFAULT_SPEED_PCT)
+    return WorkcellLimits(
+        max_steps=whole("max_steps", DEFAULT_MAX_STEPS), speed_pct_max=speed_max,
+        default_speed_pct=min(whole("default_speed_pct", DEFAULT_SPEED_PCT), speed_max),
+        published="max_steps" in raw,
+    )
+
+
+def bind_speed(request: RelocationRequest, limits: WorkcellLimits) -> tuple[RelocationRequest, bool]:
+    """The request at its effective speed, and whether the workcell capped it."""
+    wanted = request.speed_pct or limits.default_speed_pct
+    speed = min(wanted, limits.speed_pct_max)
+    return replace(request, speed_pct=speed), speed < wanted
+
+
+def pack_runs(max_steps: int) -> tuple[tuple[int, ...], ...]:
+    """Adjacent logical phases grouped greedily into the fewest runs within *max_steps*."""
+    if max(PHASE_STEPS) > max_steps:
+        raise RecipeError("program_too_long",
+                          f"a phase needs {max(PHASE_STEPS)} steps; this workcell allows {max_steps} per run")
+    groups: list[list[int]] = []
+    for index, steps in enumerate(PHASE_STEPS):
+        if groups and sum(PHASE_STEPS[i] for i in groups[-1]) + steps <= max_steps:
+            groups[-1].append(index)
+        else:
+            groups.append([index])
+    return tuple(tuple(group) for group in groups)
 
 
 def service_requests(
@@ -302,9 +365,11 @@ def build_phases(request: RelocationRequest, choices: Mapping[str, str]) -> tupl
     ox, oy, gz, opened = g["origin_x_mm"], g["origin_y_mm"], g["grasp_z_mm"], g["open_mm"]
     px, py = place["x_mm"], place["y_mm"]
 
-    def move(x: float, y: float, z: float, expect: str = "reached", first: bool = False) -> dict[str, Any]:
+    def move(x: float, y: float, z: float, expect: str = "reached", first: bool = False,
+             transit: bool = False) -> dict[str, Any]:
         pose = {"x": x, "y": y, "z": z, **(request.attitude if first else {})}
-        return {"op": "move_linear", "pose": pose, "expect": expect}
+        op = "move" if transit and request.transit == "joint" else "move_linear"
+        return {"op": op, "pose": pose, "expect": expect}
 
     def grip(width: float, expect: str | None = None) -> dict[str, Any]:
         return {"op": "gripper", "width_mm": width, **({"expect": expect} if expect else {})}
@@ -313,27 +378,63 @@ def build_phases(request: RelocationRequest, choices: Mapping[str, str]) -> tupl
         [grip(opened), move(ox, oy, gz, first=True), grip(0, "held"),
          move(ox, oy, display["z_mm"], "held"),
          {"op": "wait", "seconds": display["dwell_s"], "expect": "held"}],
-        [move(px, py, display["z_mm"]), move(px, py, gz), grip(opened, "released"),
+        [move(px, py, display["z_mm"], transit=True), move(px, py, gz), grip(opened, "released"),
          move(px, py, gz + g["regrasp_lift_mm"]), move(px, py, gz), grip(0, "held"),
          move(px, py, carry, "held")],
-        [move(ox, oy, carry), move(ox, oy, gz), grip(opened, "released"),
+        [move(ox, oy, carry, transit=True), move(ox, oy, gz), grip(opened, "released"),
          move(ox, oy, g["hover_z_mm"]), grip(0)],
     )
     return tuple({"speed_pct": request.speed_pct, "steps": steps} for steps in runs)
+
+
+def build_runs(
+    phases: tuple[Mapping[str, Any], ...], groups: tuple[tuple[int, ...], ...]
+) -> tuple[dict[str, Any], ...]:
+    """One sequence program per group: its phases' steps joined in order."""
+    return tuple({"speed_pct": phases[group[0]]["speed_pct"],
+                  "steps": [step for index in group for step in phases[index]["steps"]]}
+                 for group in groups)
 
 
 def _finite(value: Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
 
 
-def check_phase(request: RelocationRequest, index: int, result: Mapping[str, Any]) -> str | None:
-    """Verified terminal evidence for phase *index*, or the reason it is missing."""
-    if result.get("ok") is not True or result.get("status") != "succeeded" or result.get("timed_out"):
-        return str(result.get("error") or result.get("message") or "phase did not succeed")
+def check_run(
+    request: RelocationRequest, group: tuple[int, ...], result: Mapping[str, Any]
+) -> tuple[int, str] | None:
+    """``None`` when every phase of the run is verified, else ``(phase index, reason)``."""
     outcome = result.get("result") if isinstance(result.get("result"), Mapping) else {}
     steps = outcome.get("steps") if isinstance(outcome.get("steps"), list) else []
-    if len(steps) != PHASE_STEPS[index] or not all(isinstance(step, Mapping) for step in steps):
-        return "phase step telemetry is missing or has an unexpected step count"
+    if result.get("ok") is not True or result.get("status") != "succeeded" or result.get("timed_out"):
+        # A failed sequence names its 1-based failing step; else the first without telemetry.
+        failed = outcome.get("step")
+        at = int(failed) - 1 if _finite(failed) and failed >= 1 else len(steps)
+        return _phase_at(group, at), str(result.get("error") or result.get("message") or "run did not succeed")
+    if len(steps) != sum(PHASE_STEPS[i] for i in group) or not all(isinstance(s, Mapping) for s in steps):
+        return group[0], "run step telemetry is missing or has an unexpected step count"
+    offset = 0
+    for index in group:
+        problem = _phase_problem(request, index, steps[offset:offset + PHASE_STEPS[index]], outcome)
+        if problem is not None:
+            return index, problem
+        offset += PHASE_STEPS[index]
+    return None
+
+
+def _phase_at(group: tuple[int, ...], step: int) -> int:
+    """The logical phase of *group* that holds the run's 0-based *step*."""
+    for index in group:
+        if step < PHASE_STEPS[index]:
+            return index
+        step -= PHASE_STEPS[index]
+    return group[-1]
+
+
+def _phase_problem(
+    request: RelocationRequest, index: int, steps: list[Mapping[str, Any]], outcome: Mapping[str, Any]
+) -> str | None:
+    """Terminal presence evidence of logical phase *index* from its own steps."""
     p = request.presence
     if index in (0, 1):
         grasp = steps[2 if index == 0 else 5]
@@ -346,6 +447,7 @@ def check_phase(request: RelocationRequest, index: int, result: Mapping[str, Any
                 or release["gripper_mm"] < p["released_min_mm"]:
             return "release evidence is missing or inconsistent"
     if index == 2:
+        # The last phase always ends its run, so the run's final TCP is its own.
         close = steps[-1]
         if close.get("blocked") is not False or not _finite(close.get("gripper_mm")) \
                 or not 0 <= close["gripper_mm"] < p["closed_max_mm"]:
@@ -358,5 +460,7 @@ def check_phase(request: RelocationRequest, index: int, result: Mapping[str, Any
     return None
 
 
-def phase_intent(request: RelocationRequest, index: int) -> str:
-    return f"{request.intent} (phase {index + 1}/3: {PHASE_LABELS[index]})"[:MAX_INTENT_CHARS]
+def run_intent(request: RelocationRequest, group: tuple[int, ...]) -> str:
+    span = f"{group[0] + 1}" if len(group) == 1 else f"{group[0] + 1}-{group[-1] + 1}"
+    labels = "; ".join(PHASE_LABELS[i] for i in group)
+    return f"{request.intent} (phase {span}/{len(PHASE_STEPS)}: {labels})"[:MAX_INTENT_CHARS]

@@ -55,6 +55,9 @@ _BUILTIN_PLUGIN_MODULES = (
     "leapflow.hardware.plugin",
     # Specialist tools remain absent until a nonempty service owner is bound.
     "leapflow.plugins.tool_plugins.model_services",
+    # Composite hardware recipes appear only once a fleet is configured; their
+    # children run through the dispatch's caller-bound invoker.
+    "leapflow.hardware.recipe_plugin",
 )
 
 

@@ -158,21 +158,33 @@ class BoardDetection:
     marker_ids: tuple[int, ...] = ()
     marker_points: tuple[tuple[tuple[float, float], ...], ...] = ()
     pose_gap_px: float = 0.0
+    # The planar solver's other solution; paired admission judges ambiguity by how
+    # far it lies from the chosen pose, not by the reprojection gap alone.
+    alternative_transform: Transform | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Lossless correspondence evidence, not the display-rounded observation."""
-        return {**vars(self), "transform": {"rotation": self.transform.rotation,
-                                            "translation": self.transform.translation}}
+        transform = {"rotation": self.transform.rotation, "translation": self.transform.translation}
+        alternative = None if self.alternative_transform is None else {
+            "rotation": self.alternative_transform.rotation, "translation": self.alternative_transform.translation}
+        return {**{k: v for k, v in vars(self).items() if k not in ("transform", "alternative_transform")},
+                "transform": transform, "alternative_transform": alternative}
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "BoardDetection":
-        if not isinstance(data, Mapping) or set(data) != set(cls.__dataclass_fields__):
+        fields = set(cls.__dataclass_fields__)
+        # Evidence recorded before the alternative pose was retained stays readable.
+        if not isinstance(data, Mapping) or not fields - {"alternative_transform"} <= set(data) <= fields:
             raise ValueError("exact board detection fields required")
-        transform = data["transform"]
-        if not isinstance(transform, Mapping) or set(transform) != {"rotation", "translation"}:
-            raise ValueError("lossless board transform required")
-        return cls(**{**data, "transform": Transform(tuple(tuple(r) for r in transform["rotation"]),
-                                                     tuple(transform["translation"])),
+        transforms = {}
+        for key in ("transform", "alternative_transform"):
+            value = data.get(key)
+            if value is None and key != "transform":
+                continue
+            if not isinstance(value, Mapping) or set(value) != {"rotation", "translation"}:
+                raise ValueError("lossless board transform required")
+            transforms[key] = Transform(tuple(tuple(r) for r in value["rotation"]), tuple(value["translation"]))
+        return cls(**{**{k: v for k, v in data.items() if k not in transforms}, **transforms,
                       "corner_ids": tuple(data["corner_ids"]),
                       "image_points": tuple(tuple(p) for p in data["image_points"]),
                       "board_points_mm": tuple(tuple(p) for p in data["board_points_mm"]),
@@ -310,18 +322,18 @@ def detect_board(frame: RgbdFrame, target: CharucoTarget) -> BoardDetection | No
             return None  # a pose behind the camera is a mirrored, wrong solution
         errors.append(math.dist(intrinsics.project(camera_point), pixel))
     rms = math.sqrt(sum(e * e for e in errors) / len(errors))
-    # Preserve the planar alternative's pixel separation. Paired admission uses a
-    # declared gap; ordinary single-camera observations remain backward compatible.
-    alternatives = cv2.solvePnPGeneric(points, normalized, identity, None, flags=cv2.SOLVEPNP_IPPE)
-    alternate_errors = []
-    for rv, tv in zip(alternatives[1], alternatives[2]):
-        rotation = cv2.Rodrigues(rv)[0]
-        projected = [rotation @ p + tv.reshape(3) for p in points]
+    # Retain the planar alternative for paired admission. The reprojection gap
+       # alone cannot tell a near-frontal sheet from a genuinely ambiguous pose.
+    solutions = []
+    for rvec_a, tvec_a in zip(*cv2.solvePnPGeneric(points, normalized, identity, None, flags=cv2.SOLVEPNP_IPPE)[1:3]):
+        rotation_a, translation_a = cv2.Rodrigues(rvec_a)[0], tvec_a.reshape(3)
+        projected = [rotation_a @ p + translation_a for p in points]
         if all(p[2] > 0 for p in projected):
-            alternate_errors.append(math.sqrt(sum(math.dist(intrinsics.project(p), q) ** 2
-                                                  for p, q in zip(projected, pixels)) / len(pixels)))
-    alternate_errors.sort()
-    gap = max(0.0, alternate_errors[1] - alternate_errors[0]) if len(alternate_errors) > 1 else 0.0
+            solutions.append((math.sqrt(sum(math.dist(intrinsics.project(p), q) ** 2 for p, q in zip(projected, pixels)) / len(pixels)),
+                              Transform(tuple(tuple(float(v) for v in row) for row in rotation_a), tuple(float(v) for v in translation_a))))
+    solutions.sort(key=lambda solution: solution[0])
+    gap = max(0.0, solutions[1][0] - solutions[0][0]) if len(solutions) > 1 else 0.0
+    alternative = max(solutions, key=lambda solution: math.dist(solution[1].translation, transform.translation))[1] if len(solutions) > 1 else None
     return BoardDetection(transform=transform, corners=len(pixels), reprojection_px=rms,
                           corner_ids=tuple(int(i) for i in ids.reshape(-1)),
                           image_points=tuple(tuple(p) for p in pixels),
@@ -329,7 +341,7 @@ def detect_board(frame: RgbdFrame, target: CharucoTarget) -> BoardDetection | No
                           marker_ids=tuple(int(i) for i in marker_ids.reshape(-1)) if marker_ids is not None else (),
                           marker_points=tuple(tuple(tuple(float(v) for v in p) for p in row.reshape(4, 2))
                                               for row in marker_corners) if marker_corners is not None else (),
-                          pose_gap_px=gap)
+                          pose_gap_px=gap, alternative_transform=alternative)
 
 
 def depth_point(frame: RgbdFrame, point: Vec3, *, window: int = DEPTH_WINDOW_PX) -> Vec3 | None:

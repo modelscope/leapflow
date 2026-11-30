@@ -18,6 +18,10 @@ from leapcalib.geometry.se3 import Transform
 METHOD = "stationary_board_bridge.v1"
 SCOPE = "conditional_fixed_camera_cross_view"
 BUDGET_TERMS = frozenset({"robot_fk", "wrist_mount", "board_scale_flatness", "intrinsics", "pnp_depth", "timing", "repeatability"})
+# Terms that stay common to every stationary pair (a biased mount, FK or scale
+# never shows up as scatter) versus per-capture noise the residuals already measure.
+SYSTEMATIC_TERMS = ("robot_fk", "wrist_mount", "board_scale_flatness", "intrinsics")
+RANDOM_TERMS = ("pnp_depth", "timing", "repeatability")
 # The study ceiling binds unless an approved tolerance adjustment names itself;
 # even then the cap stays inside a hard governed bound.
 STUDY_CEILING_M_RAD = (0.003, math.radians(2))
@@ -46,7 +50,9 @@ class BridgeBudget:
 
     Each term is (translation metres, rotation radians). The translation terms
     include propagated rotational lever-arm effects, checked by the owner adapter.
-    Sum rather than RSS is deliberate: no independence witness is assumed.
+    Sum rather than RSS is deliberate: no independence witness is assumed. The
+    systematic terms bound what scatter cannot reveal; the random terms only floor
+    the scatter the held-out residuals measure directly.
     """
     terms: Mapping[str, Sequence[float]]
     max_error_m_rad: tuple[float, float]
@@ -81,7 +87,18 @@ class BridgeBudget:
 
     @property
     def uncertainty(self) -> tuple[float, float]:
+        """The declared prior: systematic bounds plus the random floors."""
         return tuple(sum(v[i] for v in self.terms.values()) for i in range(2))
+
+    def systematic(self) -> tuple[float, float]:
+        return tuple(sum(self.terms[key][i] for key in SYSTEMATIC_TERMS) for i in range(2))
+
+    def random_floor(self) -> tuple[float, float]:
+        return tuple(sum(self.terms[key][i] for key in RANDOM_TERMS) for i in range(2))
+
+    def bound(self, residual: Sequence[float], random_floor: Sequence[float]) -> list[float]:
+        """Error bound of a held-out pair: measured scatter (floored) plus systematic prior."""
+        return [max(e, r) + s for e, r, s in zip(residual, random_floor, self.systematic())]
 
     @property
     def acceptance_basis(self) -> str:
@@ -104,6 +121,7 @@ class BridgeBudget:
         return data
 
     def reachability(self) -> dict[str, Any]:
+        """Zero-residual diagnostic: the bound a perfectly consistent chain would carry."""
         floors = [self.confidence_multiplier * u for u in self.uncertainty]
         margins = [cap - floor for cap, floor in zip(self.max_error_m_rad, floors)]
         return {"zero_residual_floor_m_rad": floors, "available_residual_m_rad": margins,
@@ -249,12 +267,16 @@ def solve_bridge(training: Sequence[BridgePair], holdout: Sequence[BridgePair], 
     def errors(pairs: Sequence[BridgePair]) -> list[list[float]]:
         return [[candidate.distance_m(t), candidate.angle_to_rad(t)] for t in (bridge_transform(p, flange_T_wrist) for p in pairs)]
     train_errors, withheld = errors(training), errors(holdout)
-    # Estimate repeatability only on training. A systematic floor never shrinks
-    # with support; an observed spread can only increase the frozen prior.
+    # The declared random terms are floors for scatter the residuals measure
+    # directly; adding both would count the same noise twice. The systematic
+    # terms never appear in scatter and are summed in full.
     terms = {key: list(value) for key, value in budget.terms.items()}
     terms["repeatability"] = [max(terms["repeatability"][i], max(row[i] for row in train_errors)) for i in range(2)]
-    uncertainty = tuple(sum(value[i] for value in terms.values()) for i in range(2))
-    margins = [[cap - e - budget.confidence_multiplier * u for cap, e, u in zip(budget.max_error_m_rad, row, uncertainty)] for row in withheld]
+    random_floor = tuple(sum(terms[key][i] for key in RANDOM_TERMS) for i in range(2))
+    systematic = budget.systematic()
+    uncertainty = tuple(r + s for r, s in zip(random_floor, systematic))
+    bounds = [budget.bound(row, random_floor) for row in withheld]
+    margins = [[cap - budget.confidence_multiplier * b for cap, b in zip(budget.max_error_m_rad, row)] for row in bounds]
     verdict = "insufficient_evidence" if len(holdout) < budget.min_holdout else "numerical_pass" if all(min(row) >= 0 for row in margins) else "rejected"
     advisories = [] if verdict == "numerical_pass" else ["candidate retained; scoped acceptance not established"]
     if budget.tolerance_adjustment is not None:
@@ -265,6 +287,9 @@ def solve_bridge(training: Sequence[BridgePair], holdout: Sequence[BridgePair], 
             "candidate": candidate.to_dict(), "candidate_digest": digest_of({"transform": candidate.to_dict(), "dependency": dependency_digest, "training": result["training"], "budget": budget.to_dict()}),
             "training_residual_m_rad": train_errors, "withheld_cross_view_m_rad": withheld,
             "uncertainty_m_rad": list(uncertainty), "effective_uncertainty_terms": terms,
-            "uncertainty_basis": "declared_correlated_bounds_plus_training_repeatability; conditional_not_metrology",
+            "uncertainty_basis": "declared_systematic_bounds_plus_measured_random_scatter; conditional_not_metrology",
+            "systematic_m_rad": list(systematic), "random_floor_m_rad": list(random_floor),
+            "heldout_bounds_m_rad": bounds,
+            "achieved_bound_m_rad": [max(row[i] for row in bounds) for i in range(2)] if len(holdout) >= budget.min_holdout else None,
             "quality_margins_m_rad": margins,
             "verdict": verdict, "advisories": advisories}
