@@ -50,6 +50,7 @@ from tests._harness.skill_stubs import (
     CAMERA_ID,
     CAMERA_POSE,
     PERCEPTION_WORKCELL_YAML,
+    WORKCELL_YAML,
     SEQUENCE,
     SIM_INTRINSICS,
     TABLE_Z,
@@ -326,6 +327,17 @@ async def test_an_unnamed_move_is_a_point_to_point_transit(tmp_path: Path) -> No
 # ── Refusals before approval ─────────────────────────────────────────────────
 
 
+async def test_a_published_step_cap_still_splits_the_program(tmp_path: Path) -> None:
+    """The default equals the schema ceiling; a workcell that declares a tighter
+    ``limits.max_steps`` is honoured, and a program beyond it is refused by name."""
+    tighter = {**PERCEPTION_WORKCELL_YAML, "limits": {**WORKCELL_YAML["limits"], "max_steps": 16}}
+    runtime = _cell(tmp_path, CUP, workcell=tighter)
+    await _located_and_proposed(runtime)
+    refused = await _refusal(runtime, [{"op": "wait", "seconds": 0}] * 17)
+    assert refused.failure_code == FAILURE_INVALID_ARGS and "split the program" in refused.message
+    assert _sim(runtime).batches == []
+
+
 @pytest.mark.parametrize(
     ("steps", "code", "needle"),
     [
@@ -342,7 +354,6 @@ async def test_an_unnamed_move_is_a_point_to_point_transit(tmp_path: Path) -> No
         ([{"op": "gripper", "grip": "open", "width_mm": 20}], FAILURE_INVALID_ARGS, "exactly one"),
         ([{"op": "gripper", "width_mm": 90}], FAILURE_INVALID_ARGS, "exceeds the gripper"),
         ([{"op": "wait", "seconds": 30}], FAILURE_INVALID_ARGS, "exceeds the workcell"),
-        ([{"op": "wait", "seconds": 0}] * 17, FAILURE_INVALID_ARGS, "split the program"),
         ([{"op": "wait", "seconds": 0, "expect": "released"}], FAILURE_INVALID_ARGS, "expect"),
     ],
 )

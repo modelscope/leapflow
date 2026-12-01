@@ -127,6 +127,39 @@ def result_tier(result: Any) -> ResultTier:
     return TIER_REFUSED if result_reports_no_effect(result) else TIER_FAILED
 
 
+PROGRESS_KEY = "task_progress"
+
+
+def result_progress_key(result: Any) -> str:
+    """Return the identity of the work a successful *result* says it produced, or "".
+
+    A tool whose output the harness cannot recognize by name -- a robot run, a
+    camera snapshot, a model query -- declares ``task_progress: {"key": ...}`` with
+    a stable id of what it produced (a plan digest, a run id). Consumers that
+    judge whether a turn is advancing (stall detection, context governance) count
+    a key they have not seen as new work; a repeat is not. Declared on the
+    result rather than in a tool-name list so a new tool needs no core change.
+    """
+    if not isinstance(result, Mapping) or result.get("ok", True) is False:
+        return ""
+    declared = result.get(PROGRESS_KEY)
+    key = declared.get("key") if isinstance(declared, Mapping) else declared
+    text = str(key) if key is not None else ""
+    return text[:200] if text else ""
+
+
+def result_is_consent_outcome(result: Any) -> bool:
+    """Return whether *result* reports a consent decision rather than an attempt.
+
+    An approval refusal, or a call that stopped because approval is required,
+    executed nothing: the user's decision is not the tool failing, so progress
+    accounting must not count it against the turn.
+    """
+    if not isinstance(result, Mapping):
+        return False
+    return result.get("requires_approval") is True or result.get("failure_code") == "approval_denied"
+
+
 def exit_code_from(result: Any) -> int | None:
     """Return a process exit code from a tool result under either key name.
 

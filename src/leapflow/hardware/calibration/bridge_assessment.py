@@ -102,9 +102,12 @@ def shadow_problem(record: Mapping[str, Any]) -> str:
                        "joint_wrist_fit", "exclusions", "verdict", "candidate", "acceptance_basis"}
         fit_fields = {"stationary_board", "observability", "candidate_digest", "training_residual_m_rad",
                       "withheld_cross_view_m_rad", "uncertainty_m_rad", "effective_uncertainty_terms", "uncertainty_basis",
+                      "systematic_m_rad", "random_floor_m_rad", "heldout_bounds_m_rad", "achieved_bound_m_rad",
                       "quality_margins_m_rad", "advisories"} if result["candidate"] is not None else set()
         if set(result) != base_fields | fit_fields or result["schema"] != "leapcalib.bridge_result.v1":
             return "unknown stationary bridge evaluation schema/fields"
+        if result["candidate"] is not None and result["achieved_bound_m_rad"] is None and result["verdict"] != "insufficient_evidence":
+            return "stationary bridge verdict without held-out bounds"
         if (result["physical_activation"] != "shadow_only" or result["independent_reference_accuracy"] is not None
                 or result["absolute_base_accuracy_established"] is not False or result["joint_wrist_fit"] is not False
                 or result["exclusions"] != [] or record["dependency"]["independent_absolute_accuracy"] is not False

@@ -27,6 +27,8 @@ from leapflow.engine.tools.tool_execution import (
     TIER_REPAIRED,
     TIER_SUCCEEDED,
     exit_code_from,
+    result_is_consent_outcome,
+    result_progress_key,
     result_tier,
 )
 
@@ -130,6 +132,9 @@ class GuardrailViolation:
     # that reached it was productive. The engine grants the extension only
     # when real resource budgets also allow it; otherwise the halt stands.
     extendable: bool = False
+    # The ceiling that fired is the hard one: a productive window alone no
+    # longer lifts it, the engine's own progress marker must also agree.
+    strict: bool = False
 
 
 @runtime_checkable
@@ -374,8 +379,12 @@ class TurnCapGuard:
     the calls since the last checkpoint were productive -- mostly successful
     and mostly distinct -- so a long multi-step task (e.g. a physical
     manipulation sequence) is not cut off mid-way while a spinning one still
-    stops. ``hard_max_calls`` is never extended; equal to ``max_calls`` (the
-    default) it restores the flat-cap behaviour.
+    stops. ``hard_max_calls`` is a stricter gate rather than a stop: past it the
+    halt is ``strict``, and the engine extends only while its own progress
+    marker agrees that the turn is still executing new actions. A window's
+    productivity never counts a consent outcome (an approval refused or
+    required) as a failed attempt, and results that declare ``task_progress`` are
+    distinct by that declaration, not by their arguments.
     """
 
     def __init__(
@@ -461,17 +470,13 @@ class TurnCapGuard:
             return GuardrailViolation(violated=False)
         calls_this_turn = total - self._baseline
         if calls_this_turn >= self._cap:
-            extendable = (
-                calls_this_turn < self._hard_max_calls
-                and self._cap < self._hard_max_calls
-                and self._window_productive(history)
-            )
             limit = self._hard_max_calls if calls_this_turn >= self._hard_max_calls else self._cap
             return GuardrailViolation(
                 violated=True,
                 severity="halt",
                 progress_independent=True,
-                extendable=extendable,
+                extendable=self._window_productive(history),
+                strict=self._cap >= self._hard_max_calls,
                 reason=(
                     f"Turn tool-call cap reached ({calls_this_turn}/{limit})"
                 ),
@@ -482,21 +487,25 @@ class TurnCapGuard:
         return GuardrailViolation(violated=False)
 
     def extend(self, step: int) -> int:
-        """Raise the current cap by ``step`` (bounded by the hard cap).
+        """Raise the current cap by ``step``.
 
         The calls made so far become the closed window; the next cap is judged
         only on calls made after this point, so one productive stretch cannot
-        carry a later spinning one.
+        carry a later spinning one. Past the hard cap the engine, not this
+        guard, decides whether an extension is granted at all.
         """
         reached = max(self._cap, self._last_total - (self._baseline or 0))
-        self._cap = min(self._hard_max_calls, reached + max(1, int(step)))
+        self._cap = reached + max(1, int(step))
         self._window_start = self._last_total
         return self._cap
 
     def _window_productive(self, history: List[Dict[str, Any]]) -> bool:
         """Whether the calls since the last checkpoint mostly succeeded and differed."""
         calls, results = self._call_records(history)
-        window = calls[self._window_start or 0:]
+        window = [
+            (call_id, name, args) for call_id, name, args in calls[self._window_start or 0:]
+            if not (call_id in results and result_is_consent_outcome(results[call_id]))
+        ]
         if not window:
             return False
         succeeded = sum(
@@ -506,13 +515,21 @@ class TurnCapGuard:
             and result_tier(results[call_id]) in (TIER_SUCCEEDED, TIER_REPAIRED)
         )
         distinct = len({
-            (name, json.dumps(args, sort_keys=True, default=str, separators=(",", ":")))
-            for _, name, args in window
+            self._identity(name, args, results.get(call_id))
+            for call_id, name, args in window
         })
         return (
             succeeded / len(window) >= self._min_window_success
             and distinct / len(window) >= self._min_window_distinct
         )
+
+    @staticmethod
+    def _identity(name: str, args: Any, result: Any) -> tuple[str, str, str]:
+        """What makes one call different from another: its declared program, else its arguments."""
+        declared = result_progress_key(result)
+        if declared:
+            return (name, declared, "")
+        return (name, "", json.dumps(args, sort_keys=True, default=str, separators=(",", ":")))
 
     def reset(self) -> None:
         """Clear the per-turn baseline and restore the soft cap."""

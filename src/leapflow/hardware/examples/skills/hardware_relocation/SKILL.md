@@ -24,7 +24,8 @@ Optional example skill. Copy this directory into the profile `skills_dir` to
 use it; invoking the skill discloses `hw_recipe_relocate` at turn start, so the
 recipe is callable without a mid-turn `tool_describe` schema change. It names
 only the recipe tool: the recipe's own children (`hw_skill_run`,
-`model_query_batch`) are admitted per invocation and are never listed here.
+`model_query_batch`, `hw_skill_list`) are admitted per invocation and are never
+listed here.
 
 ## Use
 
@@ -38,9 +39,14 @@ only the recipe tool: the recipe's own children (`hw_skill_run`,
    - `service` with a configured `service_id` for advisory model choices;
    - `native` for minimum travel among feasible candidates;
    - `supplied` with your own `choices`.
-3. Approve each phase as it is planned. Every phase is a fresh governed
-   `hw_skill_run`; installation of this skill or model advice is never an
-   approval.
+
+   Pass `dry_run: true` first when the user wants to see the whole task: every
+   run is planned and previewed, nothing moves and nothing asks for approval.
+3. The recipe packs its three phases into the fewest runs the workcell's
+   `limits.max_steps` allows and caps `speed_pct` at `limits.speed_pct_max`.
+   Each run is a fresh governed `hw_skill_run`; approving the first one for the
+   session covers the later ones, so a task asks at most once. Installation of
+   this skill or model advice is never an approval.
 4. Report the compact result. On a halt, do not retry or replay: completed
-   phases stay done, and any new attempt needs fresh evidence and a new
-   user-confirmed turn.
+   runs stay done, `halted_phase` names the phase that failed, and any new
+   attempt needs fresh evidence and a new user-confirmed turn.

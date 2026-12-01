@@ -84,6 +84,7 @@ async def request_hardware_frame(
     quality: int = 0,
     fps: float = 0.0,
     viewer_id: str = "",
+    session_id: str = "",
 ) -> dict[str, Any]:
     """Acquire one frame through the approval chain. The single gated frame path.
 
@@ -99,13 +100,15 @@ async def request_hardware_frame(
     which means an RPC caller that cannot answer it waits until it disconnects (the
     route then denies). A caller with no route at all is denied immediately
     (``ApprovalCoordinator.request_approval`` returns ``deny`` when ``route is None``).
-    Either way, the grant a prompt mints is what later requests are covered by.
+    Either way, the grant a prompt mints is what later requests are covered by, keyed to
+    the *session_id* the caller names: a caller that names none is asking as no one in
+    particular, so its "allow for this session" is honored once rather than stored.
 
     Returns the JSON-safe reply -- ``{ok, ...metadata, data_b64}`` or
     ``{ok: False, code, error}`` -- never raising, because both callers report rather
     than propagate.
     """
-    consent = await _consent_for_observation(ctx, registry, device, channel)
+    consent = await _consent_for_observation(ctx, registry, device, channel, session_id=session_id)
     if consent is not None:
         return consent
 
@@ -160,7 +163,7 @@ def _preview_stream_error(payload: dict[str, Any]) -> StreamChunk:
 
 
 async def request_hardware_reading(
-    ctx: Any, registry: Any, device: str, channel: str, *, viewer_id: str = ""
+    ctx: Any, registry: Any, device: str, channel: str, *, viewer_id: str = "", session_id: str = ""
 ) -> dict[str, Any]:
     """Read one channel through the approval chain. The single gated scalar-read path.
 
@@ -174,7 +177,7 @@ async def request_hardware_reading(
     channels of one instrument interleave request and response frames -- which yields a
     plausible reading carrying the wrong channel's value.
     """
-    consent = await _consent_for_observation(ctx, registry, device, channel)
+    consent = await _consent_for_observation(ctx, registry, device, channel, session_id=session_id)
     if consent is not None:
         return consent
 
@@ -213,7 +216,7 @@ async def request_hardware_reading(
 
 
 async def _consent_for_observation(
-    ctx: Any, registry: Any, device: str, channel: str
+    ctx: Any, registry: Any, device: str, channel: str, *, session_id: str = ""
 ) -> dict[str, Any] | None:
     """Gate an observation of one channel; None means it may proceed.
 
@@ -221,6 +224,11 @@ async def _consent_for_observation(
     future privacy-gated quantity -- because the decision is about the channel's declared
     tier and nothing else. A second copy per representation would be a second gate free to
     disagree.
+
+    *session_id* is who is asking. Session consent is stored under it, so a caller that
+    wants "allow for this session" to cover its later requests must name one; a preview
+    surface that has no LeapFlow session names its own sitting instead (the Board passes
+    its process identity).
 
     Fails closed on absence and on exception. The refusal names where consent can be
     given: with no approval route installed there is nowhere to ask, so the caller is told
@@ -257,6 +265,7 @@ async def _consent_for_observation(
         reversible=True,
         metadata={"privacy": target.privacy, "representation": target.representation},
     )
+    descriptor = replace(descriptor, session_id=session_id)
     consent_scope = _observation_consent_scope(context, target)
     # A camera preview is a *session* of many frame reads: its probe, every MJPEG part,
     # and a second local camera looking at the same environment are not independent acts
@@ -914,6 +923,16 @@ class RuntimeLeapService:
                     self._active_engines.pop(request_id, None)
                     self._active_engine_request_id = previous_request_id
                     self._end_engine_turn_route(request_id, route_token)
+            except (asyncio.CancelledError, GeneratorExit):
+                # The daemon ended the turn itself (detach grace over, grace off, or
+                # leapd stopping; GeneratorExit is the generator being closed at a
+                # yield, CancelledError is a step being cancelled at an await). Record
+                # it so a re-attach replays what it did and then says it was
+                # cancelled, instead of reporting it as still running.
+                request_record["status"] = "cancelled"
+                request_record["completed_at"] = time.time()
+                self._prune_engine_request_ledger()
+                raise
             except Exception:
                 request_record["status"] = "failed"
                 request_record["completed_at"] = time.time()
@@ -959,6 +978,42 @@ class RuntimeLeapService:
                     await result
                 cancelled = True
         return cancelled
+
+    async def engine_attach(self, request_id: str = "", after: int = 0) -> AsyncIterator[StreamChunk]:
+        """Replay what an ended turn produced, from event ``after`` onwards.
+
+        Only the ledger answers here. A live turn is served by the server's pump, so
+        reaching the service means the turn has ended; one this leapd never saw --
+        or lost with a restart -- is refused, so a client re-attaching to it never
+        re-runs a turn that may already have had side effects.
+        """
+        self._prune_engine_request_ledger()
+        record = self._engine_request_ledger.get(request_id)
+        if record is None:
+            raise ValueError(
+                f"Turn {request_id} is not on this leapd: it ended with an earlier "
+                "daemon process or never arrived."
+            )
+        for chunk in record.get("chunks", [])[max(0, int(after)):]:
+            if isinstance(chunk, StreamChunk):
+                metadata = dict(chunk.metadata or {})
+                metadata["replayed_request"] = True
+                yield StreamChunk(
+                    request_id=request_id, content=chunk.content,
+                    done=chunk.done, event_type=chunk.event_type,
+                    metadata=metadata,
+                )
+        if record.get("status") != "completed":
+            yield StreamChunk(
+                request_id=request_id,
+                content=(
+                    f"Turn {request_id} is no longer running on leapd (status: "
+                    f"{record.get('status')}). Check what it changed before continuing."
+                ),
+                event_type="status",
+                metadata={"request_id": request_id, "turn_ended": record.get("status")},
+            )
+        return
 
     # ── Stream event fusion ──────────────────────────────────────────
 
@@ -1507,6 +1562,7 @@ class RuntimeLeapService:
         quality: int = 0,
         fps: float = 0.0,
         viewer_id: str = "",
+        session_id: str = "",
     ) -> dict[str, Any]:
         """Return one frame from a previewable channel, base64-encoded.
 
@@ -1517,7 +1573,9 @@ class RuntimeLeapService:
         an approval route, so a privacy-gated channel without a grant *waits for a
         human*. The prompt arrives as a stream event on the caller's own socket; an
         unattended client must answer it (``approval.resolve``) or bound the call with a
-        timeout, because heartbeats keep the request alive indefinitely.
+        timeout, because heartbeats keep the request alive indefinitely. A caller that
+        answers "allow for this session" should name the session it means in *session_id*
+        -- otherwise the answer is honored once and the next request asks again.
 
         Base64 over JSON-RPC rather than a binary channel: the transport is line-based,
         and a preview frame at the default ceiling is tens of kilobytes -- the 33%
@@ -1536,6 +1594,7 @@ class RuntimeLeapService:
             quality=quality,
             fps=fps,
             viewer_id=viewer_id,
+            session_id=session_id,
         )
 
     async def hardware_preview_stream(
@@ -1546,13 +1605,16 @@ class RuntimeLeapService:
         quality: int = 0,
         fps: float = 0.0,
         viewer_id: str = "",
+        session_id: str = "",
     ) -> AsyncIterator[StreamChunk]:
         """Relay a daemon-owned latest-frame stream without reopening the device per frame."""
         registry, refusal = self._hardware_registry_or_error("a preview stream")
         if refusal is not None:
             yield _preview_stream_error({**refusal, "device": device, "channel": channel})
             return
-        consent = await _consent_for_observation(self.context, registry, device, channel)
+        consent = await _consent_for_observation(
+            self.context, registry, device, channel, session_id=session_id
+        )
         if consent is not None:
             yield _preview_stream_error(consent)
             return
@@ -1614,7 +1676,7 @@ class RuntimeLeapService:
         return {"ok": True, "active": list(registry.preview_broker.active())}
 
     async def hardware_read(
-        self, device: str = "", channel: str = "", viewer_id: str = ""
+        self, device: str = "", channel: str = "", viewer_id: str = "", session_id: str = ""
     ) -> dict[str, Any]:
         """Read one channel's current value, through the approval chain.
 
@@ -1629,7 +1691,7 @@ class RuntimeLeapService:
         if refusal is not None:
             return {**refusal, "device": device, "channel": channel}
         return await request_hardware_reading(
-            self.context, registry, device, channel, viewer_id=viewer_id
+            self.context, registry, device, channel, viewer_id=viewer_id, session_id=session_id
         )
 
     async def hardware_write_request(

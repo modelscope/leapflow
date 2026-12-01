@@ -2646,3 +2646,34 @@ def test_passive_hardware_discovery_defaults_on_without_opening_devices() -> Non
     assert policy.preview_max_fps == 30.0
     assert policy.preview_max_width == 1280
     assert policy.preview_quality == 85
+
+
+def test_context_snapshot_declares_progress_by_state_not_by_time() -> None:
+    """A snapshot's task_progress key is what it says about the devices: the same
+    state taken later is a repeat, moved joints are new evidence."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from leapflow.hardware.lhp_gateway import DeviceSnapshot, HardwareContextSnapshot
+    from leapflow.hardware.plugin import HardwareContextPlugin
+    from leapflow.engine.tools.tool_execution import result_progress_key
+
+    def snap(ts: float, j1: float = 0.0, temp: float = 30.0) -> HardwareContextSnapshot:
+        return HardwareContextSnapshot(
+            level="rich_context", timestamp=ts, token_estimate=10,
+            devices=(DeviceSnapshot(device_id="arm", device_class="robot_arm", display_name="Arm",
+                                    status="connected", joint_positions={"j1": j1},
+                                    full_readings={"motor_temp": {"latest": temp, "samples": int(ts * 10)}}),))
+
+    assert snap(1.0).content_digest() == snap(99.0).content_digest()
+    assert snap(1.0, 0.5).content_digest() != snap(1.0).content_digest()
+    # Live sensor values move on their own: polling them is not task progress.
+    assert snap(1.0, 0.0, 45.0).content_digest() == snap(1.0).content_digest()
+
+    plugin = HardwareContextPlugin()
+    plugin._lhp_gateway = SimpleNamespace(snapshot=AsyncMock(side_effect=[snap(1.0), snap(2.0), snap(3.0, 0.5)]))
+    handler = plugin._build_context_snapshot_tool().handler
+    import asyncio
+
+    still, later, moved = [asyncio.run(handler()) for _ in range(3)]
+    assert result_progress_key(still) == result_progress_key(later) != result_progress_key(moved)

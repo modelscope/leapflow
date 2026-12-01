@@ -38,6 +38,9 @@ class BudgetConfig:
     warning_threshold: int = 10
     iter_ceiling: int = 0
     hard_cap: int = 0
+    # How many times the hard cap a productive turn may run in total before the
+    # cap becomes an absolute stop again (2 = the cap, then one more cap's worth).
+    beyond_cap_multiple: int = 2
     scale_k: float = 1.0
     max_refunds: int = 0
     soft_ratio: float = 0.8
@@ -140,21 +143,47 @@ class IterationBudget:
         self._effective_max = max(self._effective_max, candidate, floor)
 
     @property
+    def backstop(self) -> int:
+        """Iteration count no progress signal may carry a turn past.
+
+        Past the hard cap the gate is stricter rather than a stop, but "productive"
+        is measured by fingerprints of executed calls, and a model looping over
+        fresh-looking arguments (attempt counters, new scratch paths, live sensor
+        values) reads as new work forever. A turn still unfinished after this many
+        iterations is not going to finish by iterating; it needs the user.
+        """
+        return self._config.absolute_ceiling * max(1, int(self._config.beyond_cap_multiple))
+
+    @property
     def can_extend(self) -> bool:
         """Whether the effective cap can still grow toward the absolute ceiling."""
         return self._effective_max < self._config.absolute_ceiling
 
-    def grant_extension(self, step: int) -> None:
+    @property
+    def at_hard_cap(self) -> bool:
+        """Whether the effective cap sits at the configured hard cap.
+
+        False when no hard cap is configured (``0``): then the ceiling is a
+        fixed cap and no progress-gated extension applies at all."""
+        return self._config.hard_cap > 0 and self._effective_max >= self._config.absolute_ceiling
+
+    def grant_extension(self, step: int, *, beyond_cap: bool = False) -> None:
         """Progress-gated widening of the effective cap past the elastic ceiling.
 
         Distinct from :meth:`retarget` (bounded by the elastic ceiling): this is
         called by the loop only when the task is productively unfinished, and
         pushes the effective cap up to the absolute hard cap so a genuinely long
         task is bounded by real resources (and the hard cap) rather than by a
-        fixed iteration count. No-op once the absolute ceiling is reached.
+        fixed iteration count. No-op once the absolute ceiling is reached --
+        unless ``beyond_cap``: the hard cap is then a stricter gate, not a stop,
+        and a turn still producing new work every step continues past it, up to
+        :attr:`backstop` and no further.
         """
         step = max(1, int(step))
-        self._effective_max = min(self._effective_max + step, self._config.absolute_ceiling)
+        if beyond_cap:
+            self._effective_max = min(self._effective_max + step, self.backstop)
+        else:
+            self._effective_max = min(self._effective_max + step, self._config.absolute_ceiling)
 
     @property
     def remaining(self) -> int:

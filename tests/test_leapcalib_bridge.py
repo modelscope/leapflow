@@ -17,7 +17,7 @@ from leapcalib.runtime.server import compute
 from leapcalib.validation.evaluation import EvaluationConfig
 from leapflow.hardware.calibration.paired import PairedObservation, PairedObservationSource
 from leapflow.hardware.skills.ports import PairedObservationPort, BridgeCalibrationPort
-from leapflow.hardware.skills.geometry import Transform as HardwareTransform
+from leapflow.hardware.skills.geometry import Pose, Transform as HardwareTransform
 from leapflow.hardware.skills.vision import BoardDetection, CharucoTarget
 from leapflow.hardware.skills.protocol import FAILURE_CHECK_FAILED, FAILURE_STOPPED, FAILURE_TIMEOUT, SkillError
 from tests.test_leapcalib_evidence import captured, registry_and_cache, record, binding, sealed_plan
@@ -84,6 +84,8 @@ def test_quality_rejection_retains_candidate_and_systematic_floors():
     result = solve_bridge(pairs[:3], pairs[3:], flange_T_wrist=pair()[1], dependency_digest="a" * 64, dependency_sources=[], budget=b)
     assert result["verdict"] == "rejected" and result["candidate"] is not None
     assert result["uncertainty_m_rad"][0] == pytest.approx(0.014)
+    assert result["systematic_m_rad"][0] == pytest.approx(0.008) and result["random_floor_m_rad"][0] == pytest.approx(0.006)
+    assert result["achieved_bound_m_rad"][0] == pytest.approx(0.014) and result["quality_margins_m_rad"][0][0] < 0
     assert not result["reachability"]["reachable"] and result["advisories"]
     diagnostic = EvaluationConfig().reachability((0.002, 0.002, 0.002, 0.001))
     assert not diagnostic["reachable"] and diagnostic["available_residual_m_rad"][0] == pytest.approx(-0.001)
@@ -155,6 +157,27 @@ def test_withheld_noise_never_refits_candidate_or_shrinks_systematic_budget():
     assert rejected["observability"]["joint_wrist_rank_established"] is False
 
 
+def test_measured_scatter_replaces_random_floors_but_never_the_systematic_prior():
+    # 0.3 mm of held-out scatter exceeds the 0.15 mm random floors, so the bound is
+    # the scatter plus the 0.2 mm systematic prior: 0.5 mm. Counting the random
+    # floors a second time would have reported 0.65 mm against a 0.6 mm cap.
+    pairs = [pair(i)[0] for i in range(6)]
+    moved = replace(pairs[3], wrist_T_board=replace(pairs[3].wrist_T_board,
+                    translation_m=(pairs[3].wrist_T_board.translation_m[0] + .0003, *pairs[3].wrist_T_board.translation_m[1:])))
+    kwargs = {"flange_T_wrist": pair()[1], "dependency_digest": "a" * 64, "dependency_sources": []}
+    b = budget(confidence_multiplier=1, max_error_m_rad=(0.0006, math.radians(2)))
+    result = solve_bridge(pairs[:3], [moved, *pairs[4:]], budget=b, **kwargs)
+    assert result["verdict"] == "numerical_pass"
+    assert result["random_floor_m_rad"][0] == pytest.approx(0.00015) and result["systematic_m_rad"][0] == pytest.approx(0.0002)
+    assert result["achieved_bound_m_rad"][0] == pytest.approx(0.0005)
+    assert result["quality_margins_m_rad"][0][0] == pytest.approx(0.0001)
+    # A perfectly consistent chain still carries the systematic prior plus the floors.
+    quiet = solve_bridge(pairs[:3], pairs[3:], budget=b, **kwargs)
+    assert quiet["achieved_bound_m_rad"][0] == pytest.approx(0.00035)
+    assert quiet["verdict"] == "numerical_pass"
+    assert solve_bridge(pairs[:3], pairs[3:], budget=budget(confidence_multiplier=1, max_error_m_rad=(0.0003, math.radians(2))), **kwargs)["verdict"] == "rejected"
+
+
 def test_worker_bridge_exact_payload_model_and_budget_validation():
     pairs = [pair(i)[0].to_dict() for i in range(6)]
     payload = {"training": pairs[:3], "holdout": pairs[3:], "flange_T_wrist": pair()[1].to_dict(),
@@ -167,19 +190,36 @@ def test_worker_bridge_exact_payload_model_and_budget_validation():
             validate_payload(request, WorkerBudgets())
 
 
-def detection():
+def detection(gap_px=1.0, alternative=None):
     ids = (0, 1, 2, 4, 5, 6)
     return BoardDetection(HardwareTransform(translation=(0, 0, 500)), 6, 0.1, ids,
                           ((3, 2), (5, 2), (7, 2), (3, 4), (5, 4), (7, 4)),
-                          tuple(((i % 4 + 1) * 10, (i // 4 + 1) * 10, 0) for i in ids), pose_gap_px=1.0)
+                          tuple(((i % 4 + 1) * 10, (i // 4 + 1) * 10, 0) for i in ids),
+                          pose_gap_px=gap_px, alternative_transform=alternative)
 
 
 def paired(value, **changes):
     fixed_roi = replace(value.roi, profile=replace(value.roi.profile, role="fixed", device_id="fixed-camera"), frame_id="fixed-frame")
+    # Common corner IDs are irrelevant to two independent pose solves; the wrist
+    # view may legitimately see a different subset of the sheet.
+    wrist = detection()
+    wrist = replace(wrist, corner_ids=(1, 2, 3, 4, 5, 6), board_points_mm=tuple(((i % 4 + 1) * 10, (i // 4 + 1) * 10, 0) for i in (1, 2, 3, 4, 5, 6)))
     return PairedObservation(**{"fixed": replace(value, roi=fixed_roi), "wrist": value,
                               "target_json": json.dumps(CharucoTarget(5, 4, 10, 7).to_dict()), "target_id": "sheet",
-                              "stationary_epoch": "sheet-epoch", "fixed_detection": detection(), "wrist_detection": detection(),
+                              "stationary_epoch": "sheet-epoch", "fixed_detection": detection(), "wrist_detection": wrist,
                               "min_pose_gap_px": 0.5, **changes})
+
+
+def test_planar_ambiguity_judges_the_alternative_pose_not_the_pixel_gap_alone():
+    from leapflow.hardware.calibration.paired import alternative_separation_rad, ambiguous_pose
+    frontal = detection(gap_px=0.0)
+    assert not ambiguous_pose(frontal, 0.5)  # both solutions coincide: nothing to decide
+    flip = HardwareTransform.from_pose(Pose(0, 0, 500, 0, 0, 1.0))
+    near = detection(gap_px=0.2, alternative=flip)
+    assert not ambiguous_pose(near, 0.5) and math.degrees(alternative_separation_rad(near)) == pytest.approx(1.0)
+    far = detection(gap_px=0.2, alternative=HardwareTransform.from_pose(Pose(0, 0, 500, 0, 0, 20.0)))
+    assert ambiguous_pose(far, 0.5) and not ambiguous_pose(far, 0.1)
+    assert BoardDetection.from_mapping(far.to_dict()) == far and BoardDetection.from_mapping(frontal.to_dict()) == frontal
 
 
 def paired_binding(value):
@@ -203,7 +243,8 @@ async def test_paired_indexed_lossless_roundtrip_and_exclusion_tamper_refusal(tm
         summary = await asyncio.to_thread(record, store, value, binding=paired_binding(value))
         assert summary["schema"] == "leapflow.paired_acquisition.v1" and not summary["hardware_synchronized"]
         raw = await store.read_capture(summary["evidence_digest"], workcell_id="cell")
-        assert PairedObservation.from_mapping(raw["observation"]) == value
+        assert PairedObservation.from_mapping(raw["observation"]) == value and not value.exclusions
+        assert raw["observation"]["fixed_detection"]["alternative_transform"] is None
         assert raw["observation"]["fixed_detection"]["corner_ids"] == list(detection().corner_ids)
         excluded = paired(single, fixed_detection=None, exclusions=("target_not_found",))
         excluded_summary = await asyncio.to_thread(record, store, excluded, binding=paired_binding(excluded))

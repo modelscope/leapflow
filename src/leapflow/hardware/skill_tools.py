@@ -76,14 +76,17 @@ from leapflow.hardware.skill_results import (
     SkillRefusal,
     as_mapping,
     audit_outcome,
+    declare_task_progress,
     next_step,
     outcome_result,
     plan_mismatch,
     plan_view,
+    program_identity,
     refusal_result,
     run_view,
     runs_of,
     share_frame,
+    stopped_run_note,
     unavailable_entry,
     unreachable,
     workcell_view,
@@ -108,6 +111,7 @@ from leapflow.hardware.view_priors import ViewPriorPort
 from leapflow.hardware.write_governor import WriteGovernanceRequest, WriteGovernor
 from leapflow.security.actions import ActionDescriptor
 from leapflow.llm.services.telemetry import GovernedPlanRecord, record_governed_outcome, record_governed_plan
+from leapflow.tools.execution_context import note_cancellation
 
 logger = logging.getLogger(__name__)
 
@@ -318,6 +322,7 @@ class SkillService:
         except SkillRefusal as refusal:
             return refusal_result(refusal.failure_code, refusal.message, skill=skill)
         result = await self._run(target, request, planned, started_at=started_at)
+        declare_task_progress(result, program_identity(target.qualified, skill, planned, request))
         if "batch" in planned:
             result["batch"] = dict(as_mapping(planned["batch"]))
         if request.lifted:
@@ -611,6 +616,9 @@ class SkillService:
                 reversible=False,
             )
         )
+        # Whether a human answered for this run: a prompt is user attention, and the
+        # caller (a recipe, a report) must be able to count it honestly.
+        base["approval"] = {"prompted": decision.prompted}
         if decision.allowed:
             return descriptor
         self._audit_record(
@@ -694,7 +702,8 @@ class SkillService:
                 run_id=tracked.run_id,
                 **base,
             )
-        result = {**self._view(target.node_id, run), "skill": base["skill"], "plan": base["plan"]}
+        result = {**self._view(target.node_id, run), "skill": base["skill"], "plan": base["plan"],
+                  "approval": base["approval"]}
         if run.get("outcome"):
             self._audit_record(
                 "skill_run", target.qualified, skill_ref, audit_outcome(as_mapping(run["outcome"]))
@@ -783,8 +792,16 @@ class SkillService:
                 if run.get("outcome"):
                     return run, False
         except asyncio.CancelledError:
-            # The turn was cancelled: never leave the arm running unattended.
-            self._spawn(self._stop_run(tracked, link, "the host turn was cancelled"))
+            # The turn was cancelled: never leave the arm running unattended. The
+            # stop is awaited within its bound so the node's own account of the
+            # halted devices travels up with the cancellation: the result nobody
+            # will read is the only other place it could go.
+            stop = self._spawn(self._stop_run(tracked, link, "the host turn was cancelled"))
+            try:
+                stopped = await asyncio.shield(stop)
+            except asyncio.CancelledError:
+                stopped = []  # cancelled again: the stop still finishes in the background
+            note_cancellation(stopped_run_note(tracked.node_id, stopped, run_id=tracked.run_id))
             raise
         await self._stop_run(tracked, link, f"host wait timed out after {timeout_s:g}s")
         return (await self._poll(tracked, link, 0.0)) or run, True
@@ -810,17 +827,21 @@ class SkillService:
         found = runs_of(reply)
         return dict(found[0]) if found else None
 
-    async def _stop_run(self, tracked: _HostRun, link: _Link, reason: str) -> None:
+    async def _stop_run(self, tracked: _HostRun, link: _Link, reason: str) -> list[dict[str, Any]]:
+        """Ask the node to stop the run; the stopped runs it answered with (none if unconfirmed)."""
         _cancel(tracked.renewer)
         try:
-            await asyncio.wait_for(
+            reply = await asyncio.wait_for(
                 link.client.request("skill.stop", {"run_id": tracked.run_id, "reason": reason}),
                 timeout=STOP_REQUEST_S,
             )
         except asyncio.TimeoutError:
             logger.warning("skill run %s: stop timed out (lease will lapse)", tracked.run_id)
+            return []
         except _WIRE_ERRORS as exc:
             logger.warning("skill run %s: stop failed (lease will lapse): %s", tracked.run_id, exc)
+            return []
+        return [dict(run) for run in runs_of(reply)]
 
     # ── Resolution ──
 
@@ -938,10 +959,12 @@ class SkillService:
             if tracked.renewer is None or tracked.renewer.done():
                 self._runs.pop(run_id, None)
 
-    def _spawn(self, coro: Any) -> None:
+    def _spawn(self, coro: Any) -> asyncio.Task[Any]:
+        """Run *coro* under the service's drain-on-close bookkeeping and return its task."""
         task = asyncio.get_running_loop().create_task(coro)
         self._background.add(task)
         task.add_done_callback(self._background.discard)
+        return task
 
     def _session_identity(self) -> str:
         from leapflow.tools.execution_context import current_tool_context

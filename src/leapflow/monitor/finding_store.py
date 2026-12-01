@@ -117,6 +117,13 @@ class FindingStore:
         """)
         self._con.execute("CREATE TABLE IF NOT EXISTS monitor_delivery_overflow (incident_key TEXT PRIMARY KEY)")
         self._con.execute("ALTER TABLE monitor_delivery_overflow ADD COLUMN IF NOT EXISTS metadata TEXT DEFAULT '{}'")
+        # Per-incident notice budget. Unlike cooldown timestamps this is not pruned
+        # by time: a condition that never recovers must stay quiet, not re-page.
+        self._con.execute("""
+            CREATE TABLE IF NOT EXISTS monitor_delivery_counts (
+                incident_key TEXT PRIMARY KEY, deliveries INTEGER NOT NULL, last_enqueued DOUBLE NOT NULL
+            )
+        """)
 
     def stage_delivery_overflow(self, entries: list[dict[str, Any]], capacity: int) -> int:
         """Bound identities and presentation metadata; complete evidence stays in history."""
@@ -171,6 +178,23 @@ class FindingStore:
             list(keys),
         ).fetchall())
 
+    def reset_delivery_counts(self, keys: Any) -> None:
+        """Close the notice budget of withdrawn (recovered) incidents."""
+        if not keys:
+            return
+        placeholders = ', '.join('?' for _ in keys)
+        self._con.execute(f"DELETE FROM monitor_delivery_counts WHERE incident_key IN ({placeholders})", list(keys))
+
+    def delivery_counts(self, keys: Any) -> dict[str, int]:
+        """Notices already spent per incident identity; absent means none."""
+        if not keys:
+            return {}
+        placeholders = ', '.join('?' for _ in keys)
+        return dict(self._con.execute(
+            f"SELECT incident_key, deliveries FROM monitor_delivery_counts WHERE incident_key IN ({placeholders})",
+            list(keys),
+        ).fetchall())
+
     def record_delivery(self, keys: Any, now: float, retain_after: float, capacity: int) -> bool:
         """Atomically retain unexpired cooldowns and record a bounded attempt.
 
@@ -206,6 +230,19 @@ class FindingStore:
                 return False
             for key in requested:
                 con.execute("INSERT OR REPLACE INTO monitor_delivery_state VALUES (?, ?)", [key, now])
+            # Only identities this attempt actually presents spend budget; reserved
+            # aggregate slots never do. The table is bounded like other state.
+            for key in sorted(requested - reserved):
+                con.execute(
+                    "INSERT INTO monitor_delivery_counts VALUES (?, 1, ?) ON CONFLICT (incident_key) "
+                    "DO UPDATE SET deliveries = deliveries + 1, last_enqueued = excluded.last_enqueued",
+                    [key, now],
+                )
+            con.execute(
+                "DELETE FROM monitor_delivery_counts WHERE incident_key NOT IN ("
+                "SELECT incident_key FROM monitor_delivery_counts "
+                "ORDER BY last_enqueued DESC, incident_key LIMIT ?)", [max(1, capacity)]
+            )
             con.execute("COMMIT")
         except Exception:
             con.execute("ROLLBACK")

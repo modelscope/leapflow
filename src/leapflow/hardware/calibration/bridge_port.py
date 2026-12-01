@@ -16,7 +16,7 @@ from leapcalib.contracts.identity import digest_of
 from leapcalib.estimation.bridge import BridgePair, METHOD, SCOPE
 from leapflow.hardware.calibration.bridge_policy import BridgePolicy, wrist_dependency
 from leapflow.hardware.calibration.measurements import metric_roi, si_transform
-from leapflow.hardware.calibration.paired import PairedObservation, PairedObservationSource
+from leapflow.hardware.calibration.paired import PairedObservation, PairedObservationSource, alternative_separation_rad
 from leapflow.hardware.skills.geometry import Transform
 from leapflow.hardware.skills.protocol import (
     FAILURE_CHECK_FAILED, FAILURE_INVALID_ARGS, FAILURE_PLAN_STALE, FAILURE_SKILL_UNAVAILABLE,
@@ -88,8 +88,13 @@ class WorkcellBridge:
                 if sum(c["region"][2] * c["region"][3] for c in cameras.values()) > 400000:
                     raise ValueError("paired lossless ROIs exceed the existing private 4MiB budget")
                 fresh = policy.freshness
-                if (cameras["wrist"]["mount_digest"], cameras["wrist"]["source_profile_digest"]) != (fresh["mount_digest"], fresh["source_profile_digest"]):
-                    raise ValueError("live wrist identity disagrees with approved mounting freshness")
+                live = cameras["wrist"]
+                if (live["mount_digest"], live["source_profile_digest"]) != (fresh["mount_digest"], fresh["source_profile_digest"]):
+                    raise ValueError(
+                        "live wrist identity disagrees with approved mounting freshness; reconfirm the wrist camera is still "
+                        "mounted as recorded, set calibration_bridge.freshness.mount_digest to "
+                        f"{live['mount_digest']!r} and source_profile_digest to {live['source_profile_digest']!r} "
+                        f"(declared {fresh['mount_digest']!r}, {fresh['source_profile_digest']!r}) and govern a workcell reload")
         except TimeoutError as exc:
             raise SkillError(FAILURE_TIMEOUT, "paired bridge planning deadline expired") from exc
         except (TypeError, ValueError) as exc:
@@ -138,7 +143,7 @@ class WorkcellBridge:
                  target_id=policy.target_id, stationary_epoch=policy.stationary_epoch, min_pose_gap_px=policy.min_pose_gap_px,
                  tolerance_ms=policy.tolerance_ms, attempts=policy.attempts, blocked=self._collection._blocked)
         recorded = self._ctx.recorded_observations(source, profile=acquisition.settled, ttl_s=acquisition.ttl_s, quota_bytes=acquisition.quota_bytes)
-        captures, training, holdout, excluded = [], [], [], []
+        captures, detections, training, holdout, excluded = [], {}, [], [], []
         for slot in basis["allocation"]:
             if self._collection._blocked():
                 raise SkillError(FAILURE_STOPPED, "bridge stopped; inspect committed paired capture digests")
@@ -150,6 +155,7 @@ class WorkcellBridge:
             # Reopen the owner index, not a caller-provided target pose or old preview.
             content = await store.read_capture(identity, workcell_id=plan.workcell)
             observation = PairedObservation.from_mapping(content["observation"])
+            detections[identity] = _detections(observation)
             if observation.exclusions:
                 excluded.append({"evidence_digest": identity, "allocation": slot, "reasons": list(observation.exclusions)})
             else:
@@ -195,11 +201,12 @@ class WorkcellBridge:
 
         identity = await self._ctx.model_transaction(persist, publish=lambda value: self._ctx.note("bridge_shadow_digest", value), preflight=preflight)
         report = {**shadow["evaluation"], "campaign_schema": SCHEMA, "captures": captures,
-                  "excluded_observations": excluded, "dependency": dependency,
+                  "detections": detections, "excluded_observations": excluded, "dependency": dependency,
                   "commands": [], "activation": "none", "raw_exported": False,
                   "hardware_accuracy_certified": False, "shadow_record_digest": identity,
-                  "campaign_acceptance": "insufficient_evidence",
-                  "acceptance_blockers": [dependency["source_disjointness_basis"], "no independent absolute-reference accuracy"]}
+                  "acceptance_blockers": ["conditional on the exact wrist mount; no independent absolute-reference accuracy"]}
+        if report["verdict"] == "numerical_pass":
+            report["next_step"] = "calib.promote this candidate, then calib.attest it against the verified wrist camera"
         if excluded:
             report["advisories"] = [*report.get("advisories", []), "excluded paired observations retained; no holdout reallocation"]
         # Attach to the existing durable run/episode reporting path. Raw acquisition
@@ -231,6 +238,19 @@ class WorkcellBridge:
                             b.frame_number <= a.frame_number or b.timestamp_ms <= a.timestamp_ms
                             for a, b in zip(previous.source_stamps, roi.source_stamps))):
                     raise SkillError(FAILURE_PLAN_STALE, "paired camera identity/provenance changed after solve")
+
+
+def _detections(observation: PairedObservation) -> dict[str, Any]:
+    """Per-camera detection summary so an exclusion can be understood without raw frames."""
+    summary = {}
+    for role, detection in (("fixed", observation.fixed_detection), ("wrist", observation.wrist_detection)):
+        if detection is None:
+            summary[role] = None
+            continue
+        summary[role] = {"corners": detection.corners, "reprojection_px": detection.reprojection_px,
+                         "pose_gap_px": detection.pose_gap_px,
+                         "alternative_separation_deg": math.degrees(alternative_separation_rad(detection))}
+    return summary
 
 
 def indexed_pair(observation: PairedObservation, identity: str, basis: Mapping[str, Any], policy: BridgePolicy) -> BridgePair:

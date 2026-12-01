@@ -181,7 +181,9 @@ Independent descriptions may be batched; category expansion remains available fo
 Native and text-fallback dispatch both refuse unloaded tools with recoverable
 `capability_unavailable` feedback and an exact discovery route. Activation grants no approval,
 trust, or side-effect exemption. Explicitly invoked SKILL.md dependencies or a validated
-current-turn plan may preload exact tools; earlier turns do not preload their categories.
+current-turn plan may preload exact tools. Earlier turns preload nothing by category: only the
+exact tools the same session already called stay disclosed, so a follow-up call needs no
+discovery round trip while a sibling tool of that category still does.
 The `legacy` rollout value rolls back disclosure behavior only, not turn ownership,
 canonical finalization, or scope isolation.
 

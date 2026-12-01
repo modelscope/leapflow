@@ -201,8 +201,8 @@ async def test_file_request_starts_with_discovery_schemas() -> None:
 
 
 @pytest.mark.asyncio
-async def test_previous_execution_does_not_preload_next_turn_categories() -> None:
-    """Exact activation in a task never implies availability in an unrelated turn."""
+async def test_a_tool_the_session_called_stays_disclosed_without_its_category() -> None:
+    """The next turn starts with the exact tools the session called, never their category."""
     from leapflow.llm.base import LLMChatResponse, LLMProvider, ToolCallInfo
     from leapflow.platform.mock import MockBridge
 
@@ -263,19 +263,22 @@ async def test_previous_execution_does_not_preload_next_turn_categories() -> Non
             second_turn_names = {
                 t.get("function", {}).get("name") for t in llm.calls[-1].get("tools", [])
             }
-            assert "text_replace" not in second_turn_names
+            # text_replace was called in this session: it is disclosed from the first
+            # provider round. Its category was not opened: file_write stays hidden.
+            assert "text_replace" in second_turn_names
             assert "file_write" not in second_turn_names
             assert "memory_add" not in second_turn_names
             assert engine.context_budget_snapshot["disclosure_level"] == "core"
             assert not engine.context_budget_snapshot["disclosure"]["expanded_categories"]
 
-            # A third turn with no tool use must not carry the category forever —
-            # continuity is exactly one turn, not a sticky escalation.
+            # A later turn without tool use keeps the exact tool this session called;
+            # what must not be carried is the category, i.e. a sticky escalation.
             await engine.run("just chatting, no tools needed")
             third_turn_names = {
                 t.get("function", {}).get("name") for t in llm.calls[-1].get("tools", [])
             }
-            assert "text_replace" not in third_turn_names
+            assert "text_replace" in third_turn_names
+            assert "file_write" not in third_turn_names
             assert engine.context_budget_snapshot["disclosure_level"] == "core"
         finally:
             lt.close()

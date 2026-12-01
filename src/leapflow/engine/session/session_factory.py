@@ -425,6 +425,7 @@ def build_session_engine(
     engine._last_guardrail_halt = None
     engine._last_context_snapshot = {}
     engine._last_turn_tool_categories = frozenset()
+    engine._session_tool_names = frozenset()
     # Clean per-turn state slate (each turn also reassigns these, but a fresh
     # session engine must not inherit the base engine's in-flight state).
     engine._current_session_id = session_id

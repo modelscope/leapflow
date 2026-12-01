@@ -21,7 +21,9 @@ class Clip:
             "Provide run_id for episode evidence. Defaults: 6 seconds, max_side=320; "
             "limits: 10 seconds, 448 pixels, 700 KiB. Historical evidence is labelled "
             "and is not current state. export_evidence retains it under session consent "
-            "for optional advisory consultation; video bytes are never attached to primary chat."
+            "for optional advisory consultation; video bytes are never attached to primary chat. "
+            "Attach the retained clip only to a service whose model_describe media.max_videos "
+            "is above zero; otherwise use perceive.snapshot images and describe temporal facts as text."
         ),
         args_schema={"type": "object", "properties": {
             "camera": {"type": "string", "pattern": "^camera(\\.[a-z0-9_]+)*$", "default": "camera"},

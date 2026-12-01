@@ -649,8 +649,9 @@ class Settings:
     # ledger questions + still surfacing progress) and within resource limits,
     # the effective cap extends past the elastic ceiling toward this hard cap in
     # steps of ``agent_iter_extension_step``. Stall (no progress for
-    # ``agent_stall_rounds`` rounds) stops extension. The hard cap is the true
-    # backstop so a long task is bounded by progress/resources, not a fixed count.
+    # ``agent_stall_rounds`` rounds) stops extension. At the hard cap only a turn
+    # still executing new actions every round goes on, and never beyond twice the
+    # cap: a long task is bounded by progress first, by that backstop last.
     agent_iter_hard_cap: int = 500
     agent_iter_extension_step: int = 25
     agent_stall_rounds: int = 6
@@ -817,6 +818,11 @@ class Settings:
     daemon_request_ledger_ttl_s: float = (
         600.0  # Replay cache retention for completed engine requests
     )
+    # A TUI that loses its connection (read timeout, dropped socket) must not cancel
+    # a long turn -- it may be moving an arm. leapd keeps the turn running detached
+    # for this long so the client can reconnect and re-attach (`/attach`); after
+    # that the turn is cancelled as a disconnect used to cancel it at once.
+    daemon_turn_detach_grace_s: float = 120.0
     daemon_request_ledger_max_entries: int = (
         128  # Maximum completed engine requests kept for replay
     )
@@ -1792,6 +1798,7 @@ def _build_settings_from_env(
     daemon_request_ledger_max_entries = int(
         os.getenv("LEAPFLOW_DAEMON_REQUEST_LEDGER_MAX_ENTRIES", "128")
     )
+    daemon_turn_detach_grace_s = float(os.getenv("LEAPFLOW_DAEMON_TURN_DETACH_GRACE_S", "120.0"))
     daemon_max_concurrent_turns = int(os.getenv("LEAPFLOW_DAEMON_MAX_CONCURRENT_TURNS", "3"))
     daemon_max_live_sessions = int(os.getenv("LEAPFLOW_DAEMON_MAX_LIVE_SESSIONS", "16"))
     daemon_session_idle_ttl_s = float(os.getenv("LEAPFLOW_DAEMON_SESSION_IDLE_TTL_S", "1800.0"))
@@ -2314,6 +2321,7 @@ def _build_settings_from_env(
         default_tool_timeout_s=default_tool_timeout_s,
         daemon_request_ledger_ttl_s=daemon_request_ledger_ttl_s,
         daemon_request_ledger_max_entries=daemon_request_ledger_max_entries,
+        daemon_turn_detach_grace_s=daemon_turn_detach_grace_s,
         daemon_max_concurrent_turns=daemon_max_concurrent_turns,
         daemon_max_live_sessions=daemon_max_live_sessions,
         daemon_session_idle_ttl_s=daemon_session_idle_ttl_s,

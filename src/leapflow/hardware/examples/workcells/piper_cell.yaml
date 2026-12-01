@@ -58,7 +58,7 @@ limits:
   speed_pct_max: 30
   default_speed_pct: 20
   move_timeout_s: 20
-  max_steps: 16      # steps one motion.sequence may carry (one approval)
+  max_steps: 64      # steps one motion.sequence may carry (one approval); a whole pick-and-place cycle fits
   max_wait_s: 10     # longest single ``wait`` step
 
 # How far the world may move between an approved plan and its execution

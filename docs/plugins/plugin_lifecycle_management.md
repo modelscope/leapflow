@@ -150,7 +150,9 @@ schema cost do not imply bootstrap admission. Ordinary discovery exposes `self_d
 `tool_search`, `tool_describe`, and `capability_expand`; policy-required emergency controls
 remain available and observation/reflex paths are unchanged. Activation never bypasses the
 approval or trust matrix below. A current validated plan or explicitly invoked skill may
-preload its exact dependencies, not tools merely used by a previous task.
+preload its exact dependencies. A session keeps disclosed the exact tools it has already
+called in earlier turns (never their whole categories), so a follow-up turn does not pay a
+discovery round trip for a tool the same session just used.
 
 Native and text-fallback execution enforce the same callable set. An unloaded registered
 tool returns recoverable `capability_unavailable` feedback, not a provider failure. Genuine

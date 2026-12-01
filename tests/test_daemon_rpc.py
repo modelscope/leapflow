@@ -39,6 +39,7 @@ def test_settings_runtime_dir_defaults_to_profile_runtime(tmp_path) -> None:
     settings = make_settings(str(tmp_path))
     assert settings.runtime_dir == tmp_path / "profiles" / "default" / "runtime"
     assert settings.daemon_max_concurrent_turns == 3
+    assert settings.daemon_turn_detach_grace_s == 120.0
 
     override = tmp_path / "custom-runtime"
     overridden = replace(settings, runtime_dir=override)
@@ -212,6 +213,67 @@ async def test_daemon_client_receives_stream_events() -> None:
         ("final", "done"),
     ]
     assert events[0].metadata == {"session_id": "sess-1"}
+
+
+@pytest.mark.asyncio
+async def test_attach_without_a_turn_record_is_refused_not_rerun() -> None:
+    """A service with no turn ledger cannot answer ``engine.attach``: refuse, never re-run."""
+    with tempfile.TemporaryDirectory(prefix="lfd-", dir=_short_tempdir()) as root:
+        server, task, runtime_dir = await _start_server(Path(root) / "runtime")
+        socket_path = get_transport().readiness_path(runtime_dir)
+        client = DaemonClient(socket_path)
+
+        try:
+            with pytest.raises(DaemonRpcError) as info:
+                _ = [event async for event in client.engine_attach("gone")]
+            assert info.value.code == ErrorCode.INVALID_PARAMS
+            assert not server._turns
+        finally:
+            task.cancel()
+            await server.stop()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+
+@pytest.mark.asyncio
+async def test_loop_lag_watcher_names_the_rpc_that_stalled_the_loop(caplog, monkeypatch) -> None:
+    """A handler that blocks the event loop freezes every client at once; the
+    watcher records the stall and the RPC in flight so the culprit is named."""
+    import logging
+
+    import leapflow.daemon.server as server_module
+
+    monkeypatch.setattr(server_module, "_LOOP_LAG_CHECK_S", 0.05)
+    monkeypatch.setattr(server_module, "_LOOP_LAG_WARN_S", 0.1)
+
+    class _LoopBlockingService(_FakeService):
+        async def status(self, **kwargs: Any) -> dict[str, Any]:
+            time.sleep(0.3)  # synchronous work inside an async handler
+            return await super().status()
+
+    with tempfile.TemporaryDirectory(prefix="lfd-", dir=_short_tempdir()) as root:
+        server, task, runtime_dir = await _start_server(
+            Path(root) / "runtime", service=_LoopBlockingService()
+        )
+        client = DaemonClient(get_transport().readiness_path(runtime_dir))
+        try:
+            with caplog.at_level(logging.WARNING, logger="leapflow.daemon.server"):
+                # The session behind the request is what names the turn it serves.
+                assert (await client.status(session_id="grasp-ablation"))["pid"] == 123
+                await asyncio.sleep(0.2)
+        finally:
+            task.cancel()
+            await server.stop()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    stalls = [record.getMessage() for record in caplog.records if "event loop stalled" in record.getMessage()]
+    assert len(stalls) == 1 and "rpcs in flight: daemon.status[session=grasp-ablation]" in stalls[0]
+    assert server._inflight == {}
 
 
 @pytest.mark.asyncio
@@ -783,6 +845,54 @@ async def test_daemon_client_stream_heartbeat_prevents_idle_timeout() -> None:
         ("chunk", "slow world"),
         ("final", "done"),
     ]
+
+
+class _FrozenLoopService(_FakeService):
+    """Blocks the daemon's event loop before the first chunk, so no heartbeat
+    can go out either — what a synchronous handler inside the loop looks like."""
+
+    def __init__(self, freeze_s: float = 0.8) -> None:
+        super().__init__()
+        self._freeze_s = freeze_s
+
+    async def engine_chat(self, message: str, **kwargs: Any) -> AsyncIterator[StreamChunk]:
+        time.sleep(self._freeze_s)
+        yield StreamChunk(request_id="", content=f"late {message}", event_type="chunk")
+        yield StreamChunk(request_id="", content="done", event_type="final")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("patience_s, recovers", [(2.0, True), (0.0, False)])
+async def test_chat_stream_waits_out_a_silent_daemon_instead_of_dropping_the_turn(patience_s, recovers) -> None:
+    """Closing the socket on a read timeout cancels the turn on the daemon; the
+    chat stream keeps the socket open for its patience window and says so."""
+    with tempfile.TemporaryDirectory(prefix="lfd-", dir=_short_tempdir()) as root:
+        server, task, runtime_dir = await _start_server(
+            Path(root) / "runtime", service=_FrozenLoopService(0.8), stream_heartbeat_s=0.1,
+        )
+        socket_path = get_transport().readiness_path(runtime_dir)
+        client = DaemonClient(socket_path, timeout_s=0.3, stream_patience_s=patience_s)
+
+        try:
+            if recovers:
+                events = [event async for event in client.engine_chat("world")]
+            else:
+                with pytest.raises(DaemonUnavailableError):
+                    [event async for event in client.engine_chat("world")]
+                events = []
+        finally:
+            task.cancel()
+            await server.stop()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    if recovers:
+        real = [event for event in events if event.metadata != {"heartbeat": True}]
+        assert [event.content for event in real] == [real[0].content, "late world", "done"]
+        assert real[0].type == "status" and real[0].metadata.get("stalled") is True
+        assert "leapd has been silent" in real[0].content
 
 
 class _SlowCommandService(_FakeService):

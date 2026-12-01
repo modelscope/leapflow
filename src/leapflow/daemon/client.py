@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,27 @@ StatusCallback = Callable[[str], None]
 
 class DaemonUnavailableError(RuntimeError):
     """Raised when a usable leapd daemon cannot be reached."""
+
+
+class DaemonUnreachable(DaemonUnavailableError):
+    """The request could not be handed to leapd at all, so it provably never ran.
+
+    Raised only when connecting or writing the request failed. A failure *after*
+    the request was written (EOF, reset, read timeout) is not this class: leapd
+    may have received the request and started acting on it.
+    """
+
+
+class DaemonReadTimeout(DaemonUnavailableError):
+    """No frame arrived within one read window; the daemon may only be slow."""
+
+
+def _default_stream_patience_s() -> float:
+    """How long a chat stream keeps waiting through silent read windows."""
+    try:
+        return max(0.0, float(os.getenv("LEAPFLOW_DAEMON_STREAM_PATIENCE_S", "300")))
+    except ValueError:
+        return 300.0
 
 
 class DaemonRpcError(RuntimeError):
@@ -126,9 +148,12 @@ def _raise_if_shutdown(payload: dict[str, Any]) -> None:
 class DaemonClient:
     """Small JSON-RPC client that opens one Unix socket per request."""
 
-    def __init__(self, sock_path: Path, *, timeout_s: float = 30.0) -> None:
+    def __init__(self, sock_path: Path, *, timeout_s: float = 30.0, stream_patience_s: float | None = None) -> None:
         self._sock_path = sock_path
         self._timeout_s = timeout_s
+        self._stream_patience_s = (
+            _default_stream_patience_s() if stream_patience_s is None else max(0.0, stream_patience_s)
+        )
 
     @property
     def sock_path(self) -> Path:
@@ -195,6 +220,12 @@ class DaemonClient:
         instead of inheriting the shared daemon process cwd.
         ``request_id`` names the turn so the caller can later cancel exactly it
         (``engine_cancel(request_id)``) without touching other clients' turns.
+
+        A silent read window does not close the socket: the stream keeps reading
+        for up to ``stream_patience_s`` and tells the caller it is waiting, so a
+        stalled daemon loop costs a delay rather than the turn and its side
+        effects. If the connection is lost anyway, the daemon keeps the turn
+        running for a grace period; :meth:`engine_attach` resumes it.
         """
         params: dict[str, Any] = {"message": message, "enable_thinking": enable_thinking}
         if session_id:
@@ -206,11 +237,49 @@ class DaemonClient:
             params=params,
             **({"id": request_id} if request_id else {}),
         )
+        async for event in self._stream_turn(request):
+            yield event
+
+    async def engine_attach(self, request_id: str, *, after: int = 0) -> AsyncIterator[StreamEvent]:
+        """Resume receiving a turn that kept running on the daemon after a disconnect.
+
+        ``after`` is how many events of this turn the caller already consumed; the
+        daemon replays the rest and then streams on. A turn that already ended is
+        replayed from its ledger, and one this daemon never saw is refused rather
+        than re-run, so a caller cannot repeat a side effect by re-attaching.
+        """
+        request = RpcRequest(method="engine.attach", params={"request_id": request_id, "after": after})
+        async for event in self._stream_turn(request):
+            yield event
+
+    async def _stream_turn(self, request: RpcRequest) -> AsyncIterator[StreamEvent]:
+        """Read one turn stream (``engine.chat`` or ``engine.attach``) to its end."""
         reader, writer = await self._open()
+        patience_deadline: float | None = None
+        last_notice: float | None = None
         try:
             await _send(writer, request.to_json())
             while True:
-                payload = await self._read_payload(reader)
+                try:
+                    payload = await self._read_payload(reader)
+                except DaemonReadTimeout:
+                    now = time.monotonic()
+                    if patience_deadline is None:
+                        patience_deadline = now + self._stream_patience_s
+                    if now >= patience_deadline:
+                        raise
+                    if last_notice is None or now - last_notice >= 60.0:
+                        last_notice = now
+                        waited = int(self._timeout_s + now - (patience_deadline - self._stream_patience_s))
+                        yield StreamEvent(
+                            type="status",
+                            content=(
+                                f"leapd has been silent for {waited}s; the turn keeps running "
+                                "on the daemon, waiting for it to answer"
+                            ),
+                            metadata={"stalled": True, "waited_s": waited},
+                        )
+                    continue
                 _raise_if_shutdown(payload)
                 method = payload.get("method")
                 params = dict(payload.get("params") or {})
@@ -363,6 +432,7 @@ class DaemonClient:
         quality: int = 0,
         fps: float = 0.0,
         viewer_id: str = "",
+        session_id: str = "",
         on_stream_event: Callable[[StreamEvent], Any] | None = None,
     ) -> dict[str, Any]:
         """Return one base64 preview frame, or a structured refusal.
@@ -372,6 +442,8 @@ class DaemonClient:
         while the caller presents the prompt and answers it through ``approval.resolve``.
         Omitting the callback is what makes an unattended caller fail closed -- the prompt
         is raised, nobody sees it, and the request is denied when the connection ends.
+        ``session_id`` names who is asking, so a "session" consent covers this caller's
+        later frame, read and stream requests instead of being honored once.
         """
         result = await self.request(
             "hardware.frame",
@@ -382,6 +454,7 @@ class DaemonClient:
                 "quality": quality,
                 "fps": fps,
                 "viewer_id": viewer_id,
+                "session_id": session_id,
             },
             on_stream_event=on_stream_event,
         )
@@ -396,6 +469,7 @@ class DaemonClient:
         quality: int = 0,
         fps: float = 0.0,
         viewer_id: str = "",
+        session_id: str = "",
         on_stream_event: Callable[[StreamEvent], Any] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Yield daemon preview-frame metadata over one socket until cancelled.
@@ -413,6 +487,7 @@ class DaemonClient:
                 "quality": quality,
                 "fps": fps,
                 "viewer_id": viewer_id,
+                "session_id": session_id,
             },
         )
         reader, writer = await self._open()
@@ -471,15 +546,16 @@ class DaemonClient:
         channel: str,
         *,
         viewer_id: str = "",
+        session_id: str = "",
         on_stream_event: Callable[[StreamEvent], Any] | None = None,
     ) -> dict[str, Any]:
         """Read one channel's current value, or return a structured refusal.
 
-        Same approval routing as ``hardware_frame``; see its note on ``on_stream_event``.
+        Same approval routing and same ``session_id`` meaning as ``hardware_frame``.
         """
         result = await self.request(
             "hardware.read",
-            {"device": device, "channel": channel, "viewer_id": viewer_id},
+            {"device": device, "channel": channel, "viewer_id": viewer_id, "session_id": session_id},
             on_stream_event=on_stream_event,
         )
         return dict(result or {})
@@ -729,7 +805,7 @@ class DaemonClient:
                 timeout=max(self._timeout_s, 5.0),
             )
         except (TimeoutError, OSError) as exc:
-            raise DaemonUnavailableError(
+            raise DaemonUnreachable(
                 f"Cannot connect to leapd at {self._sock_path}: {exc}"
             ) from exc
 
@@ -737,7 +813,7 @@ class DaemonClient:
         try:
             raw = await asyncio.wait_for(reader.readline(), timeout=self._timeout_s)
         except TimeoutError as exc:
-            raise DaemonUnavailableError("Timed out waiting for leapd response") from exc
+            raise DaemonReadTimeout("Timed out waiting for leapd response") from exc
         except ValueError as exc:
             # A frame larger than the stream limit. ``readline`` reports this as a bare
             # ValueError ("Separator is not found, and chunk exceed the limit"), which
@@ -901,8 +977,12 @@ def _daemon_recovery_probe_timeout() -> float:
 
 
 async def _send(writer: asyncio.StreamWriter, text: str) -> None:
-    writer.write(text.encode("utf-8") + b"\n")
-    await writer.drain()
+    try:
+        writer.write(text.encode("utf-8") + b"\n")
+        await writer.drain()
+    except (ConnectionResetError, BrokenPipeError, OSError) as exc:
+        # Nothing was written: a caller may safely send this request again.
+        raise DaemonUnreachable(f"Could not hand the request to leapd: {exc}") from exc
 
 
 async def _close_writer(writer: asyncio.StreamWriter) -> None:

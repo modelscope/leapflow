@@ -3,36 +3,39 @@
 
 The plugin owns task-specific phase construction, choice binding and terminal
 checks (``relocation_recipe``). It owns no model transport and no hardware
-governance: decisions go through the existing ``model_query_batch`` tool and
-every phase through ordinary ``hw_skill_run(wait=True)``, both invoked via the
-caller-bound :class:`~leapflow.domain.tool_invoker.ToolInvoker` port, so each
-child keeps validation, the ledger, approval, permits and freshness checks.
+governance: limits come from the read-only ``hw_skill_list``, decisions from the
+existing ``model_query_batch`` tool and every run from ordinary
+``hw_skill_run(wait=True)``, all invoked via the caller-bound
+:class:`~leapflow.domain.tool_invoker.ToolInvoker` port, so each child keeps
+validation, the ledger, approval, permits and freshness checks.
 
 Default-off and reversible: with no hardware registry or no configured fleet
 node, ``tools`` is empty and the tool index is byte-identical to a build without
 this plugin. Disable it independently with ``disabled_plugins``; the decision
-service and primary-only hardware workflows are unaffected either way. It joins
-builtin discovery only together with the dispatch wiring that supplies the
-caller-bound invoker, so a configured fleet never sees a tool it cannot run.
+service and primary-only hardware workflows are unaffected either way. Children
+run through the caller-bound invoker the dispatch installs for tools that
+declare ``child_tools``; without it the tool refuses before any effect.
 
 The recipe spawns no background tasks: all child work is awaited within the
-invocation. Any phase failure, uncertain effect, duplicate or refusal stops
-downstream phases and returns a checkpointed halt; nothing is retried, replayed
-or resumed automatically.
+invocation. Any run failure, uncertain effect, duplicate or refusal stops
+downstream runs and returns a checkpointed halt naming the logical phase that
+failed; nothing is retried, replayed or resumed automatically.
 """
 from __future__ import annotations
 
 import time
 from typing import Any, Callable, Mapping
 
-from leapflow.domain.tool_invoker import CHILD_TOOLS_KEY, ToolInvoker
+from leapflow.domain.tool_invoker import CHILD_TOOLS_KEY, TIMEOUT_KEY, ToolInvoker
 from leapflow.hardware import relocation_recipe as recipe
+from leapflow.hardware.skill_results import as_mapping
 from leapflow.hardware.skill_tool_defs import _WRITE_METADATA
 from leapflow.plugins.protocol import ToolMetadata
 
 DECISION_TOOL = "model_query_batch"
-PHASE_TOOL = "hw_skill_run"
-CHILD_TOOLS = (PHASE_TOOL, DECISION_TOOL)
+RUN_TOOL = "hw_skill_run"
+LIMITS_TOOL = "hw_skill_list"
+CHILD_TOOLS = (RUN_TOOL, DECISION_TOOL, LIMITS_TOOL)
 # Which bound decisions each phase's arguments depend on (consultation attribution).
 _PHASE_DECISIONS = (("display",), ("display", "place", "return_height"), ("return_height",))
 _UNAVAILABLE_TYPES = frozenset({"capability_unavailable", "unknown_tool", "child_invocation_refused"})
@@ -69,31 +72,52 @@ class RelocationRunner:
         self._live = live
         self._progress = progress
         self._events: list[dict[str, Any]] = []
-        self._phases: list[dict[str, Any]] = []
+        self._runs: list[dict[str, Any]] = []
+        self._approvals_requested = 0  # counted when a run answers, so a run that then halts still counts
         self._decision: dict[str, Any] = {}
+        self._phase = 0  # the 1-based logical phase in flight, or the one a check located
+        self._moved = False  # a run executed (previews never move)
 
     async def run(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         started = time.monotonic()
         try:
             request = recipe.parse_request(arguments)
             eligible = recipe.eligible_candidates(request)
+            limits = await self._limits(request)
+            request, capped = recipe.bind_speed(request, limits)
+            groups = recipe.pack_runs(limits.max_steps)
             choices, consultations = await self._decide(request, eligible)
-            phases = recipe.build_phases(request, choices)
-            for index, phase in enumerate(phases):
-                await self._phase(request, index, phase, consultations)
+            programs = recipe.build_runs(recipe.build_phases(request, choices), groups)
+            for number, (group, program) in enumerate(zip(groups, programs), start=1):
+                await self._run_group(request, number, group, program, consultations)
         except recipe.RecipeError as exc:
             failure_class = "advice_rejected" if exc.code == "advice_rejected" else "invalid_request"
             return self._halted(_Halt(exc.code, str(exc), failure_class=failure_class), started)
         except _Halt as halt:
             return self._halted(halt, started)
         self._emit("completed")
-        return {
-            "ok": True, "recipe": recipe.RECIPE_ID, "status": "succeeded",
-            "decision": self._decision, "phases": self._phases,
-            "evidence_refs": [phase["run_id"] for phase in self._phases if phase.get("run_id")],
-            "side_effect_state": "committed", "elapsed_s": round(time.monotonic() - started, 3),
-            "progress": self._events,
+        result: dict[str, Any] = {
+            "ok": True, "recipe": recipe.RECIPE_ID, "status": "previewed" if request.dry_run else "succeeded",
+            "decision": self._decision, "runs": self._runs, "speed_pct": request.speed_pct,
+            "limits": {"max_steps": limits.max_steps, "published": limits.published},
+            "evidence_refs": [run["run_id"] for run in self._runs if run.get("run_id")],
+            "approvals_requested": self._approvals_requested,
+            "side_effect_state": "none" if request.dry_run else "committed",
+            "elapsed_s": round(time.monotonic() - started, 3), "progress": self._events,
         }
+        if capped:
+            result["speed_capped"] = True
+        if request.dry_run:
+            result["dry_run"] = True
+            result["next_step"] = "Nothing moved. Call again without dry_run to run it (one approval covers the session)."
+        return result
+
+    async def _limits(self, request: recipe.RelocationRequest) -> recipe.WorkcellLimits:
+        """The workcell's published limits; an unreadable listing falls back to safe defaults."""
+        node, _, _ = request.workcell.rpartition("/")
+        listing = await self._child(LIMITS_TOOL, {"skill": request.skill, **({"node": node} if node else {})},
+                                    call_id="limits-1", required=False)
+        return recipe.workcell_limits(listing, request.workcell)
 
     async def _decide(
         self, request: recipe.RelocationRequest, eligible: Mapping[str, tuple[str, ...]]
@@ -121,54 +145,77 @@ class RelocationRunner:
         self._emit("decided", choices=choices)
         return choices, consultations
 
-    async def _phase(self, request: recipe.RelocationRequest, index: int, program: Mapping[str, Any],
-                     consultations: Mapping[str, str]) -> None:
+    async def _run_group(self, request: recipe.RelocationRequest, number: int, group: tuple[int, ...],
+                         program: Mapping[str, Any], consultations: Mapping[str, str]) -> None:
+        phases = [index + 1 for index in group]
+        adopted = dict.fromkeys(name for index in group for name in _PHASE_DECISIONS[index])
         refs = [{"call_id": consultations[name], "disposition": "adopted"}
-                for name in _PHASE_DECISIONS[index] if name in consultations]
+                for name in adopted if name in consultations]
         arguments: dict[str, Any] = {
             "workcell": request.workcell, "skill": request.skill,
-            "intent": recipe.phase_intent(request, index), "wait": True,
+            "intent": recipe.run_intent(request, group), "wait": True,
             "timeout_s": request.phase_timeout_s, "args": dict(program),
         }
         if refs:
             arguments["consultation_refs"] = refs
-        self._emit("phase_started", phase=index + 1)
-        result = await self._child(PHASE_TOOL, arguments, call_id=f"phase-{index + 1}")
+        if request.dry_run:
+            arguments["dry_run"] = True
+        self._phase = phases[0]
+        self._emit("run_started", run=number, phases=phases)
+        result = await self._child(RUN_TOOL, arguments, call_id=f"run-{number}")
+        # The human was asked before the run could fail; a halted run is still a run they approved.
+        self._approvals_requested += bool(as_mapping(result.get("approval")).get("prompted"))
+        if request.dry_run:
+            plan = result.get("plan") if isinstance(result.get("plan"), Mapping) else {}
+            if result.get("ok") is not True or result.get("dry_run") is not True:
+                raise _Halt(str(result.get("failure_code") or "preview_refused"),
+                            str(result.get("error") or "the node refused to plan this run"),
+                            side_effect_state=str(result.get("side_effect_state") or "none"),
+                            failure_class=str(result.get("failure_class") or ""), child=_brief(result))
+            self._runs.append({"run": number, "phases": phases, "steps": len(program["steps"]),
+                               "plan_digest": plan.get("digest"), "consent": plan.get("consent"),
+                               "summary": plan.get("summary")})
+            self._emit("run_previewed", run=number)
+            return
         if result.get("duplicate_suppressed") or result.get("already_executed"):
-            raise _Halt("duplicate_phase",
-                        "An identical phase is already recorded in this session and was not run again; "
+            raise _Halt("duplicate_run",
+                        "An identical run is already recorded in this session and was not run again; "
                         "it is not a new execution. Bind fresh evidence or choices in a new turn.",
                         side_effect_state="unknown", child=_brief(result))
-        problem = recipe.check_phase(request, index, result)
-        if problem is not None:
-            raise _Halt(str(result.get("failure_code") or "phase_unverified"), problem,
+        located = recipe.check_run(request, group, result)
+        if located is not None:
+            self._phase = located[0] + 1
+            raise _Halt(str(result.get("failure_code") or "phase_unverified"), located[1],
                         side_effect_state=str(result.get("side_effect_state") or "unknown"),
                         failure_class=str(result.get("failure_class") or ""), child=_brief(result))
-        self._phases.append({"phase": index + 1, **_brief(result)})
-        self._emit("phase_verified", phase=index + 1, run_id=result.get("run_id"))
+        self._runs.append({"run": number, "phases": phases, **_brief(result)})
+        self._moved = True
+        self._emit("run_verified", run=number, run_id=result.get("run_id"))
 
-    async def _child(self, name: str, arguments: Mapping[str, Any], *, call_id: str) -> Mapping[str, Any]:
+    async def _child(self, name: str, arguments: Mapping[str, Any], *, call_id: str,
+                     required: bool = True) -> Mapping[str, Any]:
         if not self._live():
             raise _Halt("recipe_revoked", "The recipe plugin was disabled or removed; no further child call.")
         result = await self._invoker.invoke(name, arguments, call_id=call_id)
         result = result if isinstance(result, Mapping) else {}
-        if result.get("ok") is not True and result.get("error_type") in _UNAVAILABLE_TYPES:
+        if required and result.get("ok") is not True and result.get("error_type") in _UNAVAILABLE_TYPES:
             raise _Halt(str(result.get("failure_code") or "capability_unavailable"),
                         str(result.get("error") or f"{name} is unavailable"),
-                        failure_class="invalid_request", recoverable=not self._phases,
+                        failure_class="invalid_request", recoverable=not self._moved,
                         child=_brief(result))
         return result
 
     def _halted(self, halt: _Halt, started: float) -> dict[str, Any]:
-        state = _aggregate_effect(bool(self._phases), halt.side_effect_state)
+        state = _aggregate_effect(self._moved, halt.side_effect_state)
         self._emit("halted", failure_code=halt.code)
         result: dict[str, Any] = {
             "ok": False, "recipe": recipe.RECIPE_ID, "status": "halted" if state != "none" else "refused",
             "failure_code": halt.code, "error": str(halt), "side_effect_state": state,
             "recoverable": halt.recoverable and state == "none", "counts_as_failure": state != "none",
-            "halted_phase": len(self._phases) + 1 if self._decision else 0,
-            "decision": self._decision, "phases": self._phases,
-            "evidence_refs": [phase["run_id"] for phase in self._phases if phase.get("run_id")],
+            "halted_phase": self._phase,
+            "decision": self._decision, "runs": self._runs,
+            "evidence_refs": [run["run_id"] for run in self._runs if run.get("run_id")],
+            "approvals_requested": self._approvals_requested,
             "elapsed_s": round(time.monotonic() - started, 3), "progress": self._events,
             "next_step": _NO_REPLAY if state != "none" else "Nothing moved. Adjust the request and try again.",
         }
@@ -191,7 +238,7 @@ class RelocationRunner:
 
 
 def _aggregate_effect(completed_any: bool, current: str) -> str:
-    """Effect of the whole invocation at a halt: an earlier verified phase stays relevant."""
+    """Effect of the whole invocation at a halt: an earlier verified run stays relevant."""
     if current == "unknown":
         return "unknown"
     if completed_any:
@@ -202,7 +249,7 @@ def _aggregate_effect(completed_any: bool, current: str) -> str:
 def _brief(result: Mapping[str, Any]) -> dict[str, Any]:
     """A compact child reference; full payloads stay in the ledger and session evidence."""
     keys = ("run_id", "status", "elapsed_s", "side_effect_state", "failure_code", "execution_id",
-            "execution_status", "plan_digest", "error_type")
+            "execution_status", "plan_digest", "error_type", "approval")
     return {key: result[key] for key in keys if result.get(key) not in (None, "")}
 
 
@@ -210,8 +257,10 @@ _DESCRIPTION = (
     "Run the reviewed relocation recipe (grasp, display, place, regrasp, return, release, air-close) "
     "as one tool call. Decision mode: service (advice from a configured decision service via "
     "model_query_batch), native (minimum travel among feasible candidates) or supplied (your choices). "
-    "Each of its three phases is a fresh governed hw_skill_run (plan, approval, permit); it halts on the "
-    "first unverified, uncertain or duplicate phase and never retries. Attitude must be evidenced."
+    "Its three phases are packed into the fewest governed hw_skill_run runs the workcell's step limit "
+    "allows (plan, approval, permit each; a session approval covers later runs). dry_run previews every "
+    "run without moving. It halts on the first unverified, uncertain or duplicate run, naming the phase, "
+    "and never retries. Speed is capped by the workcell. Attitude must be evidenced."
 )
 
 
@@ -255,7 +304,8 @@ class HardwareRecipePlugin:
             name=recipe.TOOL_NAME, description=_DESCRIPTION,
             parameters_schema=recipe.PARAMETERS_SCHEMA, handler=self.relocate,
             x_leapflow={**_WRITE_METADATA, "mutates_state": True, "execution_policy": "external_side_effect",
-                        CHILD_TOOLS_KEY: list(CHILD_TOOLS), "recipe": recipe.RECIPE_ID,
+                        CHILD_TOOLS_KEY: list(CHILD_TOOLS), TIMEOUT_KEY: recipe.TOOL_TIMEOUT_S,
+                        "recipe": recipe.RECIPE_ID,
                         "summary": "governed multi-phase relocation in one call"},
             provides_capabilities=("hardware.recipe.relocation",),
         )]

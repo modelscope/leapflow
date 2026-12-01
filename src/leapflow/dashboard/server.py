@@ -146,6 +146,11 @@ class DashboardServer:
         self._provider = DaemonDataProvider(client)
         self._revision = board_revision()
         self._preview_viewers: dict[str, tuple[str, str]] = {}
+        # The Board has no LeapFlow session, yet "allow for this session" on a camera
+        # must mean something: this process is one sitting at the machine. Consent the
+        # browser gives is stored under this id, so every tab, frame, level poll and
+        # stream of this Board run is covered by it, and the next run asks afresh.
+        self._sitting_id = uuid.uuid4().hex
         self._upstream_task: Optional[asyncio.Task[None]] = None
         # Captured once at server startup so /api/server-info and the ViewSpec
         # meta can report whether this long-lived process is still fresh
@@ -490,6 +495,7 @@ class DashboardServer:
             quality=options["quality"],
             fps=options["fps"],
             viewer_id=viewer_id,
+            session_id=self._sitting_id,
             on_stream_event=self._forward_approval,
         )
         pending: asyncio.Task[Any] | None = None
@@ -609,6 +615,7 @@ class DashboardServer:
                 max_width=max_width,
                 quality=quality,
                 fps=fps,
+                session_id=self._sitting_id,
                 on_stream_event=self._forward_approval,
             )
         except AttributeError:
@@ -670,6 +677,7 @@ class DashboardServer:
                 device,
                 channel,
                 viewer_id=viewer_id,
+                session_id=self._sitting_id,
                 on_stream_event=self._forward_approval,
             )
         except AttributeError:

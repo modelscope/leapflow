@@ -12,7 +12,7 @@ fallback stops on failure and preserves preceding effects and unattempted outcom
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any
 
@@ -220,6 +220,9 @@ class GovernanceDecision:
     denial: str = ""
     trust_skipped: bool = False
     no_gate: bool = False
+    # True when a human answered the prompt for this write (a grant, policy or
+    # trust skip answered "allowed" without asking).
+    prompted: bool = False
 
 
 class WriteGovernor:
@@ -269,8 +272,16 @@ class WriteGovernor:
         qualifies (reversible + trust >= VERIFIED + config on), the gate is
         bypassed. The invariant is absolute: **irreversible channels always
         require full approval**, even at PRODUCTION trust.
+
+        The caller's session identity is bound into the descriptor first: a
+        session-scoped consent must key on the session that granted it, or it
+        would cover every later session.
         """
-        descriptor = request.descriptor
+        descriptor = (
+            replace(request.descriptor, session_id=request.identity)
+            if request.identity and request.descriptor.session_id != request.identity
+            else request.descriptor
+        )
 
         # ── Trust-based short-circuit ──
         if self._trust_gate is not None and self._trust_skip_enabled:
@@ -312,7 +323,7 @@ class WriteGovernor:
             )
 
         if getattr(result, "approved", False):
-            return GovernanceDecision(allowed=True)
+            return GovernanceDecision(allowed=True, prompted=bool(getattr(result, "user_consent", False)))
 
         message = getattr(result, "denial_message", "") or getattr(result, "reason", "")
         return GovernanceDecision(

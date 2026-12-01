@@ -20,6 +20,8 @@ Attachment inference shares live caller accounting, with description reuse
 bounded to the current session/task rather than a process-global visual cache.
 Demand-driven activation and callable enforcement share this dispatch boundary;
 returned schemas cannot grant access outside the frame's catalog snapshot.
+Composite tools reuse it too: their caller-bound child invoker re-enters the
+same ledgered dispatch, so a child cannot bypass validation or governance.
 """
 
 from __future__ import annotations
@@ -30,7 +32,7 @@ import time
 import uuid
 import logging
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional
 
 from leapflow.llm.message_builder import build_user_message_text
 from leapflow.engine.context.context_disclosure import build_capability_manifests
@@ -133,15 +135,21 @@ class ToolDispatchEngine:
         return None
 
     def _try_extend_turn_cap(self, violation: Any) -> bool:
-        """Lift a productive soft turn-cap halt while resource budgets allow it.
+        """Lift a productive turn-cap halt while resource budgets allow it.
 
         Nothing is appended to the conversation: the extension is invisible to
-        the model, so the cached prompt prefix is unaffected.
+        the model, so the cached prompt prefix is unaffected. Past the hard cap
+        (``strict``) the productive window is not enough on its own: the engine's
+        own marker must agree that this round still executed new actions.
         """
         if not getattr(violation, "extendable", False):
             return False
         if not self._engine._within_resource_limits():
             return False
+        frame = self._engine._active_frame
+        if getattr(violation, "strict", False) and frame is not None:
+            if frame.stalled_rounds != 0 or not self._engine._execution_progressing(frame):
+                return False
         extend = getattr(self._engine._guardrail, "extend_turn_cap", None)
         if not callable(extend):
             return False
@@ -366,6 +374,12 @@ class ToolDispatchEngine:
 
     def _capability_unavailable(self, name: str) -> Dict[str, Any] | None:
         if self._active_tool_names is None or name in self._active_tool_names:
+            return None
+        from leapflow.domain.tool_invoker import current_child_admission
+
+        # A composite tool's declared child is callable for its one dispatch even
+        # when its schema was not disclosed, but never outside the frame catalog.
+        if name in current_child_admission() and name in self._turn_catalog:
             return None
         from dataclasses import asdict
         from leapflow.engine.recovery.failure_envelope import (
@@ -1073,7 +1087,53 @@ class ToolDispatchEngine:
             tool_name=tool_name,
             tool_call_id=str(tool_call_id),
         )
-    def _tool_execution_context(self) -> Any | None:
+    def _frame_catalog(self) -> List[Dict[str, Any]]:
+        """The tool definitions visible in the current frame."""
+        if self._active_tool_names is not None:
+            return list(self._turn_catalog.values())
+        return self._unified_tool_catalog()
+
+    def _tool_definition(self, name: str) -> Mapping[str, Any] | None:
+        """One tool's definition as the current frame sees it, without copying the catalog."""
+        if self._active_tool_names is not None:
+            return self._turn_catalog.get(name)
+        return next((item for item in self._unified_tool_catalog()
+                     if item.get("function", {}).get("name") == name), None)
+
+    def _tool_timeout(self, name: str) -> float:
+        """A tool's execution budget in seconds.
+
+        A per-tool override wins; then the budget a composite declares in
+        ``x_leapflow["timeout_s"]`` for its children; else the engine default.
+        """
+        from leapflow.domain.tool_invoker import declared_timeout
+
+        override = self._engine._tool_timeouts.get(name)
+        if override is not None:
+            return override
+        declared = declared_timeout(self._tool_definition(name))
+        return declared if declared is not None else self._engine._default_tool_timeout_s
+
+    def _child_invoker(
+        self, tool_call: Dict[str, Any], handlers: Dict[str, Any], tool_call_id: str
+    ) -> Any | None:
+        """A caller-bound child invoker when the tool declares children, else ``None``."""
+        from leapflow.domain.tool_invoker import declared_child_tools
+        from leapflow.engine.tools.tool_invoker import ScopedToolInvoker
+
+        definition = self._tool_definition(str(tool_call.get("name") or ""))
+        if definition is None or not declared_child_tools(definition):
+            return None
+
+        async def dispatch(call: Dict[str, Any], child_id: str) -> Dict[str, Any]:
+            return await self._execute_tool_with_ledger(call, handlers, tool_call_id=child_id)
+
+        return ScopedToolInvoker.for_parent(
+            definition, dispatch=dispatch, catalog=self._frame_catalog,
+            parent_call_id=tool_call_id, session_id=str(self._engine._current_session_id or ""),
+        )
+
+    def _tool_execution_context(self, *, tool_invoker: Any = None) -> Any | None:
         """Build the tool context from the current task contract, if any."""
         contract = self._engine._current_task_contract
         if contract is None:
@@ -1095,10 +1155,11 @@ class ToolDispatchEngine:
             approval_bypass=getattr(self._engine._settings, "approval_bypass", False),
             orchestrator=orchestrator,
             run_subagent=self._engine._run_subagent_goal,
-            capability_catalog=lambda: list(self._turn_catalog.values()) if self._active_tool_names is not None else self._unified_tool_catalog(),
+            capability_catalog=self._frame_catalog,
             evidence_detail=self._engine._session_persistence.evidence_detail,
             research_ledger=self._engine._research_ledger,
             capability_knowledge=self._engine._prompt_assembler.targeted_capability_knowledge,
+            tool_invoker=tool_invoker,
         )
     async def _execute_tool_scoped(
         self,
@@ -1117,7 +1178,8 @@ class ToolDispatchEngine:
         from leapflow.llm.services.telemetry import InferenceCapture, capture_inference
         from leapflow.tools.execution_context import reset_tool_context, set_tool_context
 
-        context = self._tool_execution_context()
+        invoker = self._child_invoker(tool_call, handlers, tool_call_id)
+        context = self._tool_execution_context(tool_invoker=invoker)
         scope = RecordScope(str(getattr(self._engine._settings, "profile", "") or ""),
             workspace_id_for_path(context.workspace_root) if context else "",
             context.session_id if context else "")
@@ -1134,11 +1196,13 @@ class ToolDispatchEngine:
             result["failure_code"] = "tool_cancelled"
             raise
         finally:
+            if invoker is not None:
+                invoker.close()
             reset_tool_context(token)
             if capture is not None and (capture.attempts or capture.consultations or capture.plans):
                 try:
                     await self._engine._learning_bridge._admit_collaboration_records(result, capture)
-                    if not completed:
+                    if not completed and result.get("failure_code") != "tool_cancelled":
                         self._engine._session_persistence._persist_message(
                             scope.session_id, "tool", "Inference tool terminated without a delivered result",
                             tool_name=str(tool_call.get("name") or ""), tool_call_id=tool_call_id,
@@ -1151,6 +1215,21 @@ class ToolDispatchEngine:
         if attachments:
             self._attachments[tool_call_id] = attachments
         return result
+
+    def _persist_cancelled_record(self, tool_name: str, tool_call_id: str, record: Dict[str, Any]) -> None:
+        """Write a cancelled call's verdict where its result would have stood.
+
+        The call returns no result, so without this row the transcript keeps an
+        unanswered tool call and says nothing about what the call left behind.
+        The row is the ledger's own record: the account a later reader (history,
+        resume, evidence lookup) finds is the one the ledger settled on.
+        """
+        self._engine._session_persistence._persist_message(
+            self._engine._current_session_id, "tool",
+            json.dumps(record, ensure_ascii=False, default=str),
+            tool_name=tool_name, tool_call_id=tool_call_id, metadata=self._tool_execution_metadata(record),
+        )
+
     async def _execute_tool_with_ledger(
         self,
         tool_call: Dict[str, Any],
@@ -1234,7 +1313,7 @@ class ToolDispatchEngine:
             if existing.status == "running":
                 existing = await self._engine._tool_execution_ledger.wait_for_completion(
                     existing,
-                    timeout_s=self._engine._tool_timeouts.get(tool_name, self._engine._default_tool_timeout_s),
+                    timeout_s=self._tool_timeout(tool_name),
                 )
             duplicate = ToolExecutionLedger.duplicate_result(existing)
             duplicate.update(
@@ -1257,6 +1336,25 @@ class ToolDispatchEngine:
                 result = await self._execute_tool_scoped(
                     normalized_call, handlers, tool_call_id=tool_call_id
                 )
+            except asyncio.CancelledError:
+                # Settle the record so a later identical call reads a verdict
+                # instead of waiting on an in-flight future that never resolves.
+                cancelled: Dict[str, Any] = {
+                    "ok": False, "error": "Tool execution was cancelled.",
+                    "failure_code": "tool_cancelled", "retryable": False,
+                    "execution_id": record.execution_id, "idempotency_key": record.idempotency_key,
+                    "execution_policy": policy, "tool_call_id": tool_call_id,
+                }
+                # What the tool saw while unwinding: the cancelled call returns no
+                # result, so this is the only account of the state it left behind.
+                from leapflow.tools.execution_context import take_cancellation_notes
+
+                if notes := take_cancellation_notes():
+                    cancelled["cancellation_notes"] = list(notes)
+                _annotate_uncertain_effect(cancelled, policy)
+                self._engine._tool_execution_ledger.complete(record, cancelled)
+                self._persist_cancelled_record(tool_name, tool_call_id, cancelled)
+                raise
             except Exception as exc:
                 failed_result: Dict[str, Any] = {
                     "ok": False,
@@ -1382,7 +1480,7 @@ class ToolDispatchEngine:
 
         result: Dict[str, Any]
 
-        timeout = self._engine._tool_timeouts.get(name, self._engine._default_tool_timeout_s)
+        timeout = self._tool_timeout(name)
         t0 = time.perf_counter()
 
         try:

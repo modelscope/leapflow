@@ -22,6 +22,12 @@ This document is the LeapFlow engineering collaboration contract. It is not only
 
 9. **Environment–Harness Co-evolution** — An environmental change is an observable hypothesis, never authority to mutate the framework. Only a typed, task-relevant delta that survives evidence validation and live capability resolution may produce a governed capability requirement; policy, approval, trust, and lifecycle control every subsequent plugin addition, change, disablement, or removal. The complete causal record — including rejected and no-op branches — must remain available so evolution is explainable, reproducible, and reversible.
 
+10. **Lean System, Lean Change** — Keep the codebase clean and tidy: the lightest design that fully meets the goal wins, and elegance, concision, and efficiency are qualities of the solution, not of the diff. Never pile up engineering code — a new abstraction, state store, config key, or process must be justified by user value, not by anticipated need; when a fix requires scaffolding, the seam is wrong. Every change leaves the system as it found it: restore the configuration it touched and leave no backup, grant, or artifact behind.
+
+11. **Proportionate Consent** — Approval spends the user's attention, so ask only where it buys real safety, never re-ask a decision still within its granted scope, and never weaken a gate to reduce prompts. A grant is bound to exactly what was consented (session, workcell, version, cap) and never outlives that scope. Every terminal state — halt, refusal, cancel — tells the user what happened and what to do next.
+
+12. **Generalize, Never Special-Case** — Behavior derives from declared data and live measurement (metadata, limits, observations), not from names, device ids, magic numbers, or branches written for one task, workcell, or scene. A fix that works only for the case that triggered it is a symptom; move the knowledge to the data or the seam that owns it.
+
 ## Code Quality Requirements
 
 - SOLID principles are non-negotiable; implementations must be cohesive, well-factored, and easy to reason about

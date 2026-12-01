@@ -39,7 +39,12 @@ DEFAULT_LIMITS: Mapping[str, float] = {
     # absorb a loaded host, not only an idle one.
     "reach_envelope_timeout_s": 8.0,
     "reach_envelope_ik_iterations": 16.0,  # guidance only; missed samples remain unknown
-    "max_steps": 16.0,  # steps one motion.sequence may carry
+    # Steps one motion.sequence may carry: the schema's own ceiling
+    # (``motion.sequence`` ``steps.maxItems``), so the two never disagree. A
+    # run is bounded by what can actually go wrong -- its ``timeout_s`` and
+    # each move's ``move_timeout_s`` -- not by a count; an earlier 16 forced a
+    # 17-step pick-and-place cycle into two separately approved runs.
+    "max_steps": 64.0,
     "max_wait_s": 10.0,  # longest single ``wait`` step
     # How long a read may keep retrying for a complete, trustworthy cohort of the
     # channels it is about to judge (the pose and joints a joint move is checked

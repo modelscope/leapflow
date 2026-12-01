@@ -347,6 +347,7 @@ class PromptAssembler:
             context_posture=str(self._engine._last_context_snapshot.get("context_posture") or "baseline"),
             recent_failure=bool(self._engine._last_context_snapshot.get("forced_final_answer")),
             last_turn_tool_categories=self._recent_tool_categories(),
+            session_tool_names=self._engine._session_tool_names,
             active_capability_plan=self._engine._active_capability_plan,
             admission_policy=getattr(self._engine._settings, "agent_admission_policy", "demand_driven"),
             turn_id=self._engine._current_turn_id,
@@ -440,23 +441,29 @@ class PromptAssembler:
         return self._engine._last_turn_tool_categories
 
     def _record_tool_call_categories(self, native_calls: list) -> None:
-        """Update the Tier 1 continuity state from this turn's executed tool_calls.
+        """Record this turn's executed tool_calls for continuity.
 
-        Accumulates into ``self._last_turn_tool_categories`` so a turn that makes
-        several rounds of tool calls keeps every category it touched, not just
-        the last round. Reset once per turn by the caller before the first round.
+        Accumulates the categories into ``self._last_turn_tool_categories`` so a
+        turn that makes several rounds of tool calls keeps every category it
+        touched, not just the last round (reset once per turn by the caller
+        before the first round). The exact tool names join the session's set,
+        which is never reset inside a session: the next turn starts with the
+        tools this session already called instead of rediscovering them.
         """
         if self._engine._manifests_by_name is None:
             self._engine._manifests_by_name = {
                 m.name: m for m in build_capability_manifests(self._engine._tool_dispatch._unified_tool_catalog())
             }
         categories = set(self._engine._last_turn_tool_categories)
+        called: set[str] = set()
         for call in native_calls:
             name = str(getattr(call, "name", "") or "")
             manifest = self._engine._manifests_by_name.get(name)
             if manifest and manifest.category not in {"system", "general"}:
                 categories.add(manifest.category)
+                called.add(name)
         self._engine._last_turn_tool_categories = frozenset(categories)
+        self._engine._session_tool_names = frozenset(called) | self._engine._session_tool_names
 
     def _build_session_summary_context(self, *, max_messages: int) -> str:
         """Return a structured local session summary without retrieval or extra LLM calls.

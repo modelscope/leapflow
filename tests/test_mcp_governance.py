@@ -24,6 +24,7 @@ from leapflow.security.grants import ApprovalScope, grant_key
 from leapflow.security.orchestrator import ApprovalOrchestrator
 from leapflow.security.policy import ApprovalPolicyEngine
 from leapflow.security.risk import DefaultRiskClassifier, RiskLevel
+from leapflow.tools.execution_context import ToolExecutionContext, reset_tool_context, set_tool_context
 from leapflow.tools.name_resolver import ToolRegistry
 from leapflow.engine.tools.tool_execution import effect_is_uncertain_on_failure, execution_policy_for
 
@@ -306,12 +307,24 @@ def test_different_tools_and_servers_never_share_a_grant() -> None:
 
 @pytest.mark.asyncio
 async def test_session_consent_covers_later_calls_to_the_same_tool() -> None:
-    """Otherwise an approved tool re-prompts on every payload and gets bypassed."""
+    """Otherwise an approved tool re-prompts on every payload and gets bypassed.
+
+    Production reaches this gate from inside a tool turn, which is what names the
+    session the grant is stored under; the same three calls from a second session are
+    that session's to answer.
+    """
     ctx, human, _ = _bench(decisions=(ApprovalDecision.ALLOW_SESSION,))
-    for payload in ("a", "b", "c"):
-        allowed, _ = await ctx._authorize_mcp_call(_schema(), {"payload": payload})
-        assert allowed is True
-    assert len(human.prompts) == 1
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=".", session_id="mcp"))
+    try:
+        for payload in ("a", "b", "c"):
+            allowed, _ = await ctx._authorize_mcp_call(_schema(), {"payload": payload})
+            assert allowed is True
+        reset_tool_context(token)
+        token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=".", session_id="other"))
+        assert (await ctx._authorize_mcp_call(_schema(), {"payload": "d"}))[0] is True
+    finally:
+        reset_tool_context(token)
+    assert len(human.prompts) == 2
 
 
 # ════════════════════════════════════════════════════════════════

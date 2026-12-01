@@ -396,6 +396,33 @@ def run_view(node_id: str, run: Mapping[str, Any]) -> dict[str, Any]:
     return view
 
 
+def stopped_run_note(node_id: str, runs: list[Mapping[str, Any]], *, run_id: str) -> str:
+    """What a cancelled wait left on the node, in the node's own words.
+
+    A stopped run carries the halt each actuator reported. No run in the answer
+    means the stop itself was not confirmed and only the node's deadman ends it.
+    """
+    if not runs:
+        return (
+            f"The stop of run {run_id[:8]} on {node_id} was not confirmed: its lease lapses "
+            "within seconds and the node halts it. Check hw_skill_status before anything else."
+        )
+    notes: list[str] = []
+    for run in runs:
+        view = run_view(node_id, run)
+        stops = as_mapping(run.get("stops")) or as_mapping(as_mapping(view.get("evidence")).get("stops"))
+        halted = "; ".join(
+            f"{device}: {as_mapping(stop).get('detail') or as_mapping(stop).get('stop_effect')}"
+            for device, stop in stops.items()
+        )
+        notes.append(
+            f"{view['workcell']} {view.get('skill_id')} run {str(view.get('run_id') or run_id)[:8]} "
+            f"{view.get('status')}" + (f" ({halted})" if halted else "")
+            + f". {view.get('next_step') or _RECHECK}".rstrip(".") + "."
+        )
+    return " ".join(notes)
+
+
 # ── Results ─────────────────────────────────────────────────────────────────
 
 
@@ -489,6 +516,37 @@ def _verification_feedback(evidence: Mapping[str, Any]) -> dict[str, Any] | None
 
 def outcome_result(workcell: str, skill: str, outcome: Mapping[str, Any]) -> dict[str, Any]:
     return {"workcell": workcell, "skill": skill, **outcome_fields(outcome)}
+
+
+def program_identity(workcell: str, skill: str, planned: Mapping[str, Any], request: Any) -> str:
+    """The program one ``hw_skill_run`` call asked for, whatever became of it.
+
+    The program is what the agent asked the skill to do -- the workcell, skill,
+    version and arguments -- not the node's plan digest: that also covers the
+    resolved targets and the basis (where the arm is now), so the same program
+    run twice from a different pose digests differently while being the same
+    piece of work. A READ skill answers without a plan; its program is the
+    request itself. """
+    plan = as_mapping(planned.get("plan"))
+    payload: dict[str, Any] = (
+        {name: plan.get(name) for name in ("workcell", "skill_id", "version", "args")}
+        if plan else {"args": request.args, "candidates": request.candidates, "selection": request.selection}
+    )
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str, separators=(",", ":"))
+    return f"{workcell}:{skill}:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]}"
+
+
+def declare_task_progress(result: dict[str, Any], program: str) -> dict[str, Any]:
+    """Mark a run that succeeded as one piece of task progress for the harness.
+
+    The engine's stall detection and context governance count a ``task_progress``
+    key they have not seen as new work. Keyed by the program, a rerun of the same
+    program is a repeat rather than progress; a dry run, a failure, or a run the
+    host stopped declares nothing, since none completed its work. """
+    if not isinstance(result, dict) or result.get("ok") is not True or result.get("dry_run") or result.get("timed_out"):
+        return result
+    result["task_progress"] = {"key": program}
+    return result
 
 
 def refusal_result(

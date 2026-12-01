@@ -13,7 +13,7 @@ from dataclasses import asdict, replace
 from functools import partial
 from typing import Any, Callable, Mapping
 
-from leapflow.llm.services.codec import media_kind, validate_schema
+from leapflow.llm.services.codec import media_capacity_error, media_kind, validate_schema
 from leapflow.llm.services.protocol import (
     ActiveCallBudget, ServiceError, ServiceHandle, ServiceSpec, StructuredModelClient, canonical,
 )
@@ -64,6 +64,11 @@ def failure_payload(exc: ServiceError) -> dict[str, Any]:
             "failure_code": failure.code,
             "failure_class": "authorization" if failure.category == "security" else failure.category,
             "retryable": failure.recoverable, "side_effect_state": failure.side_effect_state}
+
+
+def _asked_digest(service_id: str, asked: Any) -> str:
+    """Identity of what a consultation asked a specialist, independent of its answer."""
+    return hashlib.sha256(canonical([service_id, asked]).encode()).hexdigest()[:32]
 
 
 async def authorize_endpoint(spec: ServiceSpec, gate: Any, *, sensitive: bool,
@@ -136,10 +141,9 @@ def check_media_capacity(spec: ServiceSpec, media: list[dict[str, str]]) -> dict
     """Refuse media the service did not declare, before any byte leaves the host."""
     counts = {kind: sum(media_kind(item["media_type"]) == kind for item in media) for kind in ("image", "video")}
     for kind, count in counts.items():
-        if count > spec.media.capacity(kind):
-            raise ServiceError(f"Service {spec.service_id} accepts at most {spec.media.capacity(kind)} {kind}(s) "
-                               f"per request; got {count}. See model_describe media capacity",
-                               service_id=spec.service_id, code="media_unsupported", category="validation")
+        refusal = media_capacity_error(spec, kind, count)
+        if refusal is not None:
+            raise refusal
     return counts
 
 
@@ -240,6 +244,7 @@ class ModelTools:
             return {**failure, "completed": len(results),
                     "consultations": [item.get("consultation", {}) for item in results]}
         return {"ok": True, "service_id": service_id,
+                "task_progress": {"key": _asked_digest(service_id, requests)},
                 "results": {item["id"]: {key: value for key, value in item.items()
                     if key not in {"id", "_context_fields"}} for item in results},
                 "elapsed_ms": (time.monotonic() - started) * 1000,
@@ -270,6 +275,9 @@ class ModelTools:
             finally:
                 self._finish_consultation(capture, consultation_id, service_id, status, started, payload)
         if payload.get("ok") is True:
+            # The agent loop counts a ``task_progress`` key it has not seen as new
+            # work: the same question about the same artifacts again is a repeat.
+            payload["task_progress"] = {"key": _asked_digest(service_id, [input, artifacts])}
             # The tool owns what constitutes sufficient advisory context. Budget
             # shaping selects these existing fields atomically; audit stays full.
             payload["_context_fields"] = {

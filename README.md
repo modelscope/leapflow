@@ -263,6 +263,9 @@ leap hw verify my_sensor --as operator   # digest-bound verification
 leap hw permit-key              # Ed25519 keypair for permits
 ```
 
+Camera and arm calibration from the TUI (`calib.*` skills, versioned records, and how
+later tasks consume them): [LeapCalib quickstart](src/leapcalib/README.md).
+
 </details>
 
 ---

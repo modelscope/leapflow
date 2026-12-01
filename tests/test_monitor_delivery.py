@@ -50,7 +50,8 @@ def _notices(events):
 @pytest.mark.parametrize("raw", [
     {"global_interval_s": 0}, {"repeat_interval_s": float("nan")},
     {"max_pending": True}, {"max_bytes": 10}, {"updated_interval_s": 0.1},
-    {"minimum_severity": "urgent"}, {"unknown": 3}, "not-json", [],
+    {"minimum_severity": "urgent"}, {"max_notices": True}, {"max_notices": -1}, {"unknown": 3},
+    "not-json", [],
 ])
 def test_policy_validation(raw):
     with pytest.raises((ValueError, TypeError)):
@@ -79,6 +80,62 @@ async def test_global_floor_and_first_aggregate(store):
     now[0] += 0.01
     await delivery.flush()
     assert len(_notices(events)) == 2
+    await delivery.stop()
+
+
+async def test_persistent_incident_spends_at_most_max_notices_until_recovery(store):
+    delivery, now, events = _delivery(store)
+    for _ in range(4):
+        await delivery.offer([_finding("stale")], Severity.INFO)
+        await delivery.flush()
+        now[0] += 61
+    notices = _notices(events)
+    assert len(notices) == 3
+    assert "capped_count" not in notices[1]
+    assert notices[2]["capped_count"] == 1  # the last notice says it is the last
+    assert delivery.stats["repeat_capped"] == 1
+    assert delivery.stats["capped"] == 1
+    # The budget is durable: a restart must not resume paging a never-recovered incident.
+    await delivery.stop()
+    restarted, clock, emitted = _delivery(store)
+    clock[0] = now[0] + 600
+    await restarted.offer([_finding("stale")], Severity.INFO)
+    assert await restarted.flush() == 0
+    assert not _notices(emitted)
+    # Recovery closes the incident and restores the budget for the next episode.
+    await restarted.offer([_finding("stale", Severity.NOTABLE, active=False, phase="recovery")], Severity.INFO)
+    await restarted.offer([_finding("stale")], Severity.INFO)
+    await restarted.flush()
+    assert len(_notices(emitted)) == 1
+    assert "capped_count" not in _notices(emitted)[0]
+    await restarted.stop()
+
+
+async def test_spooled_identity_shares_the_same_notice_cap(store):
+    delivery, now, events = _delivery(store, DeliveryConfig(max_pending=1))
+    for _ in range(3):
+        await delivery.offer([_finding("a"), _finding("b")], Severity.INFO)
+        await delivery.flush()
+        now[0] += 61
+    notices = _notices(events)
+    assert [notice["count"] for notice in notices] == [2, 2, 2]
+    assert notices[2]["capped_count"] == 2
+    await delivery.offer([_finding("a"), _finding("b")], Severity.INFO)
+    assert await delivery.flush() == 0
+    assert len(_notices(events)) == 3
+    assert not store.delivery_overflow_keys()
+    assert delivery.stats["repeat_capped"] >= 2
+    await delivery.stop()
+
+
+async def test_zero_max_notices_keeps_paging(store):
+    delivery, now, events = _delivery(store, DeliveryConfig(max_notices=0))
+    for _ in range(4):
+        await delivery.offer([_finding("stale")], Severity.INFO)
+        await delivery.flush()
+        now[0] += 61
+    assert len(_notices(events)) == 4
+    assert "capped_count" not in _notices(events)[3]
     await delivery.stop()
 
 

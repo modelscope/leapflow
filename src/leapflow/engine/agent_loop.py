@@ -16,7 +16,7 @@ zero-risk: no engine wiring, no runtime import of the bundled subsystems.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Literal, Optional
+from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Literal, Optional, Set
 
 from leapflow.domain.events import RecordScope
 
@@ -80,6 +80,15 @@ class AgentLoopFrame:
     # convergence so a productive long task continues while a stalled one stops.
     progress_marker: tuple = ()
     stalled_rounds: int = 0
+    # Fingerprints (tool name + canonical arguments) of the successful actions
+    # executed this turn. The research/evidence marker only sees file and shell
+    # evidence, so without this an execution task (hardware skill runs, writes,
+    # app actions) that advances every round reads as stalled.
+    executed_calls: Set[str] = field(default_factory=set)
+    # Whether the most recent round ran a new successful action (see
+    # ``executed_calls``); lets execution progress outweigh a research ledger that
+    # already reports no open questions.
+    execution_progress: bool = False
     # ``None`` tool_filter means "all tools available"; a set restricts to it.
     tool_filter: Optional[FrozenSet[str]] = None
     enable_thinking: bool = False

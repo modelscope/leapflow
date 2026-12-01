@@ -25,6 +25,7 @@ from leapflow.security.approval import ApprovalDecision, SessionAwareGate
 from leapflow.security.orchestrator import ApprovalOrchestrator
 from leapflow.tools.execution_context import ToolExecutionContext, reset_tool_context, set_tool_context
 from leapflow.tools.model_fixture import check_fixture
+from leapflow.tools.model_tools import _asked_digest
 from leapflow.cli.commands.model_service_config import execute_fixture, parse_service_arguments
 from leapflow.world_model.specialist_contract import validate_result
 from test_model_services import declaration, recorded_response
@@ -217,6 +218,14 @@ async def test_query_real_approval_and_registry(tmp_path):
         assert all(value >= 0 for value in timing.values())
         assert timing["network_inference_ms"] == sum(
             item["elapsed_ms"] for item in result["consultation"]["attempts"])
+        # Advice is task progress keyed by what was asked, never by the answer.
+        asked = {"goal": "choose", "candidates": [{"id": "a", "description": "eligible"}]}
+        from leapflow.engine.tools.tool_execution import result_progress_key
+        assert result_progress_key(result) == _asked_digest("specialist", [asked, {}])
+        assert result_progress_key(result) not in {
+            _asked_digest("specialist", [{**asked, "goal": "rank"}, {}]),
+            _asked_digest("other", [asked, {}]),
+        }
         owner.publish(())
         registry.unregister_tools(registry.tool_owners)
         assert plugin.tools == []

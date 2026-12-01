@@ -20,6 +20,8 @@ from leapflow.engine.tools.tool_execution import (
     TIER_REPAIRED,
     TIER_SKIPPED,
     TIER_SUCCEEDED,
+    result_is_consent_outcome,
+    result_progress_key,
     result_tier,
 )
 from leapflow.engine.turn_usage import TurnUsageTracker
@@ -284,3 +286,32 @@ def test_turn_summary_counts_tiers_and_forwards_them() -> None:
     assert summary.tool_refusals == 1
     assert summary.tool_repairs == 1
     assert ledger.events == [("failure", "hardware"), ("success", "hardware")]
+
+
+# ── Declared progress and consent outcomes ──────────────────────────────────
+
+
+def test_progress_is_declared_on_the_result_not_by_tool_name() -> None:
+    """Any tool may say what it produced; a failure, or nothing declared, says nothing."""
+    assert result_progress_key({"ok": True, "task_progress": {"key": "wc:grasp:d1"}}) == "wc:grasp:d1"
+    assert result_progress_key({"ok": True, "task_progress": "snap-9"}) == "snap-9"
+    assert result_progress_key({"ok": True, "task_progress": {"key": None}}) == ""
+    assert result_progress_key({"ok": True}) == ""
+    assert result_progress_key({"ok": False, "task_progress": {"key": "wc:grasp:d1"}}) == ""
+    assert result_progress_key("plain text") == ""
+    assert result_progress_key({"ok": True, "task_progress": {"key": "x" * 500}}) == "x" * 200
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"ok": False, "failure_code": "approval_denied"},
+        {"ok": False, "requires_approval": True},
+        {"ok": False, "failure_code": "skill_failed"},
+        {"ok": True},
+    ],
+)
+def test_consent_outcomes_are_the_users_decision_not_a_tool_failure(result: dict[str, Any]) -> None:
+    expected = result.get("failure_code") == "approval_denied" or result.get("requires_approval") is True
+    assert result_is_consent_outcome(result) is expected
+    assert result_is_consent_outcome("denied") is False

@@ -41,6 +41,8 @@ class ToolExecutionContext:
     capability_knowledge: Callable[[list[str]], list[dict[str, Any]]] | None = field(
         default=None, compare=False, hash=False, repr=False,
     )
+    # Caller-bound child invoker, present only while a composite tool runs.
+    tool_invoker: Any = field(default=None, compare=False, hash=False, repr=False)
 
     @classmethod
     def from_strings(
@@ -57,6 +59,7 @@ class ToolExecutionContext:
         evidence_detail: Callable[..., dict[str, Any]] | None = None,
         research_ledger: Any = None,
         capability_knowledge: Callable[[list[str]], list[dict[str, Any]]] | None = None,
+        tool_invoker: Any = None,
     ) -> "ToolExecutionContext":
         root = Path(workspace_root).expanduser().resolve()
         roots = tuple(Path(item).expanduser().resolve() for item in allowed_roots if item)
@@ -72,6 +75,7 @@ class ToolExecutionContext:
             evidence_detail=evidence_detail,
             research_ledger=research_ledger,
             capability_knowledge=capability_knowledge,
+            tool_invoker=tool_invoker,
         )
 
 
@@ -97,6 +101,29 @@ def reset_tool_context(token: contextvars.Token[ToolExecutionContext | None] | N
     """Reset a previously installed tool context."""
     if token is not None:
         _current_context.reset(token)
+
+
+_cancellation_notes: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
+    "leapflow_tool_cancellation_notes", default=(),
+)
+
+
+def note_cancellation(note: str) -> None:
+    """Record what a tool observed while its call was being cancelled.
+
+    A cancelled call returns no result, so what it left behind -- a device holding
+    in place, an effect that may have landed -- would be lost with it. The
+    dispatcher attaches the notes to the cancelled record and the final notice.
+    """
+    if note:
+        _cancellation_notes.set((*_cancellation_notes.get(), note))
+
+
+def take_cancellation_notes() -> tuple[str, ...]:
+    """Return and clear the notes recorded by the call that was just cancelled."""
+    notes = _cancellation_notes.get()
+    _cancellation_notes.set(())
+    return notes
 
 
 def resolve_workspace_path(value: Any, *, default: str = ".") -> Path:

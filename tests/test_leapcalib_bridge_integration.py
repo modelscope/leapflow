@@ -152,7 +152,9 @@ async def test_real_bridge_shadow_indexed_replay_and_no_motion(bridge_owner):
     assert run.outcome.ok, run.outcome.to_dict()
     report = run.outcome.result
     assert report["verdict"] == "rejected" and report["candidate"] is not None
-    assert report["campaign_acceptance"] == "insufficient_evidence" and report["acceptance_blockers"]
+    assert "campaign_acceptance" not in report and report["acceptance_blockers"] and "next_step" not in report
+    assert set(report["detections"]) == {c["evidence_digest"] for c in report["captures"]}
+    assert all(report["detections"][c["evidence_digest"]]["fixed"]["corners"] >= 6 for c in report["captures"])
     assert not writes and report["activation"] == "none" and len(report["captures"]) == 6
     shadow = await asyncio.to_thread(registry.calibration_generations.candidate, report["shadow_record_digest"], workcell_id=WORKCELL_ID)
     assert not shadow_problem(shadow)
@@ -166,7 +168,7 @@ async def test_real_bridge_shadow_indexed_replay_and_no_motion(bridge_owner):
             assert len(detected["corner_ids"]) == 12 and len(detected["marker_ids"]) == 10
             assert detected["pose_gap_px"] > .5
             assert len(detected["image_points"]) == len(detected["board_points_mm"]) == 12
-    for defect in ("verdict", "quality_margins_m_rad", "candidate_digest", "scope"):
+    for defect in ("verdict", "quality_margins_m_rad", "candidate_digest", "scope", "achieved_bound_m_rad"):
         bad = copy.deepcopy(shadow["evaluation"])
         bad[defect] = "forged"
         with pytest.raises(ValueError, match="differs from indexed"):
@@ -206,6 +208,15 @@ async def test_bridge_identity_failure_retains_no_candidate_and_never_writes(bri
     if late:
         assert len(run.outcome.evidence["acquisitions"]) == 6
         assert run.outcome.failure_code == "plan_stale"
+
+
+async def test_bridge_plan_refusal_names_the_live_wrist_identity(bridge_owner):
+    registry, runtime, server, issuer, sensors, writes, _, _ = bridge_owner
+    sensors["wrist_camera"].defect = "mount_digest"
+    refused = await bridge_plan(server)
+    message = refused["outcome"]["message"]
+    assert "plan" not in refused and "freshness.mount_digest to" in message and "govern a workcell reload" in message
+    assert not writes
 
 
 @pytest.mark.parametrize("retention", [{"quota_bytes": 4 * 1024 * 1024}, {"ttl_s": 1}])
@@ -280,6 +291,18 @@ async def test_wrist_validation_cannot_be_replaced_by_a_large_bridge_budget(brid
     refused = await bridge_plan(server)
     assert "plan" not in refused and "wrist dependency unresolved" in refused["outcome"]["message"]
     assert not writes and not registry.calibration_evidence.summaries(workcell_id=WORKCELL_ID)
+
+
+async def test_bridge_refusal_names_the_current_wrist_digests(bridge_owner):
+    registry, runtime, server, issuer, _, writes, _, _ = bridge_owner
+    wrist = registry.calibration_store.latest(WORKCELL_ID, "camera.wrist.handeye")
+    moved = replace(wrist, recorded_at=wrist.recorded_at + 1)
+    assert registry.calibration_store.record(moved)
+    refused = await bridge_plan(server)
+    message = refused["outcome"]["message"]
+    assert "plan" not in refused and "still mounted as recorded" in message
+    assert f"wrist_record_digest to {digest_of(vars(moved))!r}" in message
+    assert not writes
 
 
 async def test_bridge_discovery_from_declared_entrypoint_reload_and_dispose(bridge_owner, monkeypatch):
