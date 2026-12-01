@@ -231,6 +231,10 @@ class LeapConsole:
             if scopes:
                 notice.append(" — " + "; ".join(scopes), style="leap.dim")
         notice.append(" · Inspect /board list before continuing affected work.", style="leap.dim")
+        capped = finding.get("capped_count", 0)
+        if isinstance(capped, int) and capped > 0:
+            notice.append(f" · {capped} incident(s) reached the notice cap; quiet until recovery.",
+                          style="leap.dim")
         self._console.print(notice)
         return True
 

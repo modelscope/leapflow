@@ -329,7 +329,8 @@ _FIELD_DESCRIPTIONS = {
     "monitor.delivery": (
         "JSON presentation policy: minimum_severity (critical), global_interval_s (5), "
         "repeat_interval_s (60), max_pending (128), max_items (5), max_bytes (8192), "
-        "updated_interval_s (1), max_state (4096). Persists evidence before gating; "
+        "updated_interval_s (1), max_state (4096), max_notices (3; notices per incident "
+        "until it recovers, 0 keeps paging). Persists evidence before gating; "
         "valid hot reload preserves cooldowns and counters. Recovery is silent."
     ),
     "hardware.observation": (

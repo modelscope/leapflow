@@ -29,6 +29,8 @@ class DeliveryStore(Protocol):
     """Durable enqueue timestamps, independent of producer episode checkpoints."""
 
     def delivery_timestamps(self, keys: Sequence[str]) -> dict[str, float]: ...
+    def delivery_counts(self, keys: Sequence[str]) -> dict[str, int]: ...
+    def reset_delivery_counts(self, keys: Sequence[str]) -> None: ...
     def stage_delivery_overflow(self, entries: list[dict[str, Any]], capacity: int) -> int: ...
     def withdraw_delivery_overflow(self, keys: Sequence[str], *, force: bool = False) -> None: ...
     def drop_delivery_watch(self, watch_ids: list[str]) -> None: ...
@@ -66,6 +68,8 @@ class DeliveryConfig:
     max_bytes: int = 8192
     updated_interval_s: float = 1.0
     max_state: int = 4096
+    # Notices one incident identity may spend until it recovers; 0 keeps paging.
+    max_notices: int = 3
 
     def __post_init__(self) -> None:
         if self.minimum_severity not in {s.value for s in Severity}:
@@ -78,6 +82,8 @@ class DeliveryConfig:
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
                 raise ValueError(f"monitor.delivery.{name} must be a positive integer")
+        if type(self.max_notices) is not int or self.max_notices < 0:
+            raise ValueError("monitor.delivery.max_notices must be a non-negative integer")
         if self.max_bytes < 1024 or self.max_state < self.max_pending + 3:
             raise ValueError("monitor.delivery byte/state limits cannot fit a bounded notice")
         if self.updated_interval_s < 1:
@@ -162,7 +168,12 @@ class _Pending:
 
 
 class BoundedFindingDelivery:
-    """One global budget and bounded incident coalescing, with no urgent bypass."""
+    """One global budget and bounded incident coalescing, with no urgent bypass.
+
+    Repeats are bounded per incident identity as well as in time: a condition that
+    never recovers spends ``max_notices`` notices and then stays on the board only,
+    so a persistent fault cannot page the user indefinitely.
+    """
 
     def __init__(self, store: DeliveryStore, emit: Callable[[str, dict], Any] | None,
                  *, config: DeliveryConfig | None = None,
@@ -177,6 +188,7 @@ class BoundedFindingDelivery:
         self._pending: OrderedDict[str, _Pending] = OrderedDict()
         self._overflow: OrderedDict[str, _Pending] = OrderedDict()
         self._overflow_count = 0
+        self._capped: OrderedDict[str, _Pending] = OrderedDict()
         self._dropped_watches: set[str] = set()
         self._reset_overflow = False
         self._counts: Counter[str] = Counter()
@@ -193,9 +205,10 @@ class BoundedFindingDelivery:
     @property
     def stats(self) -> dict[str, Any]:
         return {**{name: self._counts[name] for name in (
-            "filtered", "coalesced", "cooldown_suppressed", "overflowed", "enqueued", "failed")},
+            "filtered", "coalesced", "cooldown_suppressed", "repeat_capped", "overflowed", "enqueued",
+            "failed")},
             "pending": len(self._pending), "overflow_pending": self._overflow_count,
-            "receipt_confirmed": False}
+            "capped": len(self._capped), "receipt_confirmed": False}
 
     def configure(self, raw: Any) -> bool:
         try:
@@ -220,7 +233,7 @@ class BoundedFindingDelivery:
     def drop_watch(self, watch_id: str) -> None:
         self._policy_revision += 1
         self._discard_untracked()
-        for queue in (self._pending, self._overflow):
+        for queue in (self._pending, self._overflow, self._capped):
             for key, item in list(queue.items()):
                 watches = [owner for owner in item.candidate().watch_ids if owner != watch_id]
                 if not item.retain_watches(watches):
@@ -286,6 +299,24 @@ class BoundedFindingDelivery:
         while len(self._overflow) > self._config.max_items:
             self._overflow.popitem(last=False)
 
+    def _spent(self, counts: Mapping[str, int], key: str) -> bool:
+        """Whether this identity has exhausted its notice budget for this incident."""
+        return bool(self._config.max_notices) and counts.get(key, 0) >= self._config.max_notices
+
+    def _remember_capped(self, key: str, item: _Pending) -> None:
+        self._capped.setdefault(key, item)
+        self._capped.move_to_end(key)
+        while len(self._capped) > self._config.max_state:
+            self._capped.popitem(last=False)
+
+    def _forget_capped(self, keys: Sequence[str]) -> None:
+        for key in keys:
+            self._capped.pop(key, None)
+
+    def _cap(self, key: str, item: _Pending) -> None:
+        self._counts["repeat_capped"] += 1
+        self._remember_capped(key, item)
+
     async def offer(self, findings: Sequence[Finding], threshold: Severity,
                     muted: bool = False) -> int:
         """Offer a persisted cycle; the first batch is flushed on the next loop turn."""
@@ -305,6 +336,7 @@ class BoundedFindingDelivery:
             floor = max(threshold.rank, Severity(self._config.minimum_severity).rank)
             identities = [_key(f.domain, f.delivery.key or f.dedup_key or f.finding_id) for f in findings]
             stamps = await self._db(lambda: self._store.delivery_timestamps([SATURATED_KEY, *identities]))
+            counts = await self._db(lambda: self._store.delivery_counts(identities))
             for finding, key in zip(findings, identities):
                 delivery = finding.delivery
                 for withdrawn in delivery.withdrawn_keys:
@@ -317,6 +349,11 @@ class BoundedFindingDelivery:
                     withdrawals.append(key)
                 if muted or finding.severity.rank < floor or not eligible:
                     self._counts["filtered"] += 1
+                    continue
+                if self._spent(counts, key):
+                    # Still active, still on the board; just no longer worth a page.
+                    self._counts["repeat_capped"] += 1
+                    self._remember_capped(key, _Pending.from_finding(key, finding))
                     continue
                 last = stamps.get(key)
                 # A full durable ledger uses the reserved aggregate cooldown for
@@ -349,7 +386,9 @@ class BoundedFindingDelivery:
                 await self._stage(overflow_entries)
             if withdrawals:
                 self._discard_untracked()
+                self._forget_capped(withdrawals)
                 await self._db(lambda: self._store.withdraw_delivery_overflow(withdrawals))
+                await self._db(lambda: self._store.reset_delivery_counts(withdrawals))
             self._ensure_flush()
         return 0  # enqueue counts are reported by stats, not observation counts
 
@@ -413,10 +452,15 @@ class BoundedFindingDelivery:
                 delay = config.global_interval_s - (now - stamps[GLOBAL_KEY])
                 if delay > 0:
                     return delay
+            counts = await self._db(lambda: self._store.delivery_counts(list(self._pending)))
             for key in list(self._pending):
                 if Severity(self._pending[key].severity).rank < Severity(config.minimum_severity).rank:
                     del self._pending[key]
                     self._counts["filtered"] += 1
+                    continue
+                if self._spent(counts, key):
+                    self._cap(key, self._pending[key])
+                    del self._pending[key]
                     continue
                 if key in stamps and now - stamps[key] < config.repeat_interval_s:
                     del self._pending[key]
@@ -437,6 +481,15 @@ class BoundedFindingDelivery:
                 await self._db(lambda: self._store.withdraw_delivery_overflow(cooling, force=True))
                 self._counts["cooldown_suppressed"] += len(cooling)
                 entries = [entry for entry in entries if entry["key"] not in cooling]
+            counts.update(await self._db(lambda: self._store.delivery_counts([entry["key"] for entry in entries])))
+            capped_keys = {entry["key"] for entry in entries if self._spent(counts, entry["key"])}
+            if capped_keys:
+                # Budget spent in an earlier aggregate; the spool is not a replay queue.
+                for item in spool_items:
+                    if item.key in capped_keys:
+                        self._cap(item.key, item)
+                await self._db(lambda: self._store.withdraw_delivery_overflow(sorted(capped_keys), force=True))
+                entries = [entry for entry in entries if entry["key"] not in capped_keys]
             below_floor = [entry["key"] for entry in entries
                            if Severity(entry["severity"]).rank < Severity(config.minimum_severity).rank]
             if below_floor:
@@ -474,7 +527,11 @@ class BoundedFindingDelivery:
                 return 0  # retry once as a reserved aggregate, without waiting another slot
             self._pending.clear()
             try:
-                await self._emit_recorded(items, [_Pending(**entry) for entry in entries], untracked, revision)
+                # This notice is the last one for identities reaching the cap with it.
+                exhausted = {item.key for item in [*items, *(_Pending(**entry) for entry in entries)]
+                             if self._config.max_notices and counts.get(item.key, 0) + 1 >= self._config.max_notices}
+                await self._emit_recorded(items, [_Pending(**entry) for entry in entries], untracked, revision,
+                                           exhausted)
             finally:
                 self._overflow.clear()
                 self._overflow_count = 0
@@ -482,7 +539,7 @@ class BoundedFindingDelivery:
             return self._config.global_interval_s
 
     async def _emit_recorded(self, items: list[_Pending], overflow: list[_Pending],
-                             untracked: int, revision: int) -> None:
+                             untracked: int, revision: int, exhausted: set[str]) -> None:
         """Revalidate after durable I/O; an attempt is not a promise to present."""
         if self._closed:
             return
@@ -494,6 +551,9 @@ class BoundedFindingDelivery:
                                             if owner not in self._dropped_watches]))
         items = [item for item in items if admitted(item)]
         overflow = [item for item in overflow if admitted(item)]
+        for item in (*items, *overflow):
+            if item.key in exhausted:
+                self._remember_capped(item.key, item)
         if revision != self._policy_revision or removed:
             untracked = 0
         if self._closed or not (items or overflow or (untracked and self._validate is None)):
@@ -520,6 +580,8 @@ class BoundedFindingDelivery:
         }
         if overflow_ready and self._untracked_count:
             payload["overflow_untracked_observations"] = self._untracked_count
+        if self._capped:
+            payload["capped_count"] = len(self._capped)
         while len(json.dumps(payload, ensure_ascii=False).encode()) > config.max_bytes and payload["items"]:
             payload["items"].pop()
         while len(json.dumps(payload, ensure_ascii=False).encode()) > config.max_bytes and payload["overflow_references"]:
@@ -537,5 +599,6 @@ class BoundedFindingDelivery:
         self._pending.clear()
         self._overflow.clear()
         self._overflow_count = 0
+        self._capped.clear()
         self._dropped_watches.clear()
         self._untracked_count = 0
