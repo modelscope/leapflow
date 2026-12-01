@@ -726,6 +726,26 @@ async def test_arrival_timeout_halts_and_reports_partial(tmp_path: Path) -> None
     assert registry.sim.halts == 1
 
 
+async def test_a_move_ends_once_the_arm_has_stopped_not_merely_entered_the_tolerance(tmp_path: Path) -> None:
+    # The firmware's "arrived" opens 1.5 mm short of the target while the last of
+    # the trajectory runs out: inside the 2 mm band, but a camera under the wrist
+    # refuses a flange moving more than 0.5 mm. The move returns where the arm
+    # stopped, not where it passed.
+    registry = _registry(tmp_path, settle_mm=1.5, settle_reads=2)
+    run = await _run(_runtime(tmp_path, registry), SEQUENCE, move_by(dx=10))
+    assert run.outcome is not None and run.outcome.ok, run.outcome
+    assert run.outcome.result["tcp"]["x"] == pytest.approx(START_FLANGE[0] + 10, abs=0.01)
+
+
+async def test_an_arm_inside_the_band_that_never_settles_is_a_timeout_naming_it(tmp_path: Path) -> None:
+    registry = _registry(tmp_path, settle_mm=1.5, settle_reads=-1)
+    workcell = {**WORKCELL_YAML, "limits": {**WORKCELL_YAML["limits"], "move_timeout_s": 0.1}}
+    run = await _run(_runtime(tmp_path, registry, workcell=workcell), SEQUENCE, move_by(dx=10))
+    assert run.outcome is not None
+    assert (run.outcome.failure_code, run.outcome.status) == (FAILURE_TIMEOUT, STATUS_HALTED)
+    assert "did not settle at the target" in run.outcome.message
+
+
 async def test_a_refused_target_is_unreachable_not_a_timeout(tmp_path: Path) -> None:
     """The firmware's own refusal must not masquerade as a slow arrival.
 

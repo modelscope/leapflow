@@ -21,15 +21,21 @@ the scene, and ``perceive.lift`` explains which camera to look with instead.
 
 from __future__ import annotations
 
+import math
+from dataclasses import replace
 from typing import Any, Mapping
 
 from leapflow.hardware.skills.builtin._grasp_planning import propose
+from leapflow.hardware.skills.geometry import angle_delta_deg
 from leapflow.hardware.skills.ports import SkillContext
 from leapflow.hardware.skills.protocol import (
     COORDS,
     COORDS_PIXEL,
     EFFECT_READ,
     FAILURE_INVALID_ARGS,
+    FAILURE_OBSERVATION_INSUFFICIENT,
+    FAILURE_TARGET_NOT_FOUND,
+    LocatedObject,
     MAX_VIEW_CAMERAS,
     PLANE_COLOR,
     PLANES,
@@ -65,6 +71,13 @@ _GRASP_REQUIRES = (
     f"{REQUIRE_CALIBRATION}tcp",
     _WORKSPACE,
 )
+# A goal check measures a remembered object again: any calibrated workcell camera
+# that sees the table, no locator and no shared frames.
+_CONFIRM_REQUIRES = (f"{REQUIRE_ROLE}camera", f"{REQUIRE_CALIBRATION}camera", _WORKSPACE)
+# How much extent a remeasure may read as lost beyond a cut's share before the
+# loss is the footprint's own error (a pixel box erodes an edge, depth smear
+# reads a low dark box wider in one frame than in the next) and not a cut.
+_EXTENT_SMEAR_MM = 5.0
 _COORD = {"type": "number", "minimum": 0}
 _CAMERA_ARG = {
     "type": "string",
@@ -260,7 +273,7 @@ class Lift:
 
     spec = SkillSpec(
         skill_id="perceive.lift",
-        version="1.3.0",
+        version="1.3.1",
         card=(
             "Turn what you point at in a perceive.snapshot image into objects, without "
             "moving. frame is the image's fN, or vN for a mosaic (a target resolves to "
@@ -273,6 +286,9 @@ class Lift:
             "(0-1000). Each lifted target gets an object id with the same fields as "
             "perceive.locate (a point gives a surface point with no size); a target "
             "with no depth behind it, or in a look-only tile, is reported as dropped. "
+            "A box that cuts the object reports clipped: true -- its size is a lower "
+            "bound and its centre leans towards the seen part; widen the box and lift "
+            "again, grasp.propose refuses a clipped object. "
             "Lifted ids live beside located ones until the next perceive.locate."
         ),
         args_schema={
@@ -418,9 +434,143 @@ class GraspPropose:
         return await propose(ctx, plan)
 
 
-def skills() -> tuple[Locate, Snapshot, Lift, GraspPropose]:
+class Confirm:
+    """Measure a remembered object again and answer whether it is where a goal says."""
+
+    spec = SkillSpec(
+        skill_id="scene.confirm",
+        version="1.0.0",
+        card=(
+            "Check a goal against the table without moving: measure a remembered object "
+            "again and report whether it is at the expected position (mm, arm base frame; "
+            "an omitted coordinate keeps where it was last measured). The result is a "
+            "verdict -- success (within tolerance), failure (measured elsewhere, or absent "
+            "from the expected position) or inconclusive (occlusion, missing depth or "
+            "measurement disagreement) -- with the planar and height deviation, the "
+            "tolerance applied and the remeasured object. The remeasure looks where the "
+            "object was remembered, so an object seen only in part is read by the extent "
+            "it lost as well as by its centre. Tolerance is the workcell's "
+            "freshness declaration unless tolerance_mm is given. Nothing is remembered."
+        ),
+        args_schema={
+            "type": "object",
+            "properties": {
+                "object": {"type": "string", "minLength": 1, "maxLength": 16},
+                "at": {
+                    "type": "object",
+                    "properties": {axis: {"type": "number"} for axis in ("x", "y", "z")},
+                    "minProperties": 1,
+                    "additionalProperties": False,
+                    "description": "Expected centre (mm, arm base frame); omitted axes keep the last measured value.",
+                },
+                "tolerance_mm": {
+                    "type": "number",
+                    "minimum": 0.1,
+                    "maximum": 200.0,
+                    "description": "Allowed deviation; the workcell's freshness tolerances when omitted.",
+                },
+            },
+            "required": ["object"],
+        },
+        effect=EFFECT_READ,
+        requires=_CONFIRM_REQUIRES,
+    )
+
+    async def plan(self, ctx: SkillContext, args: Mapping[str, Any]) -> SkillPlan:
+        at = args.get("at") or {}
+        where = ", ".join(f"{axis}={at[axis]:g}" for axis in ("x", "y", "z") if axis in at) or "where it was measured"
+        return SkillPlan(
+            skill_id=self.spec.skill_id,
+            args=args,
+            summary=f"Confirm {args['object']} is at {where}",
+        )
+
+    async def execute(self, ctx: SkillContext, plan: SkillPlan) -> SkillOutcome:
+        args = plan.args
+        remembered = ctx.scene.object(args["object"])
+        at = args.get("at") or {}
+        expected = tuple(float(at.get(axis, value)) for axis, value in zip(("x", "y", "z"), remembered.center))
+        target = replace(remembered, center=expected)
+        given = float(args.get("tolerance_mm") or 0.0)
+        fresh = ctx.workcell.freshness
+        tolerances = {
+            "planar_mm": given or float(fresh["drift_planar_mm"]),
+            "height_mm": given or float(fresh["drift_height_mm"]),
+        }
+        base = {"object_id": args["object"], "expected": [round(v, 1) for v in expected],
+                "tolerance_mm": tolerances}
+        try:
+            seen = await ctx.scene.relocate(target, commit=False)
+        except SkillError as error:
+            # The host's VerdictStatus vocabulary: a measured absence is a failed goal;
+            # a view that cannot measure is no answer either way.
+            absent = error.failure_code == FAILURE_TARGET_NOT_FOUND
+            if not absent and error.failure_code != FAILURE_OBSERVATION_INSUFFICIENT:
+                raise
+            status = "failure" if absent else "inconclusive"
+            return SkillOutcome.succeeded(
+                {**base, "status": status, "confidence": 0.0, "presence": False if absent else None,
+                 "deviation_mm": None, "planar_mm": None, "height_mm": None,
+                 "detail": error.message, "observation": dict(error.result.get("observation") or {})},
+                side_effect_state=SIDE_EFFECT_NONE,
+                message=f"{args['object']}: {error.message} (verdict {status})",
+            )
+        shift = _shift(remembered, seen, expected)
+        planar = math.hypot(*shift)
+        height = abs(seen.center[2] - expected[2])
+        met = planar <= tolerances["planar_mm"] and height <= tolerances["height_mm"]
+        status = "success" if met else "failure"
+        return SkillOutcome.succeeded(
+            {**base, "status": status, "confidence": round(min(1.0, max(0.0, float(seen.score))), 3),
+             "presence": True, "deviation_mm": round(math.hypot(planar, height), 1),
+             "planar_mm": round(planar, 1), "height_mm": round(height, 1),
+             "shift_mm": [round(value, 1) for value in shift],
+             "footprint_mm": {name: [round(float(v), 1) for v in (obj.length, obj.width)]
+                               for name, obj in (("remembered", remembered), ("measured", seen))},
+             "object": seen.to_dict(), "observation": dict(ctx.scene.observation(seen))},
+            side_effect_state=SIDE_EFFECT_NONE,
+            message=(
+                f"{args['object']} measured {planar:.1f} mm and {height:.1f} mm high from the expected "
+                f"position (tolerance {tolerances['planar_mm']:g} / {tolerances['height_mm']:g} mm): {status}"
+            ),
+        )
+
+
+def _shift(remembered: LocatedObject, seen: LocatedObject, expected: tuple[float, ...]) -> tuple[float, float]:
+    """How far the object moved in the table plane, from the remeasured footprint.
+
+    The remeasure lifts depth only inside the silhouette of where the object was
+    remembered. An object that moved partly out of that silhouette is seen only
+    in part: along the axis it moved, its measured centre travels half the move
+    and the extent it lost is the other half. Both are read, so a clipped object
+    reports the move it made -- but only where the depth says the object
+    continues past the silhouette (``clipped`` on the remeasure): the extents
+    of a still box read 95.7 to 101.8 mm from one frame to the next, and a lost
+    extent alone turned a 3.6 mm return into a 9.4 mm one (run13). Doubt goes
+    to over-reporting only on that evidence: a move called too large fails a
+    goal that was met and costs a cycle. The axes are the remembered object's
+    own -- its length wherever its yaw points, then across -- not the arm's.
+    """
+    dx, dy = seen.center[0] - expected[0], seen.center[1] - expected[1]
+    if not seen.clipped:
+        return dx, dy
+    yaw = math.radians(remembered.yaw_deg)
+    cos, sin = math.cos(yaw), math.sin(yaw)
+    moved = [dx * cos + dy * sin, -dx * sin + dy * cos]
+    extents = [[remembered.length, seen.length], [remembered.width, seen.width]]
+    if abs(angle_delta_deg(seen.yaw_deg, remembered.yaw_deg)) > 45.0:
+        extents[0][1], extents[1][1] = seen.width, seen.length  # the part's long axis turned out to be across
+    for axis, (full, part) in enumerate(extents):
+        lost = full - part - abs(moved[axis])
+        if moved[axis] and 0.0 < lost <= 2.0 * abs(moved[axis]) + _EXTENT_SMEAR_MM:
+            moved[axis] += math.copysign(lost, moved[axis])
+    along, across = moved
+    return along * cos - across * sin, along * sin + across * cos
+
+
+def skills() -> tuple[Locate, Snapshot, Lift, GraspPropose, Confirm]:
     """Entry point for ``leapflow.hardware.skills``."""
-    return (Locate(), Snapshot(), Lift(), GraspPropose())
+    return (Locate(), Snapshot(), Lift(), GraspPropose(), Confirm())
 
 
-__all__ = ["GraspPropose", "Lift", "Locate", "Snapshot", "skills"]
+__all__ = ["Confirm", "GraspPropose", "Lift", "Locate", "Snapshot", "skills"]

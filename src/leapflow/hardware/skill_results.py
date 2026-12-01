@@ -83,7 +83,8 @@ _NEXT_STEPS: dict[str, str] = {
         "The id is no longer current, or fresh depth shows the object moved/disappeared. "
         "Read result.observation and the error to distinguish them. Observe again and replan "
         "with current ids, or ask the user to point the object out; never replace an expired "
-        "reference with guessed literal coordinates."
+        "reference with guessed literal coordinates. Propose again on the new object id, "
+        "and confirm the goal with scene.confirm after the run."
     ),
     FAILURE_MODEL_UNAVAILABLE: (
         "The node's perception model did not answer. Ask the user to check that the model "
@@ -114,11 +115,16 @@ _NEXT_STEPS: dict[str, str] = {
         "remains insufficient, request perceive.snapshot with all cameras where frame sharing "
         "is allowed, or ask the user to clear the view; never invent geometry or widen limits."
     ),
-    FAILURE_PLAN_STALE: "Plan again with hw_skill_run; the new plan needs a new approval.",
+    FAILURE_PLAN_STALE: (
+        "Nothing moved. Locate or propose again so the program names fresh handles, plan "
+        "again with hw_skill_run (the new plan needs a new approval), and confirm the goal "
+        "with scene.confirm after the run."
+    ),
     FAILURE_GUARD_FAILED: (
         "A step's expectation did not hold (result.step names it; result.guard what was "
         "expected). Read the arm and locate again, then write a new program from where the "
-        "arm is now; never repeat the same plan."
+        "arm is now; never repeat the same plan. Confirm the goal with scene.confirm before "
+        "any new attempt."
     ),
     FAILURE_SHIELD_VIOLATION: f"The run stopped partway. {_RECHECK}.",
     FAILURE_LEASE_LOST: (

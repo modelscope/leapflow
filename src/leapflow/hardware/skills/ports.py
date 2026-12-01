@@ -165,6 +165,10 @@ class ReachCheck(Protocol):
 
     def move(self, target: Pose, *, linear: bool, label: str) -> None: ...
 
+    def probe(self, target: Pose, *, linear: bool, label: str) -> None:
+        """Check a move the run may make instead of its own; the tracker stays put."""
+        ...
+
     def joints_moved(self, joints: Mapping[str, float], tcp: Pose) -> None: ...
 
 
@@ -337,7 +341,10 @@ class ScenePort(Protocol):
 
     def hold(self, held: HeldObject) -> None: ...
 
-    def release(self) -> HeldObject | None: ...
+    def release(self, where: Pose | None = None) -> HeldObject | None:
+        """The jaws opened; with *where* (the TCP as they opened) the object is
+        back on the table under it and stays referable, else it is forgotten."""
+        ...
 
 
 @runtime_checkable

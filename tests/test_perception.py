@@ -20,6 +20,7 @@ import pytest
 
 from leapflow.hardware.model_contract import Detection
 from leapflow.hardware.rgbd import CameraIntrinsics
+from leapflow.hardware.skills import perception
 from leapflow.hardware.skills.builtin.camera_calibration import skills as camera_skills
 from leapflow.hardware.skills.builtin.scene import skills as scene_skills
 from leapflow.hardware.skills.frames import (
@@ -43,6 +44,8 @@ from leapflow.hardware.skills.grasp import (
 from leapflow.hardware.skills.perception import (
     PerceptionSettings,
     WorkcellScene,
+    base_points,
+    describe,
     lift_detection,
     reproject,
 )
@@ -56,16 +59,19 @@ from leapflow.hardware.skills.protocol import (
     FAILURE_INVALID_ARGS,
     FAILURE_MODEL_UNAVAILABLE,
     FAILURE_SKILL_UNAVAILABLE,
+    COORDS_PIXEL,
     FAILURE_TARGET_NOT_FOUND,
     GraspCandidate,
     HeldObject,
     LocatedObject,
+    PixelTarget,
     SkillError,
     SkillOutcome,
 )
 from leapflow.hardware.skills.runtime import SkillRuntime, SkillRuntimeSettings
 from leapflow.hardware.skills.planning import PlanningSettings, encoded
 from leapflow.hardware.skills.workcell import (
+    ROLE_CAMERA,
     WorkcellError,
     WorkcellSpec,
 )
@@ -166,6 +172,26 @@ def test_footprint_recovers_an_oriented_rectangle(yaw: float) -> None:
     assert shape.center == pytest.approx((200.0, -40.0), abs=1e-6)
     assert (shape.length, shape.width) == pytest.approx((60.0, 20.0), abs=1e-6)
     assert abs(angle_delta_deg(shape.yaw_deg, yaw)) % 180.0 == pytest.approx(0.0, abs=1e-6)
+
+
+def test_describe_reads_the_footprint_from_the_upper_half_not_from_the_table() -> None:
+    # A 78x48 top at 20 mm and, 16 mm past one end, table that depth noise lifted
+    # to 5 mm: past the 4 mm floor, inside the planar outlier bounds.
+    table = Plane.horizontal(0.0)
+    top = [(float(a), float(b), 20.0) for a in range(0, 79, 2) for b in range(-24, 25, 2)]
+    leak = [(float(a), float(b), 5.0) for a in range(80, 97, 2) for b in range(-24, 25, 2)]
+    box = describe([*top, *leak], table, label="box", score=1.0, observed_at=1.0, top_quantile=0.95)
+    assert box.center[:2] == pytest.approx((39.0, 0.0), abs=0.6)
+    assert (box.length, box.width) == pytest.approx((78.0, 48.0), abs=0.6)
+    assert box.height == pytest.approx(20.0)
+    assert box.points == len(top) + len(leak)
+    # A sphere reads its full width at the equator, which the upper half still holds.
+    ball = [(x, y, z) for x in range(-20, 21, 2) for y in range(-20, 21, 2) for z in range(0, 41, 2)
+            if x * x + y * y + (z - 20) ** 2 <= 400]
+    seen = describe([(300.0 + x, float(y), float(z)) for x, y, z in ball], table,
+                    label="ball", score=1.0, observed_at=1.0, top_quantile=0.95)
+    assert seen.center[:2] == pytest.approx((300.0, 0.0), abs=1.5)
+    assert (seen.length, seen.width) == pytest.approx((40.0, 40.0), abs=1.5)
 
 
 # ── Workcell declarations ────────────────────────────────────────────────────
@@ -443,6 +469,89 @@ async def test_a_turned_object_is_remeasured_through_its_silhouette(tmp_path: Pa
     assert (second.length, second.width) == pytest.approx((first.length, first.width), abs=3.0)
 
 
+async def test_a_box_that_cuts_the_object_is_flagged_and_stays_so_through_relocate(
+    tmp_path: Path,
+) -> None:
+    """What stands in a box that reaches one of its edges says the box, not the
+    object, ended the measurement: the centre leans towards the seen part and a
+    grasp placed on it comes down on the object."""
+    registry = _calibrated(tmp_path, CUP)
+    scene = _scene(registry)
+    shot = await scene.snapshot()
+    capture = await scene.capture(ROLE_CAMERA)
+    x0, y0, x1, y1 = reproject(_object(center=(*CUP.center, TABLE_Z + 25.0)), capture).box
+    settings = PerceptionSettings()
+    cut = Detection("cup", 0.9, box=(x0 + 3.0, y0 + 3.0, x1 - 3.0, y1 - 3.0))
+    whole = Detection("cup", 0.9, box=(x0 - 3.0, y0 - 3.0, x1 + 3.0, y1 + 3.0))
+
+    part = lift_detection(cut, capture, settings)
+    assert part.clipped and part.width < CUP.width - 5.0
+    assert part.to_dict()["clipped"] is True
+    assert LocatedObject.from_mapping(part.to_dict()).clipped is True
+    assert lift_detection(whole, capture, settings).clipped is False
+    assert "clipped" not in lift_detection(whole, capture, settings).to_dict()
+
+    (lifted,), _ = await scene.lift(
+        shot["frame"], [PixelTarget("cup", box=tuple(cut.box))], coords=COORDS_PIXEL
+    )
+    assert lifted.clipped
+    registry.devices[CAMERA_ID].boxes = [SimBox("cup", (320.0, 20.0), 60.0, 30.0, 50.0)]
+    moved = await scene.relocate(scene.object(lifted.object_id))  # through the cut silhouette
+    assert moved.clipped
+
+
+async def test_a_rough_table_under_a_clear_box_does_not_read_as_a_cut(tmp_path: Path) -> None:
+    """A real table stands a rough few millimetres under a camera. Three such
+    readings on a 250-pixel edge flagged a box drawn 17 px clear of its object,
+    so the object's own edge must stand about as tall as the object."""
+    scene = _scene(_calibrated(tmp_path, CUP))
+    await scene.snapshot()
+    capture = await scene.capture(ROLE_CAMERA)
+    x0, y0, x1, y1 = reproject(_object(center=(*CUP.center, TABLE_Z + 25.0)), capture).box
+    frame = capture.frame
+    raw = bytearray(frame.depth)
+    units = memoryview(raw).cast("H")
+    edge = int(x0) - 3  # inside a box drawn 3 px clear of the object
+    for v in range(int(y0) - 3, int(y1) + 3):
+        units[v * frame.width + edge] -= round(8.0 / (frame.depth_scale_m * 1000.0))
+    rough = replace(capture, frame=replace(frame, depth=bytes(raw)))
+    clear = Detection("cup", 0.9, box=(x0 - 3.0, y0 - 3.0, x1 + 3.0, y1 + 3.0))
+    settings = PerceptionSettings()
+    edge_points = base_points(
+        ((edge, v) for v in range(int(y0), int(y1))), rough.frame, rough.camera_to_base, settings
+    )
+    standing = [point for point in edge_points if rough.table.above(point) >= settings.min_height_mm]
+    assert len(standing) >= 3  # what the old rule read as the object reaching the edge
+    assert lift_detection(clear, rough, settings).clipped is False
+
+
+async def test_a_turned_box_cut_over_a_short_stretch_of_one_edge_is_flagged(tmp_path: Path) -> None:
+    """A box drawn for an earlier orientation cuts a turned object over a short
+    stretch of a long edge (run12: 93 of 250 edge pixels stood, 37 %, and the
+    centre read 4 mm towards the seen part). A share of the edge misses that;
+    the object's edge still runs along the cut in a row."""
+    turned = SimBox("bar", center=(300.0, 20.0), length=70.0, width=24.0, height=30.0, yaw_deg=70.0)
+    capture = await _calibrated(tmp_path, turned).devices[CAMERA_ID].capture_rgbd()
+    capture = SceneCapture(capture, Transform.from_pose(Pose(**CAMERA_POSE)), _TABLE)
+    x0, y0, x1, y1 = reproject(
+        _object(center=(*turned.center, TABLE_Z + 15.0), length=70.0, width=24.0, height=30.0, yaw_deg=70.0),
+        capture,
+    ).box
+    cut = 6.0
+    settings = PerceptionSettings()
+    edge = int(x0 + cut)
+    standing = [
+        point
+        for point in base_points(((edge, v) for v in range(int(y0), int(y1))), capture.frame, capture.camera_to_base, settings)
+        if capture.table.above(point) >= settings.min_height_mm
+    ]
+    assert 0 < len(standing) < 0.5 * (int(y1) - int(y0))  # what the share rule let through
+    part = lift_detection(Detection("bar", 0.9, box=(x0 + cut, y0 - 3.0, x1 + 3.0, y1 + 3.0)), capture, settings)
+    assert part.clipped is True
+    whole = lift_detection(Detection("bar", 0.9, box=(x0 - 3.0, y0 - 3.0, x1 + 3.0, y1 + 3.0)), capture, settings)
+    assert whole.clipped is False
+
+
 async def test_a_point_grounding_is_one_surface_point_with_no_extent(tmp_path: Path) -> None:
     registry = _calibrated(tmp_path, CUP)
     registry.devices[LOCATOR_ID].geometry = "point"
@@ -602,6 +711,53 @@ async def test_holding_takes_the_object_off_the_table(tmp_path: Path) -> None:
     with pytest.raises(SkillError):
         scene.grasp(grasp.grasp_id)
     assert scene.release() is not None and scene.held is None
+    # Released without a position: nothing says where it came down, so it stays forgotten.
+    with pytest.raises(SkillError):
+        scene.object(cup.object_id)
+
+
+async def test_a_release_puts_the_object_back_under_the_tcp_under_its_own_id(tmp_path: Path) -> None:
+    clock = _Clock()
+    scene = _scene(_calibrated(tmp_path, CUP), memory=SceneMemory(clock))
+    (cup,) = await scene.locate(["cup"])
+    (grasp, _) = scene.remember_grasps(
+        cup, await _PLANNER.candidates(cup, table=_TABLE, current=_HOME)
+    )
+    scene.hold(HeldObject(obj=cup, width_mm=29.0, since=0.0, grasp=grasp))
+    tcp = Pose(220.0, -90.0, TABLE_Z + 25.0, 180.0, 0.0, 0.0)
+    clock.now += 500.0  # the original sighting is long past its ttl
+
+    assert scene.release(tcp) is not None and scene.held is None
+
+    placed = scene.object(cup.object_id)  # referable again, as the same object
+    assert placed.object_id == cup.object_id and placed.observed_at > 0.0
+    assert placed.center == pytest.approx(
+        (220.0 + cup.center[0] - grasp.grasp.x, -90.0 + cup.center[1] - grasp.grasp.y, TABLE_Z + 25.0),
+        abs=1e-6,
+    )
+    assert (placed.length, placed.width, placed.height) == (cup.length, cup.width, cup.height)
+    with pytest.raises(SkillError):
+        scene.grasp(grasp.grasp_id)  # taken where the object was: a regrasp needs a new proposal
+
+
+def test_a_release_turns_the_object_with_the_tcp_and_wraps_its_axis() -> None:
+    clock = _Clock()
+    memory = SceneMemory(clock)
+    cup = _object(center=(300.0, 20.0, TABLE_Z + 25.0), yaw_deg=10.0)
+    grasp = GraspCandidate(
+        grasp=Pose(310.0, 25.0, TABLE_Z + 25.0, 180.0, 0.0, 0.0), width_mm=29.0, open_mm=40.0,
+        approach_mm=60.0, score=0.9, planner=TOP_DOWN,
+    )
+    memory.add((cup,), {})
+    memory.hold(HeldObject(obj=cup, width_mm=29.0, since=0.0, grasp=grasp))
+
+    memory.release(Pose(200.0, 100.0, TABLE_Z + 10.0, 180.0, 0.0, 90.0))
+
+    (placed,) = memory.objects({}, math.inf)
+    # Offset from the TCP (-10, -5) turned a quarter turn about base z: (5, -10);
+    # the grasp sat at the centre's height, so the centre stays at the TCP's height.
+    assert placed.center == pytest.approx((205.0, 90.0, TABLE_Z + 10.0), abs=1e-6)
+    assert placed.yaw_deg == pytest.approx(-80.0, abs=1e-6)  # 10 + 90, wrapped to the axis
 
 
 # ── Refusals ─────────────────────────────────────────────────────────────────
@@ -620,10 +776,7 @@ async def test_a_moved_camera_stream_is_stale_calibration(tmp_path: Path) -> Non
     assert "calib.handeye" in error.message
 
 
-@pytest.mark.parametrize("drift", [0., 1.])
-async def test_wrist_capture_uses_its_mount_and_checks_capture_drift(
-    tmp_path: Path, drift: float,
-) -> None:
+def _wrist_cell(tmp_path: Path) -> tuple[SkillNodeRegistry, WorkcellSpec]:
     registry = _calibrated(tmp_path, CUP)
     registry.devices["wrist_cam"] = registry.devices[CAMERA_ID]
     spec = _spec(
@@ -640,23 +793,65 @@ async def test_wrist_capture_uses_its_mount_and_checks_capture_drift(
     registry.calibrate("camera.wrist.verify", parameters={
         "p95_mm": .5, "training_disjoint": True, "depends_on": {"camera.wrist": version},
     })
+    return registry, spec
+
+
+async def test_wrist_capture_uses_its_mount_and_reads_the_flange_either_side(tmp_path: Path) -> None:
+    registry, spec = _wrist_cell(tmp_path)
     scene = _scene(registry, spec=spec)
     reads = 0
 
     async def state() -> Any:
         nonlocal reads
         reads += 1
-        return SimpleNamespace(flange=Pose(100. + (drift if reads > 1 else 0.), 200., 300.))
+        return SimpleNamespace(flange=Pose(100., 200., 300.))
 
     scene._motion = SimpleNamespace(state=state)
-    if drift:
-        with pytest.raises(SkillError) as error:
-            await scene.capture("camera.wrist")
-        assert error.value.failure_code == FAILURE_CALIBRATION_STALE
-    else:
-        capture = await scene.capture("camera.wrist")
-        assert capture.camera_to_base.translation == pytest.approx((110., 220., 330.))
-    assert reads == 2
+    capture = await scene.capture("camera.wrist")
+    assert capture.camera_to_base.translation == pytest.approx((110., 220., 330.))
+    assert reads == 2  # a still wrist costs the one frame
+
+
+async def test_a_wrist_still_settling_after_a_move_gets_another_frame(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The firmware's "arrived" precedes the last of a move: the first frame straddles
+    # 1 mm of it and is dropped, the next is taken from where the flange settled.
+    monkeypatch.setattr(perception, "_WRIST_CAPTURE_PAUSE_S", 0.0)
+    registry, spec = _wrist_cell(tmp_path)
+    evidence: dict[str, Any] = {}
+    scene = _scene(registry, spec=spec, evidence=evidence)
+    reads = 0
+
+    async def state() -> Any:
+        nonlocal reads
+        reads += 1
+        return SimpleNamespace(flange=Pose(100. + (1. if reads >= 2 else 0.), 200., 300.))
+
+    scene._motion = SimpleNamespace(state=state)
+    capture = await scene.capture("camera.wrist")
+    assert capture.camera_to_base.translation == pytest.approx((111., 220., 330.))  # the settled flange
+    assert reads == 4
+    assert evidence["perception"]["retry"] == 1 and evidence["perception"]["moved_mm"] == 1.0
+
+
+async def test_a_wrist_that_keeps_moving_is_stale_calibration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(perception, "_WRIST_CAPTURE_PAUSE_S", 0.0)
+    registry, spec = _wrist_cell(tmp_path)
+    evidence: dict[str, Any] = {}
+    scene = _scene(registry, spec=spec, evidence=evidence)
+    reads = 0
+
+    async def state() -> Any:
+        nonlocal reads
+        reads += 1
+        return SimpleNamespace(flange=Pose(100. + reads, 200., 300.))
+
+    scene._motion = SimpleNamespace(state=state)
+    with pytest.raises(SkillError) as error:
+        await scene.capture("camera.wrist")
+    assert error.value.failure_code == FAILURE_CALIBRATION_STALE
+    assert "the wrist moved during camera capture" in error.value.message and "3 frames" in error.value.message
+    assert reads == 2 * perception._WRIST_CAPTURE_ATTEMPTS
+    assert evidence["perception"]["retry"] == perception._WRIST_CAPTURE_ATTEMPTS - 1
 
 
 async def test_missing_table_or_mount_is_missing_calibration(tmp_path: Path) -> None:

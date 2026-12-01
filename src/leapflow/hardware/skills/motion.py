@@ -128,6 +128,14 @@ POLL_S = 0.05
 # the move once the arm is demonstrably still where the command found it for
 # long enough that a real move would have left the tolerance band.
 _REFUSAL_DWELL_S = 1.5
+# A move ends when the arm is inside the channels' tolerance *and* was already
+# there one poll earlier: the firmware's "arrived" and the tolerance band both
+# open while the last millimetres of the trajectory are still running (a 3 mm
+# shift on the Piper went on moving for 0.3 s past it, 2026-12-01), and the first
+# thing a hover does is read a camera that refuses a flange moving more than
+# 0.5 mm under it. One poll is what stillness costs.
+_ARRIVAL_STILL_MM = 0.5
+_ARRIVAL_STILL_DEG = 0.5
 # The control mode a move is commanded in; leaving it means the controller is no
 # longer executing the target, whatever its status word says.
 _CAN_CONTROL = "can"
@@ -693,7 +701,8 @@ class GovernedMotion:
         expires = self._expiry()
         state = await self.state()
         refused_since: float | None = None
-        while not (state.arrived is not False and self._within(commands, flange_target, state)):
+        still = False  # the arm was where it is now one poll ago
+        while not (still and state.arrived is not False and self._within(commands, flange_target, state)):
             # A stop is the run's own verdict and outranks what the arm reports:
             # an emergency stop the caller asked for must not read as a fault.
             self._checkpoint()
@@ -708,13 +717,17 @@ class GovernedMotion:
             if self._clock() >= expires:
                 raise SkillError(
                     FAILURE_TIMEOUT,
-                    "the arm did not reach the target in time",
+                    "the arm did not settle at the target in time" if self._within(commands, flange_target, state)
+                    else "the arm did not reach the target in time",
                     side_effect_state=SIDE_EFFECT_PARTIAL,
                     status=STATUS_HALTED,
                     result={"state": state.to_dict()},
                 )
+            previous = state
             await self._pause(self._poll_s)
             state = await self.state()
+            still = (state.arrived is not False and state.flange.distance_mm(previous.flange) <= _ARRIVAL_STILL_MM
+                     and state.flange.rotation_to_deg(previous.flange) <= _ARRIVAL_STILL_DEG)
         return state
 
     def _raise_if_faulted(self, state: ArmState) -> None:

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping, Sequence
 
 from leapflow.hardware.rgbd import RgbdFrame
-from leapflow.hardware.skills.geometry import Plane, Transform
+from leapflow.hardware.skills.geometry import Plane, Pose, Transform
 from leapflow.hardware.skills.protocol import GraspCandidate, HeldObject, LocatedObject
 
 
@@ -324,8 +324,16 @@ class SceneMemory:
         self._observations.pop(gone, None)
         self._grasps = {k: v for k, v in self._grasps.items() if v[0].object_id != gone}
 
-    def release(self) -> HeldObject | None:
+    def release(self, where: Pose | None = None, *, observed_at: float | None = None) -> HeldObject | None:
+        """The jaws opened. With *where* (the TCP as they opened) the object is
+        back on the table under it, under its own id and dated now: a goal can
+        still confirm it. Without *where* its position is unknown and it is forgotten.
+        """
         held, self._held = self._held, None
+        if held is not None and where is not None:
+            self._objects[held.obj.object_id] = (
+                held.placed(where, self._clock() if observed_at is None else observed_at), self._clock()
+            )
         return held
 
 

@@ -191,7 +191,8 @@ DEFAULT_VISION: Mapping[str, float] = {
 }
 
 GRIPPER_SPEC_KEYS = frozenset(
-    {"max_width_mm", "min_hold_width_mm", "release_margin_mm", "stall_band_mm"}
+    {"max_width_mm", "min_hold_width_mm", "release_margin_mm", "stall_band_mm",
+     "center_deadband_mm", "center_max_mm"}
 )
 DEFAULT_MIN_HOLD_WIDTH_MM = 3.0
 
@@ -244,6 +245,9 @@ def gripper_spec(raw: Any) -> dict[str, float]:
       ``freshness.hold_tolerance_mm``).
     - ``stall_band_mm``: progress toward a target smaller than this counts as
       the jaws having stopped (default: a fraction of the position tolerance).
+    - ``center_deadband_mm`` / ``center_max_mm``: eye-in-hand centring before a
+      close (``motion.sequence`` step ``center``) stops within this far from the
+      jaws' midpoint and never shifts the TCP further than this along the jaws.
     """
     if not isinstance(raw, Mapping):
         raise ValueError("'gripper_spec' must be a mapping")

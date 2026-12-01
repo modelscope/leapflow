@@ -26,8 +26,8 @@ ON_FAIL_HOLD = "hold"
 POSE_OPS = frozenset({OP_MOVE, OP_MOVE_LINEAR})
 COMMON_FIELDS = frozenset({"op", "expect", "on_fail"})
 FIELDS: Mapping[str, frozenset[str]] = {
-    OP_MOVE: frozenset({"pose", "relative", "ref", "offset", "speed_pct", "path"}),
-    OP_MOVE_LINEAR: frozenset({"pose", "relative", "ref", "offset", "speed_pct"}),
+    OP_MOVE: frozenset({"pose", "relative", "ref", "offset", "speed_pct", "path", "center"}),
+    OP_MOVE_LINEAR: frozenset({"pose", "relative", "ref", "offset", "speed_pct", "center"}),
     OP_MOVE_JOINTS: frozenset({"joints", "speed_pct"}),
     OP_GRIPPER: frozenset({"width_mm", "grip", "ref", "effort"}),
     OP_WAIT: frozenset({"seconds"}),
@@ -90,6 +90,9 @@ STEP_SCHEMA: Mapping[str, Any] = {
         "effort": {"type": "number", "minimum": 0},
         "seconds": {"type": "number", "minimum": 0},
         "speed_pct": SPEED_ARG,
+        # center: the camera role that looks at the object between the jaws once
+        # the step has arrived (checked against the bound roles at plan).
+        "center": {"type": "string", "minLength": 3, "maxLength": 40},
         "expect": {
             "type": "string",
             "enum": [EXPECT_HELD, EXPECT_RELEASED, EXPECT_REACHED, EXPECT_NO_CONTACT],
@@ -111,7 +114,9 @@ CARD = (
     "A partial pose must supply at least one coordinate or angle; use relative for offsets. "
     "relative {dx, dy, dz, frame base|tool} from the previous target; or ref "
     "object:oN[.top|.bottom] / grasp:gN.pregrasp|grasp|retreat plus an optional "
-    "offset {dx, dy, dz} in the base frame. Omitted angles keep the previous target's "
+    "offset {dx, dy, dz} in the base frame. Ref targets are measured again before the "
+    "run and a moved object refuses the plan; absolute poses are for declared "
+    "destinations and are not checked against the table. Omitted angles keep the previous target's "
     "orientation. A move may name path: linear|point to ride that path when the arm "
     "declares it (move_linear always rides linear); approach and retreat close to an "
     "object with move_linear, and transit between them with move (a straight line out "
@@ -137,7 +142,16 @@ CARD = (
     "and only that approved selection executes. Dry-run and pre-approval planning read-only recheck "
     "referenced objects; occlusion or missing depth is observation_insufficient, not proof of disappearance. "
     "Execute repeats the workspace check "
-    "from fresh joint state and refuses when the tool or a referenced object moved."
+    "from fresh joint state and refuses when the tool or a referenced object moved. "
+    "center: <camera role, e.g. camera.wrist> on a move that hovers over its ref turns "
+    "the step into closed-loop centring: once there, that camera reads where the object "
+    "sits between the open jaws and the TCP shifts along the jaws (straight, within the "
+    "gripper's centring limits) until it sits on their midpoint, so the close pushes "
+    "nothing; every following step that aims at the hover's footprint (the descent, "
+    "the lift after the close) rides the shift, one going elsewhere does not. "
+    "Plan refuses a center without a later gripper close on the same object. Hover "
+    "high enough that the camera sees the object whole beyond the jaw tips, with the "
+    "jaws open wider than it; the step's result reports each reading and shift."
 )
 
 __all__ = [

@@ -330,6 +330,23 @@ class ReachTracker:
         self._q, self._anchor = trace.q, _between(origin, target, trace.reached)
         self._refuse(origin, target, trace, label, resumed=anchor is not None)
 
+    def probe(self, target: Pose, *, linear: bool, label: str) -> None:
+        """Check a move to *target* the run may make instead of its own, and stay put.
+
+        A step whose target rides a bounded shift (eye-in-hand centring moves it
+        along the jaws) is approved for its extremes, so both are checked here while
+        the tracker keeps following the shift-free target. The joint margin the probe
+        saw is kept -- the arm may get there -- but not the travel: the program does
+        not go both ways.
+        """
+        tcp, q, anchor = self._tcp, self._q, self._anchor
+        travel, observed = self._joint_travel, self._observed_q
+        try:
+            self.move(target, linear=linear, label=label)
+        finally:
+            self._tcp, self._q, self._anchor = tcp, q, anchor
+            self._joint_travel, self._observed_q = travel, observed
+
     @property
     def joints(self) -> Mapping[str, float] | None:
         """Predicted joint endpoint after a successful check; None if unverified."""

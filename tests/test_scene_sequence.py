@@ -11,6 +11,7 @@ failed guard with the step it stopped at.
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -223,6 +224,25 @@ async def test_a_composed_place_releases_and_forgets_the_hold(tmp_path: Path) ->
     assert _gripper_targets(_sim(runtime))[-1] == pytest.approx(70.0)  # the full stroke
     located = await _read(runtime, "perceive.locate", {"queries": ["cup"]})
     assert located.result["held"] is None
+
+
+async def test_a_placed_object_stays_confirmable_after_the_release(tmp_path: Path) -> None:
+    runtime = _cell(tmp_path, CUP)
+    g1 = (await _located_and_proposed(runtime)).result["grasps"][0]
+    await _execute(runtime, await _plan(runtime, PICK))
+    spot = {"x": 220.0, "y": -90.0}
+    await _execute(runtime, await _plan(runtime, [
+        {"op": "move", "pose": {**spot, "z": 150.0}},
+        {"op": "move_linear", "pose": {**spot, "z": g1["grasp"]["z"]}},
+        {"op": "gripper", "grip": "open", "expect": "released"},
+    ]))
+    # The sim has no physics: the cup was set down at the spot.
+    _camera(runtime).boxes[0] = replace(_camera(runtime).boxes[0], center=(spot["x"], spot["y"]))
+
+    confirmed = await _read(runtime, "scene.confirm", {"object": "o1", "at": spot})
+
+    assert confirmed.result["status"] == "success" and confirmed.result["presence"] is True, confirmed
+    assert confirmed.result["planar_mm"] < 3.0  # where the jaws set it down, to a sim pixel or two
 
 
 async def test_an_opening_the_jaws_reach_releases_a_hold_and_logs_its_error(
@@ -564,8 +584,11 @@ NO_LOCATOR_YAML: dict[str, Any] = {
 }
 
 
-def _top_box(box: SimBox, z: float) -> list[float]:
-    """The pixel box the simulated camera sees around *box*'s top face at *z*."""
+def _top_box(box: SimBox, z: float, pad: float) -> list[float]:
+    """The pixel box the simulated camera sees around *box*'s top face at *z*.
+
+    S2 draws a box around the object, not hugging it: one whose object reaches
+    its edge is read as having cut it (``clipped``), so keep *pad* pixels clear."""
     to_camera = Transform.from_pose(Pose(**CAMERA_POSE)).inverse()
     yaw = math.radians(box.yaw_deg)
     corners = []
@@ -576,10 +599,10 @@ def _top_box(box: SimBox, z: float) -> list[float]:
             y = box.center[1] + dx * math.sin(yaw) + dy * math.cos(yaw)
             corners.append(SIM_INTRINSICS.project(to_camera.apply((x, y, z))))
     return [
-        min(u for u, _ in corners),
-        min(v for _, v in corners),
-        max(u for u, _ in corners),
-        max(v for _, v in corners) + 1.0,
+        min(u for u, _ in corners) - pad,
+        min(v for _, v in corners) - pad,
+        max(u for u, _ in corners) + pad,
+        max(v for _, v in corners) + pad,
     ]
 
 
@@ -599,7 +622,7 @@ async def test_grasp_propose_plans_for_a_lifted_object_without_a_locator(
         "perceive.lift",
         {
             "frame": shot.result["frame"],
-            "targets": [{"label": "cup", "box": _top_box(CUP, TABLE_Z + CUP.height)}],
+            "targets": [{"label": "cup", "box": _top_box(CUP, TABLE_Z + CUP.height, pad=4.0)}],
         },
         share_frames=True,
     )
@@ -688,3 +711,55 @@ async def test_automatic_sibling_substitution_is_disclosed_and_configurable(tmp_
     assert all('g1' not in step.get('ref', '') for step in result.args['steps'])
     assert args['steps'][0]['ref'] == 'grasp:g1'
     assert _sim(runtime).batches == [] and len(runtime._plans) == 1
+
+
+# ── Centring on the object from a camera at the hover ────────────────────────
+
+CENTRED = [PICK[0], {"op": "move", "ref": "grasp:g1.pregrasp", "center": "camera"}, *PICK[2:]]
+
+
+async def test_a_center_step_needs_its_camera_bound_and_a_later_close(tmp_path: Path) -> None:
+    runtime = _cell(tmp_path, CUP)
+    await _located_and_proposed(runtime)
+    wrist = [{**step, "center": "camera.wrist"} if index == 1 else step for index, step in enumerate(CENTRED)]
+    unbound = await _refusal(runtime, wrist)
+    assert unbound.failure_code == FAILURE_SKILL_UNAVAILABLE and "'camera.wrist'" in unbound.message
+    no_close = await _refusal(runtime, CENTRED[:3])
+    assert no_close.failure_code == FAILURE_INVALID_ARGS and "close on o1" in no_close.message
+    turned = CENTRED[:4] + [{"op": "move", "pose": {"rx": 90.0, "ry": 0.0, "rz": 0.0}}]
+    attitude = await _refusal(runtime, turned)
+    assert attitude.failure_code == FAILURE_INVALID_ARGS and "attitude" in attitude.message
+    joint = CENTRED[:3] + [{"op": "move_joints", "joints": {"joint.j1.position": 5.0}}, CENTRED[3]]
+    refused = await _refusal(runtime, joint)
+    assert refused.failure_code == FAILURE_INVALID_ARGS and "move_joints" in refused.message
+    second = CENTRED[:2] + [{"op": "move", "ref": "grasp:g1.pregrasp", "center": "camera"}, *CENTRED[2:]]
+    twice = await _refusal(runtime, second)
+    assert twice.failure_code == FAILURE_INVALID_ARGS and "second center" in twice.message
+    assert _sim(runtime).batches == []
+
+
+async def test_a_center_step_reads_at_the_hover_and_its_later_targets_ride_the_shift(
+    tmp_path: Path,
+) -> None:
+    runtime = _cell(tmp_path, CUP)
+    await _located_and_proposed(runtime)
+    plan = await _plan(runtime, [*CENTRED, PLACE[0]])
+    steps = plan.basis["steps"]
+    assert steps[1]["center"] == "camera" and "carry" not in steps[1]
+    assert steps[2]["carry"] is True and steps[4]["carry"] is True  # the descent and the lift
+    assert "carry" not in steps[0] and "carry" not in steps[3]
+    assert "carry" not in steps[5]  # the place is where the tool goes, shift or not
+    assert "centre on the object from camera" in plan.summary
+    assert _sim(runtime).batches == []  # planning never moves
+
+    outcome = await _execute(runtime, plan)
+    assert outcome.status == STATUS_SUCCEEDED, outcome
+    centring = outcome.result["steps"][1]["center"]
+    # The simulated camera looks at a table with no jaws in view: the reading is not
+    # grounded, nothing shifts, and the record says what it saw.
+    assert centring["camera"] == "camera" and centring["shifts"] == []
+    assert len(centring["readings"]) == 1 and centring["status"] == "jaws_not_found", centring
+    assert centring["detail"]
+    assert [move["ee.z"] for move in _moves(_sim(runtime))] == pytest.approx(
+        [target.z + TOOL_LENGTH_MM for target in plan.targets], abs=0.01
+    )

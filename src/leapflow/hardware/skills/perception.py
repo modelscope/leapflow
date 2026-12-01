@@ -37,6 +37,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import time
 from dataclasses import dataclass, fields, replace
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -53,7 +54,7 @@ from leapflow.hardware.model_contract import (
 from leapflow.hardware.rgbd import CameraIntrinsics, FrameSource, RgbdFrame
 from leapflow.hardware.skills.frame_status import FrameStatus
 from leapflow.hardware.skills.frames import FrameGraph
-from leapflow.hardware.skills.geometry import Plane, Transform, Vec3, footprint
+from leapflow.hardware.skills.geometry import Plane, Pose, Transform, Vec3, footprint
 from leapflow.hardware.skills.ports import MotionFacade
 from leapflow.hardware.skills.protocol import (
     FAILURE_CALIBRATION_MISSING,
@@ -86,12 +87,21 @@ CAMERA_FRAME = "camera"
 LOCATOR_MODEL = "locator"
 _MAD_SCALE = 1.4826  # MAD -> standard deviation for normally distributed noise
 _MAD_FLOOR_MM = 2.0  # never trust a spread tighter than the depth noise
+_CLIP_RUN_PX = 3  # consecutive standing pixels along a box edge that say the box cut the object
+_OVERHANG_PX = 6  # standing pixels 2 px outside a mask that say the object continues past it
 # A shared frame is for S2 to point into, and must fit one LHP message.
 _MIN_SNAPSHOT_SIDE = 64
 _MAX_SNAPSHOT_SIDE = 1280
 # How long S2 commonly looks and reasons between two calls; a remembered frame
 # or id that expires sooner forces a fresh look on nearly every reference.
 S2_REASONING_FLOOR_S = 60.0
+# Frames a wrist capture may take when the flange moves under it. The firmware's
+# "arrived" precedes the last fraction of a millimetre of a move, and a frame taken
+# while the flange moves places nothing: it is dropped and another taken after a
+# pause, from wherever the flange then is. A wrist still moving after the last
+# one is reported as the drift it measured.
+_WRIST_CAPTURE_ATTEMPTS = 3
+_WRIST_CAPTURE_PAUSE_S = 0.3
 
 
 @dataclass(frozen=True)
@@ -109,6 +119,8 @@ class PerceptionSettings:
     stands on; a ring reading more than ``max_table_offset_mm`` off the
     calibrated plane is not trusted as that table, and a ring plane tilted more
     than ``max_table_tilt_deg`` from it is read as a pure offset instead.
+    ``clip_margin_px`` is how close to a pixel box's edge what stands inside it
+    may come before the box is read as having cut the object.
 
     ``frame_ttl_s`` is how long a shared frame stays liftable, and
     ``memory_ttl_s`` how long a located id stays referable. Both are sized for
@@ -141,6 +153,7 @@ class PerceptionSettings:
     table_ring_px: float = 16.0
     max_table_offset_mm: float = 30.0
     max_table_tilt_deg: float = 10.0
+    clip_margin_px: float = 2.0
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, float]) -> "PerceptionSettings":
@@ -239,6 +252,89 @@ def lift_box(
     return _lift_pixels(pixels, frame, camera_to_base, table, settings)
 
 
+def box_reaches_edge(
+    box: Sequence[float],
+    frame: RgbdFrame,
+    camera_to_base: Transform,
+    table: Plane,
+    settings: PerceptionSettings,
+    floor: float,
+) -> bool:
+    """Whether what stands inside pixel *box* reaches one of its edges.
+
+    Then the box, not the object, ended the lift: the size is a lower bound and
+    the centre leans towards the seen part, by half of what the box cut off. A
+    grasp placed on that centre comes down on the object (run9: a box drawn for
+    an earlier orientation cut 11 mm off one side of a turned gum box, and the
+    jaws closed on nothing after pushing it 20 mm). Read on the table the lift
+    used, before the outlier test: the points in question are the object's own.
+    *floor* is the height an edge point must stand to count: a real table reads
+    a few millimetres rough under a camera, and such readings on a 250-pixel
+    edge flagged a box drawn 17 px clear of its object. Rough table stands one
+    pixel here and there, never in a row; an object's edge runs along the edge.
+    So the test is a run: `_CLIP_RUN_PX` consecutive standing pixels. A share
+    test missed the box turned from the pixel box's axes -- a 22-mm gum box
+    turned 70 degrees, cut 13 px deep, stood along 93 of 250 edge pixels (37 %)
+    and read 4 mm towards the seen part, which walked the box out of the workcell
+    over several cycles.
+    """
+    x0, y0, x1, y1 = box
+    margin = max(1, int(settings.clip_margin_px))
+    u0, v0 = int(x0), int(y0)
+    u1 = max(u0, min(frame.width - 1, math.ceil(x1) - 1))
+    v1 = max(v0, min(frame.height - 1, math.ceil(y1) - 1))
+    down = range(v0, v1 + 1)
+    across = range(u0, u1 + 1)
+    # Each pixel column (row) inside the margin band is its own line: the run
+    # follows the edge it measures, whichever way the object was turned.
+    lines = [
+        *(((u, v) for v in down) for u in range(u0, min(u1 + 1, u0 + margin))),
+        *(((u, v) for v in down) for u in range(max(u0, u1 - margin + 1), u1 + 1)),
+        *(((u, v) for u in across) for v in range(v0, min(v1 + 1, v0 + margin))),
+        *(((u, v) for u in across) for v in range(max(v0, v1 - margin + 1), v1 + 1)),
+    ]
+    for line in lines:
+        run = longest = 0
+        for point in base_points(line, frame, camera_to_base, settings):
+            run = run + 1 if table.above(point) >= floor else 0
+            longest = max(longest, run)
+        if longest >= _CLIP_RUN_PX:
+            return True
+    return False
+
+
+def mask_overhang(
+    mask: MaskRle,
+    frame: RgbdFrame,
+    camera_to_base: Transform,
+    table: Plane,
+    settings: PerceptionSettings,
+    floor: float,
+) -> int:
+    """How many pixels in the band 2 px outside *mask* stand at least *floor*.
+
+    A remeasure lifts only what lies inside the silhouette of where the object
+    was remembered. An object that slid partly out of it continues past that
+    silhouette, and the band just outside reads its height; an object that
+    stayed reads table there (344 ring pixels over ten frames of a still gum
+    box: none stood). The count is the one measurement that tells a cut from
+    the footprint's own error -- the extents of a still box read 95.7 to
+    101.8 mm over those frames, so a lost extent alone says nothing. The band
+    starts 2 px out, past an edge the depth reads a pixel or two long.
+    """
+    around = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+    inside = set(mask.foreground())
+
+    def grown(pixels: set[tuple[int, int]]) -> set[tuple[int, int]]:
+        return pixels | {(u + du, v + dv) for u, v in pixels for du, dv in around}
+
+    band = grown(grown(inside)) - grown(inside)
+    pixels = sorted((u, v) for u, v in band if 0 <= u < frame.width and 0 <= v < frame.height)
+    return sum(
+        1 for point in base_points(pixels, frame, camera_to_base, settings) if table.above(point) >= floor
+    )
+
+
 def lift_point(
     point: Sequence[float],
     frame: RgbdFrame,
@@ -333,12 +429,21 @@ def lift_detection(
     # Measured against the table this view saw, placed on the one the arm touched.
     x, y, _ = located.center
     offset = None if viewed is None else viewed.height(x, y) - table.height(x, y)
+    # The object's own edge stands about as tall as the object; the table under a
+    # real camera stands a rough few millimetres, which must not read as an edge.
+    # A mask is the silhouette itself: what it cut shows in the ring outside it.
+    floor = max(settings.min_height_mm, 0.5 * located.height)
+    if detection.geometry == GEOMETRY_MASK:
+        clipped = mask_overhang(detection.mask, frame, mount, seen, settings, floor) >= _OVERHANG_PX  # type: ignore[arg-type]
+    else:
+        clipped = box_reaches_edge(detection.box, frame, mount, seen, settings, floor)  # type: ignore[arg-type]
     return replace(
         located,
         center=(x, y, table.height(x, y) + located.height / 2.0),
         geometry=detection.geometry,
         camera=capture.camera,
         table_offset_mm=offset,
+        clipped=clipped,
     )
 
 
@@ -376,10 +481,18 @@ def describe(
     observed_at: float,
     top_quantile: float,
 ) -> LocatedObject:
-    """The oriented box of *points* resting on *table* (``object_id`` left empty)."""
-    shape = footprint(points)
+    """The oriented box of *points* resting on *table* (``object_id`` left empty).
+
+    The footprint is read from the upper half of what stands there: what stands
+    lower may be the table seen through depth noise or a tilted view of it, and
+    one such cluster past an edge widens the box and drags its middle -- the
+    centre every remeasure is judged by -- half way towards it. A box's top face
+    carries its whole outline and a round object still reads its equator.
+    """
     heights = sorted(table.above(p) for p in points)
     height = heights[round(top_quantile * (len(heights) - 1))]
+    upper = [p for p in points if table.above(p) >= height / 2.0] or list(points)
+    shape = footprint(upper)
     x, y = shape.center
     bottom = table.height(x, y)
     return LocatedObject(
@@ -612,8 +725,8 @@ class WorkcellScene:
     def hold(self, held: HeldObject) -> None:
         self._memory.hold(held)
 
-    def release(self) -> HeldObject | None:
-        return self._memory.release()
+    def release(self, where: Pose | None = None) -> HeldObject | None:
+        return self._memory.release(where, observed_at=None if where is None else time.time())
 
     # ── GraspSensing ──
 
@@ -707,29 +820,47 @@ class WorkcellScene:
                 "the workspace was calibrated without the table; run calib.workspace with "
                 "table_z or table_points",
             )
+        camera_to_flange = mount
         flange = None
         if mount is not None and self._frames.parent(role) == "flange":
             flange = (await self._motion.state()).flange
-            mount = Transform.from_pose(flange).compose(mount)
-        try:
-            # Resolved under the device lock, not before it: a preview release waiting on
-            # the same lock may otherwise close the camera between lookup and capture.
-            async with self._registry.device_io(camera):
-                source = await self._transport(camera, FrameSource, "an RGB-D camera")
-                if after_monotonic is None:
-                    frame = await source.capture_rgbd()
-                else:
-                    frame = await bounded_capture(source.capture_rgbd)(after_monotonic)
-        except TransportError as exc:
-            raise SkillError(
-                FAILURE_DEVICE_FAULT, f"camera {camera!r} capture failed: {exc}"
-            ) from exc
-        if flange is not None:
+            mount = Transform.from_pose(flange).compose(camera_to_flange)
+        attempts = 0
+        while True:
+            try:
+                # Resolved under the device lock, not before it: a preview release waiting on
+                # the same lock may otherwise close the camera between lookup and capture.
+                async with self._registry.device_io(camera):
+                    source = await self._transport(camera, FrameSource, "an RGB-D camera")
+                    if after_monotonic is None:
+                        frame = await source.capture_rgbd()
+                    else:
+                        frame = await bounded_capture(source.capture_rgbd)(after_monotonic)
+            except TransportError as exc:
+                raise SkillError(
+                    FAILURE_DEVICE_FAULT, f"camera {camera!r} capture failed: {exc}"
+                ) from exc
+            if flange is None:
+                break
             after = (await self._motion.state()).flange
             limits = self._spec.grasp_verify
-            if (flange.distance_mm(after) > limits["capture_drift_mm"]
-                    or flange.rotation_to_deg(after) > limits["capture_drift_deg"]):
-                raise SkillError(FAILURE_CALIBRATION_STALE, "the wrist moved during camera capture")
+            moved_mm, moved_deg = flange.distance_mm(after), flange.rotation_to_deg(after)
+            if moved_mm <= limits["capture_drift_mm"] and moved_deg <= limits["capture_drift_deg"]:
+                break
+            attempts += 1
+            if attempts >= _WRIST_CAPTURE_ATTEMPTS:
+                raise SkillError(
+                    FAILURE_CALIBRATION_STALE,
+                    f"the wrist moved during camera capture ({moved_mm:.1f} mm, {moved_deg:.2f} deg "
+                    f"across each of {attempts} frames)",
+                )
+            self._note("perception", {
+                "wrist_capture": role, "retry": attempts,
+                "moved_mm": round(moved_mm, 2), "moved_deg": round(moved_deg, 2),
+            })
+            await asyncio.sleep(_WRIST_CAPTURE_PAUSE_S)
+            flange = (await self._motion.state()).flange
+            mount = Transform.from_pose(flange).compose(camera_to_flange)
         if mount is not None:
             self._check_intrinsics(frame.intrinsics, role=role)
         return SceneCapture(frame, mount, table, camera=role)

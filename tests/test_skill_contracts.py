@@ -66,6 +66,9 @@ _ALLOWED = {
     "leapflow.hardware.skills.ball",
     # Typed frame diagnoses (statuses, accuracies): pure contract values, no device.
     "leapflow.hardware.skills.frame_status",
+    # Eye-in-hand centring maths -- a frame, a camera mount and a TCP in, an offset
+    # out -- numpy over pixels, no transport, no device, no registry.
+    "leapflow.hardware.skills.grasp_centering",
 }
 # A builtin skill may split itself into private sibling modules (``_name.py``);
 # each of them is held to this same rule by the test below.
@@ -157,6 +160,7 @@ def test_builtin_skills_satisfy_the_protocol_with_unique_ids() -> None:
         "grasp.verify",
         "grasp.inspect",
         "grasp.evidence",
+        "scene.confirm",
     }
     assert all(skill.spec.effect in (EFFECT_ACTUATE, EFFECT_READ) for skill in found)
 

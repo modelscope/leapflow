@@ -237,6 +237,16 @@ class Settings:
     # says when an observation becomes meaningful, not when a servo has arrived:
     # judging a slow move by it alone reports a correct write as contradicted.
     hardware_write_verification_follow_s: float = 10.0
+    # How many times a hardware task loop (a recipe that observes, decides, acts and
+    # confirms) may start a new cycle inside one approved envelope. 1 is today's
+    # behaviour: one attempt, then the verdict goes back to the model. A higher
+    # budget lets a stale plan or an unmet goal be re-decided from a fresh
+    # observation without another turn, never replaying a plan that may have moved
+    # anything.
+    hardware_loop_max_attempts: int = 1
+    # Wall-clock bound of one hardware task loop across all its attempts; 0 bounds
+    # it by attempts alone.
+    hardware_loop_max_duration_s: float = 0.0
     # Continuous sampling for channels that declare a sample rate.
     hardware_stream_enabled: bool = True
     # Per-channel ring buffer depth for raw samples. Raw readings never enter the
@@ -1569,6 +1579,12 @@ def _build_settings_from_env(
     hardware_write_verification_follow_s = float(
         os.getenv("LEAPFLOW_HARDWARE_WRITE_VERIFICATION_FOLLOW_S", "10") or 10.0
     )
+    hardware_loop_max_attempts = max(
+        1, int(os.getenv("LEAPFLOW_HARDWARE_LOOP_MAX_ATTEMPTS", "1") or 1)
+    )
+    hardware_loop_max_duration_s = max(
+        0.0, float(os.getenv("LEAPFLOW_HARDWARE_LOOP_MAX_DURATION_S", "0") or 0.0)
+    )
     hardware_stream_enabled = os.getenv(
         "LEAPFLOW_HARDWARE_STREAM_ENABLED", "1"
     ).strip().lower() in ("1", "true", "yes")
@@ -2202,6 +2218,8 @@ def _build_settings_from_env(
         hardware_degradation_actions_enabled=hardware_degradation_actions_enabled,
         hardware_sensor_loss_debounce_s=hardware_sensor_loss_debounce_s,
         hardware_write_verification_follow_s=hardware_write_verification_follow_s,
+        hardware_loop_max_attempts=hardware_loop_max_attempts,
+        hardware_loop_max_duration_s=hardware_loop_max_duration_s,
         hardware_stream_enabled=hardware_stream_enabled,
         hardware_stream_ring_capacity=hardware_stream_ring_capacity,
         hardware_persist_readings=hardware_persist_readings,

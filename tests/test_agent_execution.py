@@ -2651,6 +2651,47 @@ async def test_delayed_memory_sync_retains_originating_turn_and_workspace(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_post_turn_review_persists_a_measured_verdict_and_marks_the_episode_verified(tmp_path):
+    from dataclasses import replace as dc_replace
+    from leapflow.llm.base import LLMChatResponse, ToolCallInfo
+    from leapflow.memory.providers.evolution import EvolutionMemoryProvider
+
+    llm = _OwnedCaptureLLM([
+        LLMChatResponse(content="", tool_calls=[ToolCallInfo(id="read", name="time_get", arguments={})]),
+        "answer",
+    ])
+    engine, semantic = _owned_engine(tmp_path, llm, evolution=EvolutionMemoryProvider())
+    engine._settings = replace(engine._settings, agent_admission_policy="legacy")
+    try:
+        assert await engine.run("Get the current time") == "answer"
+        outcome = engine._last_turn_outcome
+        (record,) = outcome.executions
+        verdict = {"status": "success", "confidence": 0.9, "deviation": 2.3, "detail": "o1 success (2.3 mm from the goal)",
+                   "measurement": {"gripper_mm": 1.0}}
+        measured = dc_replace(record, result={"ok": True, "status": "succeeded", "measured_task_outcome": "verified",
+                                              "verdict": verdict})
+        await engine._learning_bridge._post_turn_review(dc_replace(outcome, executions=(measured,)))
+        episode = next(iter(engine._evolution._episodes.values()))
+        assert episode.context["task_usefulness"] == "verified"
+        assert episode.context["measured_verdicts"] == [{"tool": "time_get", "status": "success", "confidence": 0.9,
+                                                         "deviation": 2.3,
+                                                         "detail": "o1 success (2.3 mm from the goal)"}]
+
+        # An unmet goal that was measured is ground truth too; the model's claim alone is not.
+        engine._evolution._episodes.clear()
+        unmet = {"ok": True, "status": "goal_not_met", "measured_task_outcome": "unverified",
+                 "verdict": {"status": "failure", "confidence": 0.8, "deviation": 40.0, "detail": "o1 failure"}}
+        failed = dc_replace(record, result=unmet)
+        await engine._learning_bridge._post_turn_review(dc_replace(outcome, executions=(failed,)))
+        episode = next(iter(engine._evolution._episodes.values()))
+        assert episode.context["task_usefulness"] == "unverified"
+        assert episode.context["measured_verdicts"][0]["status"] == "failure"
+    finally:
+        await engine.drain_background()
+        semantic.close()
+
+
+@pytest.mark.asyncio
 async def test_delayed_review_and_event_use_captured_outcome_and_owned_lifecycle(tmp_path, monkeypatch):
     from leapflow.llm.base import LLMChatResponse, ToolCallInfo
     from leapflow.memory.providers.evolution import EvolutionMemoryProvider

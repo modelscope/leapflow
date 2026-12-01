@@ -298,6 +298,18 @@ _FIELD_DESCRIPTIONS = {
         "slow move judged by it alone looks contradicted. Read when the verification "
         "coordinator is built, so a change needs a daemon restart."
     ),
+    "hardware.loop_max_attempts": (
+        "How many cycles a hardware task loop (observe, decide, act, confirm) may start "
+        "inside one approved envelope. 1 is a single attempt whose verdict goes back to "
+        "the model; a higher budget lets a refused plan or an unmet goal be re-decided "
+        "from a fresh observation, never replayed. Read when a recipe plugin is built, "
+        "so a change needs a daemon restart."
+    ),
+    "hardware.loop_max_duration_s": (
+        "Wall-clock bound of one hardware task loop across all its attempts; 0 bounds "
+        "it by the attempt count alone. Read when a recipe plugin is built, so a "
+        "change needs a daemon restart."
+    ),
     "hardware.stream_enabled": (
         "Sample channels that declare a sample rate. Sampling loops start during "
         "initialization, so a change needs a daemon restart."

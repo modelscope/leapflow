@@ -28,8 +28,18 @@ model must never be trusted with:
   approval (``_sequence_guards.ReleaseRule``). The outcome names the step,
   what it targeted and what was observed.
 - **Holding.** Closing on a referenced grasp or object records it as held;
-  opening releases it; a held width that drifts beyond the declared tolerance
-  forgets it -- so the next plan starts from what the jaws report.
+  opening puts it back on the table under the TCP, under its own id, so a goal
+  can confirm it with a camera; a held width that drifts beyond the declared
+  tolerance forgets it -- so the next plan starts from what the jaws report.
+- **Centring.** A hover step may name a camera (``center``): once there, the
+  camera reads where the object sits between the open jaws and the TCP shifts
+  along the jaws -- by the reading, then by what the object's image answered,
+  so the scale comes from the response and not from the mount -- until it sits
+  on the jaws' midpoint. Plan approved the hover and every step aiming at its
+  footprint -- the descent, the lift after the close -- at both extremes of the
+  shift, and those steps ride it; a step going elsewhere does not. The close then
+  records where the jaws actually are. A reading that saw nothing moves nothing
+  and says so.
 """
 
 from __future__ import annotations
@@ -40,8 +50,11 @@ from dataclasses import replace
 from typing import Any, Mapping, Sequence
 
 from leapflow.hardware.skills.builtin._sequence_planner import prepare as prepare_sequence
+from leapflow.hardware.skills.grasp_centering import (
+    centering_limits, measure_centering, shift_limit,
+)
 from leapflow.hardware.skills.builtin._observation_gate import require_observation
-from leapflow.hardware.skills.ports import PreparedPlanning
+from leapflow.hardware.skills.ports import PATH_LINEAR, PreparedPlanning
 
 from leapflow.hardware.skills.builtin._sequence_guards import (
     ReleaseRule,
@@ -95,6 +108,13 @@ def _fmt(pose: Pose) -> str:
 # including whatever rounding the plan's JSON round trip applied.
 _SAME_ATTITUDE_DEG = 0.05
 
+# Centring shifts: the first goes by the reading's own scale, the next by the
+# response the first produced; a third only settles a reading that moved.
+_CENTER_ROUNDS = 3
+# A shift shorter than this cannot be read back off the image: the response is
+# taken from larger shifts alone.
+_CENTER_PROBE_MM = 2.0
+
 
 # ── Execute ──────────────────────────────────────────────────────────────────
 
@@ -117,15 +137,18 @@ class _Run:
         }
         self._tolerance = float(ctx.workcell.freshness["hold_tolerance_mm"])
         self._min_hold = float(ctx.workcell.gripper_spec["min_hold_width_mm"])
+        self._deadband, self._center_max = centering_limits(ctx.workcell.gripper_spec)
         self.state = state
         self.jaw = state.gripper_mm
         held = ctx.scene.held
         self._grip = None if held is None else held.width_mm  # width the jaws closed at
         self._target: Pose | None = state.tcp
+        self._shift: tuple[float, float, float] | None = None  # the centring shift later steps ride
         self._gripped: GripperResult | None = None
         self._released: bool | None = None
         self._release_from: float | None = None
         self._release_at: float | None = None
+        self._centring: dict[str, Any] | None = None  # the centring under way, reported if the step fails
         self.log: list[dict[str, Any]] = []
 
     async def step(self, index: int, step: Mapping[str, Any]) -> None:
@@ -135,14 +158,18 @@ class _Run:
         self._released = None
         self._release_from = None
         self._release_at = None
+        self._centring = None
+        centring: dict[str, Any] | None = None
         if op in POSE_OPS:
-            target = Pose.from_mapping(step["pose"])
+            target = self._shifted(step, Pose.from_mapping(step["pose"]))
             moved = await self._ctx.motion.move_tcp(
                 target, speed_pct=self._speed(step), path=step["path"],
                 carried_from=self._carried_from(target),
             )
             self._observed(moved.state)
             self._target = target
+            if step.get("center"):
+                centring = await self._center(step)
         elif op == OP_MOVE_JOINTS:
             moved = await self._ctx.motion.move_joints(step["joints"], speed_pct=self._speed(step))
             self._observed(moved.state)
@@ -154,8 +181,100 @@ class _Run:
             self._observed(await self._ctx.motion.state())
         if op == OP_GRIPPER and step["expect"] == EXPECT_REACHED:
             self._observed(await self._ctx.motion.state())
-        self.log.append(self._entry(index, op))
+        entry = self._entry(index, op)
+        if centring is not None:
+            entry["center"] = centring
+        self.log.append(entry)
         self._guard(index, step, before)
+
+    def _shifted(self, step: Mapping[str, Any], target: Pose) -> Pose:
+        """A target that rides the centring shift, as plan approved its extremes."""
+        shift = self._shift
+        if shift is None or not step.get("carry"):
+            return target
+        return target.translated(*shift)
+
+    async def _center(self, step: Mapping[str, Any]) -> dict[str, Any]:
+        """Shift the TCP along the jaws until the object sits on their midpoint.
+
+        Read from the step's camera at the TCP the step arrived at, so the step is
+        the hover above the grasp. The first shift is the reading's estimate, on
+        the camera's focal length over the object's range; the object's image
+        answers it, and that response -- pixels per millimetre, the same whatever
+        the depth said -- is offered to the next readings as their scale, which
+        take it only while it agrees with the depth's: over a few millimetres the
+        image's jitter is a large part of the answer. The response is taken
+        against the first reading, so its baseline grows with every shift instead
+        of resting on the last few millimetres. A reading that is not grounded, or
+        a shift with no room, ends the centring; what moved and what was seen is
+        returned.
+        """
+        role = str(step["center"])
+        record: dict[str, Any] = {"camera": role, "readings": [], "shifts": []}
+        self._centring = record
+        obj = self._objects.get(step.get("object") or "")
+        if self.jaw is None:
+            return {**record, "status": "unread_jaws", "detail": "the gripper width is unreadable"}
+        hover = self.state.tcp
+        jaws = tuple(hover.rotation[i][0] for i in range(3))  # tool X: the jaws lie along it
+        response: float | None = None  # px per mm along the jaws, from the shifts so far
+        origin_px = 0.0  # the first reading: every later answer is measured against it
+        travel = 0.0  # what the shifts executed along the jaws since then
+        target = hover
+        record["status"] = "unconverged"
+        for index in range(_CENTER_ROUNDS + 1):
+            capture = await self._ctx.scene.capture(role)
+            # The frame was taken where the flange settled, which a move's last report
+            # can miss by a fraction of a millimetre: read the arm as it was for it.
+            self._observed(await self._ctx.motion.state())
+            reading = measure_centering(
+                capture.frame, capture.camera_to_base, self.state.tcp, open_mm=self.jaw,
+                expected_width_mm=None if obj is None else obj.width,
+                deadband_mm=self._deadband, max_mm=self._center_max,
+                object_z_mm=None if obj is None else obj.center[2] - obj.height / 2.0,
+                object_height_mm=None if obj is None else obj.height,
+                scale_px_per_mm=response,
+            )
+            record["readings"].append({**reading.to_dict(), "frame": capture.frame.sequence})
+            if not reading.measured:
+                record.update(status=reading.status, detail=reading.detail)
+                break
+            if not index:
+                origin_px = reading.offset_px
+            else:
+                # The jaws are fixed in the image, so the object's pixels moved by
+                # the shifts alone; an answer of the wrong sign is no answer. The
+                # object's image moving per millimetre is its own scale: a reading
+                # measured at it places the object against the midpoint with the
+                # parallax of the two ranges already taken out.
+                moved_px = origin_px - reading.offset_px
+                if abs(travel) >= _CENTER_PROBE_MM and moved_px * travel > 0:
+                    response = moved_px / travel
+                    record["response_px_per_mm"] = round(response, 3)
+            if abs(reading.raw_mm) <= self._deadband:
+                record.update(status="centered", detail=reading.detail)
+                break
+            if index == _CENTER_ROUNDS:
+                record["detail"] = reading.detail
+                break
+            room = shift_limit(self.jaw, reading.width_mm, self._center_max)
+            if room < self._deadband:  # a shift within the noise is no shift
+                record.update(status="no_room", detail=reading.detail)
+                break
+            shift = math.copysign(min(abs(reading.raw_mm), room), reading.raw_mm)
+            tcp = self.state.tcp
+            target = tcp.translated(*(shift * axis for axis in jaws))
+            moved = await self._ctx.motion.move_tcp(
+                target, speed_pct=self._speed(step), path=PATH_LINEAR,
+                carried_from=self._carried_from(target),
+            )
+            self._observed(moved.state)
+            executed = sum((self.state.tcp.position[i] - tcp.position[i]) * jaws[i] for i in range(3))
+            record["shifts"].append(round(executed, 2))
+            travel += executed
+        self._shift = tuple(self.state.tcp.position[i] - hover.position[i] for i in range(3))
+        self._target = target
+        return record
 
     def _carried_from(self, target: Pose) -> Pose | None:
         """The previous target when this step keeps its attitude instead of stating one.
@@ -227,7 +346,8 @@ class _Run:
         if released:
             self._grip = None
             if scene.held is not None:
-                scene.release()
+                # The jaws did not move while opening: this TCP is where the object was set down.
+                scene.release(self.state.tcp)
             return
         closing = before is None or result.target_mm < before - self._tolerance
         grasped = held_width is None and closing and result.blocked
@@ -235,8 +355,12 @@ class _Run:
             self._grip = result.width_mm
             obj = self._objects.get(step.get("object") or "")
             if obj is not None:
+                # Where the jaws closed is where the object is: a centring shift
+                # moved it off the planned pose, and the return leg must aim here.
                 grasp = self._grasps.get(step.get("grasp") or "")
-                scene.hold(HeldObject(obj, result.width_mm, time.time(), grasp))
+                at = self.state.tcp
+                scene.hold(HeldObject(replace(obj, center=(at.x, at.y, obj.center[2])), result.width_mm,
+                                      time.time(), None if grasp is None else replace(grasp, grasp=at)))
 
     def _guard(self, index: int, step: Mapping[str, Any], before: float | None) -> None:
         expect = step["expect"]
@@ -305,7 +429,7 @@ class MotionSequence:
 
     spec = SkillSpec(
         skill_id="motion.sequence",
-        version="1.5.0",
+        version="1.6.0",
         card=CARD,
         args_schema={
             "type": "object",
@@ -409,7 +533,11 @@ class MotionSequence:
             try:
                 await run.step(index, step)
             except SkillError as error:
+                # What ran before the failure is the evidence of where the arm was left:
+                # the steps that completed and the centring that was under way.
                 error.result = {**error.result, "step": index, "completed": index - 1}
+                if run.log or run._centring is not None:
+                    error.result = {**error.result, "steps": run.log, "center": run._centring}
                 raise
         held = ctx.scene.held
         return SkillOutcome.succeeded(

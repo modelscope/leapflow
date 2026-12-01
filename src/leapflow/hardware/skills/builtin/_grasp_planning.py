@@ -69,6 +69,17 @@ async def propose(ctx: SkillContext, plan: SkillPlan) -> SkillOutcome:
 async def _propose(ctx: SkillContext, plan: SkillPlan, deadline: float) -> SkillOutcome:
     basis = await ctx.planning_basis()
     obj = ctx.scene.object(plan.args["object"])
+    if obj.clipped:
+        raise SkillError(
+            FAILURE_OBSERVATION_INSUFFICIENT,
+            f"{obj.object_id} is cut by its pixel box: what stands in it reaches an edge, so its "
+            "centre and width are not the object's and a grasp on them comes down on it; widen "
+            "the box and lift it again",
+            result={
+                "object": obj.to_dict(),
+                "next": ["perceive.snapshot", "perceive.lift with a box around the whole object"],
+            },
+        )
     table = ctx.frames.table
     if table is None:
         raise SkillError(FAILURE_CALIBRATION_MISSING,

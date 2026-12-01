@@ -7,12 +7,13 @@ import math
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Mapping, Sequence
 
+from leapflow.hardware.skills.grasp_centering import centering_limits
 from leapflow.hardware.skills.builtin._sequence_guards import ReleaseRule, current_hold
 from leapflow.hardware.skills.builtin._sequence_schema import (
     COMMON_FIELDS, EXPECT_REACHED, EXPECT_RELEASED, EXPECTS, FIELDS, GRASP_POINTS,
     OBJECT_POINTS, ON_FAIL_STOP, OP_GRIPPER, OP_MOVE_JOINTS, OP_MOVE_LINEAR, POSE_OPS,
 )
-from leapflow.hardware.skills.geometry import Plane, Pose, mat_vec, tool_cone_deg
+from leapflow.hardware.skills.geometry import Mat3, Plane, Pose, mat_vec, tool_cone_deg
 from leapflow.hardware.skills.ports import (
     PATH_DEFAULT, PATH_LINEAR, PATH_POINT, SkillContext, MotionGeometry,
     Evaluation, FrozenJoints, PlanningCheckpoint, PreparedPlanning, encoded,
@@ -56,6 +57,13 @@ def _fmt(pose: Pose) -> str:
     return f"({pose.x:.0f}, {pose.y:.0f}, {pose.z:.0f}) mm"
 
 
+# A step that rides a centring shift keeps the centring step's attitude this closely.
+_SAME_ATTITUDE_DEG = 0.05
+# A step aims at the centring footprint when its target stands this close to the
+# hover's x and y: the descent before the close, the lift after it.
+_FOOTPRINT_MM = 1.0
+
+
 def _listed(step: Mapping[str, Any]) -> str:
     expect = step["expect"]
     if not expect:
@@ -84,9 +92,13 @@ class PlanningCell:
     has_gripper: bool
     gripper_json: str
     freshness_json: str
+    cameras: frozenset[str] = frozenset()  # every bound camera role
 
     def role(self, name: str) -> str:
         return "gripper" if name == "gripper" and self.has_gripper else ""
+
+    def camera(self, role: str) -> bool:
+        return role in self.cameras
 
     @property
     def gripper_spec(self) -> Mapping[str, float]:
@@ -151,6 +163,18 @@ class _Planner:
         self.grasps: dict[str, GraspCandidate] = {}
         self.targets: list[Pose] = []
         self.problems: list[dict[str, Any]] = []
+        # Centring in force: the step that centres, the object it centres on and
+        # the hover it centres at; ``_closed`` once a step has closed on that object.
+        self._centring: tuple[int, str, Pose] | None = None
+        self._closed = False
+        self._center_max = centering_limits(ctx.workcell.gripper_spec)[1]
+
+    @property
+    def pending_center(self) -> tuple[int, str] | None:
+        """A ``center`` no later step has closed on: ``(step, object)``."""
+        if self._centring is None or self._closed:
+            return None
+        return (self._centring[0], self._centring[1])
 
     def resolve(self, index: int, step: Mapping[str, Any]) -> dict[str, Any]:
         self._ctx.motion.check()
@@ -166,15 +190,81 @@ class _Planner:
             resolved["speed_pct"] = float(step["speed_pct"])
         if op in POSE_OPS:
             resolved.update(self._move(index, step))
+            if "center" in step:
+                resolved["center"] = self._center(index, step, resolved)
+            elif self._centring is not None:
+                self._carry(index, step, resolved)
         elif op == OP_MOVE_JOINTS:
+            if self._centring is not None and not self._closed:
+                raise _invalid(index, "no move_joints between a center and its close: the shift rides pose targets")
             resolved.update(self._move_joints(index, step))
         elif op == OP_GRIPPER:
             resolved.update(self._gripper(index, step))
+            self._closed = self._closed or self._closes(resolved)
         else:
             resolved.update(self._wait(index, step))
         if expect == EXPECT_REACHED and self._previous is None:
             raise _invalid(index, "expect reached needs a known TCP target")
         return resolved
+
+    def _center(self, index: int, step: Mapping[str, Any], entry: Mapping[str, Any]) -> str:
+        """``center`` names a camera role; the step must hover over the object a later
+        step closes on, and every pose target that aims at that hover's footprint --
+        the descent, the lift -- rides a shift of up to the gripper's centring limit
+        along this step's jaws."""
+        role = str(step["center"])
+        if self._centring is not None and not self._closed:
+            raise _invalid(index, "a second center: the first is still in force until its close")
+        if not entry.get("object"):
+            raise _invalid(index, "center needs a ref to the object or grasp it centres on")
+        if not self._ctx.workcell.camera(role):
+            raise SkillError(FAILURE_SKILL_UNAVAILABLE,
+                             f"step {index}: this workcell binds no camera role {role!r}")
+        if PATH_LINEAR not in self._ctx.motion.paths:
+            raise SkillError(FAILURE_SKILL_UNAVAILABLE,
+                             f"step {index}: centring shifts straight, and this arm declares no linear path")
+        target = Pose.from_mapping(entry["pose"])
+        self._centring = (index, str(entry["object"]), target)
+        self._closed = False
+        self._probe_extremes(index, step, target, target.rotation)
+        return role
+
+    def _carry(self, index: int, step: Mapping[str, Any], resolved: dict[str, Any]) -> None:
+        """A pose step aiming at the centring footprint rides the centring shift: the
+        descent before the close, the lift after it. A step going elsewhere -- the
+        place -- does not: the shift belongs to the grasp, not to the tool."""
+        _, _, hover = self._centring  # type: ignore[misc]
+        target = Pose.from_mapping(resolved["pose"])
+        if abs(target.x - hover.x) > _FOOTPRINT_MM or abs(target.y - hover.y) > _FOOTPRINT_MM:
+            return
+        if target.rotation_to_deg(hover) > _SAME_ATTITUDE_DEG:
+            raise _invalid(index, "a move to the centred footprint must keep the centring step's attitude")
+        resolved["carry"] = True
+        self._probe_extremes(index, step, target, hover.rotation)
+
+    def _closes(self, entry: Mapping[str, Any]) -> bool:
+        return (self._centring is not None and entry.get("object") == self._centring[1]
+                and entry.get("width_mm") == 0.0)
+
+    def _probe_extremes(self, index: int, step: Mapping[str, Any], target: Pose,
+                        rotation: Mat3) -> None:
+        """Check the target shifted to either extreme of the centring limit, as the
+        run may execute it; the shift itself is along *rotation*'s tool X."""
+        try:
+            for sign in (1.0, -1.0):
+                extreme = target.translated(*mat_vec(rotation, (sign * self._center_max, 0.0, 0.0)))
+                self._check_target(step, extreme)
+                self.reach.probe(extreme, linear=True, label=f"step {index} centring")
+        except SkillError as error:
+            if error.failure_code not in {FAILURE_UNREACHABLE, FAILURE_OUT_OF_WORKSPACE}:
+                raise
+            self.collect_problem(index, error)
+
+    def _check_target(self, step: Mapping[str, Any], target: Pose) -> None:
+        if self._commands_attitude(step) or self._previous is None:
+            self._ctx.motion.check_target(target)
+        else:
+            self._ctx.motion.check_carried_target(target, self._previous)
 
     def _move(self, index: int, step: Mapping[str, Any]) -> dict[str, Any]:
         given = [name for name in ("pose", "relative", "ref") if name in step]
@@ -196,12 +286,7 @@ class _Planner:
             target, entry["object"], entry["grasp"] = self._referenced(index, step)
             text = f"to {step['ref']} at {_fmt(target)}"
         try:
-            if self._commands_attitude(step) or self._previous is None:
-                self._ctx.motion.check_target(target)
-            else:
-                # The attitude is carried over, not commanded: the cone may not be
-                # used to forbid leaving a posture the program never chose.
-                self._ctx.motion.check_carried_target(target, self._previous)
+            self._check_target(step, target)
             self.reach.move(target, linear=self._linear(path), label=f"step {index}")
         except SkillError as error:
             if error.failure_code not in {FAILURE_UNREACHABLE, FAILURE_OUT_OF_WORKSPACE}:
@@ -211,6 +296,8 @@ class _Planner:
         self._joint_state = None
         self.targets.append(target)
         verb = "move" if path == PATH_DEFAULT else f"move {path}"
+        if "center" in step:
+            verb += f", then centre on the object from {step['center']}"
         return {**entry, "pose": target.to_dict(), "text": f"{verb} {text}"}
 
     @staticmethod
@@ -471,6 +558,9 @@ class SequenceJob:
             raise SkillError(first["failure_code"], "; ".join(p["error"] for p in planner.problems),
                 result={**{k: v for k, v in first.items() if k not in {"failure_code", "error"}},
                         "problems": planner.problems})
+        pending = planner.pending_center
+        if pending is not None:
+            raise _invalid(pending[0], f"center needs a later gripper close on {pending[1]}")
         return resolved
 
 
@@ -499,7 +589,8 @@ async def prepare(ctx: SkillContext, skill_id: str,
         except SkillError as error:
             errors[candidate] = SkillOutcome.from_error(error)
     view = PlanningView(motion, PlanningCell(bool(ctx.workcell.role("gripper")),
-        encoded(dict(ctx.workcell.gripper_spec)), encoded(dict(ctx.workcell.freshness))),
+        encoded(dict(ctx.workcell.gripper_spec)), encoded(dict(ctx.workcell.freshness)),
+        frozenset(str(role) for role in ctx.workcell.roles)),
         PlanningFrames(ctx.frames.table), PlanningScene(
             encoded({n: asdict(o) for n, o in objects.items()}),
             encoded({n: asdict(g) for n, g in grasps.items()})), encoded(dict(ctx.limits)))

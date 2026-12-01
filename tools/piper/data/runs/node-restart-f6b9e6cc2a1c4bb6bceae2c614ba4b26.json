@@ -1,0 +1,100 @@
+{
+  "ok": true,
+  "executed": false,
+  "preview": {
+    "version": 1,
+    "operation": "restart",
+    "settings": {
+      "endpoint": "tcp://127.0.0.1:8767",
+      "node_id": "yahboom",
+      "device_id": "robot_piper_arm",
+      "token_file": "/Users/jason/.leapflow/.lhp-token",
+      "issuer_key": "/Users/jason/.leapflow/profiles/default/hardware/lhp_permit_issuer.key",
+      "node_devices": "/Users/jason/.leapflow/profiles/default/hardware/devices",
+      "root": "/Users/jason/work/leap_work/leapflow/tools/piper",
+      "speed_pct": 10.0,
+      "waypoint_mm": 10.0,
+      "position_mm": 2.0,
+      "orientation_deg": 1.0,
+      "joint_deg": 0.5,
+      "grip_mm": 0.5,
+      "poll_s": 0.1,
+      "settled_samples": 3,
+      "posture_still_deg": 0.05,
+      "move_timeout_s": 20.0,
+      "failure_policy": "hold",
+      "grasp_settle_s": 1.0,
+      "grasp_max_force_n": 3.0,
+      "run_timeout_s": 300.0,
+      "request_timeout_s": 10.0,
+      "joint_margin_deg": 1.0,
+      "manual_joint_limits_deg": [
+        [
+          -150.0,
+          150.0
+        ],
+        [
+          0.0,
+          180.0
+        ],
+        [
+          -170.0,
+          0.0
+        ],
+        [
+          -89.0,
+          89.0
+        ],
+        [
+          -89.0,
+          89.0
+        ],
+        [
+          -165.0,
+          165.0
+        ]
+      ],
+      "joint_step_deg": 10.0,
+      "init_max_deg": 10.0,
+      "deviation_deg": 3.0,
+      "max_cycles": 20,
+      "max_dwell_s": 60.0,
+      "preflight_temp_c": 45.0,
+      "max_temp_c": 50.0,
+      "voltage_min_v": 21.6,
+      "voltage_max_v": 26.0,
+      "thermal_gate": false,
+      "voltage_gate": false,
+      "advisory_fault_gate": false,
+      "gripper_max_mm": null,
+      "gripper_max_evidence": "",
+      "gripper_spec_max_mm": null,
+      "gripper_usable_max_mm": null,
+      "node_python": "/Users/jason/miniconda3/envs/leap/bin/python",
+      "node_leap": "/Users/jason/miniconda3/envs/leap/bin/leap",
+      "node_control_python": null,
+      "node_workspace": "/Users/jason/leap_work",
+      "node_host": "0.0.0.0",
+      "node_port": 8767
+    },
+    "argv": [
+      "/Users/jason/miniconda3/envs/leap/bin/python",
+      "/Users/jason/miniconda3/envs/leap/bin/leap",
+      "hw",
+      "serve",
+      "--node-id",
+      "yahboom",
+      "--host",
+      "0.0.0.0",
+      "--port",
+      "8767"
+    ],
+    "pids": [],
+    "process_starts": {},
+    "supervisor": "",
+    "log": "/Users/jason/work/leap_work/leapflow/tools/piper/data/logs/leap-serve.log",
+    "impact": "Node restart disconnects peripherals and may halt active hardware"
+  },
+  "plan_hash": "37531b60f85c0473d3007b2abdf947a19bd7f307e79a99c855546e795d121d83",
+  "events": []
+}

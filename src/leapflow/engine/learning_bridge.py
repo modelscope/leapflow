@@ -19,7 +19,7 @@ import logging
 from leapflow.engine.agent_loop import TurnOutcome
 from leapflow.engine.tools.tool_execution import result_tier
 import time
-from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List
+from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Mapping
 
 from leapflow.engine.session.session import SessionMode
 from leapflow.engine.context.context_focus import ContextPlane
@@ -32,6 +32,36 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from leapflow.engine.engine import AgentEngine
 
 logger = logging.getLogger(__name__)
+# A verdict that was measured, in the ``OperationVerdict`` vocabulary; ``skipped`` measured nothing.
+_MEASURED_STATUSES = frozenset({"success", "failure", "inconclusive"})
+_MEASURED_VERDICT_LIMIT = 8
+
+
+def measured_task_outcomes(records: List[Any]) -> tuple[bool, List[Dict[str, Any]]]:
+    """``(verified, verdicts)``: what the turn's tool results *measured* about the task.
+
+    Execution success is not evidence that the task was achieved. A result that
+    declares ``measured_task_outcome`` (the ``verified | unverified`` vocabulary of
+    node verification feedback and bounded hardware task loops) carries ground
+    truth: a verified outcome marks the episode verified, and each measured
+    ``verdict`` is kept beside it so decider trust and learning read a measurement
+    instead of a model's claim.
+    """
+    verified = False
+    verdicts: List[Dict[str, Any]] = []
+    for record in records:
+        result = getattr(record, "result", None)
+        if not isinstance(result, Mapping):
+            continue
+        if result.get("ok") is True and result.get("measured_task_outcome") == "verified":
+            verified = True
+        verdict = result.get("verdict")
+        if isinstance(verdict, Mapping) and verdict.get("status") in _MEASURED_STATUSES \
+                and len(verdicts) < _MEASURED_VERDICT_LIMIT:
+            verdicts.append({"tool": getattr(record, "tool_name", ""),
+                             **{key: verdict[key] for key in ("status", "confidence", "deviation") if key in verdict},
+                             "detail": str(verdict.get("detail") or "")[:200]})
+    return verified, verdicts
 
 
 class LearningBridge:
@@ -212,12 +242,15 @@ class LearningBridge:
             reward = -0.5 if has_failure and not has_success else 0.0
 
             skill_name = tool_actions[0]["tool"] if tool_actions else "unknown"
+            verified, verdicts = measured_task_outcomes(outcome.executions)
             episode_context = {
                 "final_content_preview": outcome.final_answer[:200],
                 "session_id": outcome.scope.session_id, "workspace_root": outcome.workspace_root,
                 "turn_id": outcome.turn_id, "terminal_status": outcome.status,
-                "task_usefulness": "unverified",
+                "task_usefulness": "verified" if verified else "unverified",
             }
+            if verdicts:
+                episode_context["measured_verdicts"] = verdicts
             episode_context.update(json.loads(outcome.usage_json))
             episode_context.update(build_adaptive_learning_signal(json.loads(outcome.context_json)))
             episode = self._engine._evolution.record_episode(

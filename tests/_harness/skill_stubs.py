@@ -103,6 +103,8 @@ class SimArmTransport:
         forward: Callable[[Sequence[float]], Pose] | None = None,
         arm_status: int | None = None,
         joint_communication_errors: Sequence[int] = (),
+        settle_mm: float = 0.0,
+        settle_reads: int = 0,
     ) -> None:
         self.joints = dict(zip(JOINTS, joints or (0.0,) * len(JOINTS)))
         self.forward = forward  # when set, joint moves drive the flange pose
@@ -121,6 +123,12 @@ class SimArmTransport:
         self.batches: list[tuple[tuple[str, Any], ...]] = []
         self._pending: dict[str, float] = {}
         self._remaining = 0
+        # Like the Piper: "arrived" opens while the last settle_mm still run out over
+        # settle_reads polls after the travel lands.
+        self.settle_mm = settle_mm
+        self.settle_reads = settle_reads
+        self._settling = 0
+        self._settle_x = 0.0
 
     # ── Transport surface ──
 
@@ -193,7 +201,17 @@ class SimArmTransport:
                         self.joints[channel_id] = value
                 if self.forward is not None and any(cid.startswith("joint.") for cid in self._pending):
                     self.pose = list(self._forward_pose())
+                if self.settle_reads and "ee.x" in self._pending:
+                    self._settling = self.settle_reads
+                    self._settle_x = self.pose[0]
+                    self.pose[0] += self.settle_mm
                 self._pending.clear()
+        elif self._settling:
+            if self._settling > 0:  # the last settle_mm run out linearly
+                self._settling -= 1
+                self.pose[0] = self._settle_x + self.settle_mm * self._settling / self.settle_reads
+            else:  # settle_reads < 0: it never settles, swaying settle_mm about the target
+                self.pose[0] = self._settle_x if self.pose[0] != self._settle_x else self._settle_x + self.settle_mm
         target = self.gripper_target
         held = self.object_width_mm
         if held is not None and target < held <= self.gripper_mm:

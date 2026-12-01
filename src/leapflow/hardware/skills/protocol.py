@@ -33,7 +33,17 @@ from typing import Any, Mapping
 
 from leapflow.hardware.context import HardwareEffect
 from leapflow.hardware.skills.frame_status import FRAME_STATUSES
-from leapflow.hardware.skills.geometry import Pose, Transform, Vec3
+from leapflow.hardware.skills.geometry import (
+    Pose,
+    Transform,
+    Vec3,
+    mat_mul,
+    mat_vec,
+    matrix_to_rpy,
+    sub,
+    transpose,
+    wrap_axis_deg,
+)
 from leapflow.hardware.transport import (
     SIDE_EFFECT_COMMITTED,
     SIDE_EFFECT_NONE,
@@ -480,7 +490,10 @@ class LocatedObject:
     ``table_offset_mm`` is how far the table around it sat from the calibrated
     plane in that camera's view (``None`` when not measured): its height is taken
     against the table the camera saw, so a shared z offset between the camera and
-    arm chains cannot shrink or grow the object.
+    arm chains cannot shrink or grow the object. ``clipped`` says the pixel box
+    cut the object: what stands inside it reaches one of its edges, so the size
+    is a lower bound and the centre leans towards the seen part -- widen the box
+    and lift it again before a grasp is placed on it.
     """
 
     object_id: str
@@ -497,6 +510,7 @@ class LocatedObject:
     source: str = SOURCE_LOCATOR
     camera: str = "camera"
     table_offset_mm: float | None = None
+    clipped: bool = False
 
     @property
     def top_z(self) -> float:
@@ -526,6 +540,7 @@ class LocatedObject:
             "table_offset_mm": (
                 None if self.table_offset_mm is None else round(self.table_offset_mm, 1)
             ),
+            **({"clipped": True} if self.clipped else {}),
         }
 
     @classmethod
@@ -552,6 +567,7 @@ class LocatedObject:
             table_offset_mm=(
                 None if data.get("table_offset_mm") is None else float(data["table_offset_mm"])
             ),
+            clipped=bool(data.get("clipped", False)),
         )
 
 
@@ -654,6 +670,26 @@ class HeldObject:
     def hold_offset_mm(self) -> float | None:
         """Height of the grasp TCP above the object's bottom, when the grasp is known."""
         return None if self.grasp is None else self.grasp.grasp.z - self.obj.bottom_z
+
+    def placed(self, tcp: Pose, observed_at: float) -> LocatedObject:
+        """The object back where the jaws opened, under *tcp*.
+
+        Only the jaws know where a carried object went: the grasp pose was the
+        TCP when it was taken, so the object keeps its offset from the TCP,
+        turned by however much the TCP turned since. Nothing here was seen:
+        the object keeps its id and geometry so a goal can still confirm it,
+        and that measure reads it with a camera.
+        """
+        if self.grasp is None:
+            return replace(self.obj, center=(tcp.x, tcp.y, self.obj.center[2]), observed_at=observed_at)
+        turned = mat_mul(tcp.rotation, transpose(self.grasp.grasp.rotation))
+        center = tuple(a + b for a, b in zip(tcp.position, mat_vec(turned, sub(self.obj.center, self.grasp.grasp.position))))
+        return replace(
+            self.obj,
+            center=center,  # type: ignore[arg-type]
+            yaw_deg=wrap_axis_deg(self.obj.yaw_deg + matrix_to_rpy(turned)[2]),
+            observed_at=observed_at,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         offset = self.hold_offset_mm

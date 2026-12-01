@@ -204,7 +204,10 @@ class SceneObservations:
                     raise
                 attempts.append(ViewEvidence(role, '', 'unavailable', reason=exc.message))
                 continue
-            moved = replace(seen, object_id=obj.object_id, source=obj.source, geometry=obj.geometry)
+            # Measured through the silhouette of what was lifted: a box that cut the
+            # object at the lift still cuts it here.
+            moved = replace(seen, object_id=obj.object_id, source=obj.source, geometry=obj.geometry,
+                            clipped=obj.clipped or seen.clipped)
             if self.settings.enabled and math.dist(moved.center, obj.center) > self.settings.disagreement_mm:
                 continue
             if commit:

@@ -40,6 +40,7 @@ from leapflow.hardware.skills.protocol import (
     COORDS_UNIT,
     FAILURE_CALIBRATION_MISSING,
     FAILURE_INVALID_ARGS,
+    FAILURE_OBSERVATION_INSUFFICIENT,
     FAILURE_SKILL_UNAVAILABLE,
     FAILURE_TARGET_NOT_FOUND,
     SOURCE_LIFT,
@@ -289,6 +290,32 @@ async def test_lift_measures_a_box_like_a_locator_box(tmp_path: Path) -> None:
     assert (lifted.length, lifted.width, lifted.height) == pytest.approx(
         (60.0, 30.0, 50.0), abs=4.0
     )
+
+
+@pytest.mark.parametrize("cut, clipped", [(3.0, True), (-3.0, False)])
+async def test_a_lift_box_that_cuts_the_object_is_flagged_and_cannot_be_grasped(
+    tmp_path: Path, cut: float, clipped: bool
+) -> None:
+    """A box drawn for an earlier orientation cut 11 mm off a turned gum box: the
+    lift still measured a centre, and the grasp placed on it pushed the object.
+    What stands in the box reaching one of its edges is the evidence of that."""
+    runtime = _runtime(tmp_path, _calibrated(tmp_path, CUP), SHARED_YAML)
+    assert (await _read(runtime, "perceive.snapshot", {})).ok
+    x0, y0, x1, y1 = _cup_box()
+    box = [x0 + cut, y0 + cut, x1 - cut, y1 - cut]
+    lifted = await _read(
+        runtime, "perceive.lift", {"frame": "f1", "targets": [{"label": "cup", "box": box}]}
+    )
+    assert lifted.ok, lifted
+    (cup,) = lifted.result["objects"]
+    assert cup.get("clipped", False) is clipped
+    proposed = await _read(runtime, "grasp.propose", {"object": cup["object_id"]})
+    if clipped:
+        assert proposed.failure_code == FAILURE_OBSERVATION_INSUFFICIENT
+        assert "widen the box" in proposed.message
+        assert proposed.result["next"][1].startswith("perceive.lift")
+    else:
+        assert proposed.ok, proposed
 
 
 async def test_lift_drops_what_it_cannot_measure_and_says_why(tmp_path: Path) -> None:

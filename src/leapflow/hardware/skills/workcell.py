@@ -24,7 +24,8 @@ live registry:
       tool_cone_deg: 30
       bootstrap_box: {x: [150, 400], y: [-200, 200], z: [120, 400]}
     home: {joint.j1.position: 0.0}        # default: arm kinematics.home_joint_targets
-    gripper_spec: {max_width_mm: 70, min_hold_width_mm: 3}   # max defaults to the envelope
+    gripper_spec: {max_width_mm: 70, min_hold_width_mm: 3}   # max defaults to the envelope;
+      # center_deadband_mm / center_max_mm bound eye-in-hand centring before a close
     limits: {speed_pct_max: 30, default_speed_pct: 20, move_timeout_s: 20, max_steps: 64}
     freshness: {drift_planar_mm: 8}       # plan->execute drift tolerances (see tuning)
     calibration: {max_tool_length_mm: 400} # calib.* acceptance thresholds (see tuning)
@@ -582,6 +583,9 @@ def _gripper_problems(role: str, gripper: Any, spec: WorkcellSpec) -> list[str]:
         )
     if declared is not None and spec.gripper_spec["min_hold_width_mm"] >= declared:
         problems.append("gripper_spec.min_hold_width_mm must be below max_width_mm")
+    deadband, most = spec.gripper_spec.get("center_deadband_mm"), spec.gripper_spec.get("center_max_mm")
+    if deadband is not None and most is not None and deadband >= most:
+        problems.append("gripper_spec.center_deadband_mm must be below center_max_mm")
     problems.extend(_gripper_band_problems(gripper, spec))
     return problems
 

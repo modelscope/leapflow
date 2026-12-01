@@ -1888,6 +1888,8 @@ def test_hardware_config_keys_are_discoverable() -> None:
         "hardware.degradation_actions_enabled",
         "hardware.sensor_loss_debounce_s",
         "hardware.write_verification_follow_s",
+        "hardware.loop_max_attempts",
+        "hardware.loop_max_duration_s",
         "hardware.stream_enabled",
         "hardware.stream_ring_capacity",
         "hardware.persist_readings",
