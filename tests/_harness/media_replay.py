@@ -15,6 +15,7 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import Any
 
+from tests._harness.cassette import CassetteResponse
 from tests._harness.cassette_proxy import CassetteProxy
 
 
@@ -111,6 +112,7 @@ def bind_media_response(proxy: CassetteProxy, raw_requests: list[dict]) -> None:
     def respond(payload):
         raw_requests.append(payload)
         response = original(_stable_request(payload))
+        response = bind_request_symbols(payload, response)
         if response.is_stream or response.status != 200:
             return response
         decoded = json.loads(response.body)
@@ -122,9 +124,22 @@ def bind_media_response(proxy: CassetteProxy, raw_requests: list[dict]) -> None:
         for choice in decoded.get("choices", []):
             for call in choice.get("message", {}).get("tool_calls", []):
                 function = call.get("function", {})
-                if function.get("name") != "model_query":
+                if function.get("name") not in ("model_query", "learn_from_media"):
                     continue
                 args = json.loads(function["arguments"])
+                if function["name"] == "learn_from_media":
+                    # Echo an explicitly labeled user locator, never infer intent,
+                    # resolve a page, admit media, or manufacture an evidence ID.
+                    selected = [line.removeprefix("Source URL: ")
+                                for message in payload.get("messages", []) if message.get("role") == "user"
+                                and isinstance(message.get("content"), str)
+                                for line in message["content"].splitlines() if line.startswith("Source URL: ")]
+                    for source in args.get("sources", []):
+                        if isinstance(source, dict) and source.get("locator") == "CURRENT_SOURCE_URL":
+                            if len(selected) != 1 or not selected[0].startswith(("http://", "https://")):
+                                raise ValueError("current prompt contains no unique explicitly selected source URL")
+                            source["locator"] = selected[0]
+                            changed = True
                 for label, reference in args.get("artifacts", {}).items():
                     if reference in ("CURRENT_IMAGE", "CURRENT_VIDEO"):
                         kind = "image" if reference == "CURRENT_IMAGE" else "video"
@@ -136,3 +151,60 @@ def bind_media_response(proxy: CassetteProxy, raw_requests: list[dict]) -> None:
         return replace(response, body=json.dumps(decoded).encode()) if changed else response
 
     proxy.handle_chat = respond
+
+
+def bind_request_symbols(payload: dict[str, Any], response: CassetteResponse) -> CassetteResponse:
+    """Bind explicit JSON-pointer echoes at the offline provider boundary only.
+
+    Templates keep semantic judgments fixed. Only fields the model must echo
+    (source/revision/coverage and admitted evidence IDs) follow the current input.
+    No domain validation or production state is fabricated by this adapter.
+    """
+    if response.status != 200 or response.is_stream or b"$request:" not in response.body:
+        return response
+    messages = [item for item in payload.get("messages", ()) if item.get("role") == "user"]
+    blocks = messages[-1].get("content") if messages else None
+    if isinstance(blocks, str):
+        # The existing teacher labels authoritative outcome snapshots explicitly.
+        # Echo only those supplied IDs, never infer success or fabricate receipts.
+        outcomes = [json.loads(line.removeprefix("  Host-owned skill_outcome: "))
+                    for line in blocks.splitlines() if line.startswith("  Host-owned skill_outcome: ")]
+        if not outcomes:
+            raise ValueError("request symbols require structured multimodal input or explicit host-owned teacher outcomes")
+        request = {"skill_outcomes": outcomes}
+    else:
+        if not isinstance(blocks, list):
+            raise ValueError("request symbols require the current structured multimodal user input")
+        texts = [item["text"] for item in blocks if item.get("type") == "text"]
+        if len(texts) != 1:
+            raise ValueError("request symbols require exactly one structured task text block")
+        request = json.loads(texts[0])
+
+    def resolve(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: resolve(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [resolve(item) for item in value]
+        if not isinstance(value, str) or not value.startswith("$request:"):
+            return value
+        pointer = value.removeprefix("$request:")
+        if not pointer.startswith("/"):
+            raise ValueError("request symbols require an absolute JSON pointer")
+        current: Any = request
+        try:
+            for part in pointer[1:].split("/"):
+                part = part.replace("~1", "/").replace("~0", "~")
+                if part == "instruction_json":
+                    current = json.loads(current["instruction"].rsplit("\n", 1)[-1])
+                else:
+                    current = current[int(part)] if isinstance(current, list) else current[part]
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise ValueError(f"request symbol does not resolve in the current input: {pointer}") from exc
+        return deepcopy(current)
+
+    decoded = json.loads(response.body)
+    for choice in decoded.get("choices", []):
+        content = choice.get("message", {}).get("content")
+        if isinstance(content, str) and "$request:" in content:
+            choice["message"]["content"] = json.dumps(resolve(json.loads(content)))
+    return replace(response, body=json.dumps(decoded).encode())

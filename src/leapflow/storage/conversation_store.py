@@ -237,6 +237,7 @@ class DuckDBConversationStore:
                 UNIQUE(session_id, idempotency_key)
             )
         """)
+        self._conn.execute("ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS skill_attribution_json VARCHAR DEFAULT '{}'")
         self._conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_tool_executions_session
             ON tool_executions (session_id, idempotency_key)
@@ -416,8 +417,8 @@ class DuckDBConversationStore:
             INSERT INTO tool_executions
                 (execution_id, session_id, turn_id, command_id, tool_call_id,
                  tool_name, idempotency_key, arguments_json, policy, status,
-                 result_json, created_at, completed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 result_json, created_at, completed_at, skill_attribution_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (session_id, idempotency_key) DO NOTHING
             """,
             [
@@ -434,6 +435,7 @@ class DuckDBConversationStore:
                 json.dumps(record.result, ensure_ascii=False, default=str) if record.result is not None else None,
                 record.created_at,
                 record.completed_at,
+                self._skill_attribution_json(record),
             ],
         )
 
@@ -445,6 +447,7 @@ class DuckDBConversationStore:
                 status = ?,
                 result_json = ?,
                 completed_at = ?,
+                skill_attribution_json = ?,
                 tool_call_id = COALESCE(NULLIF(?, ''), tool_call_id)
             WHERE session_id = ? AND idempotency_key = ?
             """,
@@ -452,6 +455,7 @@ class DuckDBConversationStore:
                 record.status,
                 json.dumps(record.result, ensure_ascii=False, default=str) if record.result is not None else None,
                 record.completed_at,
+                self._skill_attribution_json(record),
                 record.tool_call_id,
                 record.session_id,
                 record.idempotency_key,
@@ -468,7 +472,7 @@ class DuckDBConversationStore:
             """
             SELECT execution_id, session_id, turn_id, command_id, tool_call_id,
                    tool_name, idempotency_key, arguments_json, policy, status,
-                   result_json, created_at, completed_at
+                   result_json, created_at, completed_at, skill_attribution_json
             FROM tool_executions
             WHERE session_id = ? AND idempotency_key = ?
             """,
@@ -933,8 +937,20 @@ class DuckDBConversationStore:
             pinned=pinned, hidden=hidden,
         )
 
+    @staticmethod
+    def _skill_attribution_json(record: "ToolExecutionRecord") -> str:
+        from dataclasses import asdict
+
+        return json.dumps({
+            "invocation": asdict(record.skill_invocation) if record.skill_invocation else None,
+            "postconditions": [asdict(item) for item in record.postcondition_evidence],
+        }, ensure_ascii=False, allow_nan=False)
+
     def _row_to_tool_execution(self, row: tuple) -> "ToolExecutionRecord":
         from leapflow.engine.tools.tool_execution import ToolExecutionRecord
+        from leapflow.domain.skill_types import PostconditionEvidence, SkillInvocation
+
+        attribution = json.loads(row[13] or "{}") if len(row) > 13 else {}
 
         arguments: dict[str, Any] = {}
         result: Any = None
@@ -963,6 +979,8 @@ class DuckDBConversationStore:
             result=result,
             created_at=row[11] or 0.0,
             completed_at=row[12] or 0.0,
+            skill_invocation=SkillInvocation.from_mapping(attribution["invocation"]) if attribution.get("invocation") else None,
+            postcondition_evidence=tuple(PostconditionEvidence.from_mapping(item) for item in attribution.get("postconditions", ())),
         )
 
     def _row_to_message(self, row: tuple) -> ConversationMessage:

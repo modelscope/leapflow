@@ -82,6 +82,51 @@ def _recorded_chunks():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("mode", ["nonstream", "collapsed", "raw", "sync"])
+async def test_deepseek_thinking_intent_reaches_every_wire_path(monkeypatch, enabled, mode):
+    provider = _provider(provider="deepseek", max_retries=1)
+    body = _recorded_body()
+    chunks = _recorded_chunks()
+
+    async def stream():
+        for chunk in chunks:
+            yield chunk
+
+    create = AsyncMock(return_value=ChatCompletion.model_validate(body) if mode == "nonstream" else stream())
+    sync_create = Mock(return_value=ChatCompletion.model_validate(body))
+    monkeypatch.setattr(AsyncCompletions, "create", create)
+    monkeypatch.setattr(Completions, "create", sync_create)
+    try:
+        if mode == "sync":
+            provider.chat([], stream=False, enable_thinking=enabled)
+            options = sync_create.call_args.kwargs
+        else:
+            if mode == "raw":
+                assert [part async for part in provider.achat_stream([], enable_thinking=enabled)]
+            else:
+                await provider.achat([], stream=mode == "collapsed", enable_thinking=enabled)
+            options = create.call_args.kwargs
+        assert options["extra_body"] == {"thinking": {"type": "enabled" if enabled else "disabled"}}
+        assert provider._async.max_retries == provider._sync.max_retries == 0
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile,enabled,expected", [
+    ("dashscope", True, {"extra_body": {"enable_thinking": True}}),
+    ("dashscope", False, {}), ("openai", True, {}), ("generic", False, {}),
+])
+async def test_thinking_profiles_preserve_other_provider_shapes(profile, enabled, expected):
+    provider = _provider(provider=profile)
+    try:
+        assert provider._thinking_kwargs(enabled) == expected
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.asyncio
 async def test_failed_then_successful_attempts_keep_one_call_and_do_not_double_count(monkeypatch):
     provider = _provider(max_retries=2)
     response = ChatCompletion.model_validate(_recorded_body())

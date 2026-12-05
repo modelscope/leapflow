@@ -74,6 +74,26 @@ def test_mvcc_conflict_retries_but_permanent_failure_does_not():
     assert con.execute.call_count == 1
 
 
+@pytest.mark.parametrize("converges", [True, False])
+def test_idempotent_conflict_predicate_uses_existing_bounded_write_budget(converges):
+    con = Mock()
+    conflict = duckdb.ConstraintException('Duplicate key "id: invocation:one" violates primary key constraint')
+    con.execute.side_effect = [conflict, None] if converges else conflict
+    def predicate(exc):
+        return exc is conflict
+
+    if converges:
+        execute_with_retry(con, "INSERT INTO terminal VALUES (?) ON CONFLICT DO NOTHING", ["one"],
+            retries=2, jitter_ms=(0, 0), retry_if=predicate)
+    else:
+        with pytest.raises(duckdb.ConstraintException) as error:
+            execute_with_retry(con, "INSERT INTO terminal VALUES (?) ON CONFLICT DO NOTHING", ["one"],
+                retries=2, jitter_ms=(0, 0), retry_if=predicate)
+        assert error.value is conflict
+    assert con.execute.call_count == 2
+    assert all(call.args[1] == ["one"] for call in con.execute.call_args_list)
+
+
 def test_mvcc_transaction_rolls_back_before_retry():
     con = Mock()
     operation = Mock(side_effect=[duckdb.TransactionException("Conflict on update!"), None])

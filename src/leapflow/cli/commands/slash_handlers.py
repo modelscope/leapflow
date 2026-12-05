@@ -2072,7 +2072,12 @@ async def command_execute(
     if name.startswith("teach") or name == "annotate":
         return await _execute_teach(ctx, name, args)
     if name == "skill" or name.startswith("skill "):
-        return _execute_skill(ctx, name, args)
+        import asyncio
+
+        from leapflow.cli.commands.skills import caller_scope
+
+        scope = caller_scope(ctx, session_id=session_id, workspace_root=workspace_root)
+        return await asyncio.to_thread(_execute_skill, ctx, name, args, scope=scope)
     if name.startswith("hub"):
         return await _execute_hub(ctx, name, args)
     if name == "run":
@@ -3593,6 +3598,15 @@ async def _execute_teach(ctx: "Context", name: str, args: str) -> dict[str, Any]
     from leapflow.engine.session.session import SessionMode
 
     full_cmd = name + (" " + args if args else "")
+    if name in ("teach", "teach import"):
+        from leapflow.learning.media_source import MediaSourceError, parse_media_command
+
+        try:
+            source_command = parse_media_command("/" + full_cmd)
+        except MediaSourceError as exc:
+            return {**exc.to_result(), "message": str(exc)}
+        if source_command is not None:
+            return {"ok": True, "stream": True, "prompt": source_command.slash_text()}
     if full_cmd in ("teach start", "teach") or full_cmd.startswith("teach start "):
         if ctx.session is None:
             return {"ok": False, "message": "No active session.", "session_mode": "idle"}
@@ -3715,28 +3729,36 @@ async def _execute_teach(ctx: "Context", name: str, args: str) -> dict[str, Any]
     return {"ok": False, "message": f"Unknown teach command: /{full_cmd}"}
 
 
-def _execute_skill(ctx: "Context", name: str, args: str) -> dict[str, Any]:
+def _execute_skill(ctx: "Context", name: str, args: str, *, scope: Any = None) -> dict[str, Any]:
     """Execute skill commands."""
+    from leapflow.cli.commands.skills import archive_document, document_detail, revision_payload, skill_inventory
+
+    if name in ("skill review", "skill approve", "skill reject", "skill rollback"):
+        import shlex
+
+        try:
+            tokens = shlex.split(args)
+            if name == "skill rollback":
+                if len(tokens) != 2:
+                    raise ValueError("Usage: /skill rollback <name> <revision>")
+                return revision_payload(ctx, "rollback", tokens[0], revision=int(tokens[1]), scope=scope)
+            if len(tokens) > 1:
+                raise ValueError(f"Usage: /{name} <suggestion_id>")
+            return revision_payload(ctx, name.split()[1], tokens[0] if tokens else "", scope=scope)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+
     full_cmd = name + (" " + args if args else "")
     if full_cmd in ("skill", "skill list"):
-        skills = ctx.registry.list_all() if ctx.registry else []
-        if not skills:
-            return {"ok": True, "view": "skill_list", "skills": []}
-        entries = []
-        for s in skills:
-            m = s.metadata
-            entries.append({
-                "name": s.name,
-                "version": m.version,
-                "confidence": m.confidence,
-                "description": s.description[:80],
-            })
-        return {"ok": True, "view": "skill_list", "skills": entries}
+        return {"ok": True, "view": "skill_list", "skills": skill_inventory(ctx)}
 
     if name == "skill show":
         skill_name = args.strip()
         if not skill_name:
             return {"ok": False, "message": "Usage: /skill show <name>"}
+        detail = document_detail(ctx, skill_name)
+        if detail is not None:
+            return {"ok": True, "view": "skill_show", **detail}
         skill = ctx.registry.get(skill_name) if ctx.registry else None
         if skill is None:
             return {"ok": False, "message": f"Skill '{skill_name}' not found."}
@@ -3755,7 +3777,10 @@ def _execute_skill(ctx: "Context", name: str, args: str) -> dict[str, Any]:
         skill_name = args.strip()
         if not skill_name:
             return {"ok": False, "message": "Usage: /skill disable <name>"}
-        found = False
+        try:
+            found = archive_document(ctx, skill_name, reason="user disabled")
+        except RuntimeError as exc:
+            return {"ok": False, "message": str(exc)}
         if ctx.skill_lib and ctx.skill_lib.deactivate_parameterized(skill_name):
             found = True
         if ctx.registry and ctx.registry.unregister(skill_name):
@@ -3768,7 +3793,10 @@ def _execute_skill(ctx: "Context", name: str, args: str) -> dict[str, Any]:
         skill_name = args.strip()
         if not skill_name:
             return {"ok": False, "message": "Usage: /skill delete <name>"}
-        found = False
+        try:
+            found = archive_document(ctx, skill_name, reason="user deleted; document retained for recovery")
+        except RuntimeError as exc:
+            return {"ok": False, "message": str(exc)}
         if ctx.skill_lib:
             stored = ctx.skill_lib.load_skill_by_title(skill_name)
             if stored:
@@ -4355,12 +4383,16 @@ def _render_skill_list_view(console: "LeapConsole", payload: dict[str, Any]) -> 
     table.add_column("Name", style="cyan", max_width=30)
     table.add_column("Version", justify="center")
     table.add_column("Confidence", justify="center")
+    table.add_column("Maturity", justify="center")
+    table.add_column("State / Readiness")
     table.add_column("Description", max_width=40)
     for s in skills:
         table.add_row(
             str(s.get("name") or ""),
             f"v{s.get('version', 0)}",
             f"{float(s.get('confidence') or 0):.0%}",
+            str(s.get("maturity", {}).get("tier", "code_backed")),
+            f"{s.get('curation_state', 'active')} / {s.get('readiness', 'code_backed')}",
             str(s.get("description") or "")[:40],
         )
     console.print(table)
@@ -4377,7 +4409,17 @@ def _render_skill_show_view(console: "LeapConsole", payload: dict[str, Any]) -> 
     info.append(f"Confidence:  {float(payload.get('confidence') or 0):.0%}\n")
     triggers = payload.get("triggers") or []
     if triggers:
-        info.append(f"Triggers:    {', '.join(triggers)}")
+        info.append(f"Triggers:    {', '.join(triggers)}\n")
+    if payload.get("curation_state"):
+        info.append(f"State:       {payload['curation_state']}\n")
+    if payload.get("readiness"):
+        info.append(f"Readiness:   {payload['readiness']}\n")
+    if payload.get("maturity"):
+        info.append(f"Maturity:    {payload['maturity']['tier']} (no approval exemption)\n")
+    for revision in payload.get("revision_history", []):
+        info.append(f"Revision:    {revision['before_revision']} → {revision['after_revision']} [{revision['status']}]\n")
+    if payload.get("content"):
+        info.append("\n" + str(payload["content"]))
     console.print(Panel(info, title=str(payload.get("name") or "Skill"), border_style="cyan"))
 
 

@@ -1,0 +1,209 @@
+# Copyright (c) Alibaba, Inc. and its affiliates.
+"""Assemble exact-revision task evidence; never grade a final chat sentence.
+
+The terminal assembler consumes the existing execution ledger and explicit human
+responses. Observation producers own native-check meaning and subjects; model
+assessments stay advisory. Missing, stale, foreign, or historical evidence is unknown.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import time
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Iterable, Literal, Protocol, runtime_checkable
+
+from leapflow.domain.skill_types import (
+    PostconditionEvidence, SkillInvocation, SkillOutcomeEvidence,
+    UserObservationRequest, UserObservationResponse,
+)
+
+if TYPE_CHECKING:
+    from leapflow.engine.tools.tool_execution import ToolExecutionRecord
+
+
+@runtime_checkable
+class UserOutcomeObserver(Protocol):
+    """Only a human input surface may supply these task-local answers."""
+
+    async def observe_outcome(self, request: UserObservationRequest) -> UserObservationResponse | None: ...
+
+
+async def collect_user_observations(
+    outcome: SkillOutcomeEvidence, observer: UserOutcomeObserver, *, ttl_s: float,
+) -> tuple[PostconditionEvidence, ...]:
+    """Ask only unresolved conditions; never interpret approval or model prose."""
+    import uuid
+
+    observations: list[PostconditionEvidence] = []
+    for condition in outcome.postconditions:
+        if condition.status != "unknown" and condition.basis in ("native_measured", "user_observed"):
+            continue
+        question = UserObservationRequest(uuid.uuid4().hex, outcome.invocation,
+            condition.condition, condition.subject)
+        response = await observer.observe_outcome(question)
+        if response is None:
+            break
+        if not isinstance(response, UserObservationResponse) or not response.answers(question):
+            logging.getLogger(__name__).warning("skill_outcome.foreign_user_response")
+            continue
+        now = time.time()
+        observations.append(PostconditionEvidence(
+            outcome.invocation.invocation_id, outcome.invocation.scope, condition.condition,
+            response.subject.strip(), response.status, "user_observed",
+            (f"user-observation:{question.request_id}",), now, now + max(0.1, ttl_s),
+            condition.transition_refs, "Explicit task-local human observation; not execution approval",
+        ))
+    return tuple(observations)
+
+
+def assemble_skill_outcome(
+    invocation: SkillInvocation,
+    records: tuple[ToolExecutionRecord, ...],
+    terminal_status: Literal["completed", "refused", "cancelled", "failed"],
+    *, now: float | None = None, user_observations: tuple[PostconditionEvidence, ...] = (),
+) -> SkillOutcomeEvidence:
+    """Validate caller/time/subject coverage without inventing task semantics."""
+    from leapflow.engine.tools.tool_execution import result_is_observation
+
+    finished = time.time() if now is None else now
+    selected: dict[str, PostconditionEvidence] = {}
+    effects: list[str] = []
+    references: list[str] = []
+    related = tuple(record for record in records if record.skill_invocation == invocation)
+    # A check before a later mutation is not a terminal-state observation. Without
+    # declared effect/subject coverage, invalidate conservatively across the task.
+    last_effect_at = max((record.completed_at or record.created_at for record in related
+        if record.policy != "read_only" and not result_is_observation(record.result)
+        and not (isinstance(record.result, dict) and record.result.get("side_effect_state") == "none")), default=0.0)
+    for record in related:
+        references.append(record.execution_id)
+        result = record.result if isinstance(record.result, dict) else {}
+        state = result.get("side_effect_state")
+        if result.get("effect_uncertain") or result.get("side_effect_uncertain"):
+            state = "unknown"
+        if state not in ("none", "committed", "partial", "unknown"):
+            state = "none" if record.policy == "read_only" else "unknown"
+        effects.append(state)
+        if record.status not in ("completed", "failed_final", "failed_retryable"):
+            continue
+        # A negative measured check may be a failed tool result. Preserve the
+        # observation, not its transport success; refusals and cancelled work
+        # cannot provide a completed check. Failed effectful calls stay excluded.
+        if (record.status != "completed" or result.get("ok") is False) and not result_is_observation(result):
+            continue
+        for observation in record.postcondition_evidence:
+            if (observation.invocation_id != invocation.invocation_id or observation.scope != invocation.scope
+                    or observation.condition not in invocation.postconditions or not observation.subject
+                    or not observation.evidence_refs
+                    or set(observation.evidence_refs).intersection(invocation.evidence_refs)
+                    or observation.observed_at < max(invocation.started_at, last_effect_at,
+                        record.created_at if observation.basis == "native_measured" else invocation.started_at)
+                    or observation.observed_at > min(finished, record.completed_at)
+                    or observation.expires_at <= finished):
+                continue
+            if observation.basis == "native_measured" and not (record.policy == "read_only" or result_is_observation(result)):
+                continue
+            if observation.basis == "unverified":
+                continue
+            old = selected.get(observation.condition)
+            if old is not None and (old.subject != observation.subject or old.status != observation.status):
+                # Contradiction is review evidence, not a majority vote or a latest
+                # sentence winning. A fresh task-local reassessment can resolve it.
+                selected[observation.condition] = replace(observation, status="unknown", basis="unverified",
+                    reason="Conflicting condition or subject observations require clarification")
+            elif old is None or old.basis == "model_assessed" and observation.basis != "model_assessed":
+                selected[observation.condition] = observation
+    for observation in user_observations:
+        if (observation.basis != "user_observed" or observation.invocation_id != invocation.invocation_id
+                or observation.scope != invocation.scope or observation.condition not in invocation.postconditions
+                or not observation.evidence_refs or not observation.subject and observation.status != "unknown"
+                or set(observation.evidence_refs).intersection(invocation.evidence_refs)
+                or not max(invocation.started_at, last_effect_at) <= observation.observed_at <= finished
+                or observation.expires_at <= finished):
+            continue
+        old = selected.get(observation.condition)
+        if old is not None and old.status != "unknown" and old.basis == "native_measured":
+            continue  # An already established measured condition did not need a human prompt.
+        if old is not None and old.subject and observation.subject != old.subject:
+            continue
+        selected[observation.condition] = observation
+        references.extend(observation.evidence_refs)
+    conditions = tuple(selected.get(condition) or PostconditionEvidence(
+        invocation_id=invocation.invocation_id, scope=invocation.scope, condition=condition, subject="",
+        reason="No fresh, caller-owned observation establishes this condition",
+    ) for condition in invocation.postconditions)
+    side_effect: Literal["none", "committed", "partial", "unknown"] = (
+        "unknown" if "unknown" in effects else "partial" if "partial" in effects
+        else "committed" if "committed" in effects else "none"
+    )
+    return SkillOutcomeEvidence(invocation, terminal_status, conditions,
+        tuple(dict.fromkeys(references)), side_effect, finished)
+
+
+def project_document_maturity(
+    records: Iterable[str], document_digest: str, *, policy: Any = None,
+    structural_defect: bool = False,
+) -> dict[str, Any]:
+    """Replay durable outcomes without granting plugin trust or approval exemptions."""
+    from leapflow.learning.plugin_trust import PluginTrustLedger
+
+    ledger = policy or PluginTrustLedger()
+    verified = failures = unknown = 0
+    for raw in records:
+        try:
+            outcome = SkillOutcomeEvidence.from_mapping(json.loads(raw))
+        except (ValueError, TypeError, KeyError, AttributeError):
+            logging.getLogger(__name__).warning("skill_outcome.invalid_persisted_evidence")
+            continue
+        if outcome.invocation.document_digest != document_digest:
+            continue
+        if outcome.verified_success:
+            verified += 1
+            ledger.record_success(document_digest)
+        elif outcome.task_status == "violated" and any(
+            item.status == "violated" and item.basis in ("native_measured", "user_observed")
+            for item in outcome.postconditions
+        ):
+            failures += 1
+            ledger.record_failure(document_digest)
+        else:
+            unknown += 1
+            ledger.record_unverified(document_digest)
+    if structural_defect:
+        ledger.record_failure(document_digest, hard=True)
+    state = ledger.to_state()
+    return {"tier": ledger.level(document_digest).name, "frozen": ledger.is_frozen(document_digest),
+            "verified_successes": verified, "verified_failures": failures, "unverified_outcomes": unknown,
+            "success_streak": state["consecutive_ok"].get(document_digest, 0),
+            "failure_streak": state["consecutive_fail"].get(document_digest, 0),
+            "document_digest": document_digest, "approval_exemption": False}
+
+
+def document_evidence_status(library: Any, skill_id: str, digest: str) -> dict[str, Any]:
+    """One exact-content maturity projection for discovery, curation, and activation."""
+    if library is not None:
+        try:
+            return library.document_maturity(skill_id, digest)
+        except Exception:
+            logging.getLogger(__name__).warning("skill_outcome.maturity_unavailable", exc_info=True)
+    return {"tier": "UNASSESSED", "frozen": False, "document_digest": digest,
+            "approval_exemption": False, "reason": "Durable outcome history is unavailable"}
+
+
+def outcome_notice(outcome: SkillOutcomeEvidence) -> str:
+    """Small honest verification summary for the same streaming/nonstreaming final."""
+    identity = f"/{outcome.invocation.name} revision {outcome.invocation.revision}"
+    if outcome.verified_success:
+        return f"Skill outcome ({identity}): postconditions verified. Downstream approvals still apply."
+    if outcome.task_status == "violated":
+        violated = "; ".join(item.condition for item in outcome.postconditions if item.status == "violated")
+        return f"Skill outcome ({identity}): violated postcondition — {violated}. Review observations before retrying."
+    if outcome.task_status == "satisfied":
+        basis = "model-assessed" if any(item.basis == "model_assessed" for item in outcome.postconditions) else "observed conditions"
+        return (f"Skill outcome ({identity}): {basis}, but invocation {outcome.terminal_status} "
+                f"with side effects {outcome.side_effect_state}; not verified task success, no maturity promotion.")
+    unknown = "; ".join(item.condition for item in outcome.postconditions if item.status == "unknown")
+    return (f"Skill outcome ({identity}): unverified. "
+            + (f"Obtain an observation or explicit user confirmation for: {unknown}." if unknown
+               else "Task postconditions are undeclared; review the intended outcome before retrying."))

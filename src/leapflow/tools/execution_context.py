@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from leapflow.domain.skill_types import SkillInvocation
+
 logger = logging.getLogger(__name__)
 
 
@@ -41,8 +43,13 @@ class ToolExecutionContext:
     capability_knowledge: Callable[[list[str]], list[dict[str, Any]]] | None = field(
         default=None, compare=False, hash=False, repr=False,
     )
+    activate_skill: Callable[..., Awaitable[dict[str, Any]]] | None = field(
+        default=None, compare=False, hash=False, repr=False,
+    )
     # Caller-bound child invoker, present only while a composite tool runs.
     tool_invoker: Any = field(default=None, compare=False, hash=False, repr=False)
+    report_progress: Callable[[str], Awaitable[None]] | None = field(default=None, compare=False, hash=False, repr=False)
+    skill_invocation: SkillInvocation | None = None
 
     @classmethod
     def from_strings(
@@ -60,6 +67,9 @@ class ToolExecutionContext:
         research_ledger: Any = None,
         capability_knowledge: Callable[[list[str]], list[dict[str, Any]]] | None = None,
         tool_invoker: Any = None,
+        activate_skill: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+        report_progress: Callable[[str], Awaitable[None]] | None = None,
+        skill_invocation: SkillInvocation | None = None,
     ) -> "ToolExecutionContext":
         root = Path(workspace_root).expanduser().resolve()
         roots = tuple(Path(item).expanduser().resolve() for item in allowed_roots if item)
@@ -76,6 +86,9 @@ class ToolExecutionContext:
             research_ledger=research_ledger,
             capability_knowledge=capability_knowledge,
             tool_invoker=tool_invoker,
+            activate_skill=activate_skill,
+            report_progress=report_progress,
+            skill_invocation=skill_invocation,
         )
 
 

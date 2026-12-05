@@ -590,6 +590,209 @@ async def test_context_hot_reloads_llm_credentials_from_workspace_config_yaml(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("daemon_mode", [False, True])
+async def test_primary_reload_freezes_imports_and_updates_capability_locality_budgets(monkeypatch, tmp_path, daemon_mode):
+    import leapflow.plugins as plugins
+    from leapflow.cli.context import Context
+    from leapflow.learning.media_source import MediaImportLimits
+    from leapflow.llm.services.protocol import ServiceError
+
+    monkeypatch.setattr(plugins, "_registry", None)
+    monkeypatch.setattr(plugins, "_scoped_registry", None)
+    monkeypatch.setenv("LEAPFLOW_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("LEAPFLOW_WORKSPACE_ROOT", str(tmp_path))
+    settings = replace(make_settings(str(tmp_path / "data")), workspace_root=tmp_path,
+        llm_api_key="primary-one,primary-two", llm_base_url="http://127.0.0.1:8080/v1",
+        llm_model="primary-original", llm_supports_vision="true", llm_processing_location="local")
+    ctx = Context(settings, mock_host=True)
+    await ctx.initialize_critical(daemon_mode=daemon_mode)
+    tasks = ("demonstration_understanding", "demonstration_composition", "demonstration_alignment")
+    operation = await ctx.model_services.acquire_primary_operation(tasks, limits=MediaImportLimits(), charge_request=lambda _: None)
+    old_chat, pool = ctx.llm, ctx._llm_credential_pools["primary"]
+    old_client = old_chat._get_or_create(0)  # Real lazy construction; no provider request.
+    current_client = None
+    config = settings.profile_layout.llm_config_path
+    try:
+        config.write_text("llm:\n  api_key: primary-one,primary-two\n  base_url: http://127.0.0.1:8081/v1\n"
+            "  model: primary-replacement\n  context_length: 65536\n  supports_vision: true\n  processing_location: remote\n"
+            "learning:\n  media_import:\n    max_output_tokens: 2048\n", encoding="utf-8")
+        assert ctx.reload_runtime_config_if_changed()
+        assert ctx.llm is not old_chat and ctx._llm_credential_pools["primary"] is pool
+        current_client = ctx.llm._get_or_create(0)
+        assert not old_client._async.is_closed() and not old_client._sync.is_closed()
+        assert ctx.engine._settings is ctx.settings and ctx.engine._settings.llm_processing_location == "remote"
+        assert plugins.get_registry().last_bound_deps["settings"] is ctx.settings
+        pinned = operation.handle(tasks[0])
+        assert pinned.spec.model == "primary-original" and pinned.spec.processing_location == "local"
+        assert pinned.spec.limits.max_output_tokens == 4096
+        future = await ctx.model_services.acquire_primary_operation(tasks,
+            limits=MediaImportLimits.from_settings(ctx.settings), charge_request=lambda _: None)
+        try:
+            current = future.handle(tasks[0])
+            assert current.spec.model == "primary-replacement" and current.spec.base_url.endswith(":8081/v1")
+            assert current.spec.processing_location == "remote" and current.spec.limits.max_output_tokens == 2048
+        finally:
+            await future.aclose()
+        unchanged_chat = ctx.llm
+        config.write_text(config.read_text().replace("supports_vision: true", "supports_vision: false")
+            .replace("processing_location: remote", "processing_location: unknown")
+            .replace("max_output_tokens: 2048", "max_output_tokens: 1024"), encoding="utf-8")
+        assert ctx.reload_runtime_config_if_changed() and ctx.llm is unchanged_chat
+        assert ctx.engine.model_capabilities.resolve(ctx.settings.llm_model).supports_vision is False
+        assert ctx.model_services._primary.binding.processing_location == "unknown"
+        assert MediaImportLimits.from_settings(ctx.settings).max_output_tokens == 1024
+        with pytest.raises(ServiceError):
+            pinned.check_result_eligibility()
+    finally:
+        await operation.aclose()
+        assert not old_client._async.is_closed()  # Import disposal cannot close chat.
+        await ctx.cleanup()
+    assert old_client._async.is_closed() and old_client._sync.is_closed()
+    assert current_client._async.is_closed() and current_client._sync.is_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("daemon_mode", [False, True])
+async def test_primary_reload_replaces_changed_pool_without_revoking_pinned_work(monkeypatch, tmp_path, daemon_mode):
+    import leapflow.plugins as plugins
+    from leapflow.cli.context import Context
+    from leapflow.learning.media_source import MediaImportLimits
+
+    monkeypatch.setattr(plugins, "_registry", None)
+    monkeypatch.setattr(plugins, "_scoped_registry", None)
+    monkeypatch.setenv("LEAPFLOW_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("LEAPFLOW_WORKSPACE_ROOT", str(tmp_path))
+    settings = replace(make_settings(str(tmp_path / "data")), workspace_root=tmp_path,
+        llm_api_key="primary-one,primary-two", llm_supports_vision="true", llm_processing_location="local")
+    ctx = Context(settings, mock_host=True)
+    await ctx.initialize_critical(daemon_mode=daemon_mode)
+    tasks = ("demonstration_understanding", "demonstration_composition", "demonstration_alignment")
+    operation = await ctx.model_services.acquire_primary_operation(tasks, limits=MediaImportLimits(), charge_request=lambda _: None)
+    old_pool = ctx._llm_credential_pools["primary"]
+    try:
+        settings.profile_layout.llm_config_path.write_text(f"llm:\n  api_key: primary-one,primary-two\n"
+            f"  base_url: {settings.llm_base_url}\n  model: {settings.llm_model}\n"
+            "  supports_vision: true\n  processing_location: local\n  credential_cooldown_s: 17\n", encoding="utf-8")
+        assert ctx.reload_runtime_config_if_changed()
+        new_pool = ctx._llm_credential_pools["primary"]
+        assert new_pool is not old_pool and new_pool._cooldown_s == 17
+        assert ctx.model_services._primary.binding == operation.config.binding
+        assert ctx.model_services._primary.pool is new_pool
+        assert operation.config.pool is old_pool
+        operation.handle(tasks[0]).check_result_eligibility()
+        future = await ctx.model_services.acquire_primary_operation(tasks, limits=MediaImportLimits(), charge_request=lambda _: None)
+        try:
+            assert future.config.pool is new_pool
+        finally:
+            await future.aclose()
+    finally:
+        await operation.aclose()
+        await ctx.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("daemon_mode", [False, True])
+async def test_primary_removal_reload_preserves_specialist_composition(monkeypatch, tmp_path, daemon_mode):
+    import leapflow.plugins as plugins
+    import yaml
+    from leapflow.cli.context import Context
+    from leapflow.learning.media_source import MediaImportLimits
+    from leapflow.llm.services.protocol import ServiceError
+
+    monkeypatch.setattr(plugins, "_registry", None)
+    monkeypatch.setattr(plugins, "_scoped_registry", None)
+    monkeypatch.setenv("LEAPFLOW_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("LEAPFLOW_WORKSPACE_ROOT", str(tmp_path))
+    settings = replace(make_settings(str(tmp_path / "data")), workspace_root=tmp_path,
+        llm_supports_vision="true", llm_processing_location="local")
+    ctx = Context(settings, mock_host=True)
+    await ctx.initialize_critical(daemon_mode=daemon_mode)
+    tasks = ("demonstration_understanding", "demonstration_composition", "demonstration_alignment")
+    operation = await ctx.model_services.acquire_primary_operation(tasks, limits=MediaImportLimits(), charge_request=lambda _: None)
+    document = {"llm": {"api_key": "", "base_url": "", "model": "", "services": {"specialist": {
+        "schema_version": 1, "provider": "openai", "base_url": "http://127.0.0.1:8080/v1",
+        "model": "isolated-specialist", "task": "decision", "auth": {"mode": "none"}}}}}
+    config = settings.profile_layout.llm_config_path
+    try:
+        config.write_text(yaml.safe_dump(document), encoding="utf-8")
+        assert ctx.reload_runtime_config_if_changed()
+        assert ctx.model_services._primary is None
+        assert ctx.engine._settings is ctx.settings and not ctx.settings.has_llm_credentials
+        assert ctx.intent_classifier.__class__.__name__ == "FallbackClassifier"
+        assert plugins.get_registry().last_bound_deps["primary_models"] is ctx.model_services
+        with pytest.raises(ServiceError):
+            operation.handle(tasks[0])
+        with pytest.raises(ServiceError, match="configure the primary LLM"):
+            await ctx.model_services.acquire_primary_operation(tasks, limits=MediaImportLimits(), charge_request=lambda _: None)
+        assert ctx.model_services.describe("specialist")["services"][0]["available"]
+        specialist = await ctx.model_services.acquire("specialist")
+        try:
+            assert specialist.spec.model == "isolated-specialist"
+        finally:
+            await specialist.aclose()
+        chat = ctx.llm
+        document["learning"] = {"media_import": {"max_output_tokens": 2048}}
+        config.write_text(yaml.safe_dump(document), encoding="utf-8")
+        assert ctx.reload_runtime_config_if_changed() and ctx.llm is chat
+        assert ctx.model_services._primary is None
+        assert MediaImportLimits.from_settings(ctx.settings).max_output_tokens == 2048
+    finally:
+        await operation.aclose()
+        await ctx.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("daemon_mode", [False, True])
+@pytest.mark.parametrize("failure", ["primary_validation", "auxiliary_construction", "budget_validation"])
+async def test_failed_primary_reload_preserves_binding_and_releases_detached_clients(monkeypatch, tmp_path, daemon_mode, failure):
+    import asyncio
+    import leapflow.plugins as plugins
+    import leapflow.llm.openai_provider as provider
+    from leapflow.cli.context import Context
+
+    monkeypatch.setattr(plugins, "_registry", None)
+    monkeypatch.setattr(plugins, "_scoped_registry", None)
+    monkeypatch.setenv("LEAPFLOW_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("LEAPFLOW_WORKSPACE_ROOT", str(tmp_path))
+    settings = replace(make_settings(str(tmp_path / "data")), workspace_root=tmp_path,
+        llm_api_key="primary-one", llm_base_url="http://127.0.0.1:8080/v1", llm_model="original",
+        llm_supports_vision="true", llm_processing_location="local")
+    ctx = Context(settings, mock_host=True)
+    await ctx.initialize_critical(daemon_mode=daemon_mode)
+    old = (ctx.settings, ctx.llm, ctx.model_services._primary)
+    clients = []
+    original = provider.AsyncOpenAI
+
+    def construct(**options):
+        if failure == "auxiliary_construction" and len(clients) == 1:
+            raise RuntimeError("Injected auxiliary SDK constructor failure")
+        client = original(**options)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(provider, "AsyncOpenAI", construct)
+    endpoint = "http://user:password@127.0.0.1:8081/v1" if failure == "primary_validation" else "http://127.0.0.1:8081/v1"
+    settings.profile_layout.llm_config_path.write_text(f"llm:\n  api_key: primary-one\n  base_url: {endpoint}\n"
+        "  model: replacement\n  aux_model: auxiliary\n  supports_vision: false\n  processing_location: remote\n"
+        + ("learning:\n  media_import:\n    max_output_tokens: -1\n" if failure == "budget_validation" else ""), encoding="utf-8")
+    try:
+        assert not ctx.reload_runtime_config_if_changed()
+        assert (ctx.settings, ctx.llm, ctx.model_services._primary) == old
+        assert plugins.get_registry().last_bound_deps["settings"] is old[0]
+        assert ctx.engine._settings is old[0]
+        for _ in range(20):
+            if all(client.is_closed() for client in clients):
+                break
+            await asyncio.sleep(.01)
+        assert len(clients) == (1 if failure == "auxiliary_construction" else 0)
+        assert all(client.is_closed() for client in clients)
+        assert not old[1]._async.is_closed() and not old[1]._sync.is_closed()
+    finally:
+        await ctx.cleanup()
+    assert old[1]._async.is_closed() and old[1]._sync.is_closed()
+
+
+@pytest.mark.asyncio
 async def test_known_model_table_does_not_override_explicit_context_length(
     tmp_path,
 ) -> None:
@@ -1275,3 +1478,561 @@ async def test_hub_fallback_message_formats_command_without_literal_strip(monkey
     assert result["ok"] is False
     assert "'.strip()'" not in result["message"]
     assert "Hub command '/hub search demo'" in result["message"]
+
+
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("mock_host", [False, True])
+@pytest.mark.parametrize("flag_position", ["before", "after"])
+@pytest.mark.parametrize("accept_partial", [False, True])
+def test_cli_repeatable_media_sources_preserve_options_and_runtime(monkeypatch, local, mock_host, flag_position, accept_partial):
+    from leapflow.cli import cli
+    from leapflow.cli.commands.teach import media_prompt_from_args
+    from leapflow.learning.media_source import parse_media_command
+
+    captured, runtime = [], []
+    async def entry(args):
+        captured.append(parse_media_command(media_prompt_from_args(args)))
+        runtime.append((args.no_daemon, args.mock_host))
+        return 0
+    async def wrong_entry(args):
+        pytest.fail("media import used the wrong runtime")
+    monkeypatch.setenv("LEAPFLOW_DAEMON", "1")
+    monkeypatch.setattr(cli, "_async_main", entry if local else wrong_entry)
+    monkeypatch.setattr(cli, "_async_daemon_main", wrong_entry if local else entry)
+    argv = ["teach", "--from-video", "my file.mp4", "--from-video", "https://example.com/video?a=b&c=d",
+            "--goal", "Observe readiness", "--skill", "Readiness lesson", "--workcell", "node/cell"]
+    if accept_partial:
+        argv.append("--accept-partial")
+    flags = (["--no-daemon"] if local else []) + (["--mock-host"] if mock_host else [])
+    argv = flags + argv if flag_position == "before" else argv + flags
+    assert cli.main(argv) == 0
+    assert runtime == [(local, mock_host)]
+    assert captured[0].sources == ("my file.mp4", "https://example.com/video?a=b&c=d")
+    assert captured[0].goal == "Observe readiness" and captured[0].skill_name == "Readiness lesson"
+    assert captured[0].workcell == "node/cell"
+    assert captured[0].accept_partial is accept_partial
+
+
+@pytest.mark.parametrize("argv", [["teach", "--accept-partial"],
+                                  ["teach", "--from-video", "x.mp4", "--accept-partial=false"]])
+def test_cli_partial_acceptance_requires_source_and_standalone_flag(argv):
+    from leapflow.cli import cli
+
+    with pytest.raises(SystemExit) as error:
+        cli.main(argv)
+    assert error.value.code == 2
+
+
+@pytest.mark.component
+@pytest.mark.asyncio
+async def test_standalone_cli_uses_live_daemon_revision_and_curation_storage():
+    import asyncio
+    import subprocess
+    import sys
+    import tempfile
+    from types import SimpleNamespace
+
+    from tests._harness.leapd import start_leapd
+    from leapflow.evolution.artifact_store import ContentAddressedArtifactStore
+    from leapflow.layout import build_layout
+    from leapflow.learning.active_learning import SkillMerger
+    from leapflow.learning.document import SkillDocument, canonical_metadata
+    from leapflow.storage.skill_docs import SkillDocStore
+    from leapflow.storage.skill_library import SkillLibraryStore
+    from test_skill_document_revisions import suggestion
+
+    with tempfile.TemporaryDirectory(prefix="lfcli-", dir="/tmp") as directory:
+        root = Path(directory).resolve()
+        profile = build_layout(root / "data").ensure(profile_id="default")
+        documents = SkillDocStore(profile.skills_dir)
+        library = SkillLibraryStore(profile.duckdb_path)
+        documents.bind_revisions(library, ContentAddressedArtifactStore(profile.evolution_artifacts_dir))
+        documents.save(SkillDocument("inspect-support", "Observe a support relation",
+            instructions=["Observe the object and its support"], postconditions=["The support relation is known"],
+            metadata=canonical_metadata({}, skill_id="skill-1", source="learned", revision=1)))
+        original = documents.read_content("inspect-support")
+        context = SimpleNamespace(doc_store=documents, skill_lib=library)
+        try:
+            assert SkillMerger(doc_store=documents).apply(suggestion(context), library).version == 2
+        finally:
+            library.close()
+        daemon = await asyncio.to_thread(start_leapd, root=root, llm_base_url="http://127.0.0.1:1/v1",
+            extra_env={"LEAPFLOW_LLM_API_KEY": "", "LEAPFLOW_LLM_AUX_API_KEY": "", "LEAPFLOW_VLM_API_KEY": "",
+                "LEAPFLOW_HARDWARE_ENABLED": "0", "LEAPFLOW_OBSERVER_AUTO_START": "0",
+                "LEAPFLOW_SEMANTIC_EMBEDDING_PROVIDER": "none", "LEAPFLOW_TOOLS_RIPGREP_AUTOINSTALL": "0"})
+        workspace = daemon.workspace("owner")
+
+        async def cli_command(*arguments):
+            result = await asyncio.to_thread(subprocess.run,
+                [sys.executable, "-m", "leapflow", "--mock-host", "skills", *arguments],
+                cwd=workspace, env={**daemon.env, "COLUMNS": "160"}, capture_output=True, text=True, timeout=60)
+            assert result.returncode == 0, result.stdout + result.stderr + daemon.tail_log()
+            assert "volatile" not in result.stderr.lower()
+            return result.stdout
+
+        try:
+            shown = await cli_command("show", "inspect-support")
+            assert "1 → 2 [approved]" in shown
+            await cli_command("disable", "inspect-support")
+            detail = await daemon.client().command_execute("skill show", "inspect-support")
+            assert detail["curation_state"] == "archived"
+            assert "archived" in await cli_command("list")
+            await cli_command("rollback", "inspect-support", "--revision", "1")
+            detail = await daemon.client().command_execute("skill show", "inspect-support")
+            assert detail["content"] == original and detail["version"] == 1
+            await asyncio.to_thread(daemon.stop)
+            daemon = await asyncio.to_thread(start_leapd, root=root, llm_base_url="http://127.0.0.1:1/v1",
+                extra_env={key: value for key, value in daemon.env.items() if key.startswith("LEAPFLOW_")})
+            detail = await daemon.client().command_execute("skill show", "inspect-support")
+            assert detail["content"] == original and detail["curation_state"] == "archived"
+            assert "archived" in await cli_command("show", "inspect-support")
+        finally:
+            await asyncio.to_thread(daemon.stop)
+
+
+@pytest.mark.component
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", ["explicit", "natural"])
+@pytest.mark.parametrize("conclusion", ["satisfied", "violated", "unknown"])
+async def test_cli_document_runs_use_real_loop_and_terminal_human_evidence(tmp_path, monkeypatch, capsys, selection, conclusion):
+    from types import SimpleNamespace
+    from test_agent_execution import _OwnedCaptureLLM, _owned_engine
+    from leapflow.cli.commands.run import cmd_run
+    from leapflow.learning.document import SkillDocument, canonical_metadata
+    from leapflow.llm.base import LLMChatResponse, ToolCallInfo
+    from leapflow.skills.index import SkillIndex
+    from leapflow.skills.injector import SkillInjector
+    from leapflow.storage.skill_docs import SkillDocStore
+    from leapflow.storage.skill_library import SkillLibraryStore
+    from leapflow.utils.terminal_io import TerminalIOProvider
+
+    documents = SkillDocStore(tmp_path / "skills")
+    documents.save(SkillDocument("inspect-relation", "Inspect the current relation",
+        postconditions=["The desired relation holds"], metadata=canonical_metadata({},
+            skill_id="relation-doc", revision=3, source="learned")))
+    index = SkillIndex(documents.skills_dir)
+    responses = ["Inspection finished"]
+    if selection == "natural":
+        responses = [LLMChatResponse(content="", tool_calls=[ToolCallInfo(id="describe", name="tool_describe",
+            arguments={"tool_name": "skill_activate"})]),
+            LLMChatResponse(content="", tool_calls=[ToolCallInfo(id="activate", name="skill_activate",
+                arguments={"name": "inspect-relation", "parameters": {"instruction": "object / target"}})]), *responses]
+    llm = _OwnedCaptureLLM(responses)
+    library = SkillLibraryStore(tmp_path / "library.duckdb")
+    engine, semantic = _owned_engine(tmp_path, llm, skill_index=index, skill_library=library,
+        skill_injector=SkillInjector(documents.skills_dir, index=index))
+    context = SimpleNamespace(engine=engine, registry=engine._registry, skill_index=index,
+        session=SimpleNamespace(find_skill_match=lambda *args, **kwargs: None))
+    previous = engine._user_outcome_observer
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    answers = iter([conclusion, "actual object / actual target"])
+    async def human_prompt(self, message):
+        return next(answers)
+    monkeypatch.setattr(TerminalIOProvider, "prompt", human_prompt)
+    try:
+        code = await cmd_run(context, "object / target", "inspect-relation" if selection == "explicit" else None,
+            step=False, auto=True)
+        assert code == (1 if conclusion == "violated" else 0)
+        outcome = engine._last_turn_outcome.skill_outcome
+        assert outcome.invocation.revision == 3 and outcome.invocation.name == "inspect-relation"
+        assert outcome.invocation.parameters_json == '{"instruction": "object / target"}'
+        assert outcome.task_status == conclusion and outcome.verified_success is (conclusion == "satisfied")
+        assert outcome.postconditions[0].basis == "user_observed"
+        assert engine._user_outcome_observer is previous and engine._active_skill_invocation is None
+        assert "Skill outcome" in capsys.readouterr().out
+        await engine.drain_background()
+        assert len(library.load_executions("relation-doc")) == 1
+    finally:
+        await engine.drain_background()
+        semantic.close()
+        library.close()
+
+
+@pytest.mark.component
+@pytest.mark.asyncio
+async def test_standalone_cli_invokes_exact_document_in_both_runtime_modes():
+    import asyncio
+    import subprocess
+    import sys
+    import tempfile
+    from tests._harness.cassette import CassetteStore
+    from tests._harness.cassette_proxy import CassetteProxy, Script, answer, tool_call
+    from tests._harness.leapd import start_leapd
+    from leapflow.layout import build_layout
+    from leapflow.learning.document import SkillDocument, canonical_metadata
+    from leapflow.storage.skill_docs import SkillDocStore
+    from leapflow.storage.skill_library import SkillLibraryStore
+
+    with tempfile.TemporaryDirectory(prefix="lfrun-", dir="/tmp") as directory:
+        root = Path(directory).resolve()
+        profile = build_layout(root / "data").ensure(profile_id="default")
+        documents = SkillDocStore(profile.skills_dir)
+        documents.save(SkillDocument("check-time", "Read the current time", instructions=["Read time_get."],
+            postconditions=["Time was observed"], metadata=canonical_metadata({}, revision=4,
+                skill_id="clock-document", source="learned", requires_tools=["time_get"], dependencies_assessed=True)))
+        documents.save(SkillDocument("missing-capability", "Await a declared capability",
+            metadata=canonical_metadata({}, revision=1, source="learned",
+                requires_tools=["unavailable_observation"], dependencies_assessed=True)))
+        documents.save(SkillDocument("disabled-document", "A disabled procedure",
+            metadata=canonical_metadata({}, revision=1, source="learned")))
+        turns = [tool_call("tool_describe", tool_name="time_get"), tool_call("time_get"), answer("Time observed")]
+        with CassetteProxy(CassetteStore(root / "cassettes"), mode="seed", script=Script.of(*turns, *turns),
+                max_calls=8, max_tokens=140_000) as proxy:
+            daemon = await asyncio.to_thread(start_leapd, root=root, llm_base_url=proxy.base_url,
+                extra_env={"LEAPFLOW_HARDWARE_ENABLED": "0", "LEAPFLOW_OBSERVER_AUTO_START": "0",
+                    "LEAPFLOW_NATIVE_TOOL_CALLING_ENABLED": "1", "LEAPFLOW_SEMANTIC_EMBEDDING_PROVIDER": "none",
+                    "LEAPFLOW_TOOLS_RIPGREP_AUTOINSTALL": "0"})
+            owner = daemon.workspace("owner")
+            foreign = daemon.workspace("foreign")
+            env = {**daemon.env, "COLUMNS": "160"}
+            async def run_cli(workspace, *arguments):
+                return await asyncio.to_thread(subprocess.run,
+                    [sys.executable, "-m", "leapflow", "--mock-host", *arguments],
+                    cwd=workspace, env=env, capture_output=True, text=True, timeout=60)
+            try:
+                # Create an actual owned session without model inference.
+                _ = [event async for event in daemon.client().engine_chat("/teach import",
+                    session_id="cli-owner", workspace_root=str(owner))]
+                result = await run_cli(owner, "--resume", "cli-owner", "run", "object / target",
+                    "--skill", "check-time", "--auto")
+                assert result.returncode == 0, result.stdout + result.stderr + daemon.tail_log()
+                assert "revision 4" in result.stdout and "unverified" in result.stdout
+                assert "volatile" not in result.stderr.lower()
+                detail = await daemon.client().command_execute("skill show", "check-time")
+                assert detail["maturity"]["unverified_outcomes"] == 1
+                assert detail["maturity"]["verified_successes"] == 0
+                for action in ("run", "skills"):
+                    arguments = (["run", "--skill", "check-time"] if action == "run"
+                                 else ["skills", "review"])
+                    refused = await run_cli(foreign, "--resume", "cli-owner", *arguments)
+                    assert refused.returncode == 1 and "original workspace" in refused.stdout
+                disabled = await daemon.client().command_execute("skill disable", "disabled-document")
+                assert disabled["ok"]
+                async def assert_refusals(*flags):
+                    for name, options in (("missing-document", []), ("missing-capability", []),
+                                          ("disabled-document", []), ("check-time", ["--step"])):
+                        refused = await run_cli(owner, *flags, "run", "inspect only", "--skill", name, *options)
+                        assert refused.returncode == 1, refused.stdout + refused.stderr
+                    assert proxy.stats.call_count == (6 if flags else 3)
+                await assert_refusals()
+                assert proxy.stats.call_count == 3
+                await asyncio.to_thread(daemon.stop)
+                daemon = await asyncio.to_thread(start_leapd, root=root, llm_base_url=proxy.base_url,
+                    extra_env={key: value for key, value in env.items() if key.startswith("LEAPFLOW_")})
+                resumed = await run_cli(owner, "--resume", "cli-owner", "skills", "review")
+                assert resumed.returncode == 0, resumed.stdout + resumed.stderr + daemon.tail_log()
+                refused = await run_cli(foreign, "--resume", "cli-owner", "skills", "review")
+                assert refused.returncode == 1 and "original workspace" in refused.stdout
+                await asyncio.to_thread(daemon.stop)
+                local = await run_cli(owner, "--no-daemon", "run", "second subject / target", "--skill", "check-time")
+                assert local.returncode == 0, local.stdout + local.stderr
+                assert "revision 4" in local.stdout and "unverified" in local.stdout
+                await assert_refusals("--no-daemon")
+                resumed = await run_cli(owner, "--no-daemon", "--resume", "cli-owner", "skills", "review")
+                assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+                refused = await run_cli(foreign, "--no-daemon", "--resume", "cli-owner", "skills", "review")
+                assert refused.returncode == 1 and "original workspace" in refused.stderr
+                library = SkillLibraryStore(profile.duckdb_path)
+                try:
+                    executions = library.load_executions("clock-document")
+                    assert len(executions) == 2
+                    assert {row.runtime_outcome.invocation.parameters_json for row in executions} == {
+                        '{"instruction": "object / target"}', '{"instruction": "second subject / target"}'}
+                    assert all(not row.runtime_outcome.verified_success for row in executions)
+                    assert all(row.runtime_outcome.invocation.revision == 4 for row in executions)
+                finally:
+                    library.close()
+                assert proxy.stats.call_count == 6 and proxy.stats.upstream_calls == 0
+            finally:
+                await asyncio.to_thread(daemon.stop)
+
+
+def _drive_media_cli_terminal(workspace, env, locator, name):
+    """Drive only an owned child PTY; approval rendering and decisions stay production-owned."""
+    import errno
+    import os
+    import pty
+    import select
+    import subprocess
+    import sys
+    import time
+
+    master, slave = pty.openpty()
+    process = None
+    output = bytearray()
+    answered = 0
+    deadline = time.monotonic() + 45
+    try:
+        process = subprocess.Popen([sys.executable, "-m", "leapflow", "--mock-host", "teach",
+            "--from-video", locator, "--goal", "Observe readiness", "--skill", name,
+            "--accept-partial"], cwd=workspace, env=env, stdin=slave, stdout=slave, stderr=slave)
+        os.close(slave)
+        slave = -1
+        while True:
+            assert time.monotonic() < deadline, output.decode(errors="replace")
+            ready, _, _ = select.select([master], [], [], .1)
+            if ready:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    break
+                if not chunk:
+                    break
+                output.extend(chunk)
+                prompts = output.count(b"Select approval choice:")
+                while answered < prompts:
+                    os.write(master, b"s\n")
+                    answered += 1
+            elif process.poll() is not None:
+                break
+        return process.wait(timeout=5), output.decode(errors="replace"), answered
+    finally:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+        os.close(master)
+        if slave >= 0:
+            os.close(slave)
+
+
+def _inspect_cli_media_imports(daemon, workspace, source_digest, names):
+    """Read durable receipts only after leapd releases its single-writer database."""
+    from leapflow.evolution.artifact_store import ContentAddressedArtifactStore
+    from leapflow.layout import workspace_id_for_path
+    from leapflow.storage.skill_docs import SkillDocStore
+    from leapflow.storage.trajectory_store import TrajectoryStore
+
+    layout = daemon.profile_layout
+    artifacts = ContentAddressedArtifactStore(layout.evolution_artifacts_dir)
+    documents = SkillDocStore(layout.skills_dir)
+    store = TrajectoryStore(layout.duckdb_path)
+    scopes, source_kinds = {}, set()
+    try:
+        rows = store.list_trajectories(limit=20)
+        assert len(rows) == len(names), rows  # No live-teaching recorder trajectory.
+        for row in rows:
+            trajectory = store.load_trajectory(row["id"])
+            assert trajectory.steps == []
+            header = trajectory.metadata["demonstration_import"]
+            assert header["stage"] == "completed" and header["retained"]
+            scope = header["scope"]
+            assert scope["profile_id"] == daemon.profile
+            assert scope["workspace_id"] == workspace_id_for_path(workspace) and scope["session_id"]
+            manifest = json.loads(artifacts.get_bytes(header["manifest"]["artifact_id"], max_bytes=1048576))
+            assert manifest["scope"] == manifest["admission"]["scope"] == scope
+            assert manifest["retention_consented"] and manifest["admission"]["admitted"]
+            assert manifest["source_digest"] == source_digest
+            result = json.loads(manifest["result_json"])
+            name = result["skill"]["name"]
+            assert result["status"] == "draft_saved" and name in names and name not in scopes, result
+            content = documents.read_content(name)
+            assert "Readiness was observed" in content
+            assert str(workspace) not in content and "readiness with spaces.mp4" not in content
+            assert manifest["acquisition"]
+            source_kinds.update("http" if fact["origin"] else "local" for fact in manifest["acquisition"])
+            assert manifest["understanding_json"] and manifest["assessment_json"] and manifest["alignment_json"]
+            episodes = store.load_episodes(trajectory.trajectory_id)
+            assert len(episodes) == 1 and episodes[0].semantic_actions
+            assert episodes[0].start_idx == episodes[0].end_idx == 0
+            scopes[name] = scope
+        assert set(scopes) == names and source_kinds == {"local", "http"}
+        assert len({scope["session_id"] for scope in scopes.values()}) == len(scopes)
+        from leapflow.cache.manager import CacheManager
+        assert CacheManager(layout.cache, profile_id=daemon.profile).list_entries(category="media_learning") == []
+        return scopes
+    finally:
+        store.close()
+
+
+@pytest.mark.component
+@pytest.mark.asyncio
+async def test_standalone_cli_media_local_and_http_use_real_daemon_and_terminal_consent():
+    """Real CLI, decoder, RPC, approvals and storage; only provider semantics are authored."""
+    import asyncio
+    import hashlib
+    import os
+    import shutil
+    import subprocess
+    import tempfile
+    import time
+    from tests._harness.cassette import CassetteStore
+    from tests._harness.cassette_proxy import CassetteProxy, Script
+    from tests._harness.leapd import start_leapd
+    from tests._harness.media_replay import bind_media_response
+    from tests.journeys.test_r5_learning import _media_script, _serve_media
+    from leapflow.learning.media_contract import DemonstrationUnderstandingContract
+    from leapflow.llm.services.protocol import canonical
+
+    if os.name != "posix" or not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("Standalone media PTY qualification requires POSIX and configured ffmpeg/ffprobe")
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="lfmedia-cli-", dir="/tmp") as directory:
+        root = Path(directory).resolve()
+        script = Script.of("0.5")  # Auxiliary advisory scores never decide approval.
+        _media_script(script)
+        lane = "Return only the declared JSON result, not executable instructions.\nResult schema: " + canonical(DemonstrationUnderstandingContract().schemas()[1])
+        for key, turns in script.system_turns.items():
+            script.system_turns[key] = [turns[-1] if key == lane else turns[0]]
+        with CassetteProxy(CassetteStore(root / "cassettes"), mode="seed", script=script,
+                max_calls=12, max_tokens=140_000) as proxy:
+            raw = []
+            bind_media_response(proxy, raw)
+            daemon = await asyncio.to_thread(start_leapd, root=root, llm_base_url=proxy.base_url,
+                extra_env={"LEAPFLOW_HARDWARE_ENABLED": "0", "LEAPFLOW_OBSERVER_AUTO_START": "0",
+                    "LEAPFLOW_LLM_SUPPORTS_VISION": "true", "LEAPFLOW_LLM_PROCESSING_LOCATION": "local",
+                    "LEAPFLOW_APPROVAL_BYPASS": "0", "LEAPFLOW_SEMANTIC_EMBEDDING_PROVIDER": "none",
+                    "LEAPFLOW_TOOLS_RIPGREP_AUTOINSTALL": "0"})
+            workspace = daemon.workspace("owner")
+            source = workspace / "readiness with spaces.mp4"
+            try:
+                encoded = await asyncio.to_thread(subprocess.run, [shutil.which("ffmpeg"), "-hide_banner",
+                    "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", "color=c=red:s=64x64:r=5:d=1",
+                    "-f", "lavfi", "-i", "color=c=green:s=64x64:r=5:d=1", "-filter_complex",
+                    "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", str(source)], capture_output=True, timeout=15)
+                assert encoded.returncode == 0, encoded.stderr.decode()
+                digest = hashlib.sha256(source.read_bytes()).hexdigest()
+                names = ["cli-readiness-local", "cli-readiness-http"]
+                with _serve_media(source) as url:
+                    for locator, name in zip((str(source), url), names, strict=True):
+                        code, output, decisions = await asyncio.to_thread(_drive_media_cli_terminal,
+                            workspace, {**daemon.env, "COLUMNS": "160", "TERM": "xterm-256color"}, locator, name)
+                        assert code == 0, output + daemon.tail_log()
+                        assert "Draft saved" in output and "Learning does not actuate hardware" in output
+                        assert decisions >= 2 and "Action Approval" in output
+                        assert "volatile" not in output.lower() and "fallback" not in output.lower()
+                media = [request for request in raw if isinstance(request["messages"][-1]["content"], list)]
+                assert len(media) == 4 and all(request["model"] == "cassette-model" for request in media)
+                assert all(len(request["messages"][-1]["content"]) == 4 for request in media)
+                assert proxy.stats.upstream_calls == 0 and proxy.stats.call_count <= 12
+                assert not proxy.stats.budget_exceeded and not proxy.stats.token_budget_exceeded
+                await asyncio.to_thread(daemon.stop)
+                scopes = await asyncio.to_thread(_inspect_cli_media_imports, daemon, workspace, digest, set(names))
+                daemon = await asyncio.to_thread(start_leapd, root=root, llm_base_url=proxy.base_url,
+                    extra_env={key: value for key, value in daemon.env.items() if key.startswith("LEAPFLOW_")})
+                for name, scope in scopes.items():
+                    detail = await daemon.client().command_execute("skill show", name, session_id=scope["session_id"])
+                    assert detail["ok"] and detail["maturity"]["tier"] == "DRAFT", detail
+                    assert detail["maturity"]["verified_successes"] == 0
+                assert time.monotonic() - started < 120
+            finally:
+                await asyncio.to_thread(daemon.stop)
+
+
+@pytest.mark.asyncio
+async def test_cli_final_response_preserves_real_renderer_feedback(monkeypatch, capsys):
+    from leapflow.cli.commands.chat import render_chat_stream
+    from leapflow.cli.tui_app import LeapConsole
+    from leapflow.engine import StreamEvent
+
+    labels = []
+    original = LeapConsole.response_label
+    def capture_label(self, elapsed, **kwargs):
+        labels.append((elapsed, kwargs["tool_count"]))
+        original(self, elapsed, **kwargs)
+    monkeypatch.setattr(LeapConsole, "response_label", capture_label)
+    async def events():
+        yield StreamEvent(type="tool_start", content="raw-alias", metadata={
+            "normalized_tool_name": "inspect", "tool_call_id": "call-1"})
+        yield StreamEvent(type="tool_complete", content="raw-alias", metadata={
+            "normalized_tool_name": "inspect", "tool_call_id": "call-1", "ok": False,
+            "recovery_hint": "Request observation permission"})
+        yield StreamEvent(type="thinking", content="An important relation remains unverified.")
+        yield StreamEvent(type="chunk", content="Obsolete token answer")
+        yield StreamEvent(type="final", content="Authoritative outcome: unknown", metadata={
+            "terminal_status": "completed", "task_status": "unknown"})
+    assert await render_chat_stream(events()) == 0
+    output = capsys.readouterr().out
+    assert "Obsolete token answer" not in output
+    assert output.count("Authoritative outcome: unknown") == 1
+    assert "An important relation remains unverified" in output
+    assert "Request observation permission" in output and "inspect" in output
+    assert len(labels) == 1 and labels[0][0] > 0 and labels[0][1] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["none", "cancelled", "transport", "cancel_rpc"])
+async def test_cli_abandoned_stream_cancels_only_its_request(failure, caplog):
+    import asyncio
+    from leapflow.cli.commands.chat import cmd_chat_daemon
+    from leapflow.daemon.client import DaemonUnavailableError
+    from leapflow.engine import StreamEvent
+
+    class Transport:
+        request_id = ""
+        closed = False
+        cancelled = []
+        async def engine_chat(self, prompt, **kwargs):
+            self.request_id = kwargs["request_id"]
+            try:
+                yield StreamEvent(type="chunk", content="Partial answer")
+                if failure in {"cancelled", "cancel_rpc"}:
+                    raise asyncio.CancelledError()
+                if failure == "transport":
+                    raise DaemonUnavailableError("connection lost")
+                yield StreamEvent(type="final", content="Complete answer")
+            finally:
+                self.closed = True
+        async def engine_cancel(self, request_id):
+            self.cancelled.append(request_id)
+            if failure == "cancel_rpc":
+                raise DaemonUnavailableError("cancel connection lost")
+            return True
+    transport = Transport()
+    if failure == "none":
+        assert await cmd_chat_daemon(transport, "inspect", False, session_id="own-session") == 0
+        assert not transport.cancelled
+    else:
+        expected = DaemonUnavailableError if failure == "transport" else asyncio.CancelledError
+        with pytest.raises(expected):
+            await cmd_chat_daemon(transport, "inspect", False, session_id="own-session")
+        assert transport.cancelled == [transport.request_id] and transport.request_id
+    assert transport.closed
+    if failure == "cancel_rpc":
+        assert "cli.turn_cancel_unconfirmed" in caplog.text
+
+
+@pytest.mark.component
+@pytest.mark.asyncio
+async def test_cli_code_backed_skill_keeps_real_action_boundary(tmp_path, capsys):
+    from types import SimpleNamespace
+    from test_agent_execution import _OwnedCaptureLLM, _owned_engine
+    from leapflow.cli.commands.run import cmd_run
+    from leapflow.domain.skill_types import SkillMetadata
+    from leapflow.engine.session.session import SessionController, SessionMode
+    from leapflow.skills.registry import Skill
+
+    llm = _OwnedCaptureLLM([])
+    engine, semantic = _owned_engine(tmp_path, llm)
+    calls = []
+    async def observe(**params):
+        calls.append(params)
+        return {"observed": True}
+    engine._registry.register(Skill("code-observation", "Read-only authored capability", observe,
+        metadata=SkillMetadata(execution_policy="pure_read")))
+    session = SessionController(None, engine._registry, action_dispatcher=engine.execute_action)
+    context = SimpleNamespace(engine=engine, registry=engine._registry, session=session, llm=llm)
+    try:
+        assert await cmd_run(context, "", "code-observation", step=False) == 0
+        assert len(calls) == 1 and not llm.calls
+        assert session.mode is SessionMode.IDLE
+        assert json.loads(capsys.readouterr().out)["ok"] is True
+        assert engine._active_skill_invocation is None
+    finally:
+        await engine.drain_background()
+        semantic.close()
+
+
+@pytest.mark.parametrize("options", [["--resume", "session"], ["--timeout", "1"], ["--field", "app:context"]])
+def test_cli_media_rejects_live_recorder_options(options):
+    from leapflow.cli import cli
+
+    with pytest.raises(SystemExit) as error:
+        cli.main(["teach", "--from-video", "x.mp4", *options])
+    assert error.value.code == 2

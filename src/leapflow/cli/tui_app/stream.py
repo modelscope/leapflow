@@ -474,6 +474,11 @@ class StreamRenderer:
         """
         self._pending += chunk
 
+    def set_final_response(self, content: str) -> None:
+        """Replace response text while preserving this turn's feedback and timing."""
+        self._buffer = content
+        self._pending = ""
+
     def feed_thinking(self, chunk: str) -> None:
         """Append meaningful thinking/reasoning text."""
         text = _normalize_thinking_text(chunk)

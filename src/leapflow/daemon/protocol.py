@@ -121,6 +121,7 @@ class StreamChunk:
         "error",
         "approval_request",
         "approval_response",
+        "outcome_request",
         "frame",
     ] = "chunk"
     metadata: Optional[Dict[str, Any]] = None
@@ -457,6 +458,10 @@ class LeapService(Protocol):
         """Execute any engine-routed slash command and return structured result."""
         ...
 
+    async def outcome_respond(self, request_id: str, response: Dict[str, Any]) -> Dict[str, Any]:
+        """Submit an explicit human answer for this caller's pending task observation."""
+        ...
+
     async def approval_status(self) -> Dict[str, Any]:
         """Return pending approval requests."""
         ...
@@ -563,6 +568,7 @@ METHOD_REGISTRY: Dict[str, str] = {
     "usage.summary": "usage_summary",
     "app.command": "app_command",
     "command.execute": "command_execute",
+    "outcome.respond": "outcome_respond",
     "approval.status": "approval_status",
     "approval.resolve": "approval_resolve",
     "approval.cancel": "approval_cancel",

@@ -146,13 +146,20 @@ def test_artifact_store_rejects_paths_disguised_as_refs(tmp_path: Path) -> None:
         store.resolve("../../secret")
 
 
-def test_artifact_store_rejects_corrupted_content(tmp_path: Path) -> None:
+@pytest.mark.parametrize("corrupted, read_error", [
+    ("altered", "digest mismatch"),
+    ("tampered", "size differs"),
+])
+def test_artifact_store_rejects_corrupted_content(tmp_path: Path, corrupted: str, read_error: str) -> None:
     store = ContentAddressedArtifactStore(tmp_path / "artifacts")
     ref = store.put_text("trusted")
-    store.resolve(ref).write_text("tampered")
+    store.resolve(ref).write_text(corrupted)
 
-    with pytest.raises(ArtifactIntegrityError, match="digest mismatch"):
+    with pytest.raises(ArtifactIntegrityError, match=read_error):
         store.get_bytes(ref)
+    # A bare digest has no retained-size claim, but still verifies content.
+    with pytest.raises(ArtifactIntegrityError, match="digest mismatch"):
+        store.get_bytes(ref.digest)
     with pytest.raises(ArtifactIntegrityError, match="digest mismatch"):
         store.put_text("trusted")
 

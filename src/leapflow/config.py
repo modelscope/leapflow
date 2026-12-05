@@ -623,6 +623,8 @@ class Settings:
     video_timeline_compress_max: int = 200  # 压缩后保留的最大标记数
     video_timeline_merge_channels: str = "keyboard,scroll"  # 合并策略通道（逗号分隔）
 
+    learning_media_import: str = "{}"
+
     # ── Learnability Assessment ──
     learnability_enabled: bool = True
     learnability_min_steps: int = 3
@@ -804,6 +806,7 @@ class Settings:
     # Whether the primary model accepts images: "auto" trusts the static model
     # table, "true"/"false" override it for a model the table does not know.
     llm_supports_vision: str = "auto"
+    llm_processing_location: str = "unknown"
     llm_credential_cooldown_s: float = 60.0  # Per-key rate-limit cooldown
 
     # ── Benchmark Qualification ──
@@ -1680,6 +1683,9 @@ def _build_settings_from_env(
     hardware_snapshot_evidence = os.getenv("LEAPFLOW_HARDWARE_SNAPSHOT_EVIDENCE", "{}").strip()
     from leapflow.hardware.snapshot_evidence import SnapshotEvidenceSettings
     SnapshotEvidenceSettings.from_json(hardware_snapshot_evidence)
+    learning_media_import = os.getenv("LEAPFLOW_LEARNING_MEDIA_IMPORT", "{}").strip()
+    from leapflow.learning.media_source import MediaImportLimits
+    MediaImportLimits.from_json(learning_media_import)
     hardware_share_frames = os.getenv("LEAPFLOW_HARDWARE_SHARE_FRAMES", "0").strip().lower() in (
         "1",
         "true",
@@ -1779,6 +1785,9 @@ def _build_settings_from_env(
         os.getenv("LEAPFLOW_LLM_CONTEXT_LENGTH", str(DEFAULT_LLM_CONTEXT_LENGTH))
     )
     llm_supports_vision = _tri_state("LEAPFLOW_LLM_SUPPORTS_VISION")
+    llm_processing_location = os.getenv("LEAPFLOW_LLM_PROCESSING_LOCATION", "unknown").strip().lower()
+    if llm_processing_location not in {"local", "remote", "unknown"}:
+        raise ValueError("llm.processing_location must be local, remote or unknown")
     llm_credential_cooldown_s = float(os.getenv("LEAPFLOW_LLM_CREDENTIAL_COOLDOWN_S", "60.0"))
 
     # Benchmark Qualification
@@ -2248,6 +2257,7 @@ def _build_settings_from_env(
         hardware_skills_episode_min_free_mb=hardware_skills_episode_min_free_mb,
         hardware_share_frames=hardware_share_frames,
         hardware_snapshot_evidence=hardware_snapshot_evidence,
+        learning_media_import=learning_media_import,
         web_transport=web_transport,
         web_timeout_s=web_timeout_s,
         web_max_bytes=web_max_bytes,
@@ -2310,6 +2320,7 @@ def _build_settings_from_env(
         llm_aux_base_url=llm_aux_base_url,
         llm_context_length=llm_context_length,
         llm_supports_vision=llm_supports_vision,
+        llm_processing_location=llm_processing_location,
         llm_credential_cooldown_s=llm_credential_cooldown_s,
         # Benchmark Qualification
         benchmark_commands=benchmark_commands,

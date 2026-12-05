@@ -41,6 +41,112 @@ class Human:
         return ApprovalDecision.ALLOW_ONCE if self.allow else ApprovalDecision.DENY
 
 
+@pytest.mark.asyncio
+async def test_active_budget_excludes_real_human_wait_but_not_other_callers():
+    from leapflow.llm.services.protocol import ActiveCallBudget
+    from leapflow.security.actions import ActionDescriptor
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class WaitingHuman(Human):
+        async def request_approval(self, request):
+            entered.set()
+            await release.wait()
+            return await super().request_approval(request)
+
+    human = WaitingHuman()
+    gate = ApprovalOrchestrator(human)
+    budget = ActiveCallBudget(.1)
+    waiting = asyncio.create_task(budget.run(gate.evaluate(ActionDescriptor.shell("python << 'EOF'\nprint('budgeted')\nEOF"))))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        other = ActiveCallBudget(.02)
+        with pytest.raises(TimeoutError):
+            await other.run(asyncio.sleep(1))
+        await asyncio.sleep(.12)
+        assert not waiting.done()
+        release.set()
+        assert (await waiting).approved
+        assert budget.remaining > .02 and other.remaining <= 0
+        assert len(human.requests) == 1
+    finally:
+        release.set()
+        await asyncio.gather(waiting, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_active_budget_nested_waits_do_not_double_credit_and_work_times_out():
+    from leapflow.llm.services.protocol import ActiveCallBudget, exclude_approval_wait
+
+    outer, inner = ActiveCallBudget(.1), ActiveCallBudget(.1)
+
+    async def nested():
+        with exclude_approval_wait():
+            await asyncio.sleep(.03)
+            with exclude_approval_wait():
+                await asyncio.sleep(.03)
+        await asyncio.sleep(.01)
+
+    await outer.run(inner.run(nested()))
+    assert .04 < outer.remaining < .1 and .04 < inner.remaining < .1
+    with pytest.raises(TimeoutError):
+        await outer.run(asyncio.sleep(1))
+    assert outer.remaining <= 0
+
+
+@pytest.mark.asyncio
+async def test_active_budget_cancellation_during_real_approval_still_propagates():
+    from leapflow.llm.services.protocol import ActiveCallBudget
+    from leapflow.security.actions import ActionDescriptor
+
+    entered = asyncio.Event()
+
+    class WaitingHuman(Human):
+        async def request_approval(self, request):
+            entered.set()
+            await asyncio.Event().wait()
+
+    budget = ActiveCallBudget(.1)
+    task = asyncio.create_task(budget.run(ApprovalOrchestrator(WaitingHuman()).evaluate(
+        ActionDescriptor.shell("python << 'EOF'\nprint('budgeted')\nEOF"))))
+    await asyncio.wait_for(entered.wait(), 1)
+    await asyncio.sleep(.12)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert budget.remaining > 0
+    # The cancelled context must not suspend a subsequent unrelated deadline.
+    with pytest.raises(TimeoutError):
+        await ActiveCallBudget(.01).run(asyncio.sleep(1))
+
+
+@pytest.mark.asyncio
+async def test_background_approval_inherited_context_cannot_suspend_parent_work_deadline():
+    from leapflow.llm.services.protocol import ActiveCallBudget, exclude_approval_wait
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    tasks = []
+
+    async def background():
+        with exclude_approval_wait():
+            entered.set()
+            await release.wait()
+
+    async def foreground():
+        tasks.append(asyncio.create_task(background()))
+        await entered.wait()
+        await asyncio.sleep(1)
+
+    try:
+        with pytest.raises(TimeoutError):
+            await ActiveCallBudget(.03).run(foreground())
+        assert not tasks[0].done()
+    finally:
+        release.set()
+        # The inherited timer has exited; cleanup must not reschedule it.
+        await asyncio.gather(*tasks)
+
+
 def compose(payload, *, task="decision", transport_error=None, **changes):
     providers = LLMProviderRegistry()
     providers.discover_builtin()
@@ -499,6 +605,36 @@ def session_artifact(cache, workspace, session, name, content, *, expires_at=Non
 
 
 @pytest.mark.asyncio
+async def test_model_media_preserves_declared_order_beyond_ten_frames(tmp_path, monkeypatch):
+    monkeypatch.setenv("LEAPFLOW_DATA_DIR", str(tmp_path / "data"))
+    settings = load_config()
+    cache = CacheManager(settings.profile_layout.cache, profile_id=settings.profile)
+    labels = [f"frame_{index}" for index in range(12)]
+    contents = [b"\xff\xd8\xff" + bytes([index]) for index in range(12)]
+    artifacts = {label: session_artifact(cache, tmp_path, "ordered", label + ".jpg", content).entry_id
+                 for label, content in zip(labels, contents)}
+    owner, registry, _, _, requests = compose(
+        {"selected_id": "a", "rationale": "eligible"}, processing_location="local", media={"max_images": 16})
+    gate = ApprovalOrchestrator(Human())
+    registry.bind_runtime(settings=settings, model_approval_gate=gate)
+    token = set_tool_context(ToolExecutionContext.from_strings(
+        workspace_root=str(tmp_path), session_id="ordered", orchestrator=gate))
+    try:
+        result = await registry.tool_handlers["model_query"]("specialist", {
+            "goal": "choose", "candidates": [{"id": "a", "description": "eligible"}]}, artifacts)
+        assert result["ok"], result
+        blocks = requests[0]["messages"][-1]["content"]
+        assert json.loads(blocks[0]["text"])["artifact_order"] == labels
+        assert [base64.b64decode(block["image_url"]["url"].split(",", 1)[1])
+                for block in blocks[1:]] == contents
+        assert result["provenance"]["media"]["labels"] == labels
+        assert [item["label"] for item in result["provenance"]["evidence"]] == labels
+    finally:
+        reset_tool_context(token)
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
 async def test_concurrent_model_queries_keep_artifacts_and_results_in_own_sessions(tmp_path, monkeypatch):
     monkeypatch.setenv("LEAPFLOW_DATA_DIR", str(tmp_path / "data"))
     settings = load_config()
@@ -829,6 +965,7 @@ def unified_model_engine(tmp_path, monkeypatch, registry, llm):
     from leapflow.platform.event_bus import EventBus
     from leapflow.platform.mock import MockBridge
     from leapflow.skills.injector import SkillInjector
+    from leapflow.learning.document import SkillDocument, SkillDocRenderer
     from leapflow.storage.conversation_store import DuckDBConversationStore
 
     # Consultation scripts test advisory governance, independently of schema discovery.
@@ -842,6 +979,18 @@ def unified_model_engine(tmp_path, monkeypatch, registry, llm):
     engine = AgentEngine(settings, rpc, llm, wm, memory, imm,
                          build_default_registry(rpc, llm, wm, memory), _FixedClassifier("complex"))
     engine._current_session_id = "own"
+    # This isolated registry intentionally has no file/shell tools required by the
+    # bundled data-analysis procedure. Author a real consultation-only document
+    # instead of bypassing dependency readiness on that unrelated builtin.
+    document = SkillDocument(name="data-analysis", description="Read-only comparison of supplied alternatives",
+        allowed_tools="model_describe model_query model_query_batch",
+        instructions=["Inspect supplied evidence and compare the declared alternatives.",
+                      "Optional specialist advice is not physical authority; decide independently."],
+        metadata={"leapflow": {"source": "user", "requires_tools": list(registry.tool_handlers),
+                               "dependencies_assessed": True}})
+    directory = settings.profile_layout.skills_dir / "data_analysis"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "SKILL.md").write_text(SkillDocRenderer().render(document), encoding="utf-8")
     engine._skill_injector = SkillInjector(settings.profile_layout.skills_dir)
     store = DuckDBConversationStore(tmp_path / "transcript.duckdb")
     engine.set_conversation_store(store)

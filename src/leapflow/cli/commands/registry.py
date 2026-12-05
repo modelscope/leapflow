@@ -137,7 +137,9 @@ COMMAND_REGISTRY: Tuple[CommandDef, ...] = (
     CommandDef("orient", "Show the agent's unified orientation (layered) and pending re-entries", "Chat", effect=CommandEffect.READ_ONLY),
 
     # Teaching
-    CommandDef("teach start", "Start teaching mode", "Teaching", aliases=("teach",), args_hint="[goal] [--mode=gui|teleop|kinesthetic] [--leader=<dev> --follower=<dev>] [--device=<dev>]"),
+    CommandDef("teach", "Learn a media source, or start live teaching without arguments", "Teaching", args_hint="[<path-or-url> --goal <text> --skill <name> --workcell <node/cell> --accept-partial]", effect=CommandEffect.SESSION, execution=CommandExecution.STREAMING),
+    CommandDef("teach import", "Assess and learn from finite media without recording or motion", "Teaching", args_hint="<path-or-url> [--goal <text>] [--skill <name>] [--workcell <node/cell>] [--accept-partial]", effect=CommandEffect.SESSION, execution=CommandExecution.STREAMING),
+    CommandDef("teach start", "Start teaching mode", "Teaching", args_hint="[goal] [--mode=gui|teleop|kinesthetic] [--leader=<dev> --follower=<dev>] [--device=<dev>]"),
     CommandDef("teach stop", "Stop and distill skill", "Teaching"),
     CommandDef("teach status", "Show distillation progress", "Teaching"),
     CommandDef("teach pause", "Pause recording", "Teaching"),
@@ -149,6 +151,10 @@ COMMAND_REGISTRY: Tuple[CommandDef, ...] = (
     # Skills & Tools
     CommandDef("skill", "List all skills", "Skills & Tools", aliases=("skill list",)),
     CommandDef("skill show", "Show skill details", "Skills & Tools", args_hint="<name>"),
+    CommandDef("skill review", "Inspect pending skill refinements", "Skills & Tools", args_hint="[suggestion_id]", effect=CommandEffect.READ_ONLY),
+    CommandDef("skill approve", "Accept an exact pending skill refinement", "Skills & Tools", args_hint="<suggestion_id>", effect=CommandEffect.SESSION, execution=CommandExecution.SHORT_OPERATION),
+    CommandDef("skill reject", "Reject a pending refinement without changing prose", "Skills & Tools", args_hint="<suggestion_id>", effect=CommandEffect.SESSION, execution=CommandExecution.SHORT_OPERATION),
+    CommandDef("skill rollback", "Restore an owned archived document revision", "Skills & Tools", args_hint="<name> <revision>", effect=CommandEffect.SESSION, execution=CommandExecution.SHORT_OPERATION),
     CommandDef("skill disable", "Disable a skill", "Skills & Tools", args_hint="<name>"),
     CommandDef("skill delete", "Delete a skill", "Skills & Tools", args_hint="<name>"),
     CommandDef("skill curator", "Show curation report or manage skill lifecycle", "Skills & Tools", args_hint="[sweep|archive|reactivate|pin|unpin] ..."),

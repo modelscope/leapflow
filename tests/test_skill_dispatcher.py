@@ -114,6 +114,10 @@ class TestIsTeachCommand:
         assert dispatcher._is_teach_command("teach me how to cook") is False
         assert dispatcher._is_teach_command("what is teaching?") is False
         assert dispatcher._is_teach_command("teaching methods for math") is False
+        assert dispatcher._is_teach_command("watch me in this video: https://example.com/demo.mp4") is False
+        assert dispatcher._is_teach_command("stop teaching and learn the procedure in ./demo.mp4") is False
+        assert dispatcher._is_teach_command("Learn this video: https://example.com/demo.mp4") is False
+        assert dispatcher._is_teach_command("/teach import ./demo.mp4") is False
 
     def test_case_insensitive(self) -> None:
         engine = _stub_engine()
@@ -219,14 +223,14 @@ class TestInjectPendingSkillReminder:
         assert len(engine._wm._remembered_events) == 0
 
     def test_no_pending(self) -> None:
-        lib = SimpleNamespace(count_pending=lambda: 0)
+        lib = SimpleNamespace(count_pending=lambda *, scope: 0)
         engine = _stub_engine(skill_library=lib)
         dispatcher = SkillDispatcher(engine)
         dispatcher._inject_pending_skill_reminder()
         assert len(engine._wm._remembered_events) == 0
 
     def test_pending_injects_reminder(self) -> None:
-        lib = SimpleNamespace(count_pending=lambda: 3)
+        lib = SimpleNamespace(count_pending=lambda *, scope: 3)
         engine = _stub_engine(skill_library=lib)
         dispatcher = SkillDispatcher(engine)
         dispatcher._inject_pending_skill_reminder()
@@ -246,7 +250,7 @@ class TestHandleSkillReview:
         assert "not configured" in result
 
     def test_no_pending_suggestions(self) -> None:
-        lib = SimpleNamespace(load_pending_suggestions=lambda limit=10: [])
+        lib = SimpleNamespace(load_pending_suggestions=lambda limit=10, *, scope: [])
         engine = _stub_engine(skill_library=lib)
         dispatcher = SkillDispatcher(engine)
         result = dispatcher._handle_skill_review()

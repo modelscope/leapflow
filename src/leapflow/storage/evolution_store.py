@@ -19,6 +19,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
+import duckdb
+
 from leapflow.storage.connection import ConnectionHolder, LocalConnectionHolder
 from leapflow.storage.schema import ensure_schema
 from leapflow.storage.write_buffer import execute_with_retry
@@ -63,26 +65,44 @@ class DuckDBEvolutionStore:
         reward: float,
         context: Optional[Dict[str, Any]] = None,
         timestamp: Optional[float] = None,
-    ) -> None:
-        """Persist a single skill episode."""
-        now = timestamp or time.time()
-        self._execute_write(
+    ) -> bool:
+        """Append terminal evidence once; return whether this call inserted it."""
+        now = timestamp if timestamp is not None else time.time()
+        try:
+            self._execute_write(
+                """
+                INSERT INTO skill_episodes
+                    (episode_id, skill_name, actions_json, outcome, reward, context_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (episode_id) DO NOTHING
+                RETURNING episode_id
+                """,
+                [
+                    episode_id, skill_name,
+                    json.dumps(actions, ensure_ascii=False, default=str),
+                    outcome, reward,
+                    json.dumps(context or {}, ensure_ascii=False, default=str),
+                    now,
+                ],
+            )
+            return self._conn.fetchone() is not None
+        except (duckdb.ConstraintException, duckdb.TransactionException) as exc:
+            # DuckDB reports commit-time duplicate inserts with either type.
+            # Only a duplicate of this durable identity is an idempotent no-op.
+            if "duplicate key" in str(exc).lower() and self.get_episode(episode_id) is not None:
+                return False
+            raise
+
+    def get_episode(self, episode_id: str) -> Optional[Dict[str, Any]]:
+        """Read an exact identity, including episodes outside the hydration window."""
+        row = self._conn.execute(
             """
-            INSERT INTO skill_episodes
-                (episode_id, skill_name, actions_json, outcome, reward, context_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (episode_id) DO UPDATE SET
-                reward = EXCLUDED.reward,
-                outcome = EXCLUDED.outcome
+            SELECT episode_id, skill_name, actions_json, outcome, reward, context_json, created_at
+            FROM skill_episodes WHERE episode_id = ?
             """,
-            [
-                episode_id, skill_name,
-                json.dumps(actions, ensure_ascii=False, default=str),
-                outcome, reward,
-                json.dumps(context or {}, ensure_ascii=False, default=str),
-                now,
-            ],
-        )
+            [episode_id],
+        ).fetchone()
+        return self._episode_from_row(row) if row is not None else None
 
     def load_recent_episodes(
         self, *, limit: int = 500, min_reward: float = -1.0
@@ -99,26 +119,23 @@ class DuckDBEvolutionStore:
             [min_reward, limit],
         ).fetchall()
 
-        episodes = []
-        for row in rows:
-            try:
-                actions = json.loads(row[2]) if row[2] else []
-            except (json.JSONDecodeError, TypeError):
-                actions = []
-            try:
-                context = json.loads(row[5]) if row[5] else {}
-            except (json.JSONDecodeError, TypeError):
-                context = {}
-            episodes.append({
-                "episode_id": row[0],
-                "skill_name": row[1],
-                "actions": actions,
-                "outcome": row[3] or "",
-                "reward": row[4] or 0.0,
-                "context": context,
-                "timestamp": row[6] or 0.0,
-            })
-        return episodes
+        return [self._episode_from_row(row) for row in rows]
+
+    @staticmethod
+    def _episode_from_row(row: Any) -> Dict[str, Any]:
+        try:
+            actions = json.loads(row[2]) if row[2] else []
+        except (json.JSONDecodeError, TypeError):
+            actions = []
+        try:
+            context = json.loads(row[5]) if row[5] else {}
+        except (json.JSONDecodeError, TypeError):
+            context = {}
+        return {
+            "episode_id": row[0], "skill_name": row[1], "actions": actions,
+            "outcome": row[3] or "", "reward": row[4] or 0.0,
+            "context": context, "timestamp": row[6] or 0.0,
+        }
 
     def save_pattern(
         self,

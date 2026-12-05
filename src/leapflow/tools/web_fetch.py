@@ -26,11 +26,12 @@ import logging
 import re
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Dict, Mapping, Protocol, runtime_checkable
+from typing import Any, Awaitable, Callable, Dict, Mapping, Protocol, runtime_checkable
 from urllib.parse import urljoin, urlsplit
 
+from leapflow.llm.services.protocol import ActiveCallBudget
 from leapflow.security.network import NetworkTarget, UrlRejected, classify_url
 from leapflow.tools import web_cache
 from leapflow.tools.web_extract import (
@@ -98,6 +99,7 @@ class FetchRequest:
     timeout_s: float
     max_bytes: int
     user_agent: str
+    require_identity: bool = False
 
 
 @dataclass(frozen=True)
@@ -154,6 +156,7 @@ def _headers(request: FetchRequest) -> dict[str, str]:
     return {
         "User-Agent": request.user_agent,
         "Accept": _DEFAULT_ACCEPT,
+        **({"Accept-Encoding": "identity"} if request.require_identity else {}),
     }
 
 
@@ -184,6 +187,10 @@ class HttpxTransport:
                 timeout=request.timeout_s,
             ) as client:
                 async with client.stream("GET", request.url, headers=_headers(request)) as response:
+                    if (request.require_identity
+                            and response.headers.get("content-encoding", "identity").lower() not in ("", "identity")):
+                        raise TransportFailure("unsupported_encoding", "Media retrieval requires an uncompressed response", retryable=False)
+                    declared_length = response.headers.get("content-length", "")
                     chunks: list[bytes] = []
                     size = 0
                     truncated = False
@@ -200,6 +207,9 @@ class HttpxTransport:
                             break
                         chunks.append(chunk)
                         size += len(chunk)
+                    if (request.require_identity and declared_length.isdecimal() and not truncated
+                            and int(declared_length) != len(b"".join(chunks))):
+                        raise TransportFailure("partial_response", "Response does not match its declared byte length", retryable=False)
                     return FetchOutcome(
                         status=response.status_code,
                         final_url=str(response.url),
@@ -256,7 +266,8 @@ class CurlTransport:
         # body that happens to contain the token cannot shift the metadata.
         sentinel = f"--leapflow-{uuid.uuid4().hex}--"
         argv = [
-            "curl", "--silent", "--show-error", "--compressed",
+            "curl", "--silent", "--show-error",
+            *(["--header", "Accept-Encoding: identity"] if request.require_identity else ["--compressed"]),
             # No --location: redirects are followed by the orchestrator so each
             # hop is re-classified against the egress gate. %{redirect_url} still
             # reports where curl would have gone.
@@ -269,6 +280,7 @@ class CurlTransport:
             request.url,
         ]
         started = time.monotonic()
+        proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
@@ -276,15 +288,33 @@ class CurlTransport:
                 stderr=asyncio.subprocess.PIPE,
                 stdin=asyncio.subprocess.DEVNULL,
             )
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=request.timeout_s + 5
-            )
+            if request.require_identity:
+                stdout, stderr = await asyncio.wait_for(
+                    _bounded_process_output(proc, request.max_bytes + 16384), request.timeout_s,
+                )
+            else:
+                stdout, stderr = await asyncio.wait_for(
+                    proc.communicate(), timeout=request.timeout_s + 5,
+                )
         except asyncio.TimeoutError as exc:
             raise TransportFailure(
                 "timeout", f"curl exceeded {request.timeout_s}s", retryable=True
             ) from exc
         except OSError as exc:
             raise TransportUnavailable(f"curl could not be started: {exc}") from exc
+        finally:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                if request.require_identity:
+                    async def drain(stream: Any) -> None:
+                        while await stream.read(65536):
+                            pass
+                    await asyncio.gather(drain(proc.stdout), drain(proc.stderr), proc.wait())
+                else:
+                    await proc.wait()
 
         elapsed_ms = int((time.monotonic() - started) * 1000)
         if proc.returncode != 0:
@@ -318,6 +348,31 @@ class CurlTransport:
         )
 
 
+async def _bounded_process_output(proc: Any, limit: int) -> tuple[bytes, bytes]:
+    """Bound media subprocess output even without a declared response size."""
+    async def consume(stream: Any, cap: int) -> bytes:
+        chunks = []
+        size = 0
+        while chunk := await stream.read(min(65536, cap - size + 1)):
+            size += len(chunk)
+            if size > cap:
+                raise TransportFailure("too_large", "Media transport exceeded its byte budget", retryable=False)
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    body = asyncio.create_task(consume(proc.stdout, limit))
+    errors = asyncio.create_task(consume(proc.stderr, 16384))
+    try:
+        result = await asyncio.gather(body, errors)
+        await proc.wait()
+        return result[0], result[1]
+    finally:
+        for task in (body, errors):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(body, errors, return_exceptions=True)
+
+
 def transports_for(preference: str) -> tuple[WebTransport, ...]:
     """Return the transport chain honoring the configured preference."""
     httpx_transport = HttpxTransport()
@@ -341,7 +396,7 @@ def _auditable_url(target: NetworkTarget) -> str:
     return f"{target.origin}{path}"
 
 
-async def _approve_fetch(target: NetworkTarget) -> str:
+async def _approve_fetch(target: NetworkTarget, *, gate: Any = None) -> str:
     """Return a denial reason, or ``""`` when the fetch may proceed.
 
     Fails closed when no gate is installed: an internal target reachable without
@@ -349,7 +404,7 @@ async def _approve_fetch(target: NetworkTarget) -> str:
     dashboard, or cloud instance metadata. The grant is keyed on the origin, so
     approving one page trusts the host for the session rather than only that URL.
     """
-    gate = _approval_gate
+    gate = _approval_gate if gate is None else gate
     if gate is None:
         return (
             f"{target.origin} resolves to a {target.category} address and needs approval, "
@@ -484,7 +539,9 @@ def _settings() -> Any:
     return get_settings()
 
 
-async def _gate_target(target: NetworkTarget, settings: Any, *, url: str) -> Dict[str, Any] | None:
+async def _gate_target(
+    target: NetworkTarget, settings: Any, *, url: str, gate: Any = None,
+) -> Dict[str, Any] | None:
     """Return a refusal payload when this target may not be reached.
 
     Applied to every hop, not just the first: a public URL that redirects to
@@ -510,7 +567,7 @@ async def _gate_target(target: NetworkTarget, settings: Any, *, url: str) -> Dic
             "url": url,
             "blocked_url": target.url,
         }
-    denial = await _approve_fetch(target)
+    denial = await _approve_fetch(target, gate=gate)
     if not denial:
         return None
     return {
@@ -523,6 +580,108 @@ async def _gate_target(target: NetworkTarget, settings: Any, *, url: str) -> Dic
         "url": url,
         "blocked_url": target.url,
     }
+
+
+@dataclass(frozen=True)
+class FetchTrace:
+    """Single governed acquisition, with non-persistent raw target facts."""
+
+    target: NetworkTarget
+    outcome: FetchOutcome
+    targets: tuple[NetworkTarget, ...]
+    from_cache: bool = False
+    received_bytes: int = 0
+
+
+class FetchAccessError(Exception):
+    """Retrieval refused or unavailable; callers must not bypass this result."""
+
+    def __init__(self, payload: Dict[str, Any]) -> None:
+        super().__init__(str(payload.get("error", "Retrieval failed")))
+        self.payload = payload
+
+
+async def governed_fetch(
+    request: FetchRequest, settings: Any, *,
+    transport: WebTransport | None = None,
+    gate_target: Callable[[NetworkTarget], Awaitable[Dict[str, Any] | None]] | None = None,
+    use_cache: bool = False,
+    budget: ActiveCallBudget | None = None,
+) -> FetchTrace:
+    """Neutral bounded read with per-hop classification and policy enforcement.
+
+    An explicitly supplied transport makes one attempt, never a client-refusal
+    failover. Evidence callers disable cache and supply the caller's approval
+    route. Ordinary web reads retain their configured retry/transport defaults.
+    """
+    if request.max_bytes <= 0 or not 0 < request.timeout_s <= _MAX_TIMEOUT_S:
+        raise FetchAccessError({"ok": False, "error": "Invalid acquisition budget", "error_type": "invalid_budget", "retryable": False})
+    current = request.url
+    targets: list[NetworkTarget] = []
+    maximum = max(0, int(getattr(settings, "web_max_redirects", 5)))
+    active = budget or ActiveCallBudget(request.timeout_s)
+    received_bytes = 0
+    for hop in range(maximum + 1):
+        remaining_bytes = request.max_bytes - received_bytes if request.require_identity else request.max_bytes
+        if remaining_bytes <= 0:
+            raise FetchAccessError({"ok": False, "error": "Acquisition byte budget exhausted before the next target",
+                                    "error_type": "too_large", "retryable": False})
+        try:
+            target = await active.run(classify_url(current))
+        except UrlRejected as exc:
+            raise FetchAccessError({"ok": False, "error": exc.detail, "error_type": exc.reason,
+                                    "retryable": exc.reason == "dns_error", "url": request.url,
+                                    "blocked_url": current if current != request.url else ""}) from exc
+        # Consent waits are outside the active-work deadline.
+        refusal = (await gate_target(target) if gate_target else
+                   await _gate_target(target, settings, url=request.url))
+        if refusal is not None:
+            if hop:
+                refusal = {**refusal, "error": f"Redirected to {target.origin}, which was refused: {refusal['error']}",
+                           "redirect_chain": [*(item.url for item in targets), current]}
+            raise FetchAccessError(refusal)
+        targets.append(target)
+        if hop == 0 and use_cache:
+            cached = await active.run(asyncio.to_thread(web_cache.read, request.url, settings))
+            # Old cache entries do not preserve intermediate redirect targets.
+            # Re-fetch those chains rather than treating cached bytes as access.
+            if cached is not None and cached.final_url == current:
+                outcome = FetchOutcome(cached.status, cached.final_url, cached.content_type,
+                                       cached.body, cached.truncated, cached.transport, cached.elapsed_ms)
+                return FetchTrace(target, outcome, tuple(targets), True)
+        hop_request = replace(request, url=current, max_bytes=remaining_bytes)
+        try:
+            if transport is not None:
+                outcome = await active.run(transport.fetch(hop_request))
+            else:
+                outcome = await active.run(_run_transports(hop_request,
+                    str(settings.web_transport or "auto").lower(), max(0, int(settings.web_max_retries))))
+        except TransportUnavailable as exc:
+            raise FetchAccessError({"ok": False, "error": str(exc), "error_type": "transport_unavailable",
+                                    "retryable": False, "url": request.url}) from exc
+        except TransportFailure as exc:
+            raise FetchAccessError({"ok": False, "error": str(exc), "error_type": exc.error_type,
+                                    "retryable": exc.retryable, "url": request.url, "origin": target.origin}) from exc
+        if transport is not None and urlsplit(outcome.final_url)._replace(
+            fragment="", path=urlsplit(outcome.final_url).path or "/",
+        ) != urlsplit(current)._replace(fragment="", path=urlsplit(current).path or "/"):
+            raise FetchAccessError({"ok": False, "error": "Transport followed an ungoverned target",
+                                    "error_type": "transport_contract", "retryable": False})
+        if request.require_identity and (outcome.truncated or len(outcome.body) > remaining_bytes):
+            raise FetchAccessError({"ok": False, "error": "Partial or oversized acquisition response",
+                                    "error_type": "too_large", "retryable": False})
+        received_bytes += len(outcome.body)
+        if not (300 <= outcome.status < 400 and outcome.location):
+            return FetchTrace(target, outcome, tuple(targets), received_bytes=received_bytes)
+        following = urljoin(current, outcome.location)
+        if following in {item.url for item in targets}:
+            raise FetchAccessError({"ok": False, "error": "Redirect loop while fetching source",
+                                    "error_type": "redirect_loop", "retryable": False,
+                                    "url": request.url, "redirect_chain": [item.url for item in targets]})
+        current = following
+    raise FetchAccessError({"ok": False, "error": f"Exceeded {maximum} redirects while fetching source",
+                            "error_type": "too_many_redirects", "retryable": False, "url": request.url,
+                            "redirect_chain": [*(item.url for item in targets), current]})
 
 
 async def web_fetch(params: Dict[str, Any]) -> Dict[str, Any]:
@@ -550,110 +709,16 @@ async def web_fetch(params: Dict[str, Any]) -> Dict[str, Any]:
             "error_type": "invalid_encoding",
             "retryable": False,
         }
-    max_redirects = max(0, int(getattr(settings, "web_max_redirects", 5)))
-
-    # Redirects are followed here rather than inside a transport so that every hop
-    # is classified and gated. Following them in the HTTP client would let a public
-    # URL bounce the request to an internal address the gate never inspected.
-    current = url
-    visited: list[str] = []
-    target: NetworkTarget | None = None
-    outcome: FetchOutcome | None = None
-    for hop in range(max_redirects + 1):
-        try:
-            target = await classify_url(current)
-        except UrlRejected as rejected:
-            return {
-                "ok": False,
-                "error": rejected.detail,
-                "error_type": rejected.reason,
-                "retryable": rejected.reason == "dns_error",
-                "url": url,
-                "blocked_url": current if current != url else "",
-            }
-
-        refusal = await _gate_target(target, settings, url=url)
-        if refusal is not None:
-            if hop > 0:
-                refusal["error"] = (
-                    f"Redirected to {target.origin}, which was refused: {refusal['error']}"
-                )
-                refusal["redirect_chain"] = [*visited, current]
-            return refusal
-
-        if hop == 0:
-            # Cache lookup sits after the first gate check, never before: a cached
-            # body must not become a way to read a target approval would refuse.
-            cached = web_cache.read(url, settings)
-            if cached is not None:
-                replay = FetchOutcome(
-                    status=cached.status,
-                    final_url=cached.final_url,
-                    content_type=cached.content_type,
-                    body=cached.body,
-                    truncated=cached.truncated,
-                    transport=cached.transport,
-                    elapsed_ms=cached.elapsed_ms,
-                )
-                return _build_result(params, target, replay, settings, from_cache=True)
-
-        request = FetchRequest(
-            url=current,
-            timeout_s=timeout_s,
-            max_bytes=max_bytes,
-            user_agent=str(settings.web_user_agent or DEFAULT_USER_AGENT),
-        )
-        try:
-            outcome = await _run_transports(
-                request,
-                str(settings.web_transport or "auto").lower(),
-                max(0, int(settings.web_max_retries)),
-            )
-        except TransportUnavailable as exc:
-            return {
-                "ok": False,
-                "error": str(exc),
-                "error_type": "transport_unavailable",
-                "retryable": False,
-                "url": url,
-            }
-        except TransportFailure as failure:
-            return {
-                "ok": False,
-                "error": str(failure),
-                "error_type": failure.error_type,
-                "retryable": failure.retryable,
-                "url": url,
-                "origin": target.origin,
-            }
-
-        if not (300 <= outcome.status < 400 and outcome.location):
-            break
-        next_url = urljoin(current, outcome.location)
-        if next_url in visited or next_url == current:
-            return {
-                "ok": False,
-                "error": f"Redirect loop while fetching {url}.",
-                "error_type": "redirect_loop",
-                "retryable": False,
-                "url": url,
-                "redirect_chain": [*visited, current],
-            }
-        visited.append(current)
-        current = next_url
-    else:
-        return {
-            "ok": False,
-            "error": f"Exceeded {max_redirects} redirects while fetching {url}.",
-            "error_type": "too_many_redirects",
-            "retryable": False,
-            "url": url,
-            "redirect_chain": [*visited, current],
-        }
-
-    result = _build_result(params, target, outcome, settings)
-    if visited:
-        result["redirect_chain"] = [*visited, current]
+    request = FetchRequest(url, timeout_s, max_bytes, str(settings.web_user_agent or DEFAULT_USER_AGENT))
+    try:
+        trace = await governed_fetch(request, settings, use_cache=True)
+    except FetchAccessError as exc:
+        return exc.payload
+    except TimeoutError:
+        return {"ok": False, "error": "Acquisition deadline exceeded", "error_type": "timeout", "retryable": True}
+    result = _build_result(params, trace.target, trace.outcome, settings, from_cache=trace.from_cache)
+    if len(trace.targets) > 1:
+        result["redirect_chain"] = [item.url for item in trace.targets]
     return result
 
 
@@ -804,6 +869,9 @@ __all__ = [
     "CurlTransport",
     "FetchOutcome",
     "FetchRequest",
+    "FetchTrace",
+    "FetchAccessError",
+    "governed_fetch",
     "HttpxTransport",
     "TransportFailure",
     "TransportUnavailable",

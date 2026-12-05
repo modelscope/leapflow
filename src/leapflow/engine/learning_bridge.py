@@ -13,6 +13,7 @@ access reads the engine's *live* mutable state (stores injected at runtime via
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 
@@ -46,6 +47,7 @@ class LearningBridge:
     def __init__(self, engine: "AgentEngine") -> None:
         self._engine = engine
         self._nudge_policy = MemoryNudgePolicy()
+        self._episode_lock = asyncio.Lock()
         self._last_turn_end: float = time.monotonic()
 
     def _emit_chat_event(self, sub_action: str, payload: Dict[str, Any]) -> None:
@@ -178,6 +180,21 @@ class LearningBridge:
         except Exception:
             logger.debug("memory nudge check failed", exc_info=True)
 
+    async def persist_skill_outcome(self, outcome: TurnOutcome) -> None:
+        """An append-once terminal projection, independent of review capacity/model DI."""
+        library = self._engine._skill_library
+        if outcome.skill_outcome is None:
+            return
+        if library is not None:
+            try:
+                await asyncio.to_thread(library.save_runtime_outcome, outcome.skill_outcome)
+            except Exception:  # noqa: BLE001 - local projection failure is not a provider failure
+                logger.warning("Skill terminal outcome projection failed; retained conversation envelope remains retryable", exc_info=True)
+        try:
+            await self._engine._skill_dispatcher.finish_document_action(outcome.skill_outcome)
+        except Exception:  # noqa: BLE001 - workflow evidence cannot fail a completed turn
+            logger.warning("Skill workflow completion evidence unavailable", exc_info=True)
+
     async def _post_turn_review(self, outcome: TurnOutcome) -> None:
         """Background post-turn review: detect memorable patterns and persist episodes.
 
@@ -190,8 +207,10 @@ class LearningBridge:
         # measures idle time from the end of this turn.
         self._last_turn_end = time.monotonic()
 
-        # Deferred review uses only captured turn identity and evidence.
-        if outcome.status != "completed":
+        # Terminal skill evidence precedes optional episode analysis. Failure,
+        # refusal and cancellation are retained even without evolution/model DI.
+        await self.persist_skill_outcome(outcome)
+        if self._engine._evolution is None:
             return
         try:
             tool_actions: List[Dict[str, Any]] = []
@@ -209,39 +228,64 @@ class LearningBridge:
             has_success = "succeeded" in tiers
             has_failure = "failed" in tiers
             # Execution success is not evidence of task usefulness.
-            reward = -0.5 if has_failure and not has_success else 0.0
+            reward = (1.0 if outcome.skill_outcome is not None and outcome.skill_outcome.verified_success
+                      else -0.5 if has_failure and not has_success else 0.0)
 
-            skill_name = tool_actions[0]["tool"] if tool_actions else "unknown"
-            episode_context = {
-                "final_content_preview": outcome.final_answer[:200],
-                "session_id": outcome.scope.session_id, "workspace_root": outcome.workspace_root,
-                "turn_id": outcome.turn_id, "terminal_status": outcome.status,
-                "task_usefulness": "unverified",
-            }
-            episode_context.update(json.loads(outcome.usage_json))
-            episode_context.update(build_adaptive_learning_signal(json.loads(outcome.context_json)))
-            episode = self._engine._evolution.record_episode(
-                skill_name=f"turn_{skill_name}",
-                actions=tool_actions[:10],
-                outcome="executed" if has_success and not has_failure else "mixed",
-                reward=reward,
-                context=episode_context,
-            )
-
-            self._persist_episode(episode)
-            self._bridge_to_experience_store(
-                episode, tool_actions, reward, has_success, has_failure
-            )
-            await self._emit_episode_event(episode, reward, outcome)
+            # Serialize the append, not event delivery: a slow consumer cannot
+            # block deduplication or persistence of another completed review.
+            async with self._episode_lock:
+                episode = await self._record_turn_episode(outcome, tool_actions, reward, has_success, has_failure)
+            if episode is None:
+                return
+            original_tiers = [action["result_tier"] for action in episode.actions]
+            self._bridge_to_experience_store(episode, episode.actions, episode.reward,
+                "succeeded" in original_tiers, "failed" in original_tiers)
+            await self._emit_episode_event(episode, episode.reward, outcome)
         except Exception:
             logger.debug("post_turn_review failed (episode)", exc_info=True)
 
-    def _persist_episode(self, episode: Any) -> None:
-        """Incremental persistence: write episode to DuckDB immediately."""
-        if self._engine._evolution_store is None or episode is None:
-            return
+    async def _record_turn_episode(self, outcome: TurnOutcome, actions: List[Dict[str, Any]],
+                                   reward: float, has_success: bool, has_failure: bool) -> Any:
+        """Deduplicate exact captured turns, including cold and retried local writes."""
+        identity = json.dumps([outcome.scope.profile_id, outcome.scope.workspace_id,
+                               outcome.scope.session_id, outcome.turn_id], separators=(",", ":"))
+        episode_id = "turn:" + hashlib.sha256(identity.encode()).hexdigest()
+        lookup = getattr(self._engine._evolution, "get_episode", None)
+        existing = lookup(episode_id) if callable(lookup) else None
+        if existing is not None:
+            # Only a previously failed durable append may newly publish feedback.
+            if self._engine._evolution_store is not None and await self._persist_episode(existing):
+                return existing
+            return None
+        store_lookup = getattr(self._engine._evolution_store, "get_episode", None)
+        if callable(store_lookup) and await asyncio.to_thread(store_lookup, episode_id) is not None:
+            return None
+        context = {
+            "final_content_preview": outcome.final_answer[:200],
+            "session_id": outcome.scope.session_id, "workspace_root": outcome.workspace_root,
+            "turn_id": outcome.turn_id, "terminal_status": outcome.status,
+            "task_usefulness": "verified" if outcome.skill_outcome is not None and outcome.skill_outcome.verified_success else "unverified",
+            "skill_outcome": outcome.skill_outcome.to_dict() if outcome.skill_outcome else None,
+        }
+        context.update(json.loads(outcome.usage_json))
+        context.update(build_adaptive_learning_signal(json.loads(outcome.context_json)))
+        episode = self._engine._evolution.record_episode(
+            skill_name=f"turn_{actions[0]['tool']}", actions=actions[:10], reward=reward, context=context,
+            outcome=outcome.status if outcome.status != "completed" else "executed" if has_success and not has_failure else "mixed",
+            episode_id=episode_id,
+            timestamp=(outcome.skill_outcome.completed_at if outcome.skill_outcome is not None
+                       else max(record.completed_at or record.created_at for record in outcome.executions)),
+        )
+        return episode if await self._persist_episode(episode) else None
+
+    async def _persist_episode(self, episode: Any) -> bool:
+        """Write outside the event loop; publish feedback only for a new durable row."""
+        if episode is None:
+            return False
+        if self._engine._evolution_store is None:
+            return True
         try:
-            self._engine._evolution_store.save_episode(
+            inserted = await asyncio.to_thread(self._engine._evolution_store.save_episode,
                 episode_id=episode.episode_id,
                 skill_name=episode.skill_name,
                 actions=episode.actions,
@@ -250,8 +294,10 @@ class LearningBridge:
                 context=episode.context,
                 timestamp=episode.timestamp,
             )
+            return inserted is not False
         except Exception:
-            logger.debug("evolution_store.save_episode failed", exc_info=True)
+            logger.warning("evolution_store.save_episode failed; original episode remains retryable", exc_info=True)
+            return False
 
     def _bridge_to_experience_store(
         self,
@@ -297,7 +343,7 @@ class LearningBridge:
                     "workspace_root": outcome.workspace_root,
                     "session_id": outcome.scope.session_id,
                     "turn_id": outcome.turn_id,
-                    "terminal_status": outcome.status,
+                    "terminal_status": episode.context.get("terminal_status", outcome.status),
                 },
             )
         except RuntimeError:

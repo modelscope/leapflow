@@ -1541,10 +1541,11 @@ def test_configured_nodes_from_env_tolerates_malformed_json(
     assert configured_nodes_from_env() == ()
 
 
+@pytest.mark.parametrize("daemon_mode", [False, True])
 async def test_start_fleet_registers_env_nodes_and_skips_unreachable(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, daemon_mode: bool,
 ) -> None:
-    """The daemon path: env config becomes admitted devices + supervision.
+    """Both agent modes admit nodes; only the daemon owns supervision.
 
     An unreachable board must not block startup (or the reachable nodes), and
     a second call must be a no-op rather than a second heartbeat task.
@@ -1577,16 +1578,24 @@ async def test_start_fleet_registers_env_nodes_and_skips_unreachable(
     plugin._registry = host_registry
     plugin._hardware_trust_gate = _RecordingTrustGate()
     plugin._init_fleet_manager()
+    from leapflow.cli.context import Context
+    from leapflow import plugins
+
+    monkeypatch.setattr(plugins, "get_registry", lambda: type("Registry", (), {
+        "get_plugin": lambda self, name: plugin if name == "hardware_context" else None})())
+    wiring = type("Wiring", (), {"_daemon_mode": daemon_mode})()
     try:
-        await plugin.start_fleet()
+        await Context._maybe_start_hardware_fleet(wiring)
         assert plugin._fleet_started is True
         assert host_registry.context("yahboom__host") is not None
         assert registered_trust["yahboom__host"] == remote_trust
         assert plugin._fleet_manager.route_device("absent__host") is None
         supervision = plugin._fleet_manager._heartbeat_task
-        assert supervision is not None, "heartbeat must supervise registered nodes"
+        assert (supervision is not None) is daemon_mode
+        assert host_registry._stream_sources is None, "Registration must not start hardware sampling"
+        assert plugin._health_monitor_started is False
 
-        await plugin.start_fleet()
+        await Context._maybe_start_hardware_fleet(wiring)
         assert plugin._fleet_manager._heartbeat_task is supervision, (
             "start_fleet must be idempotent"
         )

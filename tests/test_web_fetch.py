@@ -152,6 +152,14 @@ def test_classify_extracts_origin_and_credentials() -> None:
     # Default ports stay out of the origin so grants match the common spelling.
     plain = asyncio.run(classify_url("https://93.184.216.34/p", resolve=False))
     assert plain.origin == "https://93.184.216.34"
+    for url, origin in (
+        ("http://[::1]/video?token=secret", "http://[::1]"),
+        ("http://user:password@[::1]:8080/video", "http://[::1]:8080"),
+        ("https://[2606:4700::1111]:443/video", "https://[2606:4700::1111]"),
+    ):
+        literal = asyncio.run(classify_url(url, resolve=False))
+        assert literal.origin == origin
+        assert asyncio.run(classify_url(literal.origin, resolve=False)).origin == origin
 
 
 # ── risk classification: approval, never a silent block ──────────────

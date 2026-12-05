@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import uuid
 from dataclasses import asdict, dataclass, replace
 from time import perf_counter
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
+from leapflow.domain.adaptation_verdict import AdaptationVerdict
 from leapflow.domain.event_types import EvolutionEventType
 from leapflow.domain.evolution_event import EvolutionContext, EvolutionEvent, EvolutionEventRecord, content_hash
 from leapflow.evolution.artifact_store import ArtifactRef
@@ -16,6 +18,9 @@ from leapflow.performance import LatencySummary, RollingLatency
 from leapflow.security.redact import redact_sensitive_text
 
 logger = logging.getLogger(__name__)
+
+# Serialization cap for an internal retained teacher response, not a model-call budget.
+_MAX_TEACHER_CHECKPOINT_BYTES = 4 * 1024 * 1024
 
 _INTERNAL_DEFECTS = (
     AttributeError,
@@ -51,6 +56,8 @@ class TeacherWorkStore(Protocol):
 
     def renew_teacher_job(self, job_id: str, **kwargs: Any) -> bool: ...
 
+    def checkpoint_teacher_job(self, job_id: str, **kwargs: Any) -> bool: ...
+
     def complete_teacher_job(self, job_id: str, **kwargs: Any) -> bool: ...
 
     def fail_teacher_job(self, job_id: str, error: str, **kwargs: Any) -> bool: ...
@@ -71,6 +78,18 @@ class ArtifactWriter(Protocol):
         privacy_class: str = "system",
     ) -> ArtifactRef: ...
 
+    def get_bytes(self, ref: str, *, max_bytes: int | None = None) -> bytes: ...
+
+
+@runtime_checkable
+class SkillFeedbackProjection(Protocol):
+    """Owned exact-outcome context and explicit prose suggestions, not another grader."""
+
+    def enrich_trajectory(self, trajectory: list[dict[str, Any]], job: Mapping[str, Any]) -> list[dict[str, Any]]: ...
+
+    def propose_runtime_refinements(self, payload: Mapping[str, Any], trajectory: list[dict[str, Any]],
+                                    job: Mapping[str, Any]) -> list[str]: ...
+
 
 @dataclass(frozen=True)
 class TeacherWorkerMetrics:
@@ -89,6 +108,7 @@ class TeacherJobOutcome:
     verdict_count: int = 0
     grade_count: int = 0
     error: str = ""
+    skill_suggestion_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -126,6 +146,7 @@ class DurableTeacherWorker:
         authorising_origins: Sequence[str] = (),
         degraded_capabilities: Callable[[], Sequence[Mapping[str, Any]]] | None = None,
         knowledge_projection: Any = None,
+        skill_feedback: SkillFeedbackProjection | None = None,
     ) -> None:
         self._store = store
         self._artifact_store = artifact_store
@@ -144,6 +165,7 @@ class DurableTeacherWorker:
         )
         self._degraded_capabilities = degraded_capabilities
         self._knowledge_projection = knowledge_projection
+        self._skill_feedback = skill_feedback
         self._lease_owner = f"teacher-{uuid.uuid4().hex}"
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -280,36 +302,83 @@ class DurableTeacherWorker:
                 pass
             self._job_latency.observe((perf_counter() - job_started_at) * 1000.0)
 
+    async def _evaluation_checkpoint(
+        self, job: Mapping[str, Any], trajectory: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Resume local feedback work without grading an invocation a second time."""
+        identity = {key: job[key] for key in (
+            "job_id", "profile_id", "workspace_id", "session_id", "session_generation",
+            "episode_id", "from_sequence", "through_sequence")}
+        checkpoint_ref = str(job.get("result_artifact_id") or "")
+        if checkpoint_ref:
+            encoded = await asyncio.to_thread(self._artifact_store.get_bytes, checkpoint_ref,
+                                             max_bytes=_MAX_TEACHER_CHECKPOINT_BYTES)
+            checkpoint = json.loads(encoded)
+            if (not isinstance(checkpoint, dict)
+                    or checkpoint.get("kind") != "teacher_evaluation_checkpoint"
+                    or checkpoint.get("identity") != identity
+                    or not checkpoint.get("prompt_hash")
+                    or checkpoint.get("prompt_hash") != job.get("prompt_hash")):
+                raise ValueError("Teacher checkpoint does not belong to this finalized caller window")
+            if (not isinstance(checkpoint.get("grades"), list)
+                    or not all(isinstance(row, dict) for row in checkpoint["grades"])
+                    or not isinstance(checkpoint.get("verdicts"), list)
+                    or not all(isinstance(row, dict) for row in checkpoint["verdicts"])
+                    or not isinstance(checkpoint.get("raw_payload"), dict)):
+                raise ValueError("Teacher checkpoint has a malformed retained response")
+            return checkpoint
+        verdict = await asyncio.wait_for(
+            self._teacher.grade_and_propose(
+                trajectory, str(job.get("goal") or ""),
+                degraded_capabilities=self._collect_degraded_capabilities(), raise_on_error=True,
+            ), timeout=self._teacher_timeout_s,
+        )
+        checkpoint = {
+            "kind": "teacher_evaluation_checkpoint", "identity": identity,
+            "prompt_hash": content_hash({"goal": str(job.get("goal") or ""), "trajectory": trajectory}),
+            "grades": [{"experience_id": str(getattr(grade, "experience_id", "")),
+                        "advantage": float(getattr(grade, "advantage", 0.0)),
+                        "is_forking": bool(getattr(grade, "is_forking", False)),
+                        "grade_label": str(getattr(grade, "grade_label", ""))}
+                       for grade in (getattr(verdict, "grades", ()) or ())],
+            "verdicts": [item.to_dict() for item in (getattr(verdict, "verdicts", ()) or ())],
+            "raw_payload": dict(getattr(verdict, "raw_payload", {}) or {}),
+        }
+        if len(json.dumps(checkpoint, ensure_ascii=False, indent=2, allow_nan=False).encode()) + 1 > _MAX_TEACHER_CHECKPOINT_BYTES:
+            raise ValueError("Teacher checkpoint exceeds the retained response limit")
+        artifact = await asyncio.to_thread(self._artifact_store.put_json, checkpoint, privacy_class="session")
+        pinned = await asyncio.to_thread(self._store.checkpoint_teacher_job, str(job["job_id"]),
+            lease_owner=self._lease_owner, result_artifact_id=artifact.artifact_id,
+            prompt_hash=checkpoint["prompt_hash"])
+        if not pinned:
+            raise RuntimeError(f"Teacher checkpoint lease lost: {job['job_id']}")
+        return checkpoint
+
     async def _process(self, job: Mapping[str, Any]) -> TeacherJobOutcome:
         records = await self._read_window(job)
         trajectory = self._trajectory(records)
-        verdict = await asyncio.wait_for(
-            self._teacher.grade_and_propose(
-                trajectory,
-                str(job.get("goal") or ""),
-                degraded_capabilities=self._collect_degraded_capabilities(),
-                raise_on_error=True,
-            ),
-            timeout=self._teacher_timeout_s,
-        )
-        grades = tuple(getattr(verdict, "grades", ()) or ())
-        verdicts = tuple(getattr(verdict, "verdicts", ()) or ())
+        if self._skill_feedback is not None:
+            trajectory = await asyncio.to_thread(self._skill_feedback.enrich_trajectory, trajectory, job)
+        evaluation = await self._evaluation_checkpoint(job, trajectory)
+        grades = evaluation["grades"]
+        verdicts = tuple(AdaptationVerdict.create(**{key: value for key, value in row.items()
+                         if key != "writes_code"}) for row in evaluation["verdicts"])
+        prompt_hash = evaluation["prompt_hash"]
         acquisition_plans = self._plan_acquisitions(verdicts, job)
         proposal_ids = [plan.proposal_id for plan in acquisition_plans if plan.proposal_id]
+        # Publish idempotent pending suggestions before archiving and sealing the
+        # result, so the causal record links the actual persisted projection.
+        skill_suggestion_ids = tuple(await asyncio.to_thread(
+            self._skill_feedback.propose_runtime_refinements,
+            evaluation["raw_payload"], trajectory, job,
+        )) if self._skill_feedback is not None else ()
         result_payload = {
             "job_id": str(job["job_id"]),
             "episode_id": str(job["episode_id"]),
-            "grades": [
-                {
-                    "experience_id": str(getattr(grade, "experience_id", "")),
-                    "advantage": float(getattr(grade, "advantage", 0.0)),
-                    "is_forking": bool(getattr(grade, "is_forking", False)),
-                    "grade_label": str(getattr(grade, "grade_label", "")),
-                }
-                for grade in grades
-            ],
+            "grades": grades,
             "verdicts": [item.to_dict() for item in verdicts],
             "proposal_ids": proposal_ids,
+            "skill_suggestion_ids": list(skill_suggestion_ids),
             "acquisition_resolutions": [
                 {
                     "verdict_id": plan.verdict_id,
@@ -321,15 +390,12 @@ class DurableTeacherWorker:
                 }
                 for plan in acquisition_plans
             ],
-            "raw_payload": dict(getattr(verdict, "raw_payload", {}) or {}),
+            "raw_payload": evaluation["raw_payload"],
         }
         artifact = await asyncio.to_thread(
             self._artifact_store.put_json,
             result_payload,
             privacy_class="session",
-        )
-        prompt_hash = content_hash(
-            {"goal": str(job.get("goal") or ""), "trajectory": trajectory}
         )
         context = EvolutionContext(
             profile_id=str(job["profile_id"]),
@@ -357,6 +423,7 @@ class DurableTeacherWorker:
                 "grade_count": len(grades),
                 "verdict_count": len(verdicts),
                 "proposal_ids": proposal_ids,
+                "skill_suggestion_ids": list(skill_suggestion_ids),
                 "artifact_id": artifact.artifact_id,
                 "prompt_hash": prompt_hash,
             },
@@ -433,6 +500,7 @@ class DurableTeacherWorker:
             artifact_id=artifact.artifact_id,
             verdict_count=len(verdicts),
             grade_count=len(grades),
+            skill_suggestion_ids=skill_suggestion_ids,
         )
 
     def _plan_acquisitions(
@@ -670,6 +738,9 @@ class DurableTeacherWorker:
                     "predicted_effect": str(start_payload.get("goal") or "complete successfully"),
                     "actual_effect": str(result if result is not None else event.payload),
                     "delta": 0.0 if bool(event.payload.get("ok", False)) else 1.0,
+                    "skill_outcome_ref": dict(result.get("skill_outcome_ref") or {}) if isinstance(result, Mapping) else {},
+                    "scope": {"profile_id": event.context.profile_id,
+                              "workspace_id": event.context.workspace_id, "session_id": event.context.session_id},
                 }
             )
         for action_id, started in starts.items():

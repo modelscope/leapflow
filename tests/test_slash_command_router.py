@@ -697,3 +697,34 @@ def test_the_unknown_verb_message_mentions_the_device_verbs() -> None:
     assert result["ok"] is False
     for verb in ("devices", "device", "preview", "rescan"):
         assert verb in result["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runtime", ["in_process", "daemon"])
+@pytest.mark.parametrize("prefix", ["/teach", "/teach import"])
+@pytest.mark.parametrize("accept_partial", [False, True])
+async def test_media_command_control_plane_returns_identical_stream_request(runtime, prefix, accept_partial):
+    from leapflow.cli.commands.slash_handlers import command_execute
+    from leapflow.learning.media_source import parse_media_command
+
+    raw = prefix + ' "my source.mp4" --goal "Readiness condition" --workcell node/cell'
+    if accept_partial:
+        raw += ' --accept-partial'
+    invocation = CommandRouter(runtime).parse(raw)
+    assert invocation is not None
+    assert invocation.command.name == prefix[1:]
+    assert invocation.args.startswith('"my source.mp4"')
+    payload = await command_execute(SimpleNamespace(session=None), invocation.command.name, invocation.args)
+    assert payload["ok"] and payload["stream"] and "session_mode" not in payload
+    assert parse_media_command(payload["prompt"]) == parse_media_command(raw)
+    assert parse_media_command(payload["prompt"]).accept_partial is accept_partial
+    assert "--accept-partial" in invocation.command.args_hint
+    assert CommandRouter(runtime).parse("/teach start condition").command.name == "teach start"
+    assert CommandRouter(runtime).parse("/teach").command.name == "teach"
+
+
+def test_router_slices_alias_and_whitespace_without_losing_arguments():
+    invocation = CommandRouter("daemon").parse('/aside "question with spaces"')
+    assert invocation.command.name == "btw" and invocation.args == '"question with spaces"'
+    invocation = CommandRouter("daemon").parse('/teach   import  "my file.mp4"')
+    assert invocation.command.name == "teach import" and invocation.args == '"my file.mp4"'

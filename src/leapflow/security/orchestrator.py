@@ -158,7 +158,10 @@ class ApprovalOrchestrator:
                 "reason": risk.explanation,
             },
         )
-        decision = await self._gate.request_approval(request)
+        from leapflow.llm.services.protocol import exclude_approval_wait
+
+        with exclude_approval_wait():
+            decision = await self._gate.request_approval(request)
         if decision == ApprovalDecision.ALLOW_ALWAYS and not policy.allow_permanent:
             decision = ApprovalDecision.DENY
         if decision in {

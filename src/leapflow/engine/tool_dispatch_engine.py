@@ -1160,6 +1160,10 @@ class ToolDispatchEngine:
             research_ledger=self._engine._research_ledger,
             capability_knowledge=self._engine._prompt_assembler.targeted_capability_knowledge,
             tool_invoker=tool_invoker,
+            activate_skill=self._engine._skill_dispatcher.prepare_document,
+            skill_invocation=getattr(self._engine._active_frame, "skill_invocation", None),
+            report_progress=(self._engine._active_frame.output_sink.emit_thinking
+                             if self._engine._active_frame is not None and self._engine._active_frame.output_sink is not None else None),
         )
     async def _execute_tool_scoped(
         self,
@@ -1308,6 +1312,7 @@ class ToolDispatchEngine:
             tool_name=tool_name,
             arguments=args,
             policy=policy,
+            skill_invocation=getattr(self._engine._active_frame, "skill_invocation", None),
         )
         if existing is not None:
             if existing.status == "running":
@@ -1396,8 +1401,9 @@ class ToolDispatchEngine:
                 result=result_for_ledger,
             )
             completed = self._engine._tool_execution_ledger.complete(record, result_for_ledger)
-            result_for_ledger["execution_status"] = completed.status
-            return result_for_ledger
+            delivered = dict(completed.result)
+            delivered["execution_status"] = completed.status
+            return delivered
 
         try:
             return await self._engine._skill_dispatcher._execute_action_boundary(

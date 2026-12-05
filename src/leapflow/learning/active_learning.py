@@ -12,6 +12,7 @@ user-approved updates.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import sys
 import uuid
@@ -598,10 +599,24 @@ class ActiveLearningObserver:
                 "llm_rationale": match.llm_rationale,
             },
             suggestion_type="update_existing",
-            proposed_changes=_compute_changes(candidate, match),
+            proposed_changes={**_compute_changes(candidate, match),
+                              **self._document_base(match.stored_skill_id, match.stored_skill_title)},
             source_trajectory_id=episode.trajectory_id,
             source_episode_id=episode.episode_id,
         )
+
+    def _document_base(self, skill_id: str, title: str) -> Dict:
+        """Bind a prose suggestion to the inspected revision; never auto-apply it."""
+        if self._doc_store is None:
+            return {}
+        from leapflow.learning.document import leapflow_metadata, title_to_kebab
+
+        for doc in self._doc_store.load_all():
+            if (leapflow_metadata(doc.metadata).get("skill_id") == skill_id
+                    or doc.name in (title, title_to_kebab(title))):
+                return {"base_document_digest": hashlib.sha256(
+                    self._doc_store.read_content(doc.name).encode()).hexdigest()}
+        return {}
 
     def _notify(self, suggestion: SkillUpdateSuggestion) -> None:
         msg = (
@@ -680,7 +695,7 @@ class ActiveLearningObserver:
             verdict, diff, skill.skill_id, self._store
         )
 
-        if should_auto:
+        if should_auto and not self._document_base(skill.skill_id, skill.title):
             self._auto_apply_improvement(
                 skill, candidate, episode, diff, verdict
             )
@@ -818,6 +833,7 @@ class ActiveLearningObserver:
                 "added_steps": diff.added_steps,
                 "removed_steps": diff.removed_steps,
                 "new_triggers": diff.new_triggers,
+                **self._document_base(match.stored_skill_id, match.stored_skill_title),
             },
             source_trajectory_id=episode.trajectory_id,
             source_episode_id=episode.episode_id,
@@ -927,19 +943,12 @@ class ActiveLearningObserver:
         print(f"{_DIM}  │   ├ Saved: {saved_path / 'SKILL.md'}{_RESET}", flush=True)
         logger.info("active_learning.skill_doc_saved name=%s", doc.name)
 
-        # Register immediately so the skill is usable within this session
-        if self._skill_registry is not None and self._llm is not None:
-            skill = self._doc_store.load_as_skill(
-                doc.name, self._llm, execution=self._execution
-            )
-            if skill is not None:
-                self._skill_registry.register(skill)
-                self._activated_keys.add(candidate.title)
-                self._wm.remember_event(
-                    "skill_activated",
-                    f"New skill '{skill.name}' is now executable (SKILL.md).",
-                )
-                print(f"{_DIM}  │   └ Skill registered: {skill.name}{_RESET}", flush=True)
+        self._activated_keys.add(candidate.title)
+        self._wm.remember_event(
+            "skill_document_saved",
+            f"Draft '{doc.name}' saved (SKILL.md); dependencies and task success remain unverified.",
+        )
+        print(f"{_DIM}  │   └ Draft saved: {doc.name} (SKILL.md){_RESET}", flush=True)
 
     @staticmethod
     def _build_provenance(
@@ -1061,11 +1070,11 @@ class ActiveLearningObserver:
             name=name,
             description=description[:1024],
             goal=candidate.title,
-            allowed_tools=allowed_tools or "Bash(*)",
+            allowed_tools=allowed_tools,
             parameters=parameters,
             instructions=list(candidate.steps),
             preconditions=list(candidate.pre_conditions),
-            postconditions=[],
+            postconditions=list(candidate.post_conditions),
             error_handling=error_handling,
             procedure_graph=candidate.procedure_graph,
             examples=[
@@ -1167,11 +1176,48 @@ class SkillMerger:
     def apply(
         self, suggestion: SkillUpdateSuggestion, store: SkillLibraryStore
     ) -> StoredSkill:
+        saved = store.load_suggestion(suggestion.suggestion_id)
+        if saved is not None:
+            suggestion = saved
+        revisions = getattr(self._doc_store, "revisions", None)
+        if suggestion.proposed_changes.get("document_revision"):
+            if revisions is None:
+                raise ValueError("Document revision recovery is unavailable")
+            return revisions.resume(suggestion.suggestion_id)
+        if suggestion.suggestion_type == "runtime_refinement":
+            if revisions is None:
+                raise ValueError("Owned document revision storage is required for runtime refinements")
+            result = revisions.accept_runtime_refinement(suggestion)
+            self._sync_registry(result)
+            return result
         existing = store.load_skill(suggestion.existing_skill_id)
+        document = self._find_document(suggestion.existing_skill_id, suggestion.existing_skill_title)
+        if document is not None:
+            from leapflow.learning.document_revision import document_projection
+
+            from leapflow.learning.document import SkillDocParser
+
+            with self._doc_store.revision_lock(document.name):
+                original = self._doc_store.read_content(document.name)
+                document = SkillDocParser().parse(original)
+            if not suggestion.proposed_changes.get("base_document_digest"):
+                suggestion.proposed_changes["base_document_digest"] = hashlib.sha256(original.encode()).hexdigest()
+            projection = document_projection(document)
+            if suggestion.existing_skill_id != projection.skill_id:
+                # Migrate legacy title-based library projections to canonical identity.
+                suggestion.existing_skill_id = projection.skill_id
+                store.save_suggestion(suggestion)
+            if saved is not None and saved.status == "pending":
+                store.save_suggestion(suggestion)
+            existing = projection
         if existing is None:
-            raise ValueError(
-                f"Skill {suggestion.existing_skill_id} not found"
-            )
+            raise ValueError(f"Skill {suggestion.existing_skill_id} not found")
+        if suggestion.status == "approved":
+            return existing
+        if suggestion.status != "pending":
+            raise ValueError("Only pending suggestions can be accepted")
+        if suggestion.suggestion_type == "media_contribution":
+            return self._apply_media_contribution(suggestion, document, revisions, store)
         candidate = deserialize_candidate(suggestion.new_candidate_json)
         candidate_apps = _extract_apps_from_candidate(candidate)
 
@@ -1186,7 +1232,7 @@ class SkillMerger:
             pre_conditions=_union_dedup(
                 existing.pre_conditions, candidate.pre_conditions
             ),
-            post_conditions=list(existing.post_conditions),
+            post_conditions=_union_dedup(existing.post_conditions, candidate.post_conditions),
             app_sequence=_union_dedup(
                 existing.app_sequence, candidate_apps
             ),
@@ -1204,10 +1250,12 @@ class SkillMerger:
             status="active",
             created_at=existing.created_at,
         )
-        store.save_skill(merged)
-        store.resolve_suggestion(suggestion.suggestion_id, "approved")
-
-        self._sync_doc_store(merged)
+        document_result = self._sync_doc_store(merged, suggestion)
+        if document_result is not None:
+            merged = document_result
+        else:
+            store.save_skill(merged)
+            store.resolve_suggestion(suggestion.suggestion_id, "approved")
         self._sync_registry(merged)
 
         logger.info(
@@ -1217,46 +1265,93 @@ class SkillMerger:
         )
         return merged
 
-    def _sync_doc_store(self, merged: StoredSkill) -> None:
-        """Merge updated fields into the existing SKILL.md, preserving rich content."""
-        if self._doc_store is None or not self._doc_store.exists(merged.title):
-            return
-        try:
-            existing_doc = self._doc_store.load(merged.title)
-            if existing_doc is None:
-                return
-            existing_doc.instructions = list(merged.steps)
-            existing_doc.preconditions = list(merged.pre_conditions)
-            existing_doc.postconditions = list(merged.post_conditions)
-            existing_doc.parameters = [
-                {"name": p, "description": ""} if isinstance(p, str) else p
-                for p in merged.parameters
-            ]
-            meta = existing_doc.metadata or {}
-            meta.update({
-                "version": merged.version,
-                "confidence": merged.confidence,
-                "source": "merged",
-            })
-            existing_doc.metadata = meta
-            self._doc_store.save(existing_doc)
-            logger.info("skill_merger.doc_synced skill=%s", merged.title)
-        except Exception:
-            logger.warning("skill_merger.doc_sync_failed skill=%s", merged.title, exc_info=True)
+    def _apply_media_contribution(self, suggestion: SkillUpdateSuggestion, document: object,
+                                 revisions: object, store: SkillLibraryStore) -> StoredSkill:
+        """Accept a frozen supplemental proposal without desktop step merging."""
+        from leapflow.learning.document import SkillDocParser, leapflow_metadata
+        from leapflow.learning.document_revision import document_projection
+
+        if document is None or revisions is None:
+            raise ValueError("Owned document revision storage is required for media contributions")
+        changes = suggestion.proposed_changes
+        evidence = changes.get("media_evidence", {})
+        if (evidence.get("trajectory_id") != suggestion.source_trajectory_id or not evidence.get("scope")
+                or not evidence.get("source_digest") or not evidence.get("understanding_digest")
+                or not changes.get("base_document_digest")):
+            raise ValueError("Media contribution lacks its owned evidence/base revision receipt")
+        content = changes.get("proposed_document")
+        if content:
+            proposal = SkillDocParser().parse(content)
+            if proposal.name != document.name or leapflow_metadata(proposal.metadata).get("skill_id") != suggestion.existing_skill_id:
+                raise ValueError("Media proposal changed its selected skill identity")
+            result = revisions.accept(suggestion, proposal)
+        else:
+            # Reinforcement is an accepted evidence link, not a content revision,
+            # observed runtime success, confidence upgrade, or trust promotion.
+            if changes.get("contribution_kind") != "reinforcement":
+                raise ValueError("A supplemental proposal requires its frozen document")
+            with self._doc_store.revision_lock(document.name):
+                original = self._doc_store.read_content(document.name)
+                if hashlib.sha256(original.encode()).hexdigest() != changes["base_document_digest"]:
+                    raise ValueError("Skill changed since this suggestion; review against the current revision")
+                store.resolve_suggestion(suggestion.suggestion_id, "approved")
+                result = document_projection(SkillDocParser().parse(original))
+        self._sync_registry(result)
+        return result
+
+    def _find_document(self, skill_id: str, title: str) -> object:
+        if self._doc_store is None:
+            return None
+        from leapflow.learning.document import leapflow_metadata, title_to_kebab
+
+        return next((doc for doc in self._doc_store.load_all()
+            if leapflow_metadata(doc.metadata).get("skill_id") == skill_id
+            or doc.name in (title, title_to_kebab(title))), None)
+
+    def _sync_doc_store(self, merged: StoredSkill, suggestion: SkillUpdateSuggestion) -> Optional[StoredSkill]:
+        """Publish an accepted rich document through immutable revision recovery."""
+        existing_doc = self._find_document(merged.skill_id, merged.title)
+        if existing_doc is None:
+            return None
+        from leapflow.learning.document import ParameterDoc, canonical_metadata
+
+        revisions = getattr(self._doc_store, "revisions", None)
+        if revisions is None:
+            raise ValueError("Immutable document revision storage is unavailable; document was not changed")
+        original_fields = (list(existing_doc.instructions), list(existing_doc.preconditions),
+                           list(existing_doc.postconditions), list(existing_doc.parameters))
+        existing_doc.instructions = list(merged.steps)
+        existing_doc.preconditions = list(merged.pre_conditions)
+        existing_doc.postconditions = list(merged.post_conditions)
+        existing_doc.parameters = [
+            ParameterDoc(name=p) if isinstance(p, str) else ParameterDoc(**{
+                key: value for key, value in p.items()
+                if key in ("name", "type", "required", "default", "description")})
+            for p in merged.parameters
+        ]
+        if original_fields == (existing_doc.instructions, existing_doc.preconditions,
+                               existing_doc.postconditions, existing_doc.parameters):
+            from leapflow.learning.document_revision import document_projection
+
+            revisions.library.resolve_suggestion(suggestion.suggestion_id, "approved")
+            return document_projection(existing_doc)
+        merged.version = revisions.next_revision(existing_doc)
+        existing_doc.metadata = canonical_metadata(existing_doc.metadata,
+            revision=merged.version, confidence=merged.confidence, source="merged")
+        result = revisions.accept(suggestion, existing_doc)
+        logger.info("skill_merger.doc_synced skill=%s", merged.title)
+        return result
 
     def _sync_registry(self, merged: StoredSkill) -> None:
-        """Reload the skill in the runtime registry from the updated SKILL.md."""
-        if self._registry is None or self._doc_store is None or self._llm is None:
+        """Remove obsolete document callables; the index refreshes at discovery."""
+        if self._registry is None or self._doc_store is None:
             return
-        try:
-            skill = self._doc_store.load_as_skill(
-                merged.title, self._llm, execution=self._execution,
-            )
-            if skill is not None:
-                self._registry.register(skill)
-                logger.info("skill_merger.registry_synced skill=%s", merged.title)
-        except Exception:
-            logger.warning("skill_merger.registry_sync_failed skill=%s", merged.title, exc_info=True)
+        from leapflow.learning.document import title_to_kebab
+
+        name = title_to_kebab(merged.title)
+        skill = self._registry.get(name)
+        if skill is not None and skill.metadata.source == "skill.md":
+            self._registry.unregister(name)
 
 
 # ── Merge helpers ──

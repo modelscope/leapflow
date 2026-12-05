@@ -3,9 +3,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import sys
-
 import pytest
 
 from leapflow.plugins.sandbox.protocol import SandboxRequest, SandboxResponse
@@ -128,11 +125,8 @@ async def test_sandbox_invoke_tool() -> None:
 
 
 @pytest.mark.asyncio
-async def test_sandbox_invoke_timeout() -> None:
+async def test_sandbox_invoke_timeout(tmp_path) -> None:
     """A tool that hangs should produce a timeout response."""
-    import os
-    import tempfile
-
     from leapflow.plugins.sandbox.sandbox_host import SandboxHost
 
     # Create a temp plugin that has a hanging tool
@@ -163,36 +157,9 @@ class HangPlugin:
 
 plugin = HangPlugin()
 '''
-    # Write to a temp file in a discoverable location
-    tmp_dir = tempfile.mkdtemp()
-    plugin_file = os.path.join(tmp_dir, "hang_plugin.py")
-    with open(plugin_file, "w") as f:
-        f.write(plugin_code)
-
-    # Add tmp_dir to sys.path so the subprocess can import it
-    # We'll use a different approach: write a wrapper that adds to path
-    wrapper_code = f'''
-import sys
-sys.path.insert(0, {tmp_dir!r})
-from hang_plugin import plugin
-'''
-    wrapper_file = os.path.join(tmp_dir, "hang_wrapper.py")
-    with open(wrapper_file, "w") as f:
-        f.write(wrapper_code)
-
-    # Use a very short timeout
-    host = SandboxHost("hang_plugin", invoke_timeout_s=0.5)
-    # Manually start with custom PYTHONPATH
-    host._proc = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-m",
-        "leapflow.plugins.sandbox.worker",
-        "hang_plugin",
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env={**os.environ, "PYTHONPATH": tmp_dir},
-    )
+    (tmp_path / "hang_plugin.py").write_text(plugin_code, encoding="utf-8")
+    host = SandboxHost("hang_plugin", invoke_timeout_s=0.5, python_paths=(str(tmp_path),))
+    await host.start()
     try:
         resp = await host.invoke("hang_tool", {"params": {}})
         assert resp.ok is False
@@ -203,11 +170,8 @@ from hang_plugin import plugin
 
 
 @pytest.mark.asyncio
-async def test_sandbox_invoke_error_isolated() -> None:
+async def test_sandbox_invoke_error_isolated(tmp_path) -> None:
     """A tool that raises an exception returns an error but host survives."""
-    import os
-    import tempfile
-
     from leapflow.plugins.sandbox.sandbox_host import SandboxHost
 
     plugin_code = '''
@@ -247,22 +211,9 @@ class CrashPlugin:
 
 plugin = CrashPlugin()
 '''
-    tmp_dir = tempfile.mkdtemp()
-    plugin_file = os.path.join(tmp_dir, "crash_plugin.py")
-    with open(plugin_file, "w") as f:
-        f.write(plugin_code)
-
-    host = SandboxHost("crash_plugin", invoke_timeout_s=5.0)
-    host._proc = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-m",
-        "leapflow.plugins.sandbox.worker",
-        "crash_plugin",
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env={**os.environ, "PYTHONPATH": tmp_dir},
-    )
+    (tmp_path / "crash_plugin.py").write_text(plugin_code, encoding="utf-8")
+    host = SandboxHost("crash_plugin", invoke_timeout_s=5.0, python_paths=(str(tmp_path),))
+    await host.start()
     try:
         # Tool that crashes
         resp = await host.invoke("crash_tool", {"params": {}})

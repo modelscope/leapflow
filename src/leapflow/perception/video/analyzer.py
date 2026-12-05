@@ -15,6 +15,10 @@ import logging
 import re
 from typing import Any, Callable, Dict, List, Optional, Protocol, runtime_checkable
 
+from leapflow.domain.demonstration import (
+    DemonstrationUnderstanding, EvidenceLimits, SourceInterval,
+    parse_evidence, validate_understanding,
+)
 from leapflow.perception.types import (
     MacroAnalysisResult,
     VideoAction,
@@ -88,6 +92,44 @@ class VideoAnalyzer:
         # Retry configuration (injected, no global dependency)
         self._vlm_max_retries = vlm_max_retries
         self._vlm_retry_backoff_s = vlm_retry_backoff_s
+
+    async def understand(
+        self, messages: List[Dict[str, Any]], *, source_digest: str,
+        source_interval: SourceInterval, revision: str,
+        evidence_refs: tuple[str, ...], inspected_intervals: tuple[SourceInterval, ...],
+        omitted_intervals: tuple[SourceInterval, ...] = (),
+        compared_skill_refs: tuple[str, ...] = (),
+        limits: EvidenceLimits = EvidenceLimits(), timeout_s: float = 60.0,
+    ) -> DemonstrationUnderstanding:
+        """Analyze one caller-owned visual scope without recorder state or grading.
+
+        Messages are built from consented, materialized clips or labeled sampled
+        frames by the operation's configured modality builder. The injected client
+        retains endpoint/evidence consent, identity pinning, and usage accounting.
+        Its configured service budget owns retries; there is no second retry loop.
+        Failures propagate as unassessed, never as an empty successful analysis.
+        """
+        visual_types = {"image_url", "video_url", "image", "video"}
+        if not any(isinstance(message.get("content"), list)
+                   and any(isinstance(part, dict) and part.get("type") in visual_types
+                           for part in message["content"]) for message in messages):
+            raise ValueError("Historical understanding requires actual visual evidence")
+        if not evidence_refs or not inspected_intervals or timeout_s <= 0:
+            raise ValueError("Missing inspected evidence or invalid analysis budget")
+        async with asyncio.timeout(timeout_s):
+            response = await self._vlm.achat(messages, stream=False)
+        text = response.content if hasattr(response, "content") else response
+        if not isinstance(text, str):
+            raise ValueError("Visual understanding returned no structured response")
+        understanding = parse_evidence(DemonstrationUnderstanding, text, limits=limits)
+        validate_understanding(understanding, source_digest=source_digest,
+            source_interval=source_interval, evidence_refs=evidence_refs,
+            compared_skill_refs=compared_skill_refs)
+        if (understanding.revision != revision
+                or understanding.inspected_intervals != inspected_intervals
+                or understanding.omitted_intervals != omitted_intervals):
+            raise ValueError("Model changed the admitted analysis revision or inspected coverage")
+        return understanding
 
     # ── VLM Retry Helper ──
 
@@ -393,6 +435,7 @@ def _parse_macro_result(text: str, seg: AnalysisSegment) -> MacroAnalysisResult:
             goal=step.get("goal", ""),
             confidence=float(step.get("confidence", 0.5)),
             analysis_level=1,
+            frame_refs=tuple(step.get("frame_refs", ())),
         ))
 
     return MacroAnalysisResult(

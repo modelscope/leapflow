@@ -58,13 +58,14 @@ class MeasuredCamera:
         self.qualification: Any = None
         self.frame = 0
         self.fault = ""
+        self.empty = False
 
     async def read_batch(self, channels: tuple[str, ...]) -> BatchReading:
         self.frame += 1
         frame = self.frame if self.fault != "frozen" else 1
         q = self.qualification
         now = time.monotonic()
-        data = geometry(q, frame=frame)
+        data = geometry(q, frame=frame, width=0.1 if self.empty else 20, visible=not self.empty)
         data["configuration_digest"] = q.data["geometry_configuration_digest"]
         data["observed_mono"] = now
         data["depth"]["observation_times"] = [now]
@@ -188,9 +189,9 @@ async def admission_rig(tmp_path: Path, rigs: Any, monkeypatch: Any) -> Any:
         rows = []
         for row in batch.readings:
             if row.channel_id == "gripper.position":
-                row = replace(row, unit="mm")
+                row = replace(row, value=0.1 if camera.empty else row.value, unit="mm")
             elif row.channel_id == "gripper.effort":
-                row = replace(row, value=1, unit="N")
+                row = replace(row, value=0 if camera.empty else 1, unit="N")
             if faults["feedback"] == "unit" and row.channel_id == "gripper.effort":
                 row = replace(row, unit="A")
             elif faults["feedback"] == "stale" and row.channel_id == "gripper.effort":
@@ -269,6 +270,82 @@ async def test_real_install_and_readonly_runtime_verification(admission_rig: Any
     assert len(setup.rig.gate.seen) == 1
     assert not setup.rig.sim.batches and setup.rig.sim.halts == 0
     assert not setup.rig.runtime.holds_device(WRIST)
+
+
+@pytest.mark.parametrize("stage", ["empty", "hold"])
+async def test_native_condition_producer_runs_through_node_host_and_durable_ledger(
+    admission_rig: Any, tmp_path: Path, stage: str,
+) -> None:
+    from leapflow.domain.events import RecordScope
+    from leapflow.domain.skill_types import SkillInvocation
+    from leapflow.engine.tools.tool_execution import ToolExecutionLedger
+    from leapflow.layout import workspace_id_for_path
+    from leapflow.learning.skill_outcome import assemble_skill_outcome
+    from leapflow.storage.conversation_store import DuckDBConversationStore
+    from leapflow.tools.execution_context import ToolExecutionContext, reset_tool_context, set_tool_context
+
+    setup = admission_rig
+    await install(setup)
+    setup.camera.empty = True  # External sensor boundary only; no internal verifier mocking.
+    condition = GraspVerify.conditions[0 if stage == "empty" else 1]
+    active = SkillInvocation("measured", "task", RecordScope("p", workspace_id_for_path(tmp_path), "s"),
+        "skill", "observe", 3, "digest", postconditions=(condition,), started_at=time.time())
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path),
+        session_id="s", task_id="task", skill_invocation=active))
+    path = tmp_path / "outcomes.duckdb"
+    store = DuckDBConversationStore(path)
+    try:
+        ledger = ToolExecutionLedger(store=store)
+        pending, _ = ledger.reserve(session_id="s", turn_id="task", command_id="cmd",
+            tool_call_id="native", tool_name="hw_skill_run", arguments={},
+            policy="external_side_effect", skill_invocation=active)
+        result = await setup.rig.service.hw_skill_run(workcell=QUALIFIED, skill="grasp.verify",
+            args={"stage": stage, "samples": 3})
+        assert result["ok"] == (stage == "empty"), result
+        check, = result["skill_postconditions"]
+        assert check.subject == f"{QUALIFIED}/{setup.spec.role('gripper')}"
+        assert check.condition == condition and check.basis == "native_measured"
+        assert check.observed_at >= pending.created_at
+        completed = ledger.complete(pending, result)
+        outcome = assemble_skill_outcome(active, (completed,), "completed" if result["ok"] else "failed",
+            now=completed.completed_at)
+        assert outcome.task_status == ("satisfied" if stage == "empty" else "violated")
+        assert outcome.verified_success == (stage == "empty")
+        assert not setup.rig.sim.batches and setup.rig.sim.halts == 0
+        key = completed.idempotency_key
+    finally:
+        reset_tool_context(token)
+        store.close()
+    store = DuckDBConversationStore(path)
+    try:
+        restored = store.get_tool_execution_by_key("s", key)
+        assert restored.postcondition_evidence == (check,)
+        assert assemble_skill_outcome(active, (restored,), outcome.terminal_status,
+            now=completed.completed_at) == outcome
+    finally:
+        store.close()
+
+
+async def test_native_contact_cannot_verify_hold_or_placement(admission_rig: Any, tmp_path: Path) -> None:
+    from leapflow.domain.events import RecordScope
+    from leapflow.domain.skill_types import SkillInvocation
+    from leapflow.layout import workspace_id_for_path
+    from leapflow.tools.execution_context import ToolExecutionContext, reset_tool_context, set_tool_context
+
+    setup = admission_rig
+    await install(setup)
+    active = SkillInvocation("contact", "task", RecordScope("p", workspace_id_for_path(tmp_path), "s"),
+        "skill", "observe", 3, "digest", postconditions=(GraspVerify.conditions[1], "Object is placed"))
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path),
+        session_id="s", task_id="task", skill_invocation=active))
+    try:
+        result = await setup.rig.service.hw_skill_run(workcell=QUALIFIED, skill="grasp.verify",
+            args={"stage": "hold", "samples": 3})
+        assert result["ok"] and result["result"]["state"] == "contact_candidate"
+        check, = result["skill_postconditions"]
+        assert check.condition == GraspVerify.conditions[1] and check.status == "unknown"
+    finally:
+        reset_tool_context(token)
 
 
 @pytest.mark.parametrize("change", ["frame", "qualification", "session"])

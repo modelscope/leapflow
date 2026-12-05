@@ -94,6 +94,7 @@ class _ProviderProfile:
     name: str
     stream_options: bool = True
     thinking_param: Optional[str] = None
+    thinking_type_toggle: bool = False
     thinking_content_field: Optional[str] = None
 
 
@@ -108,7 +109,8 @@ _PROVIDERS: Dict[str, _ProviderProfile] = {
     ),
     "deepseek": _ProviderProfile(
         "deepseek",
-        thinking_param="enable_thinking",
+        thinking_param="thinking",
+        thinking_type_toggle=True,
         thinking_content_field="reasoning_content",
     ),
     "groq": _ProviderProfile("groq"),
@@ -220,9 +222,14 @@ class OpenAIChat(LLMProvider):
             self._sync.close()
 
     def _thinking_kwargs(self, enable_thinking: bool) -> Dict[str, Any]:
-        if not enable_thinking or not self._profile.thinking_param:
+        parameter = self._profile.thinking_param
+        if not parameter:
             return {}
-        return {"extra_body": {self._profile.thinking_param: True}}
+        if self._profile.thinking_type_toggle:
+            return {"extra_body": {parameter: {"type": "enabled" if enable_thinking else "disabled"}}}
+        if not enable_thinking:
+            return {}
+        return {"extra_body": {parameter: True}}
 
     def _stream_options(self) -> Dict[str, Any]:
         if not self._profile.stream_options:

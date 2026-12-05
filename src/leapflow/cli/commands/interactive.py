@@ -792,6 +792,15 @@ async def cmd_interactive(ctx: "Context", *, resume_id: Optional[str] = None) ->
                 _update_status()
                 return
 
+            if canonical in ("teach", "teach import") and (cmd_args or canonical == "teach import"):
+                payload = await command_execute(ctx, canonical, cmd_args)
+                if payload.get("stream"):
+                    await _stream_response(str(payload["prompt"]))
+                else:
+                    render_command_payload(console, payload)
+                await _after_dispatch(text)
+                return
+
             if canonical.startswith("teach") or canonical == "annotate":
                 if await _handle_teach(ctx, console, cmd_text, _learning):
                     await _after_dispatch(text)
@@ -857,18 +866,9 @@ async def cmd_interactive(ctx: "Context", *, resume_id: Optional[str] = None) ->
             ctx.imitation.end_control_input()
 
         # ── Natural language input ──
-        if ctx.session and ctx.session.mode == SessionMode.LEARNING:
-            ctx.session.annotate(text)
-            console.system("(Noted as annotation during learning)")
-            await _after_dispatch(text)
-            return
-
-        matched = ctx.session.find_skill(text) if ctx.session else None
-        if matched:
-            result = await ctx.session.execute_skill(matched, io=io)
-            _print_execution_result(result)
-        else:
-            await _stream_response(text)
+        # Ordinary turns always reach model tool selection, including while a
+        # live recorder is active. /annotate remains the explicit note surface.
+        await _stream_response(text)
 
         await _after_dispatch(text)
 
@@ -986,6 +986,10 @@ async def cmd_interactive(ctx: "Context", *, resume_id: Optional[str] = None) ->
         on_control=_handle_task_control,
     )
     ctx.set_approval_handler(app.request_approval)
+    observation_engine = ctx.engine
+    previous_observer = getattr(observation_engine, "_user_outcome_observer", None)
+    if observation_engine is not None:
+        observation_engine.set_user_outcome_observer(app)
 
     # Auto-connect previously configured gateway platforms
     gw = getattr(ctx, "gateway_server", None)
@@ -1015,6 +1019,8 @@ async def cmd_interactive(ctx: "Context", *, resume_id: Optional[str] = None) ->
         exit_code = await app.run()
     finally:
         ctx.set_approval_handler(None)
+        if observation_engine is not None:
+            observation_engine.set_user_outcome_observer(previous_observer)
         _print_exit_summary()
     return exit_code
 
@@ -1273,6 +1279,45 @@ async def cmd_interactive_daemon(
         )
         app.spinner_text = "Thinking…"
 
+    async def _handle_daemon_human_request(event: StreamEvent) -> None:
+        if event.type == "approval_request":
+            await _handle_daemon_approval(event)
+            return
+        if event.type != "outcome_request":
+            return
+        from leapflow.domain.skill_types import UserObservationRequest, UserObservationResponse
+        from leapflow.layout import workspace_id_for_path
+
+        metadata = event.metadata or {}
+        if metadata.get("replayed_request"):
+            return  # Ended-turn replay cannot request a new terminal observation.
+        try:
+            request = UserObservationRequest.from_mapping(metadata.get("observation", {}))
+        except (ValueError, TypeError, KeyError, AttributeError):
+            console.warning("Invalid task observation request; outcome remains unverified.")
+            return
+        scope = request.invocation.scope
+        owner = str(metadata.get("request_id") or "")
+        if (not owner or scope.session_id != active_session_id
+                or scope.workspace_id != workspace_id_for_path(Path.cwd())
+                or scope.profile_id != settings.profile):
+            console.warning("Foreign task observation request ignored.")
+            return
+        app.spinner_text = "Waiting for your task observation…"
+        try:
+            response = await app.observe_outcome(request)
+            if response is None:
+                response = UserObservationResponse(request.request_id, request.invocation.invocation_id,
+                    scope, request.condition, request.subject, "unknown")
+            result = await bridge.call(
+                lambda current_client: current_client.outcome_respond(owner, response.to_dict()),
+                description="task observation response",
+            )
+            if not result.get("ok"):
+                console.warning(str(result.get("error") or "Observation was not recorded."))
+        finally:
+            app.spinner_text = "Thinking…"
+
     # The turn this client lost its connection to and could not resume, with the
     # number of its events already rendered; `/attach` without an argument resumes it.
     interrupted_turn: tuple[str, int] | None = None
@@ -1346,9 +1391,9 @@ async def cmd_interactive_daemon(
                     renderer.feed(event.content)
             elif event.type == "error":
                 renderer.feed(event.content)
-            elif event.type == "approval_request":
+            elif event.type in ("approval_request", "outcome_request"):
                 await client_lease.touch(state="approval", session_id=active_session_id)
-                await _handle_daemon_approval(event)
+                await _handle_daemon_human_request(event)
                 await client_lease.touch(state="streaming", session_id=active_session_id)
             elif event.type == "status":
                 if not is_heartbeat:
@@ -1451,6 +1496,7 @@ async def cmd_interactive_daemon(
                 workspace_root=str(Path.cwd().resolve()),
                 enable_thinking=settings.show_thinking,
                 request_id=turn_request_id,
+                observe_outcomes=True,
             )
 
         try:
@@ -1548,7 +1594,8 @@ async def cmd_interactive_daemon(
                         canonical,
                         cmd_args,
                         session_id=active_session_id,
-                        on_stream_event=_handle_daemon_approval,
+                        on_stream_event=_handle_daemon_human_request,
+                        observe_outcomes=True,
                     ),
                     description=f"/{canonical}",
                 )

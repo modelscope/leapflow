@@ -199,8 +199,57 @@ def test_expired_teacher_lease_is_reclaimed_and_stale_owner_cannot_complete(
     assert store.claim_teacher_job(lease_owner="worker-2", lease_seconds=5, now=14) is None
     second = store.claim_teacher_job(lease_owner="worker-2", lease_seconds=5, now=16)
     assert second is not None and second["attempts"] == 2
+    checkpoint = {"result_artifact_id": "sha256:" + "a" * 64, "prompt_hash": "prompt-a"}
+    assert not store.checkpoint_teacher_job(job_id, lease_owner="worker-1", **checkpoint)
+    assert store.checkpoint_teacher_job(job_id, lease_owner="worker-2", **checkpoint)
+    assert store.checkpoint_teacher_job(job_id, lease_owner="worker-2", **checkpoint)
+    assert not store.checkpoint_teacher_job(job_id, lease_owner="worker-2",
+                                           **{**checkpoint, "prompt_hash": "prompt-b"})
+    assert not store.checkpoint_teacher_job(job_id, lease_owner="worker-2",
+                                           **{**checkpoint, "result_artifact_id": "sha256:" + "b" * 64})
     assert store.complete_teacher_job(job_id, lease_owner="worker-1") is False
     assert store.complete_teacher_job(job_id, lease_owner="worker-2") is True
+    assert not store.checkpoint_teacher_job(job_id, lease_owner="worker-2", **checkpoint)
+    store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["foreign", "prompt", "shape", "missing", "corrupt", "oversized"])
+async def test_invalid_teacher_checkpoint_never_regrades(tmp_path: Path, invalid: str) -> None:
+    store = DuckDBEvolutionEventStore(tmp_path / "events.duckdb")
+    store.append_many(_action_events("session-a", "action-a"))
+    store.finalize_session(profile_id="profile-1", workspace_id="ws-1", session_id="session-a",
+                           session_generation=0, from_sequence=0, through_sequence=2, reason="test")
+    job = store.claim_teacher_job(lease_owner="seed", lease_seconds=5)
+    identity = {key: job[key] for key in (
+        "job_id", "profile_id", "workspace_id", "session_id", "session_generation",
+        "episode_id", "from_sequence", "through_sequence")}
+    payload = {"kind": "teacher_evaluation_checkpoint", "identity": identity,
+               "prompt_hash": "prompt-a", "grades": [], "verdicts": [], "raw_payload": {}}
+    if invalid == "foreign":
+        payload["identity"] = {**identity, "session_id": "session-b"}
+    elif invalid == "prompt":
+        payload["prompt_hash"] = "prompt-b"
+    elif invalid == "shape":
+        payload["raw_payload"] = []
+    artifacts = ContentAddressedArtifactStore(tmp_path / "artifacts")
+    if invalid == "oversized":
+        payload["raw_payload"] = {"text": "x" * (4 * 1024 * 1024)}
+    artifact = artifacts.put_json(payload, privacy_class="session")
+    if invalid == "corrupt":
+        artifacts.resolve(artifact).write_bytes(b"altered bytes")
+    reference = "sha256:" + "f" * 64 if invalid == "missing" else artifact.artifact_id
+    assert store.checkpoint_teacher_job(job["job_id"], lease_owner="seed",
+                                        result_artifact_id=reference, prompt_hash="prompt-a")
+    assert store.fail_teacher_job(job["job_id"], "interrupted", lease_owner="seed",
+                                  retryable=True, retry_after_s=0)
+    teacher = _Teacher()
+    worker = DurableTeacherWorker(store=store, artifact_store=artifacts, teacher=teacher,
+                                   profile_id="profile-1", max_attempts=2)
+    outcome = await worker.run_once()
+    assert outcome.status == "FAILED_FINAL"
+    assert teacher.calls == []
+    assert store.read(profile_id="profile-1", event_type=EvolutionEventType.TEACHER_GRADED) == []
     store.close()
 
 
@@ -320,46 +369,107 @@ async def test_acquire_verdict_queues_one_visible_proposal(tmp_path: Path) -> No
 
 @pytest.mark.asyncio
 async def test_acquire_verdict_is_no_op_when_live_capability_resolves(tmp_path: Path) -> None:
+    import json
+    from test_capability_resolver import _Plugin, _env
+    from leapflow.evolution.projection import EvolutionProjectionRunner
+    from leapflow.domain.platform import Capability
+    from leapflow.learning.degradation_sink import build_live_capability_resolver
+    from leapflow.plugins.protocol import ToolMetadata
+    from leapflow.plugins.registry import ToolPluginRegistry
+
+    async def forbidden_execution(**kwargs):
+        raise AssertionError("Resolving a learning requirement must never execute its provider")
+
+    registry = ToolPluginRegistry()
+    registry.register(_Plugin("repository_builtin", [ToolMetadata(
+        name="repo_read", description="Inspect repository files",
+        parameters_schema={"type": "object", "properties": {}}, handler=forbidden_execution,
+        x_leapflow={"category": "test", "risk_level": "read_only"},
+        provides_capabilities=("repository.inspect",),
+    )]))
+    registry.assemble()
+    resolve = build_live_capability_resolver(registry_provider=lambda: registry,
+        environment_provider=lambda: _env(Capability.FILE_OPS))
+    artifacts = ContentAddressedArtifactStore(tmp_path / "artifacts")
+    teacher = _Teacher(action="acquire")
     store = DuckDBEvolutionEventStore(tmp_path / "events.duckdb")
-    store.append_many(_action_events("session-a", "action-a"))
-    store.finalize_session(
-        profile_id="profile-1",
-        workspace_id="ws-1",
-        session_id="session-a",
-        session_generation=0,
-        from_sequence=0,
-        through_sequence=2,
-        reason="test",
-    )
-    queue = EvolutionCapabilityProposalStore(store, profile_id="profile-1")
-    worker = DurableTeacherWorker(
-        store=store,
-        artifact_store=ContentAddressedArtifactStore(tmp_path / "artifacts"),
-        teacher=_Teacher(action="acquire"),
-        profile_id="profile-1",
-        proposal_queue=queue,
-        acquisition_resolver=lambda intent, job: {
-            "resolved": True,
-            "satisfied": True,
-            "reason": "selected existing provider",
-            "selected_plugin_id": "repository_builtin",
-            "selected_tool_name": "file_read",
-            "environment": {},
-        },
-    )
+    outbox = EvolutionEventOutbox(store, flush_interval_s=0.001)
+    try:
+        for event in _action_events("session-a", "action-a"):
+            await outbox.publish(event)
+        finalized = await SessionFinalizer(store, outbox).finalize(
+            profile_id="profile-1", workspace_id="ws-1", session_id="session-a")
+        queue = EvolutionCapabilityProposalStore(store, profile_id="profile-1")
+        worker = DurableTeacherWorker(store=store, artifact_store=artifacts, teacher=teacher,
+            profile_id="profile-1", proposal_queue=queue, acquisition_resolver=resolve)
+        outcome = await worker.run_once()
+        assert outcome is not None and outcome.status == "COMPLETED"
+        assert len(teacher.calls) == 1 and queue.list_items() == []
+        resolution = store.read(profile_id="profile-1",
+            event_type=EvolutionEventType.REQUIREMENT_RESOLVED)[0].event
+        assert resolution.payload["outcome"] == "satisfied"
+        assert resolution.payload["reason"] == "capability_already_available"
+        assert resolution.payload["resolution"]["selected_plugin_id"] == "repository_builtin"
+        assert resolution.payload["resolution"]["selected_tool_name"] == "repo_read"
+        assert not resolution.context.proposal_id
+        assert resolution.context.session_id == "session-a" and resolution.context.workspace_id == "ws-1"
+        retained = artifacts.get_bytes(outcome.artifact_id)
+        payload = json.loads(retained)
+        assert payload["proposal_ids"] == [] and payload["acquisition_resolutions"][0]["outcome"] == "satisfied"
+        verdict = store.read(profile_id="profile-1",
+            event_type=EvolutionEventType.TEACHER_VERDICT_RECORDED)[0].event
+        assert resolution.context.causation_id == verdict.event_id
+        first_projection = await EvolutionProjectionRunner(store).project_session(
+            profile_id="profile-1", session_id="session-a")
+        assert first_projection["summary"]["no_op_count"] == 1
+        assert first_projection["resolutions"][0]["selected_tool_name"] == "repo_read"
+        assert first_projection["resolutions"][0]["outcome"] == "satisfied"
+        assert not first_projection["proposals"]
+        await outbox.close()
+        store.close()
 
-    outcome = await worker.run_once()
+        # The completed no-op survives restart without re-grading or acquiring.
+        store = DuckDBEvolutionEventStore(tmp_path / "events.duckdb")
+        outbox = EvolutionEventOutbox(store, flush_interval_s=0.001)
+        queue = EvolutionCapabilityProposalStore(store, profile_id="profile-1")
+        worker = DurableTeacherWorker(store=store, artifact_store=artifacts, teacher=teacher,
+            profile_id="profile-1", proposal_queue=queue, acquisition_resolver=resolve)
+        assert await worker.run_once() is None
+        assert store.teacher_job(finalized.job_id)["status"] == "COMPLETED"
+        assert len(teacher.calls) == 1 and queue.list_items() == []
+        assert store.read(profile_id="profile-1", event_type=EvolutionEventType.REQUIREMENT_RESOLVED)[0].event == resolution
+        runner = EvolutionProjectionRunner(store)
+        assert await runner.project_session(profile_id="profile-1", session_id="session-a") == first_projection
+        assert await runner.project_session(profile_id="profile-1", session_id="session-a", rebuild=True) == first_projection
 
-    assert outcome is not None and outcome.status == "COMPLETED"
-    assert queue.list_items() == []
-    resolutions = store.read(
-        profile_id="profile-1",
-        event_type=EvolutionEventType.REQUIREMENT_RESOLVED,
-    )
-    assert len(resolutions) == 1
-    assert resolutions[0].event.payload["outcome"] == "satisfied"
-    assert resolutions[0].event.payload["reason"] == "capability_already_available"
-    store.close()
+        # A new task must consult today's catalog, not the prior satisfied result.
+        assert registry.unregister_plugin("repository_builtin")
+        for event in _action_events("session-b", "action-b", workspace_id="ws-2"):
+            await outbox.publish(event)
+        await SessionFinalizer(store, outbox).finalize(
+            profile_id="profile-1", workspace_id="ws-2", session_id="session-b")
+        second = await worker.run_once()
+        assert second is not None and second.status == "COMPLETED" and len(teacher.calls) == 2
+        proposals = queue.list_items()
+        assert len(proposals) == 1 and proposals[0].requirements[0]["capability"] == "repository.inspect"
+        missing = store.read(profile_id="profile-1", session_id="session-b",
+            event_type=EvolutionEventType.REQUIREMENT_RESOLVED)[0].event
+        assert missing.payload["outcome"] == "unmet" and missing.payload["resolution"]["candidate_count"] == 0
+        assert missing.context.proposal_id == proposals[0].proposal_id
+        assert missing.context.workspace_id == "ws-2"
+        assert artifacts.get_bytes(outcome.artifact_id) == retained
+        assert await worker.run_once() is None
+        assert len(queue.list_items()) == 1
+        second_projection = await runner.project_session(profile_id="profile-1", session_id="session-b")
+        assert second_projection["summary"]["no_op_count"] == 0
+        assert second_projection["resolutions"][0]["outcome"] == "unmet"
+        assert second_projection["resolutions"][0]["proposal_id"] == proposals[0].proposal_id
+        assert await runner.project_session(profile_id="profile-1", session_id="session-a") == first_projection
+        aggregate = await runner.project_aggregate(profile_id="profile-1")
+        assert aggregate["summary"]["no_op_count"] == 1 and len(aggregate["resolutions"]) == 2
+    finally:
+        await outbox.close()
+        store.close()
 
 
 @pytest.mark.asyncio

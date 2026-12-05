@@ -154,6 +154,79 @@ class _RequestIdCaptureService(_FakeService):
         yield StreamChunk(request_id=request_id, content="done", event_type="final")
 
 
+@pytest.mark.asyncio
+async def test_human_outcome_rpc_is_scoped_and_unattended_callers_do_not_wait(tmp_path):
+    """Exercise real client/server/observer transport, not full daemon orchestration."""
+    from leapflow.daemon.user_observation import DaemonUserOutcomeObserver
+    from leapflow.domain.skill_types import UserObservationRequest, UserObservationResponse
+    from test_skill_outcomes import invocation
+    from leapflow.domain.events import RecordScope
+
+    class ObservationService(_FakeService):
+        def __init__(self):
+            super().__init__()
+            self._user_outcome_observer = DaemonUserOutcomeObserver()
+
+        async def command_execute(self, name, args="", session_id=""):
+            request = UserObservationRequest("question-" + session_id,
+                invocation(invocation_id="inv-" + session_id,
+                    scope=RecordScope("profile", args, session_id)), "Desired relation holds", "object-" + session_id)
+            response = await self._user_outcome_observer.observe_outcome(request)
+            return {"ok": True, "response": response.to_dict() if response else None}
+
+        async def outcome_respond(self, request_id, response):
+            return await self._user_outcome_observer.resolve(request_id, response)
+
+    service = ObservationService()
+    with tempfile.TemporaryDirectory(prefix="lfd-", dir=_short_tempdir()) as root:
+        server, server_task, runtime_dir = await _start_server(Path(root), service, stream_heartbeat_s=0.02)
+        client = DaemonClient(get_transport().readiness_path(runtime_dir))
+        captured = []
+
+        async def answer(event):
+            assert event.type == "outcome_request"
+            request = UserObservationRequest.from_mapping(event.metadata["observation"])
+            owner = event.metadata["request_id"]
+            response = UserObservationResponse(request.request_id, request.invocation.invocation_id,
+                request.invocation.scope, request.condition, request.subject, "satisfied")
+            assert not (await client.outcome_respond("another-turn", response.to_dict()))["ok"]
+            foreign = replace(response, scope=RecordScope("profile", "another-workspace", "other-session"))
+            assert not (await client.outcome_respond(owner, foreign.to_dict()))["ok"]
+            assert (await client.outcome_respond(owner, response.to_dict()))["ok"]
+            assert not (await client.outcome_respond(owner, response.to_dict()))["ok"]
+            captured.append(request)
+
+        try:
+            results = await asyncio.wait_for(asyncio.gather(*(
+                client.command_execute("observe", str(tmp_path / workspace), session_id=session,
+                    on_stream_event=answer, observe_outcomes=True)
+                for workspace, session in (("work-a", "session-a"), ("work-b", "session-b"))
+            )), timeout=5)
+            assert {result["response"]["scope"]["session_id"] for result in results} == {"session-a", "session-b"}
+            assert len({item.invocation.scope.workspace_id for item in captured}) == 2
+            unattended = await asyncio.wait_for(client.command_execute("observe", "work-c", "session-c"), timeout=2)
+            assert unattended["response"] is None and not service._user_outcome_observer._pending
+
+            prompted = asyncio.Event()
+            async def leave_pending(event):
+                prompted.set()
+                await asyncio.Event().wait()
+            call = asyncio.create_task(client.command_execute("observe", "work-d", "session-d",
+                on_stream_event=leave_pending, observe_outcomes=True))
+            await asyncio.wait_for(prompted.wait(), timeout=2)
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+            for _ in range(100):
+                if not service._user_outcome_observer._pending:
+                    break
+                await asyncio.sleep(0.02)
+            assert not service._user_outcome_observer._pending
+        finally:
+            await server.stop()
+            server_task.cancel()
+            await asyncio.gather(server_task, return_exceptions=True)
+
+
 class _LargeCommandPayloadService(_FakeService):
     async def command_execute(self, name: str, args: str = "", session_id: str = "") -> dict[str, Any]:
         return {

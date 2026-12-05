@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import enum
 import time
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from dataclasses import asdict, dataclass, field
+from typing import Any, Dict, List, Literal, Mapping, Optional
+
+from leapflow.domain.events import RecordScope
 
 
 @enum.unique
@@ -45,6 +47,240 @@ class SkillTier(enum.IntEnum):
         if version >= 2 and confidence >= 0.6:
             return cls.CANDIDATE
         return cls.DRAFT
+
+
+@dataclass(frozen=True)
+class ResolvedSkillDocument:
+    """One immutable read used for disclosure, injection, and attribution."""
+
+    skill_id: str
+    name: str
+    revision: int
+    document_digest: str
+    content: str
+    skill_dir: str
+    source: str = "manual"
+    requires_tools: tuple[str, ...] = ()
+    evidence_refs: tuple[str, ...] = ()
+    postconditions: tuple[str, ...] = ()
+    dependencies_assessed: bool = False
+
+
+@dataclass(frozen=True)
+class SkillInvocation:
+    """Exact activated revision and caller, never a mutable session lookup."""
+
+    invocation_id: str
+    task_id: str
+    scope: RecordScope
+    skill_id: str
+    name: str
+    revision: int
+    document_digest: str
+    parameters_json: str = "{}"
+    evidence_refs: tuple[str, ...] = ()
+    postconditions: tuple[str, ...] = ()
+    started_at: float = field(default_factory=time.time)
+
+    def __post_init__(self) -> None:
+        import math
+
+        if not math.isfinite(self.started_at) or self.started_at < 0:
+            raise ValueError("Invocation time must be finite and nonnegative")
+        if not self.invocation_id or not self.skill_id or not self.document_digest or self.revision < 1:
+            raise ValueError("Invocation requires an exact skill revision identity")
+        for name in ("evidence_refs", "postconditions"):
+            values = tuple(getattr(self, name))
+            if any(not isinstance(item, str) or not item for item in values):
+                raise ValueError(f"Invalid invocation {name}")
+            object.__setattr__(self, name, tuple(dict.fromkeys(values)))
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "SkillInvocation":
+        data = dict(value)
+        data["scope"] = RecordScope(**data["scope"])
+        for name in ("evidence_refs", "postconditions"):
+            data[name] = tuple(data.get(name, ()))
+        return cls(**data)
+
+
+PostconditionStatus = Literal["satisfied", "violated", "unknown"]
+VerificationBasis = Literal["native_measured", "model_assessed", "user_observed", "unverified"]
+
+
+@dataclass(frozen=True)
+class PostconditionEvidence:
+    """A producer's narrowly bound observation, not a task-success assertion.
+
+    Native producers construct this type from their own measured checks. JSON
+    echoed from tool arguments or a model answer cannot establish native evidence.
+    Historical demonstration references are never current-state observations.
+    """
+
+    invocation_id: str
+    scope: RecordScope
+    condition: str
+    subject: str
+    status: PostconditionStatus = "unknown"
+    basis: VerificationBasis = "unverified"
+    evidence_refs: tuple[str, ...] = ()
+    observed_at: float = 0.0
+    expires_at: float = 0.0
+    transition_refs: tuple[str, ...] = ()
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        import math
+
+        if self.status not in ("satisfied", "violated", "unknown"):
+            raise ValueError("Invalid postcondition conclusion")
+        if self.basis not in ("native_measured", "model_assessed", "user_observed", "unverified"):
+            raise ValueError("Invalid verification basis")
+        if any(not math.isfinite(value) or value < 0 for value in (self.observed_at, self.expires_at)):
+            raise ValueError("Observation times must be finite and nonnegative")
+        for name in ("evidence_refs", "transition_refs"):
+            values = tuple(getattr(self, name))
+            if any(not isinstance(item, str) or not item for item in values):
+                raise ValueError(f"Invalid observation {name}")
+            object.__setattr__(self, name, values)
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "PostconditionEvidence":
+        data = dict(value)
+        data["scope"] = RecordScope(**data["scope"])
+        return cls(**data)
+
+
+@dataclass(frozen=True)
+class UserObservationRequest:
+    """A task-local question for a human, never an authorization request."""
+
+    request_id: str
+    invocation: SkillInvocation
+    condition: str
+    subject: str = ""
+
+    def __post_init__(self) -> None:
+        if (not isinstance(self.request_id, str) or not self.request_id or len(self.request_id) > 4096
+                or not isinstance(self.invocation, SkillInvocation)
+                or not isinstance(self.condition, str) or self.condition not in self.invocation.postconditions
+                or not isinstance(self.subject, str) or len(self.subject) > 4096):
+            raise ValueError("Observation request must name one declared invocation condition")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "UserObservationRequest":
+        data = dict(value)
+        data["invocation"] = SkillInvocation.from_mapping(data["invocation"])
+        return cls(**data)
+
+
+@dataclass(frozen=True)
+class UserObservationResponse:
+    """An explicit human answer; timestamps and evidence identity are host-owned."""
+
+    request_id: str
+    invocation_id: str
+    scope: RecordScope
+    condition: str
+    subject: str
+    status: PostconditionStatus
+
+    def __post_init__(self) -> None:
+        if self.status not in ("satisfied", "violated", "unknown"):
+            raise ValueError("Invalid human observation conclusion")
+        if (any(not isinstance(value, str) or not value or len(value) > 4096
+                for value in (self.request_id, self.invocation_id, self.condition))
+                or not isinstance(self.scope, RecordScope)
+                or any(not isinstance(value, str) or not value or len(value) > 4096
+                       for value in (self.scope.profile_id, self.scope.workspace_id, self.scope.session_id))
+                or not isinstance(self.subject, str) or len(self.subject) > 4096
+                or self.status != "unknown" and not self.subject.strip()):
+            raise ValueError("Human observation requires an explicit condition and subject")
+
+    def answers(self, request: UserObservationRequest) -> bool:
+        return (self.request_id == request.request_id
+                and self.invocation_id == request.invocation.invocation_id
+                and self.scope == request.invocation.scope and self.condition == request.condition
+                and (not request.subject or self.subject == request.subject or self.status == "unknown"))
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "UserObservationResponse":
+        data = dict(value)
+        data["scope"] = RecordScope(**data["scope"])
+        return cls(**data)
+
+
+@dataclass(frozen=True)
+class SkillOutcomeEvidence:
+    """One terminal invocation with task conclusions separate from transport status."""
+
+    invocation: SkillInvocation
+    terminal_status: Literal["completed", "refused", "cancelled", "failed"]
+    postconditions: tuple[PostconditionEvidence, ...] = ()
+    evidence_refs: tuple[str, ...] = ()
+    side_effect_state: Literal["none", "committed", "partial", "unknown"] = "none"
+    completed_at: float = field(default_factory=time.time)
+
+    def __post_init__(self) -> None:
+        import math
+
+        if self.terminal_status not in ("completed", "refused", "cancelled", "failed"):
+            raise ValueError("Invalid invocation terminal status")
+        if self.side_effect_state not in ("none", "committed", "partial", "unknown"):
+            raise ValueError("Invalid invocation side-effect state")
+        if not math.isfinite(self.completed_at) or self.completed_at < self.invocation.started_at:
+            raise ValueError("Invalid invocation completion time")
+        object.__setattr__(self, "postconditions", tuple(self.postconditions))
+        object.__setattr__(self, "evidence_refs", tuple(self.evidence_refs))
+        seen: set[str] = set()
+        for item in self.postconditions:
+            if (item.invocation_id != self.invocation.invocation_id or item.scope != self.invocation.scope
+                    or item.condition not in self.invocation.postconditions or item.condition in seen):
+                raise ValueError("Postcondition evidence must belong to one declared invocation condition")
+            seen.add(item.condition)
+
+    @property
+    def task_status(self) -> PostconditionStatus:
+        if any(item.status == "violated" for item in self.postconditions):
+            return "violated"
+        if (self.invocation.postconditions
+                and {item.condition for item in self.postconditions} == set(self.invocation.postconditions)
+                and all(item.status == "satisfied" for item in self.postconditions)):
+            return "satisfied"
+        return "unknown"
+
+    @property
+    def postconditions_verified(self) -> bool:
+        """Complete, current measured/human coverage, including negative conclusions."""
+        return (self.task_status != "unknown"
+                and {item.condition for item in self.postconditions} == set(self.invocation.postconditions)
+                and self.side_effect_state not in ("partial", "unknown")
+                and all(item.status != "unknown" and item.basis in ("native_measured", "user_observed") and item.subject
+                        and item.evidence_refs and not set(item.evidence_refs).intersection(self.invocation.evidence_refs)
+                        and self.invocation.started_at <= item.observed_at <= self.completed_at < item.expires_at
+                        for item in self.postconditions))
+
+    @property
+    def verified_success(self) -> bool:
+        return (self.terminal_status == "completed" and self.task_status == "satisfied"
+                and self.postconditions_verified)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {**asdict(self), "task_status": self.task_status, "verified_success": self.verified_success}
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "SkillOutcomeEvidence":
+        data = {key: item for key, item in value.items() if key in cls.__dataclass_fields__}
+        data["invocation"] = SkillInvocation.from_mapping(data["invocation"])
+        data["postconditions"] = tuple(PostconditionEvidence.from_mapping(item) for item in data.get("postconditions", ()))
+        data["evidence_refs"] = tuple(data.get("evidence_refs", ()))
+        return cls(**data)
 
 
 @dataclass(frozen=True)

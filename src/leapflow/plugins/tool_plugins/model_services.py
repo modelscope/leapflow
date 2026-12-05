@@ -67,6 +67,10 @@ class ModelServicesPlugin:
                              "uncalibrated advice, not measured outcomes. "
                              "Call directly; runtime requests any necessary service consent. Do not ask for duplicate consent in dialogue. "
                              "Decisions are advisory, predictions hypothetical, evaluations teacher assessments. "
+                             "During a learned-skill invocation, evaluation may bind postcondition {condition, subject}; "
+                             "rubric must equal that one declared condition. evidence IDs must match attached live "
+                             "view labels. Fresh admitted views yield model-assessed checks only, never measured "
+                             "success or maturity promotion. Historical clips and final chat claims cannot verify a task. "
                              "Physical actions require hw_skill_* / policy.run; generated calls never execute."),
                 parameters_schema={"type": "object", "properties": {
                     "service_id": {"type": "string"}, "input": {"type": "object"},

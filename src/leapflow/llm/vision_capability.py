@@ -205,14 +205,16 @@ class VisionCapability:
     async def sees_images(
         self, llm: Any, model: str, *, hint: bool, registry: Any = None,
         call_provider: Callable[..., Awaitable[Any]] | None = None,
+        mode: str | None = None,
     ) -> bool:
         """Whether *model* (served by *llm*) can see images; *hint* is the static guess.
 
         A conclusive verdict is also written into *registry* so every other
         reader of the model's capabilities agrees with what was observed.
         """
-        if self._mode in {"true", "false"}:
-            return self._mode == "true"
+        selected_mode = self._mode if mode is None else mode
+        if selected_mode in {"true", "false"}:
+            return selected_mode == "true"
         if not model or llm is None or not callable(getattr(llm, "achat", None)):
             return hint
         key = self.key(llm, model)

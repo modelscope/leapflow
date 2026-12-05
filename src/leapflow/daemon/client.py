@@ -208,6 +208,7 @@ class DaemonClient:
         session_id: str = "",
         workspace_root: str = "",
         request_id: str = "",
+        observe_outcomes: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         """Stream chat events from the daemon-owned AgentEngine.
 
@@ -228,6 +229,8 @@ class DaemonClient:
         running for a grace period; :meth:`engine_attach` resumes it.
         """
         params: dict[str, Any] = {"message": message, "enable_thinking": enable_thinking}
+        if observe_outcomes:
+            params["observe_outcomes"] = True
         if session_id:
             params["session_id"] = session_id
         if workspace_root:
@@ -592,6 +595,8 @@ class DaemonClient:
         session_id: str = "",
         *,
         on_stream_event: Callable[[StreamEvent], Any] | None = None,
+        observe_outcomes: bool = False,
+        workspace_root: str = "",
     ) -> dict[str, Any]:
         """Execute any engine-routed slash command via daemon.
 
@@ -601,10 +606,16 @@ class DaemonClient:
         """
         result = await self.request(
             "command.execute",
-            {"name": name, "args": args, "session_id": session_id},
+            {"name": name, "args": args, "session_id": session_id,
+             "observe_outcomes": observe_outcomes and on_stream_event is not None,
+             **({"workspace_root": workspace_root} if workspace_root else {})},
             on_stream_event=on_stream_event,
         )
         return dict(result or {})
+
+    async def outcome_respond(self, request_id: str, response: dict[str, Any]) -> dict[str, Any]:
+        """Send an actual human answer, bound to its caller and observation request."""
+        return dict(await self.request("outcome.respond", {"request_id": request_id, "response": response}) or {})
 
     async def approval_status(self) -> dict[str, Any]:
         """Return pending daemon approval requests."""
@@ -937,6 +948,7 @@ def _event_from_params(params: dict[str, Any]) -> StreamEvent:
         "error",
         "approval_request",
         "approval_response",
+        "outcome_request",
     }:
         event_type = "chunk"
     metadata = params.get("metadata")

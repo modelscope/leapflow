@@ -371,16 +371,34 @@ def test_empty_closure_cannot_bypass_source_validation(fault):
     )
 
 
-async def test_standalone_verify_remains_read_only_and_returns_failure_state():
+@pytest.mark.parametrize("state, passed, conclusions", [
+    ("unknown", False, ("unknown", "unknown")),
+    ("contact_candidate", True, ("unknown", "unknown")),
+    ("empty", True, ("satisfied", "violated")),
+    ("held_verified", True, ("violated", "satisfied")),
+])
+async def test_standalone_verify_remains_read_only_and_returns_failure_state(state, passed, conclusions):
+    observation = {"passed": passed, "state": state, "observed_at": time.time(),
+                   "valid_for_s": 1.0, "validity_timebase": "host_receipt"}
     ctx = SimpleNamespace(
-        grasp_verification=SimpleNamespace(
-            verify=AsyncMock(return_value={"passed": False, "state": "unknown"})
-        ),
+        grasp_verification=SimpleNamespace(verify=AsyncMock(return_value=observation)),
+        workcell=SimpleNamespace(role=lambda role: "declared-gripper" if role == "gripper" else ""),
         motion=SimpleNamespace(),
     )
     result = await GraspVerify().plan(ctx, {"stage": "hold", "samples": 3})
-    assert not result.ok and result.side_effect_state == "none"
-    assert GraspVerify.spec.effect == "read"
+    assert result.ok is passed and result.side_effect_state == "none"
+    assert GraspVerify.spec.effect == "read" and not GraspVerify.spec.motion_allowed
+    ctx.grasp_verification.verify.assert_awaited_once_with("hold", samples=3, grasp=None)
+    measurements = result.evidence["measured_conditions"]
+    assert tuple(row["condition"] for row in measurements) == GraspVerify.conditions
+    assert tuple(row["status"] for row in measurements) == conclusions
+    assert result.evidence["grasp_verify"] == observation
+    for row in measurements:
+        assert row["subject"] == "declared-gripper"
+        assert row["observed_at"] == observation["observed_at"]
+        assert row["valid_for_s"] == observation["valid_for_s"]
+        assert row["validity_timebase"] == observation["validity_timebase"]
+        assert len(row["evidence_refs"]) == 1 and row["evidence_refs"][0].startswith("native:")
 
 
 async def test_installation_requires_matching_read_only_admission_before_recording():

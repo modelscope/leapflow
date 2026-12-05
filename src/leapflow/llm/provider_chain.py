@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Any, AsyncIterator, Dict, FrozenSet, List, Optional, Protocol, runtime_checkable
 
 from leapflow.config import DEFAULT_LLM_CONTEXT_LENGTH
+from leapflow.domain.effect_scope import EffectScope
 from leapflow.llm.base import ChunkCallback, LLMChatResponse, LLMProvider
 from leapflow.llm.credential_state import (
     AllCredentialsExhausted,
@@ -295,6 +296,8 @@ class FailoverChain(LLMProvider):
         self._observer = observer
         self._active_idx = 0
         self._providers: Dict[int, LLMProvider] = {}
+        self._client_scope = EffectScope("chat-provider-chain")
+        self._close_task: asyncio.Task[None] | None = None
         # Credential (api_key) currently bound to each provider index, so a
         # failure can be attributed to the exact key that produced it.
         self._active_keys: Dict[int, str] = {}
@@ -336,6 +339,8 @@ class FailoverChain(LLMProvider):
         pool when no key is usable — the caller turns that into provider
         failover.
         """
+        if self._close_task is not None or not self._client_scope.is_active:
+            raise RuntimeError("Chat provider chain is closed")
         if idx not in self._providers:
             config = self._configs[idx]
             pool = self._pools.get(config.name)
@@ -344,8 +349,20 @@ class FailoverChain(LLMProvider):
                 self._active_keys[idx] = api_key
             else:
                 api_key = config.api_key
-            self._providers[idx] = _build_provider(config, api_key)
+            provider = _build_provider(config, api_key)
+            close = getattr(provider, "aclose", None)
+            if callable(close):
+                # Dropped credentials and restored primaries can still be referenced
+                # by in-flight turns. Keep their cleanup owned until chain shutdown.
+                self._client_scope.async_effect(close)
+            self._providers[idx] = provider
         return self._providers[idx]
+
+    async def aclose(self) -> None:
+        """Dispose all constructed clients, including retired credentials, once."""
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._client_scope.async_dispose())
+        await asyncio.shield(self._close_task)
 
     def _should_failover(self, exc: BaseException) -> bool:
         """Determine if the error warrants trying the next provider."""

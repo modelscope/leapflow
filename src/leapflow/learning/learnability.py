@@ -16,6 +16,11 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
+from leapflow.domain.demonstration import (
+    DemonstrationUnderstanding, SourceInterval, validate_understanding,
+)
+from leapflow.domain.events import RecordAdmission
+
 logger = logging.getLogger(__name__)
 
 
@@ -61,6 +66,15 @@ class LearnabilityInput:
     goal: str = ""
     video_actions: List[Any] = field(default_factory=list)
     has_video: bool = False
+    external_media: bool = False
+    understanding: Optional[DemonstrationUnderstanding] = None
+    admission: Optional[RecordAdmission] = None
+    source_digest: str = ""
+    source_interval: Optional[SourceInterval] = None
+    evidence_refs: tuple[str, ...] = ()
+    evidence_intervals: tuple[tuple[str, SourceInterval], ...] = ()
+    compared_skill_refs: tuple[str, ...] = ()
+    target_skill_ref: str = ""
 
 
 @dataclass
@@ -206,7 +220,9 @@ class DefaultLearnabilityAssessor:
         self._rules = RuleBasedAssessor(self._config)
 
     async def assess(self, input: LearnabilityInput) -> LearnabilityReport:
-        """Run progressive assessment: L1 → L2 → L3."""
+        """Use shared visual understanding for imports; preserve live defaults."""
+        if input.external_media:
+            return self._assess_historical(input)
         # L1: Rules (always runs, zero cost)
         rule_score, quick_reject = self._rules.assess(input)
 
@@ -250,6 +266,96 @@ class DefaultLearnabilityAssessor:
             vlm_score=vlm_score,
             llm_score=llm_score,
         )
+
+    def _assess_historical(self, input: LearnabilityInput) -> LearnabilityReport:
+        """Assess actual semantic evidence without another model grading call.
+
+        Source/access failure and failed or malformed understanding are unassessed,
+        not semantic rejection. Duration, motion, actors, and raw steps are not
+        proxies for learning value. Advisory value never represents trust.
+        """
+        def ask(reason: str, *, assessed: bool = False, details: Optional[Dict[str, Any]] = None) -> LearnabilityReport:
+            return LearnabilityReport(LearnabilityDecision.ASK, 0.0, reason,
+                details={**(details or {}), "assessed": assessed, "generation_eligible": False,
+                         "result_branch": "clarification_needed" if assessed else "unassessed"})
+
+        if input.admission is None or not input.admission.admitted:
+            return ask("Historical source was not admitted; resolve source access before assessment.")
+        understanding = input.understanding
+        if understanding is None or input.source_interval is None:
+            return ask("Visual understanding is unavailable; configure a suitable model or retry the admitted evidence.")
+        try:
+            validate_understanding(understanding, source_digest=input.source_digest,
+                source_interval=input.source_interval, evidence_refs=input.evidence_refs,
+                compared_skill_refs=input.compared_skill_refs, evidence_intervals=input.evidence_intervals)
+        except (ValueError, TypeError) as exc:
+            logger.warning("Historical understanding validation failed: %s", exc)
+            return ask("Visual understanding is malformed or references unavailable evidence; retry within the admitted scope.")
+        details: Dict[str, Any] = {
+            "assessed": understanding.decision != "unassessed",
+            "understanding_revision": understanding.revision,
+            "understanding_digest": understanding.content_digest(),
+            "selected_lesson_ids": list(understanding.selected_lesson_ids),
+            "inspected_intervals": [(item.start_s, item.end_s) for item in understanding.inspected_intervals],
+            "omitted_intervals": [(item.start_s, item.end_s) for item in understanding.omitted_intervals],
+            "ignored_intervals": [(item.start_s, item.end_s) for item in understanding.ignored_intervals],
+            "unknowns": list(understanding.unknowns),
+            "next_questions": list(understanding.next_questions),
+            "value": understanding.value,
+            "evidence_confidence": understanding.evidence_confidence,
+            "novelty": {lesson.lesson_id: lesson.novelty for lesson in understanding.lessons},
+            "execution_feasibility": "unassessed", "trust": "unverified",
+            "generation_eligible": False,
+        }
+        if understanding.decision in ("ask", "unassessed"):
+            return ask(understanding.reason, assessed=details["assessed"], details=details)
+        selected = understanding.selected_lessons()
+        if understanding.decision == "skip":
+            if not understanding.negative_scope_complete and not selected:
+                return ask("Inspected coverage cannot establish a no-lesson conclusion for the selected source; inspect a decisive interval.",
+                           assessed=True, details=details)
+            if selected and any(lesson.novelty not in ("covered", "reinforces")
+                                and lesson.goal_relevance != "irrelevant" for lesson in selected):
+                return ask("The proposed rejection conflicts with a selected potentially useful lesson; clarify its scope.",
+                           assessed=True, details=details)
+            return LearnabilityReport(LearnabilityDecision.SKIP, understanding.value,
+                understanding.reason, details={**details, "result_branch": "no_skill"})
+        if not selected:
+            return ask("No supported lesson was selected; clarify the lesson or inspect additional evidence.",
+                       assessed=True, details=details)
+        # Documented limits do not negate a supported lesson. Material ambiguity
+        # stays gated by the model's ASK decision and evidence sufficiency;
+        # unresolved comparison matters only when a comparison was supplied.
+        comparison_required = bool(input.compared_skill_refs or input.target_skill_ref)
+        if any(not lesson.evidence_sufficient
+               or lesson.goal_relevance in ("uncertain", "irrelevant")
+               or lesson.novelty == "contradicts"
+               or (comparison_required and lesson.novelty == "unassessed") for lesson in selected):
+            return ask("Selected lessons have material evidence, relevance, or novelty uncertainty; clarify before generation.",
+                       assessed=True, details=details)
+        if input.goal and any(lesson.goal_relevance == "unspecified" for lesson in selected):
+            return ask("The supplied goal has not been assessed against the selected visual lessons.",
+                       assessed=True, details=details)
+        if all(lesson.novelty in ("covered", "reinforces") for lesson in selected):
+            if not input.target_skill_ref:
+                return LearnabilityReport(LearnabilityDecision.SKIP, understanding.value,
+                    "Relevant existing skills already cover these lessons; no duplicate skill is needed.",
+                    details={**details, "result_branch": "no_skill",
+                             "existing_skill_refs": sorted({ref for lesson in selected for ref in lesson.existing_skill_refs})})
+            if any(input.target_skill_ref not in lesson.existing_skill_refs for lesson in selected):
+                return ask("The selected existing skill was not compared with every contribution.", assessed=True, details=details)
+        procedural = [lesson for lesson in selected if lesson.kind in ("procedure", "recovery")]
+        if any(not lesson.procedure for lesson in procedural):
+            return ask("A reusable procedure is missing supported steps; retain evidence without inventing them.", assessed=True, details=details)
+        if input.target_skill_ref:
+            if input.target_skill_ref not in input.compared_skill_refs:
+                return ask("The selected existing skill revision is unavailable for comparison.", assessed=True, details=details)
+            return LearnabilityReport(LearnabilityDecision.LEARN, understanding.value,
+                understanding.reason, details={**details, "result_branch": "evidence_for_existing_skill",
+                    "procedural_contribution": any(lesson.novelty == "new" for lesson in procedural)})
+        return LearnabilityReport(LearnabilityDecision.LEARN, understanding.value,
+            understanding.reason, details={**details, "generation_eligible": bool(procedural),
+                "result_branch": "align_before_draft" if procedural else "evidence_retained"})
 
     def _combine_scores(
         self, rule: float, vlm: Optional[float], llm: Optional[float]

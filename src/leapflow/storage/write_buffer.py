@@ -38,11 +38,12 @@ def execute_with_retry(
     *,
     retries: int = _WRITE_RETRIES,
     jitter_ms: Tuple[float, float] = (_JITTER_MIN_MS, _JITTER_MAX_MS),
+    retry_if: Callable[[Exception], bool] | None = None,
 ) -> None:
     """Execute an autocommit write with bounded retry on locks or MVCC conflicts.
 
-    Raises the original exception if all retries are exhausted or if the
-    error is not a lock conflict.
+    Idempotent callers may declare an additional transient conflict predicate.
+    Raises the original exception if retries expire or no predicate accepts it.
     """
     for attempt in range(retries):
         try:
@@ -53,7 +54,8 @@ def execute_with_retry(
             return
         except Exception as exc:
             conflict = isinstance(exc, duckdb.TransactionException) and "conflict" in str(exc).lower()
-            if (is_lock_error(exc) or conflict) and attempt < retries - 1:
+            retryable = is_lock_error(exc) or conflict or (retry_if is not None and retry_if(exc))
+            if retryable and attempt < retries - 1:
                 jitter = random.uniform(*jitter_ms) / 1000
                 time.sleep(jitter)
                 continue

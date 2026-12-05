@@ -20,10 +20,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 
+from leapflow.domain.events import RecordScope
 from leapflow.domain.skill_types import (
     AnchorCandidate,
     DistillationCandidate,
     RecoveryEvent,
+    SkillOutcomeEvidence,
 )
 from leapflow.storage.connection import ConnectionHolder, LocalConnectionHolder
 from leapflow.storage.write_buffer import execute_with_retry
@@ -72,6 +74,7 @@ class SkillExecution:
     diff_summary: Dict[str, Any] = field(default_factory=dict)
     verdict: str = ""
     created_at: float = 0.0
+    runtime_outcome: Optional[SkillOutcomeEvidence] = None
 
 
 @dataclass
@@ -94,6 +97,37 @@ class SkillUpdateSuggestion:
 
 
 # ── Store ──
+
+
+def _suggestion_scope_clause(scope: RecordScope | None) -> tuple[str, list[str]]:
+    """Filter private receipts before LIMIT; None is reserved for internal workers."""
+    if scope is None:
+        return "", []
+    # Both journal families carry an exact caller scope in existing JSON fields.
+    # Missing/malformed ownership on a private family must not become global.
+    public = ("suggestion_type NOT IN ('runtime_refinement', 'media_contribution') "
+              "AND NOT json_exists(proposed_changes, '$.runtime_evidence') "
+              "AND NOT json_exists(proposed_changes, '$.media_evidence')")
+    if not all((scope.profile_id, scope.workspace_id, scope.session_id)):
+        return " AND (" + public + ")", []
+    owners = []
+    present = []
+    params = []
+    for family in ("runtime_evidence", "media_evidence"):
+        exists = f"json_exists(proposed_changes, '$.{family}')"
+        present.append(exists)
+        fields = []
+        for key in ("profile_id", "workspace_id", "session_id"):
+            fields.append(f"json_extract_string(proposed_changes, '$.{family}.scope.{key}') = ?")
+            params.append(getattr(scope, key))
+        owners.append("(NOT " + exists + " OR (" + " AND ".join(fields) + "))")
+    private = " AND ".join([
+        "(" + " OR ".join(present) + ")",
+        *owners,
+        "(suggestion_type != 'runtime_refinement' OR " + present[0] + ")",
+        "(suggestion_type != 'media_contribution' OR " + present[1] + ")",
+    ])
+    return " AND (" + public + " OR (" + private + "))", params
 
 
 class SkillLibraryStore:
@@ -207,6 +241,7 @@ class SkillLibraryStore:
                 created_at DOUBLE NOT NULL
             )
         """)
+        self._con.execute("ALTER TABLE leap_skill_execution ADD COLUMN IF NOT EXISTS runtime_outcome TEXT DEFAULT ''")
         self._con.execute(
             "CREATE INDEX IF NOT EXISTS idx_exec_skill "
             "ON leap_skill_execution(skill_id)"
@@ -312,8 +347,14 @@ class SkillLibraryStore:
     def save_suggestion(self, s: SkillUpdateSuggestion) -> None:
         execute_with_retry(
             self._con,
-            "INSERT OR REPLACE INTO leap_skill_suggestion VALUES "
-            "(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO leap_skill_suggestion VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT (id) DO UPDATE SET existing_skill_id=excluded.existing_skill_id, "
+            "existing_skill_title=excluded.existing_skill_title, new_candidate_json=excluded.new_candidate_json, "
+            "similarity_score=excluded.similarity_score, similarity_details=excluded.similarity_details, "
+            "suggestion_type=excluded.suggestion_type, proposed_changes=excluded.proposed_changes, "
+            "status=excluded.status, source_trajectory_id=excluded.source_trajectory_id, "
+            "source_episode_id=excluded.source_episode_id, resolved_at=excluded.resolved_at "
+            "WHERE leap_skill_suggestion.status = 'pending'",
             [
                 s.suggestion_id,
                 s.existing_skill_id,
@@ -331,15 +372,41 @@ class SkillLibraryStore:
             ],
         )
 
-    def load_pending_suggestions(self, *, limit: int = 20) -> List[SkillUpdateSuggestion]:
+    def load_suggestion(self, suggestion_id: str, *, scope: RecordScope | None = None) -> Optional[SkillUpdateSuggestion]:
+        clause, params = _suggestion_scope_clause(scope)
+        row = self._con.execute("SELECT * FROM leap_skill_suggestion WHERE id = ?" + clause,
+                                [suggestion_id, *params]).fetchone()
+        return _row_to_suggestion(row) if row else None
+
+    def document_revisions(self, skill_id: str = "") -> List[SkillUpdateSuggestion]:
+        """Accepted revision receipts in the existing suggestion journal."""
         rows = self._con.execute(
-            "SELECT * FROM leap_skill_suggestion "
-            "WHERE status = 'pending' ORDER BY created_at DESC "
-            f"LIMIT {int(limit)}",
+            "SELECT * FROM leap_skill_suggestion WHERE status IN ('accepted', 'approved') "
+            "AND (? = '' OR existing_skill_id = ?) ORDER BY created_at, id", [skill_id, skill_id],
+        ).fetchall()
+        return [s for row in rows if (s := _row_to_suggestion(row)).proposed_changes.get("document_revision")]
+
+    def accept_document_revision(self, suggestion_id: str, changes: Dict[str, Any]) -> None:
+        """Persist the explicit acceptance before touching published document bytes."""
+        connection = self._con
+        execute_with_retry(
+            connection,
+            "UPDATE leap_skill_suggestion SET proposed_changes = ?, status = 'accepted' "
+            "WHERE id = ? AND status = 'pending' RETURNING id", [_dumps(changes), suggestion_id],
+        )
+        row = connection.fetchone()
+        if row is None:
+            raise ValueError("Suggestion is no longer pending; reload it before accepting")
+
+    def load_pending_suggestions(self, *, limit: int = 20, scope: RecordScope | None = None) -> List[SkillUpdateSuggestion]:
+        clause, params = _suggestion_scope_clause(scope)
+        rows = self._con.execute(
+            "SELECT * FROM leap_skill_suggestion WHERE status = 'pending'" + clause +
+            " ORDER BY created_at DESC LIMIT ?", [*params, max(0, int(limit))],
         ).fetchall()
         return [_row_to_suggestion(r) for r in rows]
 
-    def query_suggestions(self, limit: int = 20) -> List[Dict[str, Any]]:
+    def query_suggestions(self, limit: int = 20, *, scope: RecordScope | None = None) -> List[Dict[str, Any]]:
         """Return recent skill update suggestions as plain dicts for display.
 
         Includes resolved + pending entries (most recent first).  Each dict
@@ -347,10 +414,10 @@ class SkillLibraryStore:
         can render a compact pending-suggestions list without rehydrating a
         full :class:`DistillationCandidate`.
         """
+        clause, params = _suggestion_scope_clause(scope)
         rows = self._con.execute(
-            "SELECT * FROM leap_skill_suggestion "
-            "ORDER BY created_at DESC "
-            f"LIMIT {int(limit)}",
+            "SELECT * FROM leap_skill_suggestion WHERE TRUE" + clause +
+            " ORDER BY created_at DESC LIMIT ?", [*params, max(0, int(limit))],
         ).fetchall()
         out: List[Dict[str, Any]] = []
         for r in rows:
@@ -375,26 +442,41 @@ class SkillLibraryStore:
             })
         return out
 
-    def count_pending(self) -> int:
+    def count_pending(self, *, scope: RecordScope | None = None) -> int:
+        clause, params = _suggestion_scope_clause(scope)
         result = self._con.execute(
-            "SELECT COUNT(*) FROM leap_skill_suggestion WHERE status = 'pending'"
+            "SELECT COUNT(*) FROM leap_skill_suggestion WHERE status = 'pending'" + clause, params,
         ).fetchone()
         return int(result[0]) if result else 0
 
-    def resolve_suggestion(self, suggestion_id: str, status: str) -> None:
+    def resolve_suggestion(self, suggestion_id: str, status: str, *, scope: RecordScope | None = None) -> None:
+        if scope is not None and self.load_suggestion(suggestion_id, scope=scope) is None:
+            raise ValueError("Suggestion is unavailable in this caller's scope")
         execute_with_retry(
             self._con,
-            "UPDATE leap_skill_suggestion SET status = ?, resolved_at = ? WHERE id = ?",
-            [status, time.time(), suggestion_id],
+            "UPDATE leap_skill_suggestion SET status = ?, resolved_at = ? WHERE id = ? "
+            "AND (status = 'pending' OR (status = 'accepted' AND ? = 'approved'))",
+            [status, time.time(), suggestion_id, status],
         )
 
     # ── Execution log CRUD ──
 
     def save_execution(self, execution: SkillExecution) -> None:
+        import duckdb
+
+        # Legacy structural observations remain editable. Terminal invocation
+        # evidence is append-once and can never be overwritten by a later review.
+        conflict = ("DO NOTHING" if execution.runtime_outcome is not None else
+                    "DO UPDATE SET skill_id=excluded.skill_id, trajectory_id=excluded.trajectory_id, "
+                    "episode_id=excluded.episode_id, similarity_score=excluded.similarity_score, "
+                    "diff_hash=excluded.diff_hash, diff_summary=excluded.diff_summary, "
+                    "verdict=excluded.verdict, created_at=excluded.created_at "
+                    "WHERE leap_skill_execution.runtime_outcome = '' AND leap_skill_execution.verdict <> 'internal_defect'")
         execute_with_retry(
             self._con,
-            "INSERT OR REPLACE INTO leap_skill_execution VALUES "
-            "(?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO leap_skill_execution "
+            "(id, skill_id, trajectory_id, episode_id, similarity_score, diff_hash, diff_summary, verdict, created_at, runtime_outcome) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT (id) " + conflict,
             [
                 execution.execution_id,
                 execution.skill_id,
@@ -405,8 +487,114 @@ class SkillLibraryStore:
                 _dumps(execution.diff_summary),
                 execution.verdict,
                 execution.created_at or time.time(),
+                _dumps(execution.runtime_outcome.to_dict()) if execution.runtime_outcome else "",
             ],
+            # DuckDB may detect the same primary key before a competing cursor's
+            # commit is visible. Retry only that append-once identity, not other
+            # UNIQUE/NOT NULL constraints or ordinary structural updates.
+            retry_if=lambda exc: execution.runtime_outcome is not None and (
+                isinstance(exc, duckdb.ConstraintException)
+                and f'Duplicate key "id: {execution.execution_id}"' in str(exc)
+                or isinstance(exc, duckdb.TransactionException)
+                and f'duplicate key "{execution.execution_id}"' in str(exc)
+            ),
         )
+
+    def save_runtime_outcome(self, outcome: SkillOutcomeEvidence) -> None:
+        """Append one terminal revision record without replacing structural verdicts."""
+        invocation = outcome.invocation
+        existing = self.load_runtime_outcome(invocation.invocation_id, scope=invocation.scope)
+        if existing is None:
+            self.save_execution(SkillExecution(
+                execution_id=f"invocation:{invocation.invocation_id}", skill_id=invocation.skill_id,
+                created_at=outcome.completed_at, runtime_outcome=outcome,
+            ))
+            existing = self.load_runtime_outcome(invocation.invocation_id, scope=invocation.scope)
+        # ON CONFLICT success alone is insufficient: the winner must have this
+        # exact frozen invocation, including caller, revision and parameters.
+        if existing is None or existing.invocation != invocation:
+            raise ValueError("Terminal evidence conflicts with the exact invocation identity")
+
+    def load_runtime_outcome(self, invocation_id: str, *, scope: Any) -> Optional[SkillOutcomeEvidence]:
+        """Dereference exact terminal evidence only for its originating caller."""
+        row = self._con.execute("SELECT runtime_outcome FROM leap_skill_execution WHERE id = ?",
+                                [f"invocation:{invocation_id}"]).fetchone()
+        if not row or not row[0]:
+            return None
+        outcome = SkillOutcomeEvidence.from_mapping(json.loads(row[0]))
+        if outcome.invocation.invocation_id != invocation_id or outcome.invocation.scope != scope:
+            raise ValueError("Runtime outcome invocation does not belong to this caller")
+        return outcome
+
+    def load_runtime_outcome_rows(
+        self, *, profile_id: str, scope: RecordScope | None,
+        since: float, until: float, limit: int,
+    ) -> list[tuple[str, str, float, str]]:
+        """Read persisted terminal winners, with ownership/time filters before LIMIT.
+
+        The extra row is a truncation sentinel, not an additional assessed outcome.
+        TRY_CAST excludes corrupt/legacy ownership rather than leaking it into a
+        profile or starving the requested session with foreign recent rows.
+        """
+        from leapflow.learning.effectiveness import validate_runtime_projection
+
+        validate_runtime_projection(profile_id, scope, since, until, limit)
+        clauses = ["json_extract_string(evidence, '$.invocation.scope.profile_id') = ?",
+                   "coalesce(json_extract_string(evidence, '$.invocation.scope.workspace_id'), '') <> ''",
+                   "coalesce(json_extract_string(evidence, '$.invocation.scope.session_id'), '') <> ''"]
+        params: list[Any] = [since, until, profile_id]
+        if scope is not None:
+            for key in ("workspace_id", "session_id"):
+                clauses.append(f"json_extract_string(evidence, '$.invocation.scope.{key}') = ?")
+                params.append(getattr(scope, key))
+        params.append(limit + 1)
+        return self._con.execute(
+            "WITH terminal AS (SELECT id, skill_id, created_at, runtime_outcome, "
+            "TRY_CAST(runtime_outcome AS JSON) AS evidence FROM leap_skill_execution "
+            "WHERE runtime_outcome <> '' AND created_at >= ? AND created_at <= ?) "
+            "SELECT id, skill_id, created_at, runtime_outcome FROM terminal WHERE "
+            + " AND ".join(clauses) + " ORDER BY created_at DESC, id DESC LIMIT ?",
+            params,
+        ).fetchall()
+
+    def record_document_defect(self, defect: Any) -> None:
+        """Persist only validator-owned structural defects, once per exact digest.
+
+        Runtime/tool failures do not identify a broken procedure. Neither editable
+        frontmatter nor a model's proposed correction can freeze a revision.
+        """
+        from leapflow.skills.injector import DocumentContractDefect
+
+        if not isinstance(defect, DocumentContractDefect):
+            raise TypeError("A document validator defect is required")
+        execute_with_retry(self._con,
+            "INSERT INTO leap_skill_execution "
+            "(id, skill_id, trajectory_id, episode_id, similarity_score, diff_hash, diff_summary, verdict, created_at, runtime_outcome) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT (id) DO NOTHING",
+            [f"document_defect:{defect.skill_id}:{defect.digest}", defect.skill_id, "", "", 0.0,
+             defect.digest, _dumps({"source": "document_contract_validator", "reason": str(defect),
+                                  "document_digest": defect.digest}), "internal_defect", time.time(), ""],
+        )
+
+    def document_maturity(self, skill_id: str, document_digest: str, *, policy: Any = None) -> Dict[str, Any]:
+        """Replay durable exact-digest outcomes with the existing lifecycle policy.
+
+        This projection is skill maturity only; it never touches plugin trust,
+        content revision, extraction confidence, or downstream approval gates.
+        """
+        from leapflow.learning.skill_outcome import project_document_maturity
+
+        rows = self._con.execute(
+            "SELECT runtime_outcome FROM leap_skill_execution WHERE skill_id = ? AND runtime_outcome <> '' ORDER BY created_at, id",
+            [skill_id],
+        ).fetchall()
+        defects = self._con.execute(
+            "SELECT id FROM leap_skill_execution WHERE skill_id = ? AND diff_hash = ? "
+            "AND verdict = 'internal_defect' AND runtime_outcome = '' AND id = ?",
+            [skill_id, document_digest, f"document_defect:{skill_id}:{document_digest}"],
+        ).fetchall()
+        return project_document_maturity((row[0] for row in rows), document_digest,
+            policy=policy, structural_defect=bool(defects))
 
     def load_executions(
         self, skill_id: str, *, limit: int = 20
@@ -444,9 +632,10 @@ class SkillLibraryStore:
                 "total_executions": 0,
             }
 
-        positive_verdicts = ("improved", "unchanged")
-        successes = sum(1 for e in execs if e.verdict in positive_verdicts)
-        recent = execs[:recent_window]
+        runtime = [e for e in execs if e.runtime_outcome is not None]
+        structural = [e for e in execs if e.runtime_outcome is None]
+        successes = sum(1 for e in runtime if e.runtime_outcome.verified_success)
+        recent = structural[:recent_window]
         regressions = sum(1 for e in recent if e.verdict == "regressed")
         contexts = {
             e.diff_summary.get("app_context", "")
@@ -455,7 +644,13 @@ class SkillLibraryStore:
         }
 
         return {
-            "success_rate": successes / len(execs),
+            "success_rate": successes / len(runtime) if runtime else 0.0,
+            "verified_successes": successes,
+            "verification_coverage": sum(
+                e.runtime_outcome.postconditions_verified for e in runtime
+            ) / len(runtime) if runtime else 0.0,
+            "assessment_coverage": sum(e.runtime_outcome.task_status != "unknown" for e in runtime) / len(runtime) if runtime else 0.0,
+            "structural_agreement_rate": sum(e.verdict in ("improved", "unchanged") for e in structural) / len(structural) if structural else 0.0,
             "recent_regression_count": regressions,
             "context_diversity": len(contexts),
             "total_executions": len(execs),
@@ -684,6 +879,7 @@ def _row_to_execution(r: tuple) -> SkillExecution:
         diff_summary=_loads(r[6]) if r[6] else {},
         verdict=r[7] or "",
         created_at=r[8] or 0.0,
+        runtime_outcome=SkillOutcomeEvidence.from_mapping(json.loads(r[9])) if len(r) > 9 and r[9] else None,
     )
 
 

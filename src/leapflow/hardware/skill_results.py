@@ -280,6 +280,10 @@ def workcell_view(
         card = {key: entry.get(key) for key in ("skill_id", "version", "effect", "card", "consent", "evidence_media")}
         if skill:
             card["args_schema"] = entry.get("args_schema")
+            for key in ("requires", "provides", "provides_when", "leased",
+                        "motion_allowed", "region", "bounded_planning", "prerequisite_bindings"):
+                if key in entry:
+                    card[key] = entry[key]
         else:
             card["args"] = args_signature(as_mapping(entry.get("args_schema")))
         if entry.get("batch_planning"):
@@ -307,6 +311,8 @@ def workcell_view(
         "calibration_status": frame_status_view(as_mapping(cell.get("calibration_status"))),
         "skills": skills,
     }
+    if skill and "declarations" in cell:
+        view["declarations"] = cell["declarations"]
     if cell.get("advisories"):
         # Declared tuning that works but will hinder the caller (e.g. ids expiring mid-task).
         view["advisories"] = list(cell["advisories"])

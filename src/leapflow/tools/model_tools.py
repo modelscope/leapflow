@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import time
 import uuid
 from dataclasses import asdict, replace
@@ -15,12 +16,13 @@ from typing import Any, Callable, Mapping
 
 from leapflow.llm.services.codec import media_capacity_error, media_kind, validate_schema
 from leapflow.llm.services.protocol import (
-    ActiveCallBudget, ServiceError, ServiceHandle, ServiceSpec, StructuredModelClient, canonical,
+    ActiveCallBudget, PrimaryOperation, PrimaryProbeHandle, ServiceError, ServiceHandle, ServiceSpec, StructuredModelClient, canonical,
 )
 from leapflow.llm.services.telemetry import (
     ConsultationRecord, InferenceCapture, capture_inference, current_capture, measure_phase,
 )
 from leapflow.domain.events import RecordScope
+from leapflow.domain.skill_types import PostconditionEvidence, SkillInvocation
 from leapflow.security.actions import ActionDescriptor
 from leapflow.security.network import _category_for_address, classify_url
 from leapflow.tools.execution_context import current_tool_context
@@ -140,11 +142,15 @@ def _media_type(content: bytes) -> str:
 def check_media_capacity(spec: ServiceSpec, media: list[dict[str, str]]) -> dict[str, int]:
     """Refuse media the service did not declare, before any byte leaves the host."""
     counts = {kind: sum(media_kind(item["media_type"]) == kind for item in media) for kind in ("image", "video")}
+    _check_media_counts(spec, counts)
+    return counts
+
+
+def _check_media_counts(spec: ServiceSpec, counts: Mapping[str, int]) -> None:
     for kind, count in counts.items():
         refusal = media_capacity_error(spec, kind, count)
         if refusal is not None:
             raise refusal
-    return counts
 
 
 class ModelTools:
@@ -185,6 +191,32 @@ class ModelTools:
     async def query(self, service_id: str, input: dict[str, Any],
                     artifacts: dict[str, str] | None = None, **_: Any) -> dict[str, Any]:
         return await self._consultation(service_id, input, artifacts or {})
+
+    async def qualify_primary(self, operation: PrimaryOperation, budget: Any) -> bool:
+        """Authorize and account only a synthetic probe, never retained private frames."""
+        handle = next(iter(operation.handles.values()))
+        if not isinstance(handle, PrimaryProbeHandle):
+            raise ServiceError("Primary capability probing is unavailable")
+
+        async def probe(provider: Any, messages: list[dict[str, Any]], **options: Any) -> Any:
+            await authorize_endpoint(handle.spec, self.gate, sensitive=False,
+                                     budget=budget.work, check_admission=handle.check_admission)
+            budget.admit_model(handle)
+            options.pop("stream", None)
+            options["max_tokens"] = min(options.get("max_tokens", handle.spec.limits.max_output_tokens),
+                                        handle.spec.limits.max_output_tokens)
+            return await budget.work.run(handle.probe(messages, options))
+
+        return await operation.qualify_images(probe)
+
+    async def query_owned(self, handle: ServiceHandle, input: dict[str, Any], artifacts: dict[str, str],
+                          *, budget: ActiveCallBudget) -> dict[str, Any]:
+        """Compose governed consultation with an operation's pinned handle/budget.
+
+        The caller owns the handle lifetime. Admission, destination consent,
+        media ownership, result validation, and usage follow the normal path.
+        """
+        return await self._consultation(handle.spec.service_id, input, artifacts, handle, budget)
 
     async def query_batch(self, service_id: str, requests: list[dict[str, Any]], **_: Any) -> dict[str, Any]:
         """Independent advice in order, one owned handle, no actuation or implicit fallback."""
@@ -245,8 +277,9 @@ class ModelTools:
                     "consultations": [item.get("consultation", {}) for item in results]}
         return {"ok": True, "service_id": service_id,
                 "task_progress": {"key": _asked_digest(service_id, requests)},
+                "skill_postconditions": tuple(check for item in results for check in item.get("skill_postconditions", ())),
                 "results": {item["id"]: {key: value for key, value in item.items()
-                    if key not in {"id", "_context_fields"}} for item in results},
+                    if key not in {"id", "_context_fields", "skill_postconditions"}} for item in results},
                 "elapsed_ms": (time.monotonic() - started) * 1000,
                 "advisory": True, "physical_authority": False,
                 "_context_fields": {"ok": True, "service_id": True, "advisory": True,
@@ -254,7 +287,8 @@ class ModelTools:
                         item["id"]: item.get("_context_fields", {}) for item in results}}}
 
     async def _consultation(self, service_id: str, input: dict[str, Any], artifacts: dict[str, str],
-                            handle: ServiceHandle | None = None) -> dict[str, Any]:
+                            handle: ServiceHandle | None = None,
+                            work_budget: ActiveCallBudget | None = None) -> dict[str, Any]:
         from leapflow.layout import workspace_id_for_path
 
         context = current_tool_context()
@@ -267,7 +301,7 @@ class ModelTools:
         status = "failed"
         with capture_inference(scope=scope, task_id=context.task_id if context else "") as capture:
             try:
-                payload = await self._query_safe(service_id, input, artifacts, handle)
+                payload = await self._query_safe(service_id, input, artifacts, handle, work_budget)
                 status = "eligible" if payload.get("ok") else "refused"
             except asyncio.CancelledError:
                 status = "cancelled"
@@ -308,13 +342,14 @@ class ModelTools:
             logger.warning("Consultation provenance recording failed", exc_info=True)
 
     async def _query_safe(self, service_id: str, data: dict[str, Any], artifacts: dict[str, str],
-                          handle: ServiceHandle | None = None) -> dict[str, Any]:
+                          handle: ServiceHandle | None = None,
+                          work_budget: ActiveCallBudget | None = None) -> dict[str, Any]:
         task = asyncio.current_task()
         owns_task = task is not None and task not in self._calls
         if owns_task:
             self._calls.add(task)
         try:
-            return await self._query(service_id, data, artifacts, handle)
+            return await self._query(service_id, data, artifacts, handle, work_budget)
         except ServiceError as exc:
             return failure_payload(exc)
         except asyncio.TimeoutError:
@@ -328,14 +363,21 @@ class ModelTools:
                 self._calls.discard(task)
 
     async def _query(self, service_id: str, data: dict[str, Any], artifacts: dict[str, str],
-                     handle: ServiceHandle | None = None) -> dict[str, Any]:
+                     handle: ServiceHandle | None = None,
+                     work_budget: ActiveCallBudget | None = None) -> dict[str, Any]:
         context = current_tool_context()
         if self.client is None or context is None or not context.session_id:
             raise ServiceError("Model query requires a bound service and active session", code="model_unavailable")
-        catalog = self.client.describe(service_id)["services"]
-        if not catalog:
-            raise ServiceError("Unknown service; use model_describe", service_id=service_id)
-        task = handle.spec.task if handle is not None else catalog[0]["task"]
+        if handle is not None:
+            if handle.spec.service_id != service_id:
+                raise ServiceError("Owned consultation identity does not match its pinned handle", service_id=service_id)
+            handle.check_admission()
+            task = handle.spec.task
+        else:
+            catalog = self.client.describe(service_id)["services"]
+            if not catalog:
+                raise ServiceError("Unknown service; use model_describe", service_id=service_id)
+            task = catalog[0]["task"]
         validate_schema(artifacts, {"type": "object", "properties": {}, "additionalProperties": True})
         if len(artifacts) > 16 or any(not isinstance(k, str) or not isinstance(v, str) for k, v in artifacts.items()):
             raise ValueError("artifacts must map at most 16 labels to session artifact IDs")
@@ -347,7 +389,7 @@ class ModelTools:
         if owned:
             with measure_phase("acquisition_ms"):
                 handle = await self.client.acquire(service_id)
-        budget = ActiveCallBudget(handle.spec.limits.deadline_s)
+        budget = ActiveCallBudget(handle.spec.limits.deadline_s, parent=work_budget)
         try:
             handle.check_admission()
             contract = handle.contract
@@ -355,27 +397,43 @@ class ModelTools:
             if contract.classification != "read_only":
                 raise ValueError("This contract is not a read-only query; use admitted hw_skill_* / policy.run")
             _, output_schema = contract.schemas()
+            # Freeze the complete question before consent or inference can yield.
+            # Attribution must describe the question sent, not subsequently edited arguments.
+            data = await budget.run(asyncio.to_thread(lambda: json.loads(canonical(data))))
+            artifacts = dict(artifacts)
             with measure_phase("input_validation_ms"):
                 await budget.run(asyncio.to_thread(contract.validate_input, data))
+            if task == "evaluation" and "postcondition" in data:
+                self._validate_postcondition_binding(context, data)
             observed = contract.evidence_references(data)
             handle.check_admission()
-            request = await budget.run(asyncio.to_thread(lambda: json.loads(canonical(data))))
+            request = dict(data)
             handle.check_admission()
-            if (artifacts or observed) and handle.spec.processing_location == "unknown":
-                raise ServiceError("Image processing locality is unknown; qualify the deployment first",
+            sensitive = bool(artifacts or observed or contract.sensitive_input)
+            if sensitive and handle.spec.processing_location == "unknown":
+                raise ServiceError("Evidence processing locality is unknown; qualify the deployment first",
                                    code="model_privacy_unknown", category="security")
             # Admit metadata before consent; no evidence bytes are read until it succeeds.
-            sensitive = bool(artifacts or observed)
             cache, snapshots = await self._resolve_artifacts(artifacts, observed,
                 handle.spec.limits.max_request_bytes, budget, check_admission=handle.check_admission)
             self._capture_provenance(handle, data, snapshots)
+            # Owned metadata can rule out a request before consent or byte reads;
+            # it never replaces the actual-media validation after consent.
+            selected = [entry for label, entry in snapshots if label in artifacts and label != "depth"]
+            declared_counts = {kind: sum(entry.metadata.get("kind") == kind
+                or isinstance(entry.metadata.get("mime"), str)
+                and media_kind(entry.metadata["mime"]) == kind for entry in selected)
+                for kind in ("image", "video")}
+            _check_media_counts(handle.spec, declared_counts)
+            if task in GEOMETRY_INPUTS and declared_counts["video"]:
+                raise ValueError(f"{task} requires image evidence, not video")
             await authorize_endpoint(handle.spec, self.gate, sensitive=sensitive, budget=budget,
                                      check_admission=handle.check_admission)
             with measure_phase("artifact_encoding_ms"):
                 media, evidence = await self._artifacts(artifacts, cache, snapshots,
                     handle.spec.limits.max_request_bytes, budget, check_admission=handle.check_admission)
             handle.check_admission()
-            labels = sorted(k for k in artifacts if k != "depth")
+            labels = [label for label in artifacts if label != "depth"]
             media_counts = check_media_capacity(handle.spec, media)
             if task in GEOMETRY_INPUTS and media_counts["video"]:
                 raise ValueError(f"{task} requires image evidence, not video")
@@ -428,7 +486,63 @@ class ModelTools:
                 with measure_phase("cleanup_ms"):
                     await handle.aclose()
         handle.check_result_eligibility()
+        if task == "evaluation" and "postcondition" in data:
+            payload["skill_postconditions"] = self._evaluation_postconditions(context.skill_invocation, data, payload, snapshots)
         return payload
+
+    def _validate_postcondition_binding(self, context: Any, data: Mapping[str, Any]) -> None:
+        from leapflow.layout import workspace_id_for_path
+
+        active = context.skill_invocation
+        scope = RecordScope(str(getattr(self.settings, "profile", "") or ""),
+                            workspace_id_for_path(context.workspace_root), context.session_id)
+        if (active is None or active.scope != scope or context.task_id != active.task_id
+                or data["postcondition"]["condition"] not in active.postconditions):
+            raise ValueError("Postcondition evaluation requires the exact active invocation and declared condition")
+
+    @staticmethod
+    def _evaluation_postconditions(invocation: SkillInvocation, data: Mapping[str, Any], payload: Mapping[str, Any],
+                                   snapshots: list[tuple[str, Any]]) -> tuple[PostconditionEvidence, ...]:
+        """Bind advice to fresh admitted subjects; never promote model judgments.
+
+        Cache resolution already established caller ownership. Only the admitted
+        production record's observation clock counts, not an upload/creation time
+        or a model's claim of when the scene was observed.
+        """
+        result = payload["result"]
+        selected = result.get("evidence_ids", ())
+        if not selected:
+            return ()
+        entries = dict(snapshots)
+        if any(label not in entries for label in selected):
+            return ()
+        now = time.time()
+        observations = []
+        for label in selected:
+            entry = entries[label]
+            record = entry.metadata.get("record", {})
+            value = record.get("value", {}) if isinstance(record, dict) else {}
+            observed = value.get("observed_at") if isinstance(value, dict) else None
+            if (not isinstance(record, dict) or not isinstance(value, dict) or value.get("historical", False)
+                    or entry.metadata.get("historical", False) or entry.source != "hardware_snapshot"
+                    or record.get("event_class") != "record"
+                    or value.get("content_hash") != entry.content_hash
+                    or any(not isinstance(value.get(key), str) or not value[key]
+                           for key in ("observation_id", "capture_id"))
+                    or entry.metadata.get("observation_id") != value.get("observation_id")
+                    or type(observed) not in (int, float)
+                    or not math.isfinite(observed) or not invocation.started_at <= observed <= now
+                    or type(entry.expires_at) not in (int, float)
+                    or not math.isfinite(entry.expires_at) or entry.expires_at <= now
+                    or {entry.entry_id, value.get("observation_id"), value.get("capture_id")}.intersection(invocation.evidence_refs)):
+                return ()
+            observations.append((entry, observed))
+        binding = data["postcondition"]
+        status = {"success": "satisfied", "failure": "violated", "uncertain": "unknown"}[result["assessment"]]
+        return (PostconditionEvidence(invocation.invocation_id, invocation.scope, binding["condition"],
+            binding["subject"], status, "model_assessed", tuple(entry.entry_id for entry, _ in observations),
+            min(stamp for _, stamp in observations), min(entry.expires_at for entry, _ in observations),
+            reason=result["rationale"]),)
 
     @staticmethod
     def _capture_provenance(handle: Any, data: Any, snapshots: list[tuple[str, Any]]) -> None:
@@ -497,7 +611,7 @@ class ModelTools:
                                                      profile_id=self.settings.profile))
         check_admission()
         snapshots = []
-        for label, entry_id in sorted(references.items()):
+        for label, entry_id in references.items():
             check_admission()
             entry = await deadline.run(asyncio.to_thread(cache.resolve_session_entry, entry_id,
                                             workspace_id=workspace_id_for_path(context.workspace_root),

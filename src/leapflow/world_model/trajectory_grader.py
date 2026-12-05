@@ -13,6 +13,7 @@ Teacher/student asymmetry comes from *information context*, not model capability
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, List, Mapping, Sequence
@@ -291,6 +292,29 @@ Add to the JSON:
 "target_affordance": "...", "expected_effect": "..."}}, ...]}}
 Use an empty list when the episode warrants no adaptation."""
 
+_SKILL_FEEDBACK_SECTION = """
+For steps carrying skill_outcome, the host has captured an exact document invocation
+and its terminal evidence. Tool completion, a chat sentence, and your grades do not
+establish task success. Never upgrade unknown or model-assessed observations.
+Use document_context only for that exact revision. Distinguish misunderstanding of
+the demonstration, wrong flow correspondence, missing observation, changed environment
+or calibration/bindings, execution failure, and unmet postconditions. A failed run
+alone does not prove which layer was wrong. Binding/readiness changes do not warrant
+portable procedure rewrites or new plugins. No change is also a valid conclusion.
+If evidence supports a specific portable correction, add skill_refinements to the
+same JSON response. These are hypotheses for explicit human review, not authority:
+[{"invocation_id":"exact supplied id", "condition":"exact declared condition",
+  "layer":"demonstration_understanding|flow_correspondence|procedure|postcondition",
+  "change_kind":"portable_procedure", "explanation":"bounded evidence-based reason",
+  "instruction":"one portable correction or verification instruction",
+  "evidence_refs":["supplied current outcome evidence id"],
+  "transition_refs":["supplied transition/match reference, when available"]}]
+Use [] when no supported portable change exists. Do not invent evidence, bindings,
+coordinates, success steps, or capabilities. Private evidence/transition locators
+belong only in reference fields, never instruction prose. Retain uncertainty.
+"""
+
+
 def _is_declared_capability(name: str) -> bool:
     """Whether some live tool declares this capability or answers to this tool name.
 
@@ -441,7 +465,8 @@ class TrajectoryGrader:
         classification, approval, artifact validation, trust) before anything is
         acquired.
         """
-        if len(trajectory) < self._min_len:
+        skill_feedback = any(step.get("skill_outcome") for step in trajectory)
+        if len(trajectory) < self._min_len and not skill_feedback:
             return TeacherVerdict((), ())
         if not self._budget.has_tokens("grading"):
             return TeacherVerdict((), ())
@@ -453,6 +478,7 @@ class TrajectoryGrader:
             propose_gaps=True,
             degraded_capabilities=degraded_capabilities,
             raise_on_error=raise_on_error,
+            skill_feedback=skill_feedback,
         )
         self._budget.spend("grading")
 
@@ -471,6 +497,7 @@ class TrajectoryGrader:
         propose_gaps: bool = False,
         degraded_capabilities: Sequence[Mapping[str, Any]] = (),
         raise_on_error: bool = False,
+        skill_feedback: bool = False,
     ) -> dict:
         """Single LLM call: teacher evaluates with full hindsight.
 
@@ -490,6 +517,8 @@ class TrajectoryGrader:
                 declared_section=_declared_capability_section(),
                 degraded_section=_degraded_capability_section(degraded_capabilities),
             )
+        if skill_feedback:
+            prompt += _SKILL_FEEDBACK_SECTION
         try:
             resp = await self._llm.achat(
                 [build_system_message(
@@ -515,6 +544,10 @@ class TrajectoryGrader:
                 f"  actual: {step.get('actual_effect', '?')}\n"
                 f"  delta: {step.get('delta', '?')}"
             )
+            if step.get("skill_outcome"):
+                lines.append("  Host-owned skill_outcome: " + json.dumps(step["skill_outcome"], ensure_ascii=False))
+                lines.append("  Exact document_context: " + json.dumps(step.get("document_context", {}), ensure_ascii=False))
+            lines.append("  Evidence ids: " + json.dumps(step.get("evidence_ids", [])))
         return "\n".join(lines)
 
     def _parse_grades(self, payload: dict) -> List[ActionGrade]:

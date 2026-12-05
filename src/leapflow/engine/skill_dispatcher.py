@@ -12,6 +12,7 @@ preserving exact runtime semantics.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -26,7 +27,11 @@ from leapflow.engine.tools.tool_execution import ExecutionPolicy, normalize_exec
 from leapflow.llm.message_builder import build_system_message, build_user_message_text
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    from leapflow.domain.events import RecordScope
+    from leapflow.domain.evolution_event import EvolutionEvent
+    from leapflow.domain.skill_types import SkillInvocation, SkillOutcomeEvidence
     from leapflow.engine.engine import AgentEngine
+    from leapflow.engine._stream_helpers import OutputSink
 
 logger = logging.getLogger(__name__)
 
@@ -56,28 +61,115 @@ class SkillDispatcher:
 
     def __init__(self, engine: "AgentEngine") -> None:
         self._engine = engine
+        self._document_actions: Dict[str, tuple[ActionInvocation, EvolutionEvent | None]] = {}
+        self._document_action_lock = asyncio.Lock()
 
-    def _bind_skill_disclosure(self, skill_name: str) -> None:
-        """Bind only the exact declared dependencies of an explicitly invoked skill."""
-        index = self._engine._skill_index
-        injector = self._engine._skill_injector
-        if index is None or injector is None:
-            return
-        # Use the same resolved document as injection, including profile overrides
-        # and normalized slash names; dependency names themselves remain exact.
-        directory = injector.find_skill_dir(skill_name)
-        if directory is None:
-            return
-        for entry in index.get_entries():
-            if not entry.skill_dir or Path(entry.skill_dir).resolve() != directory.resolve():
-                continue
-            self._engine._active_capability_plan = {
-                "validated": True, "source": f"skill:{entry.name}",
-                "turn_id": self._engine._current_turn_id,
-                "session_id": str(self._engine._current_session_id or ""),
-                "tool_names": tuple(entry.requires_tools),
-            }
-            return
+    async def prepare_document(
+        self, skill_name: str, user_instruction: str = "", *, parameters: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Activate one frozen document in this task, without starting another loop."""
+        from leapflow.domain.events import RecordScope
+        from leapflow.domain.skill_types import SkillInvocation
+        from leapflow.layout import workspace_id_for_path
+        from leapflow.skills.injector import DocumentContractDefect
+
+        engine = self._engine
+        injector = engine._skill_injector
+        if injector is None:
+            return self._document_failure("discovery_unavailable", "Skill document discovery is unavailable.")
+        frame = engine._active_frame
+        retained = getattr(frame, "skill_document", None)
+        try:
+            snapshot = retained if retained is not None and skill_name in (retained.name, Path(retained.skill_dir).name) else await asyncio.to_thread(injector.resolve, skill_name)
+            entry = await asyncio.to_thread(engine._skill_index.get_entry, skill_name) if engine._skill_index else None
+        except DocumentContractDefect as exc:
+            if engine._skill_library is not None:
+                try:
+                    await asyncio.to_thread(engine._skill_library.record_document_defect, exc)
+                except Exception:  # noqa: BLE001 - telemetry never opens the activation gate
+                    logger.warning("Document defect persistence failed; activation remains refused", exc_info=True)
+            return self._document_failure("revision_frozen", f"Document contract defect: {exc}. Review or restore a different revision.")
+        except (OSError, ValueError, TypeError) as exc:
+            return self._document_failure("invalid_document", f"Cannot activate document: {exc}")
+        if snapshot is None:
+            return self._document_failure("skill_not_found", f"Skill '{skill_name}' not found.")
+        if entry is not None and entry.curation_state == "archived":
+            return self._document_failure("skill_disabled", f"Skill '{snapshot.name}' is disabled; reactivate it through skill curation.")
+        from leapflow.learning.skill_outcome import document_evidence_status
+
+        maturity = await asyncio.to_thread(document_evidence_status, engine._skill_library,
+                                           snapshot.skill_id, snapshot.document_digest)
+        if maturity.get("frozen"):
+            return self._document_failure("revision_frozen", "This exact document revision is frozen; review evidence or roll back through skill curation.")
+        catalog = engine._tool_dispatch._unified_tool_catalog()
+        eligible = {item["function"]["name"] for item in catalog
+                    if frame is None or frame.allows_tool(item["function"]["name"])}
+        missing = tuple(name for name in snapshot.requires_tools if name not in eligible)
+        if missing:
+            return {**self._document_failure("dependency_unavailable", "Required tools are unavailable in this caller's catalog."),
+                    "missing_tools": list(missing), "readiness": "blocked",
+                    "hint": "Review dependencies; activation does not acquire or authorize missing tools."}
+        parameters_json = json.dumps(
+            parameters if parameters is not None else {"instruction": user_instruction}, sort_keys=True,
+        )
+        try:
+            content = await asyncio.to_thread(
+                injector.build_injection_message, skill_name, user_instruction, resolved=snapshot,
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            return self._document_failure("invalid_document", f"Cannot inject document: {exc}")
+        if parameters is not None:
+            content += "\nInvocation parameters (user data): " + parameters_json
+        # Publish activation only after injection succeeds. Concurrent preparation
+        # rechecks the frame here, with no await between the check and publication.
+        active = getattr(frame, "skill_invocation", None)
+        if active is not None and (active.skill_id != snapshot.skill_id
+                                   or active.document_digest != snapshot.document_digest
+                                   or active.parameters_json != parameters_json):
+            return self._document_failure("invocation_active", "A different skill invocation is active. Finish or cancel it before activating another revision or parameter set.")
+        invocation = active or SkillInvocation(
+            invocation_id=uuid.uuid4().hex, task_id=engine._current_turn_id,
+            scope=RecordScope(str(getattr(engine._settings, "profile", "") or ""),
+                              workspace_id_for_path(engine._settings.workspace_root),
+                              str(engine._current_session_id or "")),
+            skill_id=snapshot.skill_id, name=snapshot.name, revision=snapshot.revision,
+            document_digest=snapshot.document_digest,
+            parameters_json=parameters_json,
+            evidence_refs=snapshot.evidence_refs, postconditions=snapshot.postconditions,
+        )
+        engine._active_skill_invocation = invocation
+        if frame is not None:
+            frame.skill_invocation = invocation
+            frame.skill_document = snapshot
+        await self._begin_document_action(invocation)
+        engine._active_capability_plan = {
+            "validated": True, "source": f"skill:{snapshot.name}",
+            "turn_id": engine._current_turn_id, "session_id": invocation.scope.session_id,
+            "tool_names": snapshot.requires_tools,
+        }
+        return {"ok": True, "name": snapshot.name, "revision": snapshot.revision,
+                "document_digest": snapshot.document_digest, "invocation_id": invocation.invocation_id,
+                "content": content, "maturity": maturity,
+                "requires_tools": list(snapshot.requires_tools),
+                "readiness": "dependencies_resolved" if snapshot.dependencies_assessed else "unassessed",
+                "hint": "Continue in this loop. Disclose dependencies with tool_describe if needed; all approvals still apply."}
+
+    @staticmethod
+    def _document_failure(code: str, message: str) -> Dict[str, Any]:
+        """Preserve typed failure semantics on both activation entry paths."""
+        from dataclasses import asdict
+        from leapflow.engine.recovery.failure_envelope import (
+            FailureEnvelope, FailureSource, Recoverability,
+        )
+
+        failure = FailureEnvelope.create(source=FailureSource.TOOL,
+            category="capability_unavailable", failure_class="document_activation",
+            failure_code=code, message=message, recoverability=Recoverability.USER_FIXABLE)
+        payload = {**asdict(failure), "source": failure.source.value,
+                   "recoverability": failure.recoverability.value,
+                   "side_effect_state": failure.side_effect_state.value}
+        return {"ok": False, "error": message, "failure": payload,
+                "failure_code": code, "side_effect_state": "none"}
 
     async def _try_trigger_match(self, user_text: str) -> Optional[str]:
         """Check if a learned skill directly matches the user's request.
@@ -324,6 +416,53 @@ class SkillDispatcher:
             return f"Skill '{result.skill_name}' executed successfully.\n{result.output or ''}"
         return f"Skill '{result.skill_name}' failed: {result.error}"
 
+    async def dispatch_media_command(
+        self, text: str, *, catalog: List[Dict[str, Any]], handlers: Dict[str, Any], sink: OutputSink,
+    ) -> Optional[str]:
+        """Prepare explicit source data and dispatch through the ordinary frame ledger."""
+        from leapflow.engine._message_helpers import _build_native_tool_assistant_message, _tool_result_metadata
+        from leapflow.engine.tools.execution_trace import ExecutionTrace
+        from leapflow.learning.media_draft import render_media_result
+        from leapflow.learning.media_source import MediaSourceError, parse_media_command
+        from leapflow.llm.base import ToolCallInfo
+
+        engine = self._engine
+        try:
+            command = parse_media_command(text)
+        except MediaSourceError as exc:
+            result = exc.to_result()
+        else:
+            if command is None:
+                return None
+            name = "learn_from_media"
+            disclosed = [item for item in catalog if item["function"]["name"] == name]
+            engine._tool_dispatch.bind_disclosure(catalog, disclosed)
+            call = ToolCallInfo(id=f"media-{uuid.uuid4().hex}", name=name, arguments=command.arguments())
+            assistant = _build_native_tool_assistant_message([call])
+            messages = [assistant]
+            engine._session_persistence._persist_message(
+                engine._current_session_id, "assistant", "", tool_calls=assistant["tool_calls"],
+            )
+            # Source locators can contain signed credentials. The visible event
+            # names only the operation; source ownership is retained privately.
+            await sink.emit_tool_start(name, {"tool_call_id": call.id})
+            executed = await engine._tool_dispatch._execute_tools_concurrent(
+                [call], handlers, trace=ExecutionTrace(), messages=messages,
+            )
+            result = executed[0]["result"]
+            engine._record_executed_calls(engine._active_frame, [
+                {"name": name, "arguments": call.arguments, "result": result},
+            ])
+            engine._learning_bridge._observe_capability_results(executed)
+            await sink.emit_tool_complete(name, _tool_result_metadata(
+                name, {}, result, tool_call_id=call.id,
+            ))
+        answer = render_media_result(result)
+        status = "completed" if result.get("ok") else "refused"
+        engine._session_persistence.finalize_turn(text, answer, status=status)
+        await sink.emit_final(answer)
+        return answer
+
     def _is_teach_command(self, text: str) -> bool:
         """Check if text is a teach command that needs special session handling.
 
@@ -331,7 +470,7 @@ class SkillDispatcher:
         which should go through the unified tool loop.
         """
         stripped = text.strip()
-        return bool(self._TEACH_COMMAND_RE.match(stripped))
+        return bool(self._TEACH_COMMAND_RE.fullmatch(stripped))
 
     async def _handle_learn_command(self, user_text: str) -> str:
         """Route learn/teach commands through intent classifier for sub-intent dispatch."""
@@ -350,10 +489,18 @@ class SkillDispatcher:
         # Not actually a learn command after classification — fall through to unified loop
         return await self._engine._unified_tool_loop(user_text)
 
+    def _suggestion_scope(self) -> RecordScope:
+        from leapflow.domain.events import RecordScope
+        from leapflow.layout import workspace_id_for_path
+
+        engine = self._engine
+        return RecordScope(str(getattr(engine._settings, "profile", "") or ""),
+            workspace_id_for_path(Path(engine._settings.workspace_root)), str(engine._current_session_id or ""))
+
     def _inject_pending_skill_reminder(self) -> None:
         if self._engine._skill_library is None:
             return
-        n = self._engine._skill_library.count_pending()
+        n = self._engine._skill_library.count_pending(scope=self._suggestion_scope())
         if n > 0:
             self._engine._wm.remember_event(
                 "skill_suggestion_reminder",
@@ -363,7 +510,7 @@ class SkillDispatcher:
     def _handle_skill_review(self) -> str:
         if self._engine._skill_library is None:
             return "Skill library is not configured."
-        suggestions = self._engine._skill_library.load_pending_suggestions(limit=10)
+        suggestions = self._engine._skill_library.load_pending_suggestions(limit=10, scope=self._suggestion_scope())
         if not suggestions:
             return "No pending skill update suggestions."
         lines = [f"Pending skill suggestions ({len(suggestions)}):\n"]
@@ -376,6 +523,9 @@ class SkillDispatcher:
             )
             if rationale:
                 lines.append(f"     LLM: {rationale}")
+            if changes.get("instruction"):
+                lines.append(f"     Proposed instruction: {changes['instruction']}")
+                lines.append(f"     Hypothesis: {changes.get('explanation', '')}")
             new_steps = changes.get("new_steps", [])
             new_triggers = changes.get("new_triggers", [])
             if new_steps:
@@ -388,7 +538,7 @@ class SkillDispatcher:
     async def _handle_skill_approve(self, user_text: str) -> str:
         if self._engine._skill_library is None:
             return "Skill library is not configured."
-        suggestions = self._engine._skill_library.load_pending_suggestions(limit=20)
+        suggestions = self._engine._skill_library.load_pending_suggestions(limit=20, scope=self._suggestion_scope())
         if not suggestions:
             return "No pending suggestions to approve or reject."
 
@@ -401,10 +551,14 @@ class SkillDispatcher:
                 continue
             s = suggestions[idx]
             if action == "approve":
-                merged = self._engine._skill_merger.apply(s, self._engine._skill_library)
+                try:
+                    merged = await asyncio.to_thread(self._engine._skill_merger.apply, s, self._engine._skill_library)
+                except (OSError, ValueError) as exc:
+                    results.append(f"Suggestion not applied: {exc}")
+                    continue
                 results.append(f'Approved: "{s.existing_skill_title}" → v{merged.version}')
             else:
-                self._engine._skill_library.resolve_suggestion(s.suggestion_id, "rejected")
+                self._engine._skill_library.resolve_suggestion(s.suggestion_id, "rejected", scope=self._suggestion_scope())
                 results.append(f'Rejected: "{s.existing_skill_title}"')
         return "\n".join(results)
 
@@ -451,6 +605,7 @@ class SkillDispatcher:
         )
         workspace_id = workspace_id_for_path(Path(workspace_root or Path.cwd()))
         correlation_id = f"session:{profile_id}:{session_id}"
+        invocation = getattr(frame, "skill_invocation", None)
         return EvolutionContext(
             profile_id=profile_id,
             workspace_id=workspace_id,
@@ -458,8 +613,67 @@ class SkillDispatcher:
             turn_id=turn_id,
             frame_id=command_id,
             action_id=str(action_id),
-            correlation_id=correlation_id,
+            artifact_id=invocation.skill_id if invocation else "",
+            version_id=invocation.document_digest if invocation else "",
+            correlation_id=f"skill:{invocation.invocation_id}" if invocation else correlation_id,
         )
+
+    @staticmethod
+    async def _settle_document_evidence(task: asyncio.Task[Any]) -> tuple[Any, asyncio.CancelledError | None]:
+        """Settle the bounded recorder call before propagating any caller cancellations."""
+        cancellation = None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                cancellation = cancellation or exc
+        return task.result(), cancellation
+
+    async def _begin_document_action(self, invocation: SkillInvocation) -> None:
+        """Record an actual activation, not actions depicted in historical media."""
+        from leapflow.domain.evolution_event import EvolutionContext
+
+        async with self._document_action_lock:
+            if invocation.invocation_id in self._document_actions:
+                return
+            context = EvolutionContext(profile_id=invocation.scope.profile_id,
+                workspace_id=invocation.scope.workspace_id, session_id=invocation.scope.session_id,
+                turn_id=invocation.task_id, action_id=f"skill:{invocation.invocation_id}",
+                artifact_id=invocation.skill_id, version_id=invocation.document_digest,
+                correlation_id=f"skill:{invocation.invocation_id}")
+            action = ActionInvocation("skill_workflow", invocation.name,
+                {"skill_id": invocation.skill_id, "revision": invocation.revision,
+                 "document_digest": invocation.document_digest}, context.action_id, "read_only", context)
+            # Finish this bounded evidence write before propagating cancellation,
+            # so terminal finalization can still pair it with the frozen invocation.
+            task = asyncio.create_task(self._engine._action_executor.begin(action, occurred_at=invocation.started_at))
+            started, cancellation = await self._settle_document_evidence(task)
+            self._document_actions[invocation.invocation_id] = (action, started)
+            if cancellation is not None:
+                raise cancellation
+
+    async def finish_document_action(self, outcome: SkillOutcomeEvidence) -> None:
+        """Use the frozen terminal envelope even after active session state is cleared."""
+        invocation = outcome.invocation
+        async with self._document_action_lock:
+            pending = self._document_actions.get(invocation.invocation_id)
+            if pending is None:
+                return
+            action, started = pending
+            task = asyncio.create_task(self._engine._action_executor.complete(action, started,
+                {"ok": outcome.terminal_status == "completed", "terminal_status": outcome.terminal_status,
+                 "task_status": outcome.task_status, "verified_success": outcome.verified_success,
+                 "side_effect_state": outcome.side_effect_state,
+                 "skill_outcome_ref": {"invocation_id": invocation.invocation_id,
+                     "skill_id": invocation.skill_id, "revision": invocation.revision,
+                     "document_digest": invocation.document_digest}},
+                duration_ms=(outcome.completed_at - invocation.started_at) * 1000,
+                occurred_at=outcome.completed_at))
+            result, cancellation = await self._settle_document_evidence(task)
+            if not result.get("audit_incomplete"):
+                self._document_actions.pop(invocation.invocation_id, None)
+            if cancellation is not None:
+                raise cancellation
 
     async def _execute_action_boundary(
         self,

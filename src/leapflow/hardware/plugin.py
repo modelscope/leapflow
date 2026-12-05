@@ -410,8 +410,8 @@ class HardwareContextPlugin:
             except Exception:  # noqa: BLE001 -- stale cleanup must not block startup
                 logger.debug("Stale fleet manager close failed", exc_info=True)
 
-    async def start_fleet(self) -> None:
-        """Start hardware supervisors and register configured fleet nodes.
+    async def start_fleet(self, *, supervise: bool = True) -> None:
+        """Register configured nodes; only a runtime owner starts supervisors.
 
         Deferred from ``bind_runtime`` because registration speaks LHP and
         needs an event loop while assembly is synchronous; the runtime calls
@@ -426,15 +426,17 @@ class HardwareContextPlugin:
         """
         await self._close_stale_fleet_managers()
         await self._close_stale_health_monitors()
-        if self._fleet_started or self._fleet_manager is None:
-            await self._start_health_monitor()
-            return
-        self._fleet_started = True
-        from leapflow.hardware.fleet_config import register_nodes_safely
+        if not self._fleet_started and self._fleet_manager is not None:
+            from leapflow.hardware.fleet_config import register_nodes_safely
 
-        await register_nodes_safely(self._fleet_manager, self._pending_fleet_nodes)
-        self._pending_fleet_nodes = []
+            await register_nodes_safely(self._fleet_manager, self._pending_fleet_nodes)
+            self._pending_fleet_nodes = []
+            self._fleet_started = True
+        if not supervise:
+            return
         await self._start_health_monitor()
+        if self._fleet_manager is None:
+            return
         if not self._fleet_manager.supervises_nodes:
             return
         # Fleet admission happens after the initial runtime bind, so register

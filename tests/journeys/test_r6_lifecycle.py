@@ -17,6 +17,7 @@ self-message filtering are already covered where they run, in the mock layer
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -30,6 +31,7 @@ from leapflow.daemon._transport import get_transport
 from tests._harness.cassette_proxy import answer, scripted, tool_call
 from tests._harness.journey import Journey, JourneyFactory
 from tests._harness.leapd import await_for, start_leapd
+from tests._harness.media_replay import bind_media_response
 
 # Journey metadata read by tools/impact.py (see test_r1_conversation.py).
 SUBJECT_PATHS = (
@@ -39,6 +41,10 @@ SUBJECT_PATHS = (
     "src/leapflow/plugins/dsh/",
     "src/leapflow/plugins/tool_plugins/self_management.py",
     "src/leapflow/learning/compatibility/",
+    "src/leapflow/learning/document_revision.py",
+    "src/leapflow/evolution/teacher_worker.py",
+    "src/leapflow/storage/skill_library.py",
+    "src/leapflow/cli/commands/skills.py",
 )
 
 # Deterministic scripted tool dispatch is sufficient for process lifecycle and
@@ -50,11 +56,13 @@ DSH_PLUGIN_ID = "r6_dsh_echo"
 _DSH_FIXTURE = Path(__file__).resolve().parents[1] / "_fixtures" / "dsh_packages" / "echo"
 
 
-async def _turn(client: Any, message: str, workspace: str) -> list[Any]:
-    """Run one turn, approving any explicit safety prompt, and return its events."""
+async def _turn(client: Any, message: str, workspace: str, *, observe_outcomes: bool = False) -> list[Any]:
+    """Run one turn through real approval and optional user-observation surfaces."""
+    from leapflow.domain.skill_types import UserObservationRequest, UserObservationResponse
+
     events: list[Any] = []
     async for event in client.engine_chat(
-        message, session_id=SESSION, workspace_root=workspace
+        message, session_id=SESSION, workspace_root=workspace, observe_outcomes=observe_outcomes
     ):
         events.append(event)
         if event.type == "approval_request":
@@ -64,6 +72,13 @@ async def _turn(client: Any, message: str, workspace: str) -> list[Any]:
             await client.approval_resolve(
                 pending_id, "allow_once", reason="r6 DSH lifecycle"
             )
+        elif event.type == "outcome_request":
+            request = UserObservationRequest.from_mapping(event.metadata["observation"])
+            assert observe_outcomes and request.invocation.scope.session_id == SESSION
+            assert request.condition == "The echoed text was inspected"
+            response = UserObservationResponse(request.request_id, request.invocation.invocation_id,
+                request.invocation.scope, request.condition, "echoed text", "unknown")
+            assert (await client.outcome_respond(event.metadata["request_id"], response.to_dict()))["ok"]
     return events
 
 
@@ -111,13 +126,28 @@ async def test_r6_daemon_lifecycle(journeys: JourneyFactory) -> None:
         skill_tools={
             "r6-install": ("plugin_install",),
             "r6-echo": ("fixture_echo",),
-            "r6-remove": ("plugin_remove",),
+            "r6-cleanup": ("fixture_echo", "plugin_remove"),
         },
     )
     workspace_path = journey.workspace("life")
     workspace = str(workspace_path)
     dsh_source = workspace_path / "dsh-echo"
     shutil.copytree(_DSH_FIXTURE, dsh_source)
+    original = _prepare_refinable_document(journey)
+    instruction = "Inspect the echoed text before concluding the workflow"
+    raw_requests: list[dict] = []
+    bind_media_response(journey.proxy, raw_requests)
+    script.system_turns["You are a trajectory evaluator with perfect hindsight."] = [
+        answer(json.dumps({"grades": [], "adaptation_verdicts": [], "skill_refinements": [{
+            "invocation_id": "$request:/skill_outcomes/1/invocation/invocation_id",
+            "condition": "$request:/skill_outcomes/1/postconditions/0/condition",
+            "layer": "postcondition", "change_kind": "portable_procedure",
+            "explanation": "The user could not establish whether the echoed text was inspected",
+            "instruction": instruction, "evidence_refs": "$request:/skill_outcomes/1/postconditions/0/evidence_refs",
+            "transition_refs": []}]}))]
+    script.model_turns["fixture-specialist"] = [
+        answer('{"selected_id":"a","rationale":"before restart"}'),
+        answer('{"selected_id":"a","rationale":"after restart"}')]
     script.turns[:] = [
         tool_call(
             "plugin_install",
@@ -128,12 +158,9 @@ async def test_r6_daemon_lifecycle(journeys: JourneyFactory) -> None:
         answer("Installed the hermetic DSH plugin."),
         tool_call("fixture_echo", text="before restart"),
         answer("The DSH tool ran before restart."),
-        answer('{"selected_id":"a","rationale":"before restart"}'),
         tool_call("fixture_echo", text="after restart"),
-        answer("The DSH tool ran after restart."),
-        answer('{"selected_id":"a","rationale":"after restart"}'),
         tool_call("plugin_remove", plugin_id=DSH_PLUGIN_ID, delete_source=True),
-        answer("Removed the hermetic DSH plugin."),
+        answer("The DSH tool ran after restart and its plugin was removed."),
     ]
     client = journey.client()
 
@@ -178,8 +205,9 @@ async def test_r6_daemon_lifecycle(journeys: JourneyFactory) -> None:
         invoked = await _turn(
             client,
             "/r6-echo Invoke fixture_echo with the text before restart.",
-            workspace,
+            workspace, observe_outcomes=True,
         )
+        assert len([event for event in invoked if event.type == "outcome_request"]) == 1
         assert _completed(invoked, "fixture_echo"), [event.type for event in invoked]
         assert not [event for event in invoked if event.type == "error"]
 
@@ -199,6 +227,18 @@ async def test_r6_daemon_lifecycle(journeys: JourneyFactory) -> None:
         assert journey.proxy.stats.call_count == calls, "Cancelled consent reached the provider"
         await _specialist_fixture(client)
         assert journey.proxy.stats.call_count == calls + 1
+
+    with journey.phase("feedback: terminal document evidence is evaluated once before restart"):
+        result = await client.evolution_run(session_id=SESSION, wait=True, timeout_s=15)
+        assert result.get("ok") and result["job"]["status"] == "COMPLETED", result
+        metrics_before = _assert_terminal_effectiveness(result,
+            await client.session_detail(SESSION, workspace_root=workspace), workspace)
+        teacher_calls = journey.proxy.stats.prompts_containing("You are a trajectory evaluator with perfect hindsight.")
+        assert len(teacher_calls) == 1
+        assert "Host-owned skill_outcome:" in json.dumps(teacher_calls[0]["messages"])
+        proposal_id, accepted, terminal = await _accept_teacher_revision(client, workspace, original, instruction, result)
+        log = journey.daemon.log_path.read_text(encoding="utf-8")
+        assert "Skill terminal outcome projection failed" not in log, log
 
     with journey.phase("stop: shutdown removes the process and its runtime files"):
         old_pid = journey.daemon.info().pid
@@ -280,7 +320,44 @@ async def test_r6_daemon_lifecycle(journeys: JourneyFactory) -> None:
                     "the conversation recorded before the restart did not survive it"
                 )
 
-            with journey.phase("DSH continuity: wrapper rediscovery survives restart"):
+            with journey.phase("specialist continuity: declaration reloads without carrying session consent"):
+                shown = await fresh_client.command_execute("config", "llm services show fixture", session_id=SESSION)
+                assert shown["result"]["declarations"]["fixture"]["model"] == "fixture-specialist", shown
+                calls = journey.proxy.stats.call_count
+                await _specialist_fixture(fresh_client)
+                assert journey.proxy.stats.call_count == calls + 1
+
+            with journey.phase("DSH continuity: wrapper rediscovery and governed cleanup survive restart"):
+                repeated = await fresh_client.evolution_run(session_id=SESSION, wait=True, timeout_s=15)
+                assert repeated.get("ok") and not repeated["queued"], repeated
+                metrics_after = _assert_terminal_effectiveness(repeated,
+                    await fresh_client.session_detail(SESSION, workspace_root=workspace), workspace)
+                assert metrics_after == metrics_before, "Restart or teacher replay changed terminal metrics"
+                assert len(journey.proxy.stats.prompts_containing("You are a trajectory evaluator with perfect hindsight.")) == 1
+                await _assert_revision_continuity(fresh_client, workspace, proposal_id, accepted, terminal, revision=2)
+                rollback = await fresh_client.command_execute("skill rollback", "r6-echo 1", session_id=SESSION)
+                assert rollback.get("ok") and rollback["revision"] == 1, rollback
+                restored = await fresh_client.command_execute("skill show", "r6-echo", session_id=SESSION)
+                assert restored["content"] == original and len(restored["revision_history"]) == 2, restored
+                # A second actual process restart must preserve rollback, not reapply acceptance.
+                rollback_pid = restarted.info().pid
+                restarted.stop()
+                restarted = start_leapd(root=journey.daemon.data_dir.parent, llm_base_url=journey.proxy.base_url,
+                    llm_model=journey.daemon.env["LEAPFLOW_LLM_MODEL"], profile=journey.daemon.profile,
+                    extra_env={"LEAPFLOW_HARDWARE_ENABLED": "0"})
+                journey.daemon.process = restarted.process
+                assert restarted.info().is_healthy and restarted.info().pid != rollback_pid
+                fresh_client = restarted.client()
+                assert (await fresh_client.session_resume(SESSION))["found"]
+                await _assert_revision_continuity(fresh_client, workspace, proposal_id, restored, terminal, revision=1)
+                replayed = await fresh_client.command_execute("skill approve", proposal_id, session_id=SESSION)
+                assert replayed.get("ok") and replayed["revision"] == 1, replayed
+                assert (await fresh_client.command_execute("skill show", "r6-echo", session_id=SESSION))["content"] == original
+                reprojected = await fresh_client.evolution_run(session_id=SESSION, wait=True, timeout_s=15)
+                assert reprojected.get("ok") and not reprojected["queued"], reprojected
+                assert _assert_terminal_effectiveness(reprojected,
+                    await fresh_client.session_detail(SESSION, workspace_root=workspace), workspace) == metrics_before
+                assert len(journey.proxy.stats.prompts_containing("You are a trajectory evaluator with perfect hindsight.")) == 1
                 plugin_status = await fresh_client.command_execute(
                     "plugin status", DSH_PLUGIN_ID, session_id=SESSION
                 )
@@ -291,7 +368,7 @@ async def test_r6_daemon_lifecycle(journeys: JourneyFactory) -> None:
                 calls = journey.proxy.stats.call_count
                 invoked = await _turn(
                     fresh_client,
-                    "/r6-echo Invoke fixture_echo with the text after restart.",
+                    "/r6-cleanup Invoke fixture_echo with the text after restart, then remove its plugin completely.",
                     workspace,
                 )
                 assert _completed(invoked, "fixture_echo"), [
@@ -299,7 +376,9 @@ async def test_r6_daemon_lifecycle(journeys: JourneyFactory) -> None:
                 ]
                 assert not [event for event in invoked if event.type == "error"]
                 resumed_calls = journey.proxy.stats.requests[calls:]
-                assert len(resumed_calls) == 2, "Rediscovery must not consume recovery attempts"
+                assert len(resumed_calls) == 3, "Echo, governed removal and final answer must not consume recovery attempts"
+                assert "fixture_echo" in resumed_calls[1]["tools"]
+                assert "plugin_remove" in resumed_calls[1]["tools"]
                 # Restart loads the persisted service declaration alongside the
                 # DSH wrapper. Both must be discoverable through the live catalog.
                 assert "fixture_echo" in resumed_calls[0]["tools"]
@@ -307,27 +386,21 @@ async def test_r6_daemon_lifecycle(journeys: JourneyFactory) -> None:
                 assert "model_query" not in resumed_calls[0]["tools"]
                 assert "model_query" in json.dumps(resumed_calls[0]["messages"])
 
-            with journey.phase("specialist continuity: declaration reloads without carrying session consent"):
-                shown = await fresh_client.command_execute("config", "llm services show fixture", session_id=SESSION)
-                assert shown["result"]["declarations"]["fixture"]["model"] == "fixture-specialist", shown
+            with journey.phase("specialist cleanup: removed declaration cannot reach a provider"):
                 calls = journey.proxy.stats.call_count
-                await _specialist_fixture(fresh_client)
-                assert journey.proxy.stats.call_count == calls + 1
                 removed = await fresh_client.command_execute("config", "llm services unset fixture", session_id=SESSION)
                 assert removed.get("ok"), removed
                 absent = await fresh_client.command_execute("config", "llm services check fixture --case case.json",
                                                            session_id=SESSION)
                 assert not absent.get("ok"), absent
-                assert journey.proxy.stats.call_count == calls + 1
+                assert journey.proxy.stats.call_count == calls
 
             with journey.phase("DSH cleanup: removal deletes wrapper and managed bundle"):
-                removed = await _turn(
-                    fresh_client,
-                    "/r6-remove Remove the hermetic DSH echo plugin completely.",
-                    workspace,
-                )
-                assert _completed(removed, "plugin_remove"), [
-                    event.type for event in removed
+                log = restarted.log_path.read_text(encoding="utf-8")
+                assert "Skill terminal outcome projection failed" not in log, log
+                assert "Skill outcome reconciliation failed" not in log, log
+                assert _completed(invoked, "plugin_remove"), [
+                    event.type for event in invoked
                 ]
                 assert not (
                     restarted.profile_layout.plugins_dir / f"{DSH_PLUGIN_ID}.py"
@@ -339,6 +412,110 @@ async def test_r6_daemon_lifecycle(journeys: JourneyFactory) -> None:
             restarted.stop()
 
     journey.finish()
+
+
+def _prepare_refinable_document(journey: Journey) -> str:
+    """Author a representative document fixture, not a runtime outcome or proposal."""
+    from leapflow.learning.document import SkillDocParser, SkillDocRenderer, canonical_metadata
+
+    path = journey.daemon.profile_layout.skills_dir / "r6-echo" / "SKILL.md"
+    document = SkillDocParser().parse(path.read_text(encoding="utf-8"))
+    document.metadata = canonical_metadata(document.metadata, skill_id="r6-echo", source="learned",
+        revision=1, confidence=0.5, requires_tools=["fixture_echo"], dependencies_assessed=True)
+    document.postconditions = ["The echoed text was inspected"]
+    original = SkillDocRenderer().render(document)
+    path.write_text(original, encoding="utf-8")
+    return original
+
+
+async def _accept_teacher_revision(client: Any, workspace: str, original: str, instruction: str,
+                                   boundary: dict) -> tuple[str, dict, dict]:
+    """Accept only the real teacher's scoped, evidence-linked persisted proposal."""
+    detail = await client.session_detail(SESSION, workspace_root=workspace)
+    terminals = [message for message in detail["messages"]
+        if message.get("metadata", {}).get("message_kind") == "final"
+        and (message["metadata"].get("skill_invocation") or {}).get("name") == "r6-echo"]
+    assert len(terminals) == 1, detail
+    terminal = terminals[0]
+    outcome = terminal["metadata"]["skill_outcome"]
+    assert outcome["invocation"]["document_digest"] == hashlib.sha256(original.encode()).hexdigest()
+    assert outcome["postconditions"][0]["status"] == "unknown"
+    assert outcome["postconditions"][0]["basis"] == "user_observed" and outcome["postconditions"][0]["evidence_refs"]
+    caller = {"session_id": SESSION}
+    review = await client.command_execute("skill review", **caller)
+    assert review.get("ok") and len(review["suggestion_ids"]) == 1 and instruction in review["message"], review
+    proposal_id = review["suggestion_ids"][0]
+    before = await client.command_execute("skill show", "r6-echo", **caller)
+    assert before["content"] == original and before["revision_history"] == [], before
+    foreign = await client.command_execute("skill approve", proposal_id, session_id="r6-foreign")
+    assert not foreign.get("ok"), foreign
+    accepted = await client.command_execute("skill approve", proposal_id, **caller)
+    assert accepted.get("ok") and accepted["revision"] == 2, accepted
+    after = await client.command_execute("skill show", "r6-echo", **caller)
+    receipt = after["revision_history"][0]
+    assert receipt["suggestion_id"] == proposal_id and receipt["kind"] == "runtime_refinement", receipt
+    assert receipt["before_digest"] == outcome["invocation"]["document_digest"]
+    assert receipt["after_digest"] == hashlib.sha256(after["content"].encode()).hexdigest()
+    assert instruction in after["content"] and after["content"] != original
+    assert after["maturity"]["document_digest"] == receipt["after_digest"]
+    assert after["maturity"]["verified_successes"] == 0 and not after["maturity"]["approval_exemption"]
+    assert boundary["job"]["status"] == "COMPLETED"
+    return proposal_id, after, terminal
+
+
+async def _assert_revision_continuity(client: Any, workspace: str, proposal_id: str, expected: dict,
+                                     terminal: dict, *, revision: int) -> None:
+    """Check fresh RPC projections and exact frozen terminals after process replacement."""
+    caller = {"session_id": SESSION}
+    detail = await client.command_execute("skill show", "r6-echo", **caller)
+    assert detail["version"] == revision and detail["content"] == expected["content"], detail
+    assert detail["revision_history"] == expected["revision_history"]
+    assert detail["maturity"] == expected["maturity"]
+    listing = await client.command_execute("skill list", **caller)
+    assert next(item for item in listing["skills"] if item["name"] == "r6-echo")["version"] == revision
+    review = await client.command_execute("skill review", **caller)
+    assert review.get("ok") and proposal_id not in review["suggestion_ids"], review
+    persisted = await client.session_detail(SESSION, workspace_root=workspace, message_ids=[terminal["message_id"]])
+    expected_terminal = {**terminal, "metadata": {**terminal["metadata"], "truncated": False}}
+    assert persisted.get("ok") and persisted["messages"] == [expected_terminal], persisted
+
+
+def _assert_terminal_effectiveness(boundary: dict, detail: dict, workspace: str) -> dict:
+    """Compare daemon-projected metrics with the caller's actual durable terminals."""
+    from leapflow.domain.skill_types import SkillOutcomeEvidence
+    from leapflow.layout import workspace_id_for_path
+
+    assert detail.get("ok"), detail
+    outcomes = [SkillOutcomeEvidence.from_mapping(message["metadata"]["skill_outcome"])
+        for message in detail["messages"]
+        if message.get("metadata", {}).get("message_kind") == "final"
+        and message["metadata"].get("skill_outcome")]
+    assert outcomes, "The real document invocations produced no terminal evidence"
+    assert len({item.invocation.invocation_id for item in outcomes}) == len(outcomes)
+    assert all(item.invocation.scope.session_id == SESSION
+        and item.invocation.scope.workspace_id == workspace_id_for_path(Path(workspace)) for item in outcomes)
+    metrics = boundary["effectiveness"]
+    assert metrics["available"] and metrics["basis"] == "durable_terminal_outcomes", metrics
+    expected = {
+        "executions_total": len(outcomes),
+        "verified_successes": sum(item.verified_success for item in outcomes),
+        "verified_outcomes": sum(item.postconditions_verified for item in outcomes),
+        "assessed_outcomes": sum(item.task_status != "unknown" for item in outcomes),
+        "document_revisions_observed": len({(item.invocation.skill_id,
+            item.invocation.document_digest) for item in outcomes}),
+    }
+    expected.update({status: sum(item.terminal_status == status for item in outcomes)
+        for status in ("completed", "refused", "cancelled", "failed")})
+    expected.update({status: sum(item.task_status == status for item in outcomes)
+        for status in ("satisfied", "violated", "unknown")})
+    assert {name: metrics[name] for name in expected} == expected, metrics
+    assert metrics["invalid_rows"] == 0 and not metrics["truncated"], metrics
+    # These fixtures declare no verified postconditions; tool success and teacher
+    # hindsight must remain unverified, including after the process restarts.
+    assert metrics["unknown"] == metrics["executions_total"]
+    assert metrics["verified_successes"] == metrics["verified_outcomes"] == 0
+    assert metrics["success_rate"] == metrics["verification_coverage"] == 0
+    return expected
 
 
 async def _specialist_fixture(client: Any, *, cancel: bool = False) -> None:

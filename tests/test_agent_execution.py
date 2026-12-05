@@ -2812,7 +2812,11 @@ async def test_explicit_skill_preloads_only_resolved_document_dependencies(tmp_p
     engine, semantic = _owned_engine(tmp_path, llm, skill_index=SkillIndex(skills), skill_injector=SkillInjector(skills))
     try:
         request = "/read_report explain section 2"
-        assert await engine.run(request) == "Skill answer"
+        answer = await engine.run(request)
+        assert answer.startswith("Skill answer")
+        assert "Task postconditions are undeclared" in answer
+        assert engine._last_turn_outcome.skill_outcome.task_status == "unknown"
+        assert not engine._last_turn_outcome.skill_outcome.verified_success
         first_tools = {tool["function"]["name"] for tool in llm.schemas[0]}
         assert "file_read" in first_tools and "file_write" not in first_tools
         assert engine._last_turn_outcome.request == request

@@ -78,6 +78,50 @@ class SkillDocument:
     learned_pattern: str = ""
 
 
+_OWNED_METADATA_FIELDS = (
+    "skill_id", "source", "revision", "confidence", "quality_score", "version",
+    "author", "pattern", "source_trajectory_id", "source_episode_id", "provenance",
+    "requires_tools", "dependencies_assessed",
+)
+
+
+def leapflow_metadata(metadata: Any) -> Dict[str, Any]:
+    """Read canonical metadata, with flat and Hermes migration fallbacks."""
+    if not isinstance(metadata, dict):
+        return {}
+    result = {key: metadata[key] for key in _OWNED_METADATA_FIELDS if key in metadata}
+    hermes = metadata.get("hermes", {})
+    if isinstance(hermes, dict) and "requires_tools" in hermes:
+        result.setdefault("requires_tools", hermes["requires_tools"])
+    canonical = metadata.get("leapflow", {})
+    if isinstance(canonical, dict):
+        result.update(canonical)
+    result.setdefault("revision", result.get("version", 1))
+    return result
+
+
+def canonical_metadata(metadata: Any, **updates: Any) -> Dict[str, Any]:
+    """Write owned fields only under metadata.leapflow; retain other namespaces."""
+    outer = dict(metadata) if isinstance(metadata, dict) else {}
+    owned = leapflow_metadata(outer)
+    owned.update(updates)
+    for key in _OWNED_METADATA_FIELDS:
+        outer.pop(key, None)
+    owned.pop("version", None)
+    outer["leapflow"] = owned
+    return outer
+
+
+def declared_tool_dependencies(metadata: Any) -> tuple[str, ...]:
+    """Exact top-level tool IDs only; action descriptions never confer tools."""
+    raw = leapflow_metadata(metadata).get("requires_tools", ())
+    if not isinstance(raw, (list, tuple)) or any(
+        not isinstance(name, str) or not re.fullmatch(r"[\w.-]+", name) for name in raw
+    ):
+        raise ValueError("requires_tools must contain exact top-level tool IDs")
+    return tuple(dict.fromkeys(raw))
+
+
 def _escape_pipe(text: str) -> str:
     """Escape pipe characters in Markdown table cell content."""
     return text.replace("|", "\\|")
@@ -119,8 +163,15 @@ class SkillDocRenderer:
         }
         if doc.allowed_tools:
             data["allowed-tools"] = doc.allowed_tools
-        if doc.metadata:
-            data["metadata"] = doc.metadata
+        metadata = canonical_metadata(doc.metadata)
+        owned = metadata["leapflow"]
+        if doc.source_trajectory_id:
+            owned["source_trajectory_id"] = doc.source_trajectory_id
+        if doc.source_episode_id:
+            owned["source_episode_id"] = doc.source_episode_id
+        if doc.learned_pattern:
+            owned["pattern"] = doc.learned_pattern
+        data["metadata"] = metadata
         return yaml.dump(data, default_flow_style=False, allow_unicode=True, sort_keys=False)
 
     def _render_body(self, doc: SkillDocument) -> str:
@@ -217,12 +268,19 @@ class SkillDocParser:
     def parse(self, content: str) -> SkillDocument:
         frontmatter, body = self._split_frontmatter(content)
         fm = yaml.safe_load(frontmatter) or {}
+        if not isinstance(fm, dict):
+            raise ValueError("Skill frontmatter must be a mapping")
+        metadata = canonical_metadata(fm.get("metadata", {}))
+        owned = leapflow_metadata(metadata)
 
         doc = SkillDocument(
             name=fm.get("name", ""),
             description=fm.get("description", ""),
             allowed_tools=fm.get("allowed-tools", ""),
-            metadata=fm.get("metadata", {}),
+            metadata=metadata,
+            source_trajectory_id=str(owned.get("source_trajectory_id", "")),
+            source_episode_id=str(owned.get("source_episode_id", "")),
+            learned_pattern=str(owned.get("pattern", "")),
         )
 
         self._parse_body(body, doc)

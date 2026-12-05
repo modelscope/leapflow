@@ -189,6 +189,35 @@ def test_a_broken_validator_refuses_rather_than_trusts() -> None:
 # ── Diagnosis ────────────────────────────────────────────────────────────────
 
 
+def test_node_listing_preserves_structural_declarations_separately_from_versions(store: _Store) -> None:
+    from leapflow.hardware.skills.runtime_readiness import cell_listing
+    from leapflow.learning.flow_alignment import project_topology
+
+    spec = _cell(models={"vision": "declared-model"}, share_frames=True)
+    _verified_wrist(store)
+    frames = FrameGraph.snapshot(spec, store.store)
+    skill = SimpleNamespace(spec=SkillSpec("observe", "1", "Observe without motion", {"type": "object"},
+        effect=EFFECT_READ, motion_allowed=False))
+    listed = cell_listing({"observe": skill}, ("observe",), spec, frames)
+    assert listed["calibration"] == dict(frames.versions)
+    assert listed["declarations"]["calibration"] == dict(spec.calibration)
+    assert listed["declarations"]["frames"] == spec.to_dict()["frames"]
+    assert listed["declarations"]["share_frames"] is True
+    assert listed["declarations"]["models"] == {"vision": "declared-model"}
+    tools = ({"function": {"name": "hw_skill_run"}},)
+
+    def topology(cell):
+        return project_topology(tools, ({**cell, "workcell": f"node/{CELL_ID}"},),
+            selected_workcell=f"node/{CELL_ID}")
+
+    original = topology(listed).content_digest()
+    assert topology({**listed, "observed_at": 123, "joint_state": [1, 2]}).content_digest() == original
+    for key, value in (("share_frames", False), ("models", {"vision": "rebound-model"}),
+                       ("calibration", {**spec.calibration, "max_verify_p95_mm": 3.0})):
+        changed = {**listed, "declarations": {**listed["declarations"], key: value}}
+        assert topology(changed).content_digest() != original
+
+
 def test_a_legacy_record_is_diagnosed_not_called_stale(store: _Store) -> None:
     spec = _cell()
     _legacy_fixed(store)
@@ -707,3 +736,56 @@ def test_readiness_marks_missing_evidence_and_ranks_complete_no_motion_options_f
     assert not step.actionable and not step.motion and step.consent
     assert step.to_dict()["actionable"] is False
     assert step.describe().startswith("supply evidence/arguments")
+
+
+def test_node_listing_preserves_exact_correlated_prerequisite_tuples(store: _Store) -> None:
+    from leapflow.hardware.skills.frames import admissible_requirement_bindings, requirement_bindings
+    from leapflow.hardware.skills.runtime_readiness import cell_listing, snapshot_frames
+
+    spec = _cell()
+    schema = {"type": "object", "properties": {
+        name: {"type": "string", "pattern": r"camera(?:\.wrist)?"} for name in ("left", "right")},
+        "required": ["left", "right"]}
+    request = SkillSpec("pair.observe", "1", "Observe an independently qualified camera pair", schema,
+                        effect=EFFECT_READ, requires=("record:pair.{left}.{right}",), motion_allowed=False)
+    for role in (FIXED, WRIST):
+        store.put(f"pair.{role}.{role}")
+    skill = SimpleNamespace(spec=request)
+    registry = SimpleNamespace(calibration_store=store.store)
+    frames = snapshot_frames(registry, spec, (skill,))
+    reasons, tuples = admissible_requirement_bindings(request.requires, schema, spec, frames)
+    assert not reasons and tuples == ({"left": FIXED, "right": FIXED}, {"left": WRIST, "right": WRIST})
+    assert requirement_bindings(request.requires, schema, spec, frames) == (
+        [], {"left": [FIXED, WRIST], "right": [FIXED, WRIST]})
+    listing = cell_listing({request.skill_id: skill}, (request.skill_id,), spec, frames)
+    evidence = listing["skills"][0]["prerequisite_bindings"]
+    assert evidence["status"] == "assessed" and evidence["bindings"] == list(tuples)
+    selected = workcell_view("node", listing, skill=request.skill_id)
+    assert selected["skills"][0]["prerequisite_bindings"] == evidence
+    assert "prerequisite_bindings" not in workcell_view("node", listing)["skills"][0]
+
+
+@pytest.mark.parametrize("ceiling", ["tuples", "bytes"])
+def test_node_prerequisite_tuple_exhaustion_is_unassessed_not_a_partial_union(store: _Store, ceiling: str) -> None:
+    from leapflow.hardware.skills.frames import admissible_requirement_bindings
+
+    schema = {"type": "object", "properties": {
+        "camera": {"type": "string", "pattern": r"camera(?:\.wrist)?"}}}
+    bounds = {"max_bindings": 1} if ceiling == "tuples" else {"max_bytes": 1}
+    reasons, tuples = admissible_requirement_bindings(("role:{camera}",), schema, _cell(),
+        FrameGraph.snapshot(_cell(), store.store), **bounds)
+    assert tuples is None and "unassessed" in reasons[0]
+
+
+def test_prerequisite_normalization_excludes_motion_inputs_and_validates_typed_defaults() -> None:
+    from leapflow.hardware.skills.frames import normalize_requirement_arguments
+
+    schema = {"type": "object", "properties": {
+        "camera": {"type": "string", "default": FIXED},
+        "pose": {"type": "array", "items": {"type": "number"}}}, "required": ["pose"]}
+    assert normalize_requirement_arguments(("role:{camera}",), schema, {}) == {"camera": FIXED}
+    with pytest.raises(SkillError, match="unknown argument"):
+        normalize_requirement_arguments(("role:{camera}",), schema, {"pose": [1, 2, 3]})
+    schema["properties"]["camera"]["default"] = 42
+    with pytest.raises(SkillError, match="string"):
+        normalize_requirement_arguments(("role:{camera}",), schema, {})

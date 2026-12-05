@@ -388,6 +388,39 @@ def test_node_logging_without_a_file_stays_on_stderr() -> None:
         root.setLevel(original_level)
 
 
+def test_media_import_mapping_and_process_overrides_share_one_typed_value(monkeypatch, tmp_path) -> None:
+    import json
+
+    from leapflow.config import load_config
+    from leapflow.learning.media_source import MediaImportLimits
+
+    monkeypatch.setenv("LEAPFLOW_DATA_DIR", str(tmp_path / "home"))
+    monkeypatch.setenv("LEAPFLOW_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.delenv("LEAPFLOW_LEARNING_MEDIA_IMPORT", raising=False)
+    monkeypatch.delenv("LEAPFLOW_LLM_PROCESSING_LOCATION", raising=False)
+    layout = build_layout(tmp_path / "home")
+    profile = layout.ensure(profile_id="default")
+    profile.runtime_config_path.write_text("learning:\n  media_import:\n    max_output_tokens: 2048\n    max_frames: 12\n", encoding="utf-8")
+    profile.llm_config_path.write_text("llm:\n  processing_location: local\n", encoding="utf-8")
+    bundle = load_config_bundle(layout, profile, tmp_path)
+    assert json.loads(bundle.env["LEAPFLOW_LEARNING_MEDIA_IMPORT"]) == {"max_output_tokens": 2048, "max_frames": 12}
+    assert "LEAPFLOW_LEARNING_MEDIA_IMPORT_MAX_OUTPUT_TOKENS" not in bundle.env
+    settings = load_config()
+    assert MediaImportLimits.from_settings(settings).max_output_tokens == 2048
+    assert MediaImportLimits.from_settings(settings).max_frames == 12
+    assert "LEAPFLOW_LEARNING_MEDIA_IMPORT" not in __import__("os").environ
+
+    monkeypatch.setenv("LEAPFLOW_LEARNING_MEDIA_IMPORT", '{"max_output_tokens":1024}')
+    monkeypatch.setenv("LEAPFLOW_LLM_PROCESSING_LOCATION", "unknown")
+    overridden = load_config_bundle(layout, profile, tmp_path)
+    assert overridden.values["learning"]["media_import"] == '{"max_output_tokens":1024}'
+    assert overridden.values["llm"]["processing_location"] == "unknown"
+    settings = load_config()
+    assert MediaImportLimits.from_settings(settings).max_output_tokens == 1024
+    assert MediaImportLimits.from_settings(settings).max_frames == 16
+    assert settings.llm_processing_location == "unknown"
+
+
 def test_llm_supports_vision_overrides_the_model_table(monkeypatch, tmp_path) -> None:
     """llm.supports_vision flows YAML -> env -> Settings -> model capabilities, so a
     multimodal model the static table misses can still be shown images."""

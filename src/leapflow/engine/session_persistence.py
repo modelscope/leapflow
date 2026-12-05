@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Dict, Iterator, Literal, Optional
 
 from leapflow.engine.agent_loop import TurnOutcome
 from leapflow.domain.events import RecordScope
+from leapflow.domain.skill_types import PostconditionEvidence
 
 from leapflow.llm.message_builder import (
     build_assistant_message,
@@ -61,9 +62,38 @@ class SessionPersistence:
                                    if isinstance(exc, (asyncio.CancelledError, GeneratorExit)) else "failed")
             raise
 
+    async def finalize_owned_turn(
+        self, request: str, answer: str, *,
+        status: Literal["completed", "refused", "cancelled", "failed"] = "completed",
+    ) -> TurnOutcome:
+        """Persist terminal revision evidence before delivery, outside optional review."""
+        engine = self._engine
+        observations: tuple[PostconditionEvidence, ...] = ()
+        previous = engine._last_turn_outcome
+        invocation = (getattr(engine._active_frame, "skill_invocation", None)
+                      or getattr(engine, "_active_skill_invocation", None))
+        observer = getattr(engine, "_user_outcome_observer", None)
+        if (invocation is not None and observer is not None and status == "completed"
+                and not engine._cancel_requested and getattr(engine._active_frame, "is_root", True)
+                and (previous is None or previous.turn_id != engine._current_turn_id)):
+            from leapflow.learning.skill_outcome import assemble_skill_outcome, collect_user_observations
+
+            records = engine._tool_execution_ledger.snapshot(turn_id=engine._current_turn_id, invocation=invocation)
+            provisional = assemble_skill_outcome(invocation, records, status)
+            try:
+                observations = await collect_user_observations(provisional, observer,
+                    ttl_s=engine._default_tool_timeout_s)
+            except (OSError, RuntimeError, ValueError, TypeError):
+                logger.warning("skill_outcome.user_observation_unavailable", exc_info=True)
+        outcome = self.finalize_turn(request, answer, status=status, user_observations=observations)
+        if outcome.skill_outcome is not None and getattr(self._engine._active_frame, "is_root", True):
+            await self._engine._learning_bridge.persist_skill_outcome(outcome)
+        return outcome
+
     def finalize_turn(
         self, request: str, answer: str, *,
         status: Literal["completed", "refused", "cancelled", "failed"] = "completed",
+        user_observations: tuple[PostconditionEvidence, ...] = (),
     ) -> TurnOutcome:
         """Persist once, after visible-answer selection, then schedule scoped consumers."""
         from leapflow.layout import workspace_id_for_path
@@ -77,26 +107,47 @@ class SessionPersistence:
             return previous
         root = str(engine._settings.workspace_root)
         session_id = str(engine._current_session_id or "")
+        invocation = (getattr(engine._active_frame, "skill_invocation", None)
+                      or getattr(engine, "_active_skill_invocation", None))
+        is_root = getattr(engine._active_frame, "is_root", True)
+        executions = engine._tool_execution_ledger.snapshot(turn_id=turn_id, invocation=invocation if is_root else None)
+        skill_outcome = None
+        if invocation is not None and is_root:
+            from leapflow.learning.skill_outcome import assemble_skill_outcome, outcome_notice
+
+            skill_outcome = assemble_skill_outcome(invocation, executions, status,
+                user_observations=user_observations if status == "completed" else ())
+            if answer and getattr(engine._active_frame, "is_root", True):
+                answer += "\n\n" + outcome_notice(skill_outcome)
         outcome = TurnOutcome(
             scope=RecordScope(str(getattr(engine._settings, "profile", "") or ""),
                               workspace_id_for_path(engine._settings.workspace_root), session_id),
             workspace_root=root, turn_id=turn_id, command_id=engine._current_command_id,
             request=request, final_answer=answer, status=status,
-            executions=engine._tool_execution_ledger.snapshot(turn_id=turn_id),
+            executions=executions,
             usage_json=json.dumps(engine._usage_tracker.to_learning_signal(), default=str),
             context_json=json.dumps(engine._last_context_snapshot or {}, default=str),
+            skill_invocation=invocation, skill_outcome=skill_outcome,
         )
         engine._last_turn_outcome = outcome
         engine._wm.remember_chat(build_assistant_message(answer), turn_id=turn_id, kind="final")
+        from dataclasses import asdict
+
         self._persist_message(session_id, "assistant", answer, metadata={
             "turn_id": turn_id, "message_kind": "final", "terminal_status": status,
+            "skill_invocation": asdict(outcome.skill_invocation) if outcome.skill_invocation else None,
+            "skill_outcome": outcome.skill_outcome.to_dict() if outcome.skill_outcome else None,
         })
+        engine._active_skill_invocation = None
         self._persist_session_snapshot(session_id)
         if getattr(engine._active_frame, "is_root", True):
             if engine._memory_manager and engine._settings.memory_integration_enabled:
                 self._schedule_background(engine._memory_manager.sync_turn(outcome))
-            if engine._evolution is not None:
+            if engine._evolution is not None or outcome.skill_outcome is not None:
                 self._schedule_background(engine._learning_bridge._post_turn_review(outcome))
+        if engine._active_frame is not None:
+            engine._active_frame.skill_invocation = None
+            engine._active_frame.skill_document = None
         return outcome
 
     def _schedule_background(self, work: Any) -> None:
@@ -238,6 +289,7 @@ class SessionPersistence:
                 if role == "user":
                     self._engine._wm.remember_chat(build_user_message_text(content), turn_id=owner, kind="request")
                 elif role == "assistant" and not getattr(msg, "tool_calls_json", None):
+                    self._restore_skill_outcome(msg, session_id)
                     kind = metadata.get("message_kind", "final")
                     self._engine._wm.remember_chat(build_assistant_message(content), turn_id=owner, kind=kind)
                 elif role == "tool":
@@ -250,6 +302,24 @@ class SessionPersistence:
         except Exception:
             logger.debug("session.resume failed", exc_info=True)
             return False
+
+    def _restore_skill_outcome(self, message: Any, session_id: str) -> None:
+        """Reconcile a retained terminal envelope if its optional projection was interrupted."""
+        from leapflow.domain.skill_types import SkillOutcomeEvidence
+        from leapflow.layout import workspace_id_for_path
+
+        library = self._engine._skill_library
+        raw = (getattr(message, "metadata", None) or {}).get("skill_outcome")
+        if library is None or not isinstance(raw, dict):
+            return
+        try:
+            outcome = SkillOutcomeEvidence.from_mapping(raw)
+            scope = RecordScope(str(self._engine._settings.profile or ""),
+                workspace_id_for_path(self._engine._settings.workspace_root), session_id)
+            if outcome.invocation.scope == scope:
+                library.save_runtime_outcome(outcome)
+        except Exception:  # noqa: BLE001 - an auxiliary projection cannot block resume
+            logger.warning("Skill outcome reconciliation failed", exc_info=True)
 
     def _restore_collaboration_receipts(self, message: Any, session_id: str) -> None:
         """Rehydrate a bounded private view without re-ingestion or trust promotion."""

@@ -58,6 +58,7 @@ _BUILTIN_PLUGIN_MODULES = (
     # Composite hardware recipes appear only once a fleet is configured; their
     # children run through the dispatch's caller-bound invoker.
     "leapflow.hardware.recipe_plugin",
+    "leapflow.plugins.tool_plugins.media_learning",
 )
 
 

@@ -38,6 +38,7 @@ class RegisteredContract:
     description: str
     input_json: str
     output_json: str
+    sensitive_input: bool = False
 
     def schemas(self) -> tuple[dict[str, Any], dict[str, Any]]:
         return json.loads(self.input_json), json.loads(self.output_json)
@@ -76,6 +77,9 @@ class TaskContractRegistry:
                 or not isinstance(contract.revision, str) or not contract.revision
                 or not isinstance(contract.description, str) or not contract.description):
             raise ValueError("Task registration requires explicit classification, revision, and description")
+        sensitive_input = getattr(contract, "sensitive_input", False)
+        if type(sensitive_input) is not bool:
+            raise ValueError("Contract sensitive_input must be an explicit boolean")
         input_schema, output_schema = contract.schemas()
         validate_schema_definition(dict(input_schema))
         validate_schema_definition(dict(output_schema))
@@ -84,7 +88,7 @@ class TaskContractRegistry:
         self.version += 1
         entry = RegisteredContract(contract, self.version, contract.task, contract.revision,
                                    contract.classification, contract.description,
-                                   canonical(input_schema), canonical(output_schema))
+                                   canonical(input_schema), canonical(output_schema), sensitive_input)
         self._entries[contract.task] = entry
 
         def undo() -> None:

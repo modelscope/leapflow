@@ -439,7 +439,13 @@ class WorkcellGraspVerification:
                         self._sample.width_mm
                         >= number(grasp["open_mm"]) - limits["jaw_stroke_error_mm"]
                     )
+                # Correlate source time on the owning node only. Monotonic age
+                # remains authoritative; the host must never restamp this clock.
+                age = time.monotonic() - self._sample.identity.observed_mono
                 result = {
+                    "observed_at": time.time() - age,
+                    "valid_for_s": max(0.0, limits["max_age_s"] - age),
+                    "validity_timebase": "node_remaining_duration",
                     "stage": stage,
                     "state": state.value,
                     "alignment_tool_mm": alignment,

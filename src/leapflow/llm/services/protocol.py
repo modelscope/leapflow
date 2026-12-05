@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping, Protocol, TypeVar, runtime_checkable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator, Mapping, Protocol, TypeVar, runtime_checkable
 
 if TYPE_CHECKING:
     from leapflow.llm.services.contracts import RegisteredContract
@@ -64,22 +66,78 @@ Validator = Callable[[Mapping[str, Any]], Any]
 _Result = TypeVar("_Result")
 
 
+@dataclass
+class _ActiveDeadline:
+    timer: asyncio.Timeout
+    owner: asyncio.Task[Any] | None
+    paused_s: float = 0.0
+    pause_depth: int = 0
+
+
+_active_deadlines: contextvars.ContextVar[tuple[_ActiveDeadline, ...]] = contextvars.ContextVar(
+    "active_call_budget_deadlines", default=(),
+)
+
+
+@contextmanager
+def exclude_approval_wait() -> Iterator[None]:
+    """Suspend only this call chain's work deadlines while the human decides.
+
+    Cancellation still propagates. Other callers and non-human model/transport
+    work keep their own deadlines. Nested waits cannot double-credit time.
+    """
+    owner = asyncio.current_task()
+    frames = tuple(item for item in _active_deadlines.get()
+                   if item.owner is owner and not item.timer.expired())
+    started = time.monotonic()
+    deadlines = []
+    for frame in frames:
+        when = frame.timer.when()
+        deadlines.append(when)
+        if frame.pause_depth == 0 and when is not None:
+            frame.timer.reschedule(None)
+        frame.pause_depth += 1
+    try:
+        yield
+    finally:
+        elapsed = time.monotonic() - started
+        for frame, when in zip(frames, deadlines):
+            frame.pause_depth -= 1
+            if frame.pause_depth == 0:
+                frame.paused_s += elapsed
+                if when is not None and not frame.timer.expired():
+                    frame.timer.reschedule(when + elapsed)
+
+
 class ActiveCallBudget:
     """One monotonic work budget across shaping, resolution, transport and validation.
 
-    Human approval waits deliberately occur outside run(): consent never expires
-    because an inference deadline elapsed. Cancellation discards worker results.
+    Direct consent occurs outside run(); nested child-tool consent suspends only
+    the actual human wait through the orchestrator. Cancellation always propagates.
     """
 
-    def __init__(self, seconds: float) -> None:
+    def __init__(self, seconds: float, *, parent: ActiveCallBudget | None = None) -> None:
         self.remaining = seconds
+        self._parent = parent
 
     async def run(self, operation: Awaitable[_Result]) -> _Result:
+        budgets = [self]
+        while budgets[-1]._parent is not None:
+            budgets.append(budgets[-1]._parent)
         started = time.monotonic()
+        timer = asyncio.timeout(max(0.0, min(item.remaining for item in budgets)))
+        frame = _ActiveDeadline(timer, asyncio.current_task())
+        token = None
         try:
-            return await asyncio.wait_for(operation, timeout=max(0.0, self.remaining))
+            async with timer:
+                token = _active_deadlines.set((*_active_deadlines.get(), frame))
+                return await operation
         finally:
-            self.remaining -= time.monotonic() - started
+            if token is not None:
+                _active_deadlines.reset(token)
+            elapsed = time.monotonic() - started - frame.paused_s
+            for item in budgets:
+                item.remaining -= max(0.0, elapsed)
 
 
 @runtime_checkable
@@ -105,6 +163,26 @@ class ServiceHandle(Protocol):
     async def invoke(self, request: Mapping[str, Any], schema: Mapping[str, Any],
                      *, validate: Validator | None = None) -> StructuredResult: ...
     async def aclose(self) -> None: ...
+
+
+@runtime_checkable
+class PrimaryOperation(Protocol):
+    @property
+    def handles(self) -> Mapping[str, ServiceHandle]: ...
+    def handle(self, task: str) -> ServiceHandle: ...
+    async def qualify_images(self, probe: Callable[..., Awaitable[Any]]) -> bool: ...
+    async def aclose(self) -> None: ...
+
+
+@runtime_checkable
+class PrimaryProbeHandle(ServiceHandle, Protocol):
+    async def probe(self, messages: list[dict[str, Any]], options: dict[str, Any]) -> LLMChatResponse: ...
+
+
+@runtime_checkable
+class PrimaryModelClient(Protocol):
+    async def acquire_primary_operation(self, tasks: tuple[str, ...], *, limits: Any,
+                                        charge_request: Callable[[int], None]) -> PrimaryOperation: ...
 
 
 @runtime_checkable

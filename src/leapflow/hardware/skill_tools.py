@@ -106,7 +106,7 @@ from leapflow.hardware.skills.protocol import (
     SIDE_EFFECT_NONE,
     SIDE_EFFECT_UNKNOWN,
 )
-from leapflow.hardware.snapshot_evidence import SessionEvidenceSink, export_snapshot_result
+from leapflow.hardware.snapshot_evidence import SessionEvidenceSink, export_snapshot_result, native_postconditions
 from leapflow.hardware.view_priors import ViewPriorPort
 from leapflow.hardware.write_governor import WriteGovernanceRequest, WriteGovernor
 from leapflow.security.actions import ActionDescriptor
@@ -408,7 +408,11 @@ class SkillService:
                 self._view_priors.record_decision(target.node_id, target.workcell,
                     str(as_mapping(outcome.get('result')).get('observation_scope', '')),
                     'planning', outcome, uuid.uuid4().hex)
-            result = outcome_result(target.qualified, skill, as_mapping(planned["outcome"]))
+            result = outcome_result(target.qualified, skill, outcome)
+            checks = native_postconditions(outcome, workcell=target.qualified,
+                started_at=started_at if started_at is not None else time.monotonic())
+            if checks:
+                result["skill_postconditions"] = checks
             if request.export_evidence:
                 exported = await export_snapshot_result(
                     self._evidence_sink, result, workcell=target.qualified,

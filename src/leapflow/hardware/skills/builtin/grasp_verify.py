@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
+import json
 from typing import Any, Mapping
 
 from leapflow.hardware.skills.ports import SkillContext
@@ -42,6 +44,9 @@ _INSPECT_REQUIRES = (
 
 
 class GraspVerify:
+    # Literal producer-owned meanings; neither arbitrary task predicates nor
+    # model-selected object identities can borrow this measurement authority.
+    conditions = ("Gripper is empty", "Object is held with qualified lift evidence")
     spec = SkillSpec(
         skill_id="grasp.verify",
         version="1.0.0",
@@ -49,9 +54,11 @@ class GraspVerify:
         "Stages pre_grasp, hold and empty never command motion. A standalone hold cannot "
         "prove a lift without a continuous on-support baseline in the same run.",
         effect=EFFECT_READ,
+        motion_allowed=False,
         requires=_VERIFY_REQUIRES,
         args_schema={
             "type": "object",
+            "x-native-conditions": list(conditions),
             "properties": {
                 "stage": {"type": "string", "enum": ["pre_grasp", "hold", "empty"]},
                 "samples": {"type": "integer", "minimum": 3, "maximum": 10, "default": 3},
@@ -73,7 +80,22 @@ class GraspVerify:
             )
         else:
             outcome = SkillOutcome.succeeded(result, side_effect_state=SIDE_EFFECT_NONE)
-        return replace(outcome, evidence={"grasp_verify": result})
+        identity = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
+        state = result["state"]
+        conclusions = (
+            ("satisfied", "violated") if state == "empty" else
+            ("violated", "satisfied") if state == "held_verified" else
+            ("unknown", "unknown")
+        )
+        measurements = [{
+            "condition": condition, "subject": ctx.workcell.role("gripper"),
+            "status": conclusion, "evidence_refs": [f"native:{identity}"],
+            "observed_at": result["observed_at"], "valid_for_s": result["valid_for_s"],
+            "validity_timebase": result["validity_timebase"],
+            "reason": "Qualified native grasp state: " + state +
+                      "; contact alone establishes neither a lift nor placement",
+        } for condition, conclusion in zip(self.conditions, conclusions)]
+        return replace(outcome, evidence={"grasp_verify": result, "measured_conditions": measurements})
 
     async def execute(self, ctx: SkillContext, plan: SkillPlan) -> SkillOutcome:
         return await self.plan(ctx, plan.args)

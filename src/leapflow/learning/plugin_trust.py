@@ -106,6 +106,15 @@ class PluginTrustLedger:
         if self._consecutive_fail[plugin_id] >= self._demote_after:
             self._demote(plugin_id)
 
+    def record_unverified(self, plugin_id: str) -> None:
+        """Break consecutive evidence without inventing success or failure.
+
+        Reused by exact-revision skill maturity projections. It does not demote
+        an earned level, thaw a defect, or update any process-global trust store.
+        """
+        self._consecutive_ok[plugin_id] = 0
+        self._consecutive_fail[plugin_id] = 0
+
     def unfreeze(self, plugin_id: str) -> bool:
         """Remove plugin from frozen set and reset counters for re-probation."""
         if plugin_id not in self._frozen:

@@ -253,6 +253,10 @@ class EvolutionMemoryProvider:
 
     # ── Domain-specific methods ───────────────────────────────────────
 
+    def get_episode(self, episode_id: str) -> Optional[SkillEpisode]:
+        """Read an exact hydrated episode identity for idempotent turn review."""
+        return self._episodes.get(episode_id)
+
     def record_episode(
         self,
         skill_name: str,

@@ -143,6 +143,39 @@ def test_symbolic_media_binds_prompt_owned_ids_without_altering_raw_request(tmp_
     proxy.assert_no_misses()
 
 
+@pytest.mark.parametrize("mode", ["seed", "replay"])
+def test_symbolic_source_echoes_only_explicit_locator_without_granting_evidence(tmp_path, mode) -> None:
+    from copy import deepcopy
+    from tests._harness.cassette_proxy import scripted, tool_call
+    from tests._harness.media_replay import bind_media_response
+
+    body = _chat_body("Learn this procedure.\nSource URL: http://127.0.0.1:12345/video", stream=False)
+    original = deepcopy(body)
+    store = CassetteStore(tmp_path)
+    proxy = CassetteProxy(store, mode="seed", script=scripted(tool_call(
+        "learn_from_media", sources=[{"locator": "CURRENT_SOURCE_URL"}], goal="Observe readiness")))
+    raw = []
+    bind_media_response(proxy, raw)
+    response = proxy.handle_chat(body)
+    if mode == "replay":
+        proxy = CassetteProxy(store, mode="replay")
+        bind_media_response(proxy, raw)
+        body["messages"][-1]["content"] = body["messages"][-1]["content"].replace("12345", "54321")
+        original = deepcopy(body)
+        response = proxy.handle_chat(body)
+    arguments = json.loads(json.loads(response.body)["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+    assert arguments == {"sources": [{"locator": "http://127.0.0.1:" + ("54321" if mode == "replay" else "12345") + "/video"}],
+                         "goal": "Observe readiness"}
+    assert proxy.stats.call_count == 1 and raw[-1] == original and body == original
+    proxy.assert_no_misses()
+    for content in ("Learn a video", "Source URL: file:///private", "Source URL: https://a/video\nSource URL: https://b/video"):
+        refusal = CassetteProxy(CassetteStore(tmp_path / str(len(content))), mode="seed", script=scripted(
+            tool_call("learn_from_media", sources=[{"locator": "CURRENT_SOURCE_URL"}])))
+        bind_media_response(refusal, [])
+        with pytest.raises(ValueError, match="unique explicitly selected"):
+            refusal.handle_chat(_chat_body(content, stream=False))
+
+
 def test_symbolic_media_refuses_live_provider_and_user_text_references(tmp_path) -> None:
     from tests._harness.cassette_proxy import scripted, tool_call
     from tests._harness.media_replay import bind_media_response
@@ -802,6 +835,134 @@ class _LogOnlyDaemon:
     def tail_log(self, limit: int = 60) -> str:
         """Return an empty log; no daemon was started for this probe."""
         return "(no daemon)"
+
+
+def test_per_model_scripts_preserve_foreground_cursor_and_repeat_last() -> None:
+    from tests._harness.cassette_proxy import Script, answer
+
+    script = Script.of("foreground one", "foreground two")
+    script.model_turns["visual"] = [answer("understood"), answer("assessed")]
+    def text(model: str) -> str:
+        response = script.next_response(stream=False, model=model)
+        assert response is not None
+        return json.loads(response.body)["choices"][0]["message"]["content"]
+    assert text("main") == "foreground one"
+    assert text("visual") == "understood"
+    assert text("visual") == text("visual") == "assessed"
+    assert text("main") == text("main") == "foreground two"
+    script.model_turns["empty"] = []
+    assert script.next_response(stream=False, model="empty") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["seed", "replay"])
+async def test_system_lanes_isolate_interleaved_provider_calls(tmp_path, mode) -> None:
+    """Background and foreground calls share a model without sharing a script cursor."""
+    from copy import deepcopy
+    from leapflow.llm.openai_provider import OpenAIChat
+    from tests._harness.cassette_proxy import answer
+
+    teacher = "You are a trajectory evaluator with perfect hindsight."
+    script = Script.of("foreground one", "foreground two")
+    script.system_turns[teacher] = [answer("teacher one"), answer("teacher two")]
+    script.model_turns["specialist"] = [answer("specialist one"), answer("specialist two")]
+    exchanges = [
+        ("main", "You are LeapFlow.", "foreground one"),
+        ("main", teacher, "teacher one"),
+        ("specialist", "You are LeapFlow.", "specialist one"),
+        ("specialist", teacher, "teacher two"),
+        ("main", teacher + " ", "foreground two"),
+        ("specialist", "You are LeapFlow.", "specialist two"),
+        ("main", teacher, "teacher two"),
+    ]
+    store = CassetteStore(tmp_path)
+    for lane in ([SEED] if mode == "seed" else [SEED, REPLAY]):
+        with CassetteProxy(store, mode=lane, script=script, max_calls=len(exchanges)) as proxy:
+            originals = []
+            for index, (model, system, expected) in enumerate(exchanges):
+                messages = [{"role": "system", "content": system},
+                            {"role": "user", "content": f"exchange {index}"}]
+                original = deepcopy(messages)
+                provider = OpenAIChat(api_key="cassette-key", base_url=proxy.base_url,
+                                      model=model, max_retries=1)
+                response = await provider.achat(messages, stream=index % 2 == 0)
+                assert response.content == expected and messages == original
+                originals.append(original)
+            assert [request["messages"] for request in proxy.stats.requests] == originals
+            assert proxy.stats.call_count == len(exchanges)
+            assert proxy.stats.total_tokens == 80 * len(exchanges)
+            proxy.assert_no_misses()
+            unknown = _chat_body("unrecorded", stream=False)
+            if lane == REPLAY:
+                # A matching system lane cannot supply a response to a replay miss.
+                unknown["messages"][0]["content"] = teacher
+                strict = CassetteProxy(store, mode=REPLAY, script=script)
+                assert strict.handle_chat(unknown).status != 200
+                with pytest.raises(AssertionError, match="cassette miss"):
+                    strict.assert_no_misses()
+    script.system_turns["empty"] = []
+    assert script.next_response(stream=False, model="specialist", system_prompt="empty") is None
+
+
+@pytest.mark.parametrize("mode", ["seed", "replay"])
+def test_teacher_symbols_echo_exact_prompt_outcome_without_grading(tmp_path, mode) -> None:
+    from copy import deepcopy
+    from tests._harness.cassette_proxy import answer, scripted
+    from tests._harness.media_replay import bind_media_response
+
+    outcome = {"invocation": {"invocation_id": "current-invocation"},
+               "postconditions": [{"condition": "Relation holds", "status": "unknown",
+                                   "evidence_refs": ["current-human-observation"]}]}
+    body = _chat_body("Step 1\n  Host-owned skill_outcome: " + json.dumps(outcome), stream=False)
+    original = deepcopy(body)
+    template = {"invocation_id": "$request:/skill_outcomes/0/invocation/invocation_id",
+                "condition": "$request:/skill_outcomes/0/postconditions/0/condition",
+                "evidence_refs": "$request:/skill_outcomes/0/postconditions/0/evidence_refs",
+                "instruction": "Keep the result unknown until observed."}
+    store = CassetteStore(tmp_path)
+    proxy = CassetteProxy(store, mode="seed", script=scripted(answer(json.dumps(template))))
+    raw = []
+    bind_media_response(proxy, raw)
+    response = proxy.handle_chat(body)
+    if mode == "replay":
+        proxy = CassetteProxy(store, mode="replay")
+        bind_media_response(proxy, raw)
+        response = proxy.handle_chat(body)
+    content = json.loads(json.loads(response.body)["choices"][0]["message"]["content"])
+    assert content == {"invocation_id": "current-invocation", "condition": "Relation holds",
+                       "evidence_refs": ["current-human-observation"], "instruction": template["instruction"]}
+    assert body == original and raw[-1] == original and proxy.stats.call_count == 1
+    proxy.assert_no_misses()
+
+
+def test_structured_request_symbols_echo_only_current_input() -> None:
+    from copy import deepcopy
+    from tests._harness.cassette import json_response
+    from tests._harness.media_replay import bind_request_symbols
+
+    request = {"source_digest": "current", "views": [{"evidence_ref": "owned-current"}],
+               "a/b": {"~": 7}, "instruction": 'Canonical instruction\n{"structural_digest":"topology"}'}
+    payload = {"messages": [{"role": "user", "content": "old unrelated turn"},
+        {"role": "user", "content": [{"type": "text", "text": json.dumps(request)}]}]}
+    template = {"source": "$request:/source_digest", "refs": ["$request:/views/0/evidence_ref"],
+                "structural": "$request:/instruction_json/structural_digest", "escaped": "$request:/a~1b/~0",
+                "judgment": "unknown", "literal": "This is not a $request: pointer"}
+    response = json_response(content=json.dumps(template))
+    original = deepcopy(payload)
+    result = bind_request_symbols(payload, response)
+    content = json.loads(json.loads(result.body)["choices"][0]["message"]["content"])
+    assert content == {"source": "current", "refs": ["owned-current"], "structural": "topology",
+                       "escaped": 7, "judgment": "unknown", "literal": template["literal"]}
+    assert payload == original and response.body != result.body
+    for symbol in ("$request:relative", "$request:/views/8/evidence_ref", "$request:/foreign"):
+        with pytest.raises(ValueError, match="request symbol"):
+            bind_request_symbols(payload, json_response(content=json.dumps({"ref": symbol})))
+    with pytest.raises(ValueError, match="structured multimodal"):
+        bind_request_symbols({"messages": [{"role": "user", "content": "plain"}]}, response)
+    plain = json_response(content="no symbols")
+    assert bind_request_symbols({}, plain) is plain
+    streaming = streamed_response("$request:/source_digest")
+    assert bind_request_symbols({}, streaming) is streaming
 
 
 # ── Mode awareness ───────────────────────────────────────────────

@@ -52,6 +52,7 @@ class PromptAssembler:
         self._engine._calibration_manager._maybe_periodic_recalibration()
         self._engine._completed_history = self._engine._wm.completed_dialogue()
         self._engine._active_frame = None
+        self._engine._active_skill_invocation = None
         self._engine._cancel_requested = False
         self._engine._last_turn_outcome = None
         self._engine._usage_tracker.reset()
@@ -519,7 +520,8 @@ class PromptAssembler:
         return (
             "\n## Learned Skills\n"
             "You have access to the following learned skills. "
-            "Use `skills_list` to browse or `skill_view` to read details:\n"
+            "Use `skills_list` to browse or `skill_view` to read details. "
+                                "For an explicit execution request, use `skill_activate` and continue in this loop:\n"
             f"{skill_index_text}\n"
         )
 
