@@ -14,8 +14,8 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Iterable, Literal, Protocol, runtime_checkable
 
 from leapflow.domain.skill_types import (
-    PostconditionEvidence, SkillInvocation, SkillOutcomeEvidence,
-    UserObservationRequest, UserObservationResponse,
+    PostconditionEvidence, SkillInvocation, SkillOutcomeEvidence, TaskRunAssociation,
+    UserObservationRequest, UserObservationResponse, task_condition_subject,
 )
 
 if TYPE_CHECKING:
@@ -36,7 +36,12 @@ async def collect_user_observations(
     import uuid
 
     observations: list[PostconditionEvidence] = []
+    from leapflow.domain.task import TaskSpec
+
+    task = TaskSpec.parse(outcome.invocation.task_contract_json) if outcome.invocation.task_contract_json else None
     for condition in outcome.postconditions:
+        if task and any(item.text == condition.condition and item.metric_required for item in task.conditions):
+            continue
         if condition.status != "unknown" and condition.basis in ("native_measured", "user_observed"):
             continue
         question = UserObservationRequest(uuid.uuid4().hex, outcome.invocation,
@@ -55,6 +60,15 @@ async def collect_user_observations(
             condition.transition_refs, "Explicit task-local human observation; not execution approval",
         ))
     return tuple(observations)
+
+
+def _result_run_ids(result: Any) -> tuple[str, ...]:
+    """Keep returned and cancellation-retained run identities without inferring outcomes."""
+    if not isinstance(result, dict):
+        return ()
+    retained = result.get("run_ids", ())
+    values = (result.get("run_id"), *(retained if isinstance(retained, (list, tuple)) else ()))
+    return tuple(dict.fromkeys(value for value in values if isinstance(value, str) and value))
 
 
 def assemble_skill_outcome(
@@ -137,8 +151,22 @@ def assemble_skill_outcome(
         "unknown" if "unknown" in effects else "partial" if "partial" in effects
         else "committed" if "committed" in effects else "none"
     )
+    from leapflow.engine.session.task_progress import checkpoints
+    from leapflow.domain.task import TaskSpec
+
+    eligible_subtasks: set[str] = set()
+    if invocation.task_contract_json:
+        task = TaskSpec.parse(invocation.task_contract_json)
+        eligible_subtasks = {item.subtask_id for item in task.subtasks if item.kind != "group"}
+        declarations = {item.text: item for item in task.conditions if item.scope == "terminal"}
+        conditions = tuple(replace(item, status="unknown", basis="unverified", reason="Task subject/metric proof is missing")
+            if item.status != "unknown" and item.condition in declarations and (item.subject != task_condition_subject(task, invocation, declarations[item.condition].role_id)
+                or declarations[item.condition].metric_required and item.basis != "native_measured") else item for item in conditions)
     return SkillOutcomeEvidence(invocation, terminal_status, conditions,
-        tuple(dict.fromkeys(references)), side_effect, finished)
+        tuple(dict.fromkeys(references)), side_effect, finished, checkpoints(invocation, related, now=finished),
+        tuple(TaskRunAssociation(invocation.invocation_id, invocation.task_digest, row.task_subtask_id,
+            row.execution_id, run_id) for row in related if invocation.task_digest
+            and row.task_subtask_id in eligible_subtasks for run_id in _result_run_ids(row.result)))
 
 
 def project_document_maturity(
@@ -163,7 +191,7 @@ def project_document_maturity(
             ledger.record_success(document_digest)
         elif outcome.task_status == "violated" and any(
             item.status == "violated" and item.basis in ("native_measured", "user_observed")
-            for item in outcome.postconditions
+            for item in (*outcome.postconditions, *(receipt.observation for receipt in outcome.checkpoints))
         ):
             failures += 1
             ledger.record_failure(document_digest)
@@ -197,7 +225,8 @@ def outcome_notice(outcome: SkillOutcomeEvidence) -> str:
     if outcome.verified_success:
         return f"Skill outcome ({identity}): postconditions verified. Downstream approvals still apply."
     if outcome.task_status == "violated":
-        violated = "; ".join(item.condition for item in outcome.postconditions if item.status == "violated")
+        violated = "; ".join(item.condition for item in (*outcome.postconditions,
+            *(receipt.observation for receipt in outcome.checkpoints)) if item.status == "violated")
         return f"Skill outcome ({identity}): violated postcondition — {violated}. Review observations before retrying."
     if outcome.task_status == "satisfied":
         basis = "model-assessed" if any(item.basis == "model_assessed" for item in outcome.postconditions) else "observed conditions"

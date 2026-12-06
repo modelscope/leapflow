@@ -702,14 +702,12 @@ def test_the_unknown_verb_message_mentions_the_device_verbs() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("runtime", ["in_process", "daemon"])
 @pytest.mark.parametrize("prefix", ["/teach", "/teach import"])
-@pytest.mark.parametrize("accept_partial", [False, True])
-async def test_media_command_control_plane_returns_identical_stream_request(runtime, prefix, accept_partial):
+@pytest.mark.parametrize("explicit", ["", " --accept-partial"])
+async def test_media_command_control_plane_returns_identical_stream_request(runtime, prefix, explicit):
     from leapflow.cli.commands.slash_handlers import command_execute
     from leapflow.learning.media_source import parse_media_command
 
-    raw = prefix + ' "my source.mp4" --goal "Readiness condition" --workcell node/cell'
-    if accept_partial:
-        raw += ' --accept-partial'
+    raw = prefix + ' "my source.mp4" --goal "Readiness condition" --workcell node/cell' + explicit
     invocation = CommandRouter(runtime).parse(raw)
     assert invocation is not None
     assert invocation.command.name == prefix[1:]
@@ -717,7 +715,8 @@ async def test_media_command_control_plane_returns_identical_stream_request(runt
     payload = await command_execute(SimpleNamespace(session=None), invocation.command.name, invocation.args)
     assert payload["ok"] and payload["stream"] and "session_mode" not in payload
     assert parse_media_command(payload["prompt"]) == parse_media_command(raw)
-    assert parse_media_command(payload["prompt"]).accept_partial is accept_partial
+    # A draft is published with its visible gaps unless the caller narrows that.
+    assert parse_media_command(payload["prompt"]).accept_partial is True
     assert "--accept-partial" in invocation.command.args_hint
     assert CommandRouter(runtime).parse("/teach start condition").command.name == "teach start"
     assert CommandRouter(runtime).parse("/teach").command.name == "teach"

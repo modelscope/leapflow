@@ -25,7 +25,7 @@ from leapflow.layout import workspace_id_for_path
 from leapflow.learning.learnability import DefaultLearnabilityAssessor, LearnabilityDecision
 from leapflow.learning.flow_alignment import (
     AlignmentRequest, DemonstrationAlignmentContract, GovernedFlowAligner, LiveAlignmentView,
-    project_topology, validate_alignment,
+    normalize_alignment, project_topology, validate_alignment,
 )
 from leapflow.hardware.skills.protocol import SkillSpec
 from leapflow.hardware.skill_results import workcell_view
@@ -39,7 +39,7 @@ from leapflow.learning.media_source import AcquiredMedia, MediaImportLimits, Med
 from leapflow.llm.provider_registry import LLMProviderRegistry
 from leapflow.llm.services.composition import compose_task_contracts
 from leapflow.llm.services.config import parse_services
-from leapflow.llm.services.protocol import ActiveCallBudget
+from leapflow.llm.services.protocol import ActiveCallBudget, canonical
 from leapflow.llm.services.runtime import ModelServiceRuntime
 from leapflow.memory import EpisodicMemoryProvider, WorkingMemoryProvider
 from leapflow.perception.video.media import MaterializedClip, MediaMetadata, SampledFrame
@@ -311,6 +311,53 @@ async def test_primary_collection_reserves_frames_without_source_starvation(comp
     assert all(block["type"] != "video_url" for data, blocks in requests for block in blocks)
     assert len(requests) == count * 2 + 1 <= operation.limits.max_model_calls
     assert not any(name == "hw_skill_run" for name, args in port.calls)
+    if count == 4:
+        preview, = result["results"]
+        assert preview["status"] == "evidence_retained_unassessed" and preview["readiness"] == "review_required"
+        assert "aggregate" in preview["contract_error"] and "without dropping" in preview["next_step"]
+        from leapflow.learning.media_draft import render_media_result
+
+        assert "Task contract needs review: " + preview["contract_error"] in render_media_result(result)
+        assert not documents.list_names()
+        anchor = await repo.load(preview["trajectory_id"], scope=scope)
+        entry = json.loads(anchor.manifest.collections_json)[preview["collection_id"]]
+        assert canonical(entry["result"]) == canonical(preview) and "publication" not in entry
+        for source_preview in preview["sources"]:
+            retained = await repo.load(source_preview["trajectory_id"], scope=scope)
+            assert retained.manifest.understanding_json and retained.manifest.alignment_json
+
+
+@pytest.mark.asyncio
+async def test_identical_sample_bytes_keep_distinct_pts_and_owned_task_references(composition, finite_import):
+    from leapflow.learning.document import SkillDocParser
+    from leapflow.learning.task_artifact import validate_pair
+
+    operation, documents, index, source, port = finite_import
+    analyzer, owner, repo, scope, human, requests, mode, settings = composition
+
+    async def sample(path, times, *, interval, limits, budget):
+        return tuple(SampledFrame(time, hashlib.sha256(content).hexdigest(), content)
+            for time in times for content in [b"\xff\xd8\xffrepeated" if time < 5 else b"\xff\xd8\xfflast"])
+
+    analyzer.decoder.sample = sample
+    result = await operation.learn_from_media([str(source)], workcell="node/cell", accept_partial=True)
+    saved, = result["results"]
+    assert saved["status"] == "draft_saved", saved
+    markdown, companion = documents.read_pair(saved["skill"]["name"])
+    task = validate_pair(SkillDocParser().parse(markdown), companion)
+    assert len(task.references) == len({ref.ref_id for ref in task.references}) == 3
+    repeated = [ref for ref in task.references if ref.sha256 == task.references[0].sha256]
+    assert len(repeated) == 2 and repeated[0].interval != repeated[1].interval
+    transition, = task.reference_trajectory.transitions
+    assert transition.transition.before[0].evidence_refs == tuple(ref.ref_id for ref in repeated)
+    materialized = await repo.read_task_references(task, scope=scope,
+        trajectory_refs=(saved["trajectory_id"],), subtask_id=task.subtasks[0].subtask_id,
+        reference_ids=tuple(ref.ref_id for ref in repeated), max_bytes=1024)
+    assert [ref["source_pts"] for ref in materialized] == [asdict(ref.interval) for ref in repeated]
+    assert all(ref["historical"] and not ref["egress_authorized"] for ref in materialized)
+    for entry in analyzer.cache.list_entries(category="media_learning"):
+        analyzer.cache.discard_session_content(entry)
+    assert analyzer.cache.list_entries(category="media_learning") == []
 
 
 @pytest.mark.asyncio
@@ -433,7 +480,10 @@ async def test_refusal_invalid_output_budget_remain_unassessed(composition, fail
         current = await repo.load(record.trajectory_id, scope=scope)
         assert current.manifest.understanding_json == current.manifest.assessment_json == ""
         assert repo.trajectories.load_episodes(record.trajectory_id) == []
-        assert len(requests) == (1 if failure in {"invalid", "false-negative"} else 0)
+        # A refused answer gets exactly one repair pass that is told why it was refused.
+        assert len(requests) == (2 if failure in {"invalid", "false-negative"} else 0)
+        if failure in {"invalid", "false-negative"}:
+            assert requests[1][0]["_result_feedback"] and requests[1][0]["omitted_intervals"] == requests[0][0]["omitted_intervals"]
         assert error.value.failure.failure_code in {"permission_denied", "model_invalid_output", "analysis_budget"}
         if failure == "false-negative":
             assert requests[0][0]["omitted_intervals"]
@@ -639,6 +689,64 @@ def alignment_result(request, branch="learn"):
 
 
 @pytest.mark.asyncio
+async def test_primary_alignment_progressive_catalog_preserves_contracts_and_context_bound(composition):
+    from leapflow.hardware.skills.builtin.motion import skills as motion_skills
+    from leapflow.hardware.skills.builtin.scene import Lift, Snapshot
+    from leapflow.hardware.skills.builtin.sequence import skills as sequence_skills
+    from tests._harness.skill_stubs import WORKCELL_YAML
+
+    analyzer, owner, repo, scope, human, requests, mode, settings = composition
+    settings = replace(settings, llm_context_length=32768)
+    owner.publish_primary(owner.prepare_primary(settings))
+    budget = MediaAnalysisBudget(analyzer.limits)
+    operation = await owner.acquire_primary_operation(
+        ("demonstration_understanding", "demonstration_alignment"),
+        limits=analyzer.limits, charge_request=budget.charge_request)
+    try:
+        handle = operation.handle("demonstration_understanding")
+        record = await repo.retain(AcquiredMedia(scope, "local", hashlib.sha256(b"source").hexdigest(),
+            "video/mp4", b"source"), METADATA, goal="Observe readiness", analysis_revision=analyzer.revision(handle))
+        record, _ = await analyzer.assess(record, handle=handle, budget=budget)
+        declared = [skill.spec.to_dict() for skill in (*motion_skills(), *sequence_skills(), Snapshot(), Lift())]
+        cell = {**WORKCELL_YAML, "workcell": "node/cell", "skills": [
+            {**entry, "available": True} for entry in declared]}
+        tools = ({"function": {"name": "hw_skill_run"}},)
+        full_topology = project_topology(tools, (cell,), selected_workcell="node/cell")
+        compact = workcell_view("node", {**cell, "workcell": "cell"})
+        detailed = workcell_view("node", {**cell, "workcell": "cell"}, skill=Snapshot().spec.skill_id)
+        compact["skills"] = [next((detail for detail in detailed["skills"] if detail["skill_id"] == item["skill_id"]), item)
+            for item in compact["skills"]]
+        topology = project_topology(tools, (compact,), selected_workcell="node/cell")
+        mode["branch"] = "observation-gap"
+        aligned = await GovernedFlowAligner(repo, analyzer.consultation, analyzer.cache, analyzer.limits).align(
+            record, topology=topology, handle=operation.handle("demonstration_alignment"), budget=budget)
+        data = {key: requests[-1][0][key] for key in AlignmentRequest.__dataclass_fields__}
+        request = DemonstrationAlignmentContract.parse_request(data)
+        assert request.topology == topology and request.understanding == parse_evidence(
+            DemonstrationUnderstanding, record.manifest.understanding_json)
+        assert len(request.topology.capabilities) == len(declared)
+        complete = [item for item in request.topology.capabilities if item.contract_complete]
+        assert len(complete) == 1
+        assert json.loads(complete[0].declaration_json)["args_schema"] == Snapshot().spec.args_schema
+        assert all(not item.contract_complete for item in request.topology.capabilities if item not in complete)
+        assert len(request.views) == 3 and len(requests[-1][1]) == 4
+        assert request.with_instruction() == request
+        assert json.loads(request.instruction.rsplit("\n", 1)[-1])["structural_digest"] == topology.content_digest()
+        assert aligned.manifest.understanding_json == record.manifest.understanding_json
+        assert parse_evidence(FlowAlignment, aligned.manifest.alignment_json).matches[0].status != "matched"
+        changed = {**data, "instruction": data["instruction"] + " omitted obligations"}
+        with pytest.raises(ValueError, match="canonical pinned prompt"):
+            DemonstrationAlignmentContract().validate_input(changed)
+        count = len(requests)
+        with pytest.raises(MediaSourceError, match="context budget"):
+            await GovernedFlowAligner(repo, analyzer.consultation, analyzer.cache, analyzer.limits).align(
+                aligned, topology=full_topology, handle=operation.handle("demonstration_alignment"), budget=budget)
+        assert len(requests) == count  # Unrepresentable full disclosure never reaches the provider.
+    finally:
+        await operation.aclose()
+
+
+@pytest.mark.asyncio
 async def test_governed_alignment_cache_and_structural_refresh_preserve_understanding(composition):
     analyzer, owner, repo, scope, human, requests, mode, settings = composition
     record, understanding_handle = await retain(analyzer, owner, repo, scope)
@@ -668,12 +776,12 @@ async def test_governed_alignment_cache_and_structural_refresh_preserve_understa
         assert {"model_revision", "policy_revision"} <= set(schema["required"])
         assert "never device IDs or placeholders" in alignment_request.instruction
         assert "exact topology capability.reference strings only" in alignment_request.instruction
-        assert 'Exact declared role targets: ["node/cell/camera"]' in alignment_request.instruction
+        assert "current binding keys (workcell/role, / not ::)" in alignment_request.instruction
         assert "Never map a subject to its actuator" in alignment_request.instruction
         assert 'Exact eligible required_observations: ["node/cell::observe"]' in alignment_request.instruction
         assert 'Exact eligible observation_requests: []' in alignment_request.instruction
         assert 'Exact selected transition IDs: ["readiness"]' in alignment_request.instruction
-        assert "An observed historical endpoint remains observed" in alignment_request.instruction
+        assert "an observed historical endpoint stays observed; absent current outcome coverage is current/unverified" in alignment_request.instruction
         assert "current-workcell verification gaps" in alignment_request.instruction
         assert "PARTIAL entity-to-counterpart map" in alignment_request.instruction
         assert "SAME participant position" in alignment_request.instruction
@@ -695,7 +803,7 @@ async def test_governed_alignment_cache_and_structural_refresh_preserve_understa
         preview["alignment"]["matches"][0]["roles"] = [["historical_sensor", "node/cell/camera"]]
         assert "historical_sensor → node/cell/camera" in render_media_result({"ok": True, "results": [preview]})
         assert 'Exact prerequisite argument names for complete contracts: {"node/cell::observe":[]}' in alignment_request.instruction
-        assert 'Capabilities requiring NO prerequisite binding pair: ["node/cell::observe"]' in alignment_request.instruction
+        assert "Empty argument lists mean no pair" in alignment_request.instruction
         assert "prerequisite_bindings MUST be []" in alignment_request.instruction
         assert "Never copy declaration fields such as requires" in alignment_request.instruction
         copied = json.dumps({"requires": json.loads(topology.capabilities[0].declaration_json)["requires"]}, separators=(",", ":"))
@@ -767,7 +875,7 @@ async def test_transition_starts_never_become_final_document_outcomes(compositio
     generator = EvidenceSkillDocGenerator()
     candidate, context = draft_candidate(records[0])
     docs = [await generator.generate(candidate, context)]
-    instructions = "\n".join(docs[0].instructions)
+    instructions = "\n".join(docs[0].capability_guidance)
     for capability in request.topology.capabilities:
         card = json.loads(capability.declaration_json).get("card")
         if card:
@@ -788,11 +896,13 @@ async def test_transition_starts_never_become_final_document_outcomes(compositio
         assert doc is not None
         reloaded = SkillDocParser().parse(SkillDocRenderer().render(doc))
         assert reloaded is not None
-        assert any("Before transition readiness" in value and "Indicator not lit" in value for value in reloaded.preconditions)
-        assert any("Before transition return" in value and "Indicator lit" in value for value in reloaded.preconditions)
+        historical = reloaded.references if reloaded.references else reloaded.preconditions
+        assert any("readiness" in value and "Indicator not lit" in value for value in historical)
+        assert any("return" in value and "Indicator lit" in value for value in historical)
         assert not any("Indicator not lit" in value or "Indicator lit" in value for value in reloaded.postconditions)
-        assert any("Verification obligation for transition readiness" in value for value in reloaded.instructions)
-        assert any("Verification obligation for transition return" in value for value in reloaded.instructions)
+        guidance = reloaded.capability_guidance or reloaded.instructions
+        assert any("Verification obligation for transition" in value and "readiness" in value for value in guidance)
+        assert any("Verification obligation for transition" in value and "return" in value for value in guidance)
         assert any("Initial readiness state restored" in value for value in reloaded.postconditions) is known_outcome
     if not known_outcome:
         assert all(any("Task postconditions are unknown" in value for value in doc.postconditions) for doc in docs[:2])
@@ -1689,7 +1799,7 @@ async def context_import(tmp_path, monkeypatch, daemon_mode, specialists, reques
         if not handles:
             assert context_text_boundary["respond"] is not None, "Unexpected non-import provider request"
             return await context_text_boundary["respond"](payload)
-        assert payload["max_tokens"] == 4096 and not payload.get("stream", False)
+        assert payload["max_tokens"] == 16384 and not payload.get("stream", False)
         message = next(item for item in payload["messages"] if item["role"] == "user")
         data = json.loads(message["content"][0]["text"])
         assert len(handles) == 3
@@ -1987,7 +2097,7 @@ async def _assert_imported_revision_restart_and_rollback(context, restart, bound
 
     name, scope = outcome.invocation.name, outcome.invocation.scope
     after = context.doc_store.read_content(name)
-    assert instruction in context.doc_store.load(name).instructions and after != original
+    assert any(instruction in value for value in context.doc_store.load(name).instructions) and after != original
     receipt = context.skill_lib.load_suggestion(item.suggestion_id, scope=scope).proposed_changes["document_revision"]
     artifacts = context._evolution_artifact_store
     assert artifacts.get_bytes(receipt["before_digest"]).decode() == original
@@ -2485,6 +2595,8 @@ async def test_comparison_target_first_skips_oversized_and_refuses_changed_snaps
 
 @pytest.mark.asyncio
 async def test_finite_import_draft_repeat_retained_followup_and_changed_document(composition, finite_import):
+    from leapflow.learning.document import SkillDocRenderer
+
     operation, documents, index, source, port = finite_import
     analyzer, owner, repo, scope, human, requests, mode, settings = composition
     result = await operation.learn_from_media([str(source), str(source)], workcell="node/cell")
@@ -2494,9 +2606,9 @@ async def test_finite_import_draft_repeat_retained_followup_and_changed_document
     assert len(requests) == 2 and len(documents.load_all()) == 1
     doc = documents.load(saved["skill"]["name"])
     assert doc.postconditions == ["Readiness was observed"]
-    assert any("Before transition readiness" in value and "Readiness is visible" in value for value in doc.preconditions)
-    assert any("Verification obligation for transition readiness: Check readiness before continuing" in step
-               for step in doc.instructions)
+    assert any("readiness" in value and "Readiness is visible" in value for value in doc.capability_guidance)
+    assert any("Verification obligation for transition source-1-readiness: Check readiness before continuing" in step
+               for step in doc.capability_guidance)
     assert index.get_entry(doc.name).source == "learned"
     assert port.calls and all(name == "hw_skill_list" for name, _ in port.calls)
     assert repo.trajectories.load_trajectory(saved["trajectory_id"]).steps == []
@@ -2510,11 +2622,16 @@ async def test_finite_import_draft_repeat_retained_followup_and_changed_document
         assert followup["ok"] and len(requests) == 2, followup
     finally:
         relocated.rename(source)
-    doc.instructions.append("An accepted correction.")
-    documents.save(doc)
+    doc.instructions.append("An unreviewed correction.")
+    with pytest.raises(ValueError, match="companion"):
+        documents.save(doc)
+    # Simulate an external unreviewed edit; a declared mixed pair cannot activate.
+    with documents.revision_lock(doc.name):
+        documents._publish_content(doc.name, SkillDocRenderer().render(doc))
     changed = await operation.learn_from_media([{"trajectory_id": saved["trajectory_id"]}], workcell="node/cell")
     assert changed["ok"] and changed["results"][0]["status"] == "artifact_changed_or_unavailable"
-    assert documents.load(doc.name).instructions == doc.instructions
+    with pytest.raises(ValueError, match="instructions"):
+        documents.load(doc.name)
     assert analyzer.cache.list_entries(category="media_learning") == []
 
 
@@ -2753,7 +2870,7 @@ async def test_portable_draft_preserves_transition_chains_and_declared_observati
         assert doc.allowed_tools == "hw_skill_run"
     else:
         doc = documents.load(item["skill"]["name"])
-    instructions = "\n".join(doc.instructions)
+    instructions = "\n".join((*doc.instructions, *doc.capability_guidance, *doc.unresolved_requirements)).replace("source-1-", "")
     assert "Advisory chain for transition readiness" in instructions
     assert instructions.index("Inspect the readiness indication") < instructions.index("Advance within the declared operating limits")
     assert "Required runtime observation for transition readiness" in instructions
@@ -2772,10 +2889,11 @@ async def test_portable_draft_preserves_transition_chains_and_declared_observati
     assert assessment["decision"] == "learn" and assessment["details"]["trust"] == "unverified"
     assert assessment["details"]["execution_feasibility"] == "unassessed"
     assert "Obtain current causal evidence before proceeding" in instructions
-    assert any("role:camera" in value and "model:vision" in value for value in doc.preconditions)
-    assert any("record:readiness" in value for value in doc.preconditions)
+    prerequisites = doc.capability_guidance or doc.preconditions
+    assert any("role:camera" in value and "model:vision" in value for value in prerequisites)
+    assert any("record:readiness" in value for value in prerequisites)
     assert '"provides_when": ["valid"]' in instructions
-    assert any("Before transition readiness" in value and "Readiness is visible" in value for value in doc.preconditions)
+    assert any("readiness" in value and "Readiness is visible" in value for value in prerequisites)
     assert any("Readiness was observed" in value for value in doc.postconditions)
     assert all("Readiness is visible" not in value and "Check readiness before continuing" not in value
                for value in doc.postconditions)
@@ -2823,8 +2941,11 @@ async def test_joint_import_selects_before_alignment_and_reuses_owned_assessment
     assert "sources" in data and all(item["type"] == "text" for item in media)
     assert len(documents.load_all()) == 1
     doc = documents.load(joint["skill"]["name"])
-    assert any(value.startswith("Selected lesson 1:") for value in doc.postconditions)
-    assert any(value.startswith("Selected lesson 2:") for value in doc.postconditions)
+    from leapflow.domain.task import TaskSpec
+    task = TaskSpec.parse(documents.read_pair(doc.name)[1])
+    assert {item.condition_id for item in task.conditions if item.scope == "terminal"} == {
+        "source-1-terminal-1", "source-2-terminal-1"}
+    assert doc.postconditions == ["Source 1: Readiness was observed", "Source 2: Readiness was observed"]
     assert all(item["source_interval"] == {"start_s": 0.0, "end_s": METADATA.duration_s} for item in joint["sources"])
     anchor = await repo.load(joint["trajectory_id"], scope=scope)
     receipt = json.loads(anchor.manifest.collections_json)[joint["collection_id"]]
@@ -3128,6 +3249,344 @@ async def contribution_store(finite_import, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_task_aware_contribution_freezes_pairs_preserves_intent_and_resolves_both_sources(
+    composition, finite_import, tmp_path,
+):
+    from leapflow.learning.active_learning import SkillMerger
+    from leapflow.learning.task_artifact import validate_pair
+    from leapflow.skills.injector import SkillInjector
+    from leapflow.storage.skill_library import SkillLibraryStore
+
+    operation, documents, index, source, port = finite_import
+    analyzer, owner, repo, scope, human, requests, mode, settings = composition
+    initial = await operation.learn_from_media([str(source)], skill_name="task-aware", workcell="node/cell")
+    assert initial["ok"] and initial["results"][0]["status"] == "draft_saved", initial
+    before_md, before_json = documents.read_pair("task-aware")
+    from leapflow.learning.document import SkillDocParser
+    base = validate_pair(SkillDocParser().parse(before_md), before_json)
+    library = SkillLibraryStore(tmp_path / "task-contributions.duckdb")
+    documents.bind_revisions(library, repo.artifacts)
+    repo.revisions = documents.revisions
+    supplement = tmp_path / "supplement.mp4"
+    supplement.write_bytes(b"independent historical supplemental source")
+    try:
+        result = await operation.learn_from_media([str(supplement)], skill_name="task-aware", workcell="node/cell")
+        preview = result["results"][0]
+        assert result["ok"] and "suggestion" in preview, result
+        item = library.load_suggestion(preview["suggestion"]["id"])
+        assert documents.read_pair("task-aware") == (before_md, before_json)
+        proposed_md = item.proposed_changes["proposed_document"]
+        proposed_json = item.proposed_changes["proposed_task"].encode()
+        proposed = validate_pair(SkillDocParser().parse(proposed_md), proposed_json)
+        assert proposed.task_goal == base.task_goal and proposed.goal_source == base.goal_source
+        assert proposed.goal_validation == base.goal_validation and proposed.conditions == base.conditions
+        assert proposed.subtasks[:len(base.subtasks)] == base.subtasks
+        assert len(proposed.sources) == 2 and len(proposed.references) > len(base.references)
+        assert all(node.kind == "observation" and not node.checkpoint_ids
+                   for node in proposed.subtasks[len(base.subtasks):])
+        merger = SkillMerger(doc_store=documents)
+        assert merger.apply(item, library).version == 2
+        assert documents.read_pair("task-aware") == (proposed_md, proposed_json)
+        snapshot = SkillInjector(documents.skills_dir, index=index).resolve("task-aware")
+        assert snapshot.task == proposed and snapshot.task_digest == proposed.content_digest()
+        trajectories = tuple(ref.removeprefix("trajectory:") for ref in snapshot.evidence_refs if ref.startswith("trajectory:"))
+        assert preview["trajectory_id"] in trajectories
+        for node in (proposed.subtasks[0], proposed.subtasks[-1]):
+            references = await repo.read_task_references(proposed, scope=scope, trajectory_refs=trajectories,
+                subtask_id=node.subtask_id, reference_ids=node.evidence_refs[:1], max_bytes=1024)
+            assert references[0]["historical"] and not references[0]["egress_authorized"]
+            entry = analyzer.cache.resolve_session_entry(references[0]["artifact_id"],
+                workspace_id=scope.workspace_id, session_id=scope.session_id, max_bytes=1024)
+            await repo.verify_task_reference(proposed, entry, scope=scope)
+            analyzer.cache.discard_session_content(entry)
+        assert documents.revisions.rollback("task-aware", 1).version == 1
+        assert documents.read_pair("task-aware") == (before_md, before_json)
+        assert snapshot.task == proposed  # Activation retained an immutable revision, not the later sidecar.
+        receipt = library.load_suggestion(item.suggestion_id).proposed_changes["document_revision"]
+        assert repo.artifacts.get_bytes(receipt["before_task_digest"]) == before_json
+        assert repo.artifacts.get_bytes(receipt["after_task_digest"]) == proposed_json
+        assert all(name == "hw_skill_list" for name, _ in port.calls)
+    finally:
+        library.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["partial", "unexpected", "cancel"])
+async def test_task_reference_failed_materialization_cleans_only_its_owned_handles(
+    composition, finite_import, monkeypatch, phase,
+):
+    from leapflow.learning.document import SkillDocParser
+    from leapflow.learning.task_artifact import validate_pair
+
+    operation, documents, index, source, port = finite_import
+    analyzer, owner, repo, scope, human, requests, mode, settings = composition
+    learned = await operation.learn_from_media([str(source)], skill_name="references", workcell="node/cell")
+    content, companion = documents.read_pair("references")
+    task = validate_pair(SkillDocParser().parse(content), companion)
+    node = task.subtasks[0]
+    entered, release = threading.Event(), threading.Event()
+    persist = CacheManager.persist_session_content
+    calls = 0
+
+    def controlled(cache, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2 and phase == "partial":
+            raise OSError("Second materialization unavailable")
+        if calls == 2 and phase == "unexpected":
+            raise RuntimeError("Unexpected materialization defect")
+        entry = persist(cache, *args, **kwargs)
+        if phase == "cancel":
+            entered.set()
+            assert release.wait(5)
+        return entry
+
+    monkeypatch.setattr(CacheManager, "persist_session_content", controlled)
+    running = asyncio.create_task(repo.read_task_references(task, scope=scope,
+        trajectory_refs=(learned["results"][0]["trajectory_id"],), subtask_id=node.subtask_id,
+        reference_ids=node.evidence_refs[:2], max_bytes=1024))
+    try:
+        if phase == "cancel":
+            assert await asyncio.to_thread(entered.wait, 2)
+            running.cancel()
+            await asyncio.sleep(.01)
+            running.cancel()
+            release.set()
+        error = {"cancel": asyncio.CancelledError, "partial": OSError, "unexpected": RuntimeError}[phase]
+        with pytest.raises(error):
+            await asyncio.wait_for(running, 3)
+        assert analyzer.cache.list_entries(category="media_learning") == []
+        assert documents.read_pair("references") == (content, companion)
+    finally:
+        release.set()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_task_reference_real_registry_rebind_reload_dispose_and_caller_isolation(
+    composition, finite_import, tmp_path,
+):
+    from leapflow.domain.skill_types import SkillInvocation
+    from leapflow.learning.document import SkillDocParser
+    from leapflow.learning.task_artifact import validate_pair
+    from leapflow.plugins.registry import ToolPluginRegistry
+    from leapflow.plugins.scoped_registry import ScopedToolRegistry
+    from leapflow.plugins.tool_plugins.media_learning import MediaLearningPlugin
+
+    operation, documents, index, source, port = finite_import
+    analyzer, owner, repo, scope, human, requests, mode, settings = composition
+    learned = await operation.learn_from_media([str(source)], skill_name="registry-reference", workcell="node/cell")
+    content, companion = documents.read_pair("registry-reference")
+    task = validate_pair(SkillDocParser().parse(content), companion)
+    active = SkillInvocation("registry-reference", "reference-turn", scope, task.skill_id,
+        "registry-reference", task.revision, hashlib.sha256(content.encode()).hexdigest(),
+        evidence_refs=("trajectory:" + learned["results"][0]["trajectory_id"],),
+        task_contract_json=companion.decode(), task_digest=task.content_digest())
+    plugin, registry = MediaLearningPlugin(), ToolPluginRegistry()
+    plugin.__leapflow_plugin_path__ = str(Path(__file__).parents[1] / "src/leapflow/plugins/tool_plugins/media_learning.py")
+    plugin.__leapflow_plugin_module__ = "tests._task_media_reload"
+    scoped = ScopedToolRegistry(registry)
+    fiber = scoped.create_fiber(plugin.plugin_id)
+    scoped.scoped_register(plugin, fiber)
+    registry.bind_runtime(settings=settings, artifact_store=repo.artifacts)
+    registry.assemble()
+    fiber.activate()
+    node = task.subtasks[0]
+    arguments = dict(task_digest=active.task_digest, subtask_id=node.subtask_id,
+        reference_ids=list(node.evidence_refs[:1]), max_bytes=1024)
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path),
+        session_id=scope.session_id, task_id=active.task_id, skill_invocation=active))
+    handles = []
+    try:
+        partial = await registry.tool_handlers["skill_reference"](**arguments)
+        assert not partial["ok"] and "unavailable" in partial["error"]
+        registry.bind_runtime(trajectory_store=repo.trajectories, event_bus=repo.signals, doc_store=documents)
+        for field in ("profile_id", "workspace_id", "session_id"):
+            other = replace(active, scope=replace(scope, **{field: "foreign"}))
+            foreign_token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path),
+                session_id=scope.session_id, task_id=active.task_id, skill_invocation=other))
+            try:
+                refused = await registry.tool_handlers["skill_reference"](**arguments)
+                assert not refused["ok"] and "caller" in refused["error"]
+            finally:
+                reset_tool_context(foreign_token)
+        foreign_token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path),
+            session_id=scope.session_id, task_id="different-turn", skill_invocation=active))
+        try:
+            assert not (await registry.tool_handlers["skill_reference"](**arguments))["ok"]
+        finally:
+            reset_tool_context(foreign_token)
+        before = dict(registry.tool_handlers)
+        result = await before["skill_reference"](**arguments)
+        assert result["ok"] and result["references"][0]["historical"]
+        handles.extend(result["references"])
+        registry.bind_runtime(trajectory_store=None)
+        assert not (await registry.tool_handlers["skill_reference"](**arguments))["ok"]
+        registry.bind_runtime(trajectory_store=repo.trajectories)
+        version = registry.version
+        new_fiber = scoped.reload(plugin.plugin_id)
+        await asyncio.sleep(0)
+        assert plugin._behavior._closed  # Sync reload scheduled the real owning effect cleanup.
+        assert registry.version > version and registry.tool_handlers["skill_reference"] is not before["skill_reference"]
+        assert not (await before["skill_reference"](**arguments))["ok"]
+        result = await registry.tool_handlers["skill_reference"](**arguments)
+        assert result["ok"]
+        handles.extend(result["references"])
+        await new_fiber.scope.async_dispose()
+        assert "skill_reference" not in registry.tool_handlers
+        assert documents.read_pair("registry-reference") == (content, companion)
+    finally:
+        reset_tool_context(token)
+        await scoped.get_fiber(plugin.plugin_id).scope.async_dispose()
+        scoped.dispose_plugin(plugin.plugin_id, prune_metadata=True)
+        for reference in handles:
+            entry = analyzer.cache.resolve_session_entry(reference["artifact_id"],
+                workspace_id=scope.workspace_id, session_id=scope.session_id, max_bytes=1024)
+            analyzer.cache.discard_session_content(entry)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["timeout", "dispose"])
+async def test_task_reference_timeout_and_disposal_wait_for_owned_cache_cleanup(
+    composition, finite_import, tmp_path, monkeypatch, interruption,
+):
+    from leapflow.domain.skill_types import SkillInvocation
+    from leapflow.learning.document import SkillDocParser
+    from leapflow.learning.task_artifact import validate_pair
+    from leapflow.plugins.registry import ToolPluginRegistry
+    from leapflow.plugins.scoped_registry import ScopedToolRegistry
+    from leapflow.plugins.tool_plugins.media_learning import MediaLearningPlugin
+
+    operation, documents, index, source, port = finite_import
+    analyzer, owner, repo, scope, human, requests, mode, settings = composition
+    learned = await operation.learn_from_media([str(source)], skill_name="cancel-reference", workcell="node/cell")
+    content, companion = documents.read_pair("cancel-reference")
+    task = validate_pair(SkillDocParser().parse(content), companion)
+    active = SkillInvocation("cancel-reference", "reference-turn", scope, task.skill_id,
+        "cancel-reference", task.revision, hashlib.sha256(content.encode()).hexdigest(),
+        evidence_refs=("trajectory:" + learned["results"][0]["trajectory_id"],),
+        task_contract_json=companion.decode(), task_digest=task.content_digest())
+    if interruption == "timeout":
+        settings = replace(settings, learning_media_import='{"acquisition_timeout_s": 0.1}')
+    registry, plugin = ToolPluginRegistry(), MediaLearningPlugin()
+    registry.register(plugin)
+    registry.bind_runtime(settings=settings, artifact_store=repo.artifacts, trajectory_store=repo.trajectories,
+        event_bus=repo.signals, doc_store=documents)
+    scoped = ScopedToolRegistry(registry)
+    scoped.adopt_existing_plugins()
+    registry.assemble()
+    entered, release = threading.Event(), threading.Event()
+    persist = CacheManager.persist_session_content
+
+    def paused(cache, *args, **kwargs):
+        entry = persist(cache, *args, **kwargs)
+        entered.set()
+        assert release.wait(5)
+        return entry
+
+    monkeypatch.setattr(CacheManager, "persist_session_content", paused)
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path),
+        session_id=scope.session_id, task_id=active.task_id, skill_invocation=active))
+    node = task.subtasks[0]
+    running = asyncio.create_task(registry.tool_handlers["skill_reference"](task_digest=active.task_digest,
+        subtask_id=node.subtask_id, reference_ids=list(node.evidence_refs[:1]), max_bytes=1024))
+    disposing = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        if interruption == "dispose":
+            disposing = asyncio.create_task(scoped.get_fiber(plugin.plugin_id).scope.async_dispose())
+            await asyncio.sleep(0.01)
+            assert not disposing.done()
+        else:
+            await asyncio.sleep(0.15)
+        assert not running.done()
+        release.set()
+        if interruption == "dispose":
+            await asyncio.wait_for(disposing, 2)
+            with pytest.raises(asyncio.CancelledError):
+                await running
+        else:
+            result = await asyncio.wait_for(running, 2)
+            assert not result["ok"] and "timed out" in result["error"]
+        assert not plugin._behavior._reference_tasks
+        assert analyzer.cache.list_entries(category="media_learning") == []
+    finally:
+        release.set()
+        await asyncio.gather(running, *([disposing] if disposing else []), return_exceptions=True)
+        reset_tool_context(token)
+        await scoped.get_fiber(plugin.plugin_id).scope.async_dispose()
+
+
+@pytest.mark.asyncio
+async def test_historical_retention_revoked_during_model_consent_never_reads_or_sends(
+    composition, finite_import, tmp_path, monkeypatch,
+):
+    from leapflow.domain.skill_types import SkillInvocation
+    from leapflow.learning.document import SkillDocParser
+    from leapflow.learning.task_artifact import TaskEvidenceReader, validate_pair
+    from tests.test_model_tools import compose
+
+    operation, documents, index, source, port = finite_import
+    analyzer, owner, repo, scope, human, requests, mode, settings = composition
+    learned = await operation.learn_from_media([str(source)], skill_name="revocable", workcell="node/cell")
+    content, companion = documents.read_pair("revocable")
+    task = validate_pair(SkillDocParser().parse(content), companion)
+    trajectory_id = learned["results"][0]["trajectory_id"]
+    node = task.subtasks[0]
+    references = await repo.read_task_references(task, scope=scope, trajectory_refs=(trajectory_id,),
+        subtask_id=node.subtask_id, reference_ids=node.evidence_refs[:1], max_bytes=1024)
+    active = SkillInvocation("reference-call", "reference-turn", scope, task.skill_id, "revocable", task.revision,
+        hashlib.sha256(content.encode()).hexdigest(), evidence_refs=("trajectory:" + trajectory_id,),
+        task_contract_json=companion.decode(), task_digest=task.content_digest())
+    specialist, registry, scoped, plugin, sent = compose(
+        {"selected_id": "a", "rationale": "eligible"}, processing_location="local")
+    registry.bind_runtime(settings=settings, artifact_store=repo.artifacts)
+    assert plugin._behavior.task_evidence_reader is None
+    registry.bind_runtime(trajectory_store=repo.trajectories, event_bus=repo.signals, doc_store=documents)
+    assert isinstance(plugin._behavior.task_evidence_reader, TaskEvidenceReader)
+    # Explicit dependency removal must not leave the previous reader alive.
+    registry.bind_runtime(trajectory_store=None)
+    assert plugin._behavior.task_evidence_reader is None
+    registry.bind_runtime(trajectory_store=repo.trajectories)
+    accessed = []
+    original = CacheManager.read_session_entry
+
+    def record_read(*args, **kwargs):
+        accessed.append("historical-bytes")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(CacheManager, "read_session_entry", record_read)
+
+    class RevokingHuman(Human):
+        async def request_approval(self, request):
+            if request.action.kind == "network.fetch":
+                checkpoint = await repo.load(trajectory_id, scope=scope)
+                header = checkpoint.header()
+                assert repo.trajectories.checkpoint_media_trajectory(trajectory_id, expected=header,
+                    checkpoint={**header, "retained": False})
+            return await super().request_approval(request)
+
+    observer = RevokingHuman()
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path),
+        session_id=scope.session_id, task_id=active.task_id, skill_invocation=active,
+        orchestrator=ApprovalOrchestrator(observer)))
+    try:
+        result = await registry.tool_handlers["model_query"]("specialist", {
+            "goal": "choose", "candidates": [{"id": "a", "description": "eligible"}]},
+            {"image": references[0]["artifact_id"]})
+        assert not result["ok"] and "revoked" in result["error"], result
+        assert any(request.action.kind == "network.fetch" for request in observer.requests)
+        assert not sent and not accessed and not specialist._handles
+    finally:
+        reset_tool_context(token)
+        entry = analyzer.cache.resolve_session_entry(references[0]["artifact_id"],
+            workspace_id=scope.workspace_id, session_id=scope.session_id, max_bytes=1024)
+        analyzer.cache.discard_session_content(entry)
+        await scoped.get_fiber(plugin.plugin_id).scope.async_dispose()
+        await specialist.aclose()
+
+
+@pytest.mark.asyncio
 async def test_existing_skill_contribution_is_pending_owned_reversible_and_not_lcs_merged(composition, finite_import, contribution_store):
     from leapflow.learning.active_learning import SkillMerger
     from leapflow.learning.document import SkillDocParser, leapflow_metadata
@@ -3230,8 +3689,8 @@ async def test_existing_skill_constraint_or_conflict_does_not_invent_a_successfu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("branch", ["scene", "scene-repeat", "denied"])
-async def test_importer_optional_scene_refinement_uses_real_owned_export_and_preserves_denial(composition, finite_import, branch):
+@pytest.mark.parametrize("branch", ["scene", "scene-repeat"])
+async def test_importer_optional_scene_refinement_uses_real_owned_export(composition, finite_import, branch):
     import base64
     import io
     import time
@@ -3241,7 +3700,6 @@ async def test_importer_optional_scene_refinement_uses_real_owned_export_and_pre
     operation, documents, index, source, port = finite_import
     analyzer, owner, repo, scope, human, requests, mode, settings = composition
     mode["branch"] = "scene-repeat" if branch == "scene-repeat" else "scene"
-    human.deny_snapshot = branch == "denied"
     spec = SkillSpec("observe", "1", "Share a passive readiness image", {"type": "object",
         "properties": {"camera": {"type": "string"}}, "required": ["camera"]},
         effect="read", motion_allowed=False, evidence_media="image")
@@ -3264,22 +3722,18 @@ async def test_importer_optional_scene_refinement_uses_real_owned_export_and_pre
         doc = documents.load(result["results"][0]["skill"]["name"])
         assert "live-frame" not in str(doc) and "capture" not in str(doc)
         alignment = parse_evidence(FlowAlignment, record.manifest.alignment_json)
-        if branch == "denied":
-            assert not alignment.live_evidence_refs and len(requests) == 2
-            assert "denied" in " ".join(record.manifest.limitations).lower()
-            assert alignment.matches[0].status == "unresolved"
-        else:
-            assert len(requests) == 3 and alignment.live_evidence_refs, record.manifest.limitations
-            data, blocks = requests[-1]
-            view = data["live_views"][0]
-            assert view["workcell"] == "node/cell" and view["observed_at"] > 1000
-            assert json.loads(view["context_json"])["sync"] == {"synchronized": False}
-            assert len(blocks) == 5  # Text, three historical keyframes, one current image.
-            assert all(block["type"] == "image_url" for block in blocks[1:])
-            assert all(item["kind"] == "image" for item in data["views"])
-            assert view["evidence_ref"] not in {item["evidence_ref"] for item in data["views"]}
-            assert view["evidence_ref"] not in str(doc)
-            assert alignment.matches[0].status == ("unresolved" if branch.endswith("repeat") else "matched")
+        # Session-local retention is policy-allowed, so the live view reaches alignment.
+        assert len(requests) == 3 and alignment.live_evidence_refs, record.manifest.limitations
+        data, blocks = requests[-1]
+        view = data["live_views"][0]
+        assert view["workcell"] == "node/cell" and view["observed_at"] > 1000
+        assert json.loads(view["context_json"])["sync"] == {"synchronized": False}
+        assert len(blocks) == 5  # Text, three historical keyframes, one current image.
+        assert all(block["type"] == "image_url" for block in blocks[1:])
+        assert all(item["kind"] == "image" for item in data["views"])
+        assert view["evidence_ref"] not in {item["evidence_ref"] for item in data["views"]}
+        assert view["evidence_ref"] not in str(doc)
+        assert alignment.matches[0].status == ("unresolved" if branch.endswith("repeat") else "matched")
         assert (await repo.load(record.trajectory_id, scope=scope)).manifest.understanding_json == understanding
         assert result["hardware_actuated"] is False and analyzer.cache.list_entries(category="media_learning") == []
     finally:
@@ -3633,7 +4087,7 @@ def bound_prerequisite_case(*, paired=False, default="camera"):
     return request, replace(result, matches=(match,)), cell
 
 
-@pytest.mark.parametrize("bad", ["unbound", "camera-b", "foreign", "command", "duplicate", "noncanonical"])
+@pytest.mark.parametrize("bad", ["unbound", "camera-b", "foreign", "command", "duplicate"])
 def test_matched_alignment_requires_exact_advisory_prerequisite_arguments(bad):
     request, result, cell = bound_prerequisite_case()
     validate_alignment(request, result)
@@ -3644,12 +4098,22 @@ def test_matched_alignment_requires_exact_advisory_prerequisite_arguments(bad):
         "foreign": (("other/cell::observe", encoded),),
         "command": ((ref, '{"camera":"camera","pose":[1,2,3]}'),),
         "duplicate": ((ref, encoded), (ref, encoded)),
-        "noncanonical": ((ref, '{"camera": "camera"}'),),
     }
     with pytest.raises(ValueError):
         validate_alignment(request, replace(result, matches=(replace(match, prerequisite_bindings=changes[bad]),)))
     # A rejected current binding never mutates the immutable historical account.
     assert request.understanding.revision == "historical-1"
+
+
+def test_noncanonical_binding_spacing_is_accepted_and_normalised():
+    # JSON spacing is representation, not meaning: the same arguments in another
+    # layout validate and are stored in the canonical form.
+    request, result, _ = bound_prerequisite_case()
+    match = result.matches[0]
+    ref, encoded = match.prerequisite_bindings[0]
+    spaced = ((ref, json.dumps(json.loads(encoded), indent=2)),)
+    validate_alignment(request, replace(result, matches=(replace(match, prerequisite_bindings=spaced),)))
+    assert normalize_alignment(replace(result, matches=(replace(match, prerequisite_bindings=spaced),))) == result
 
 
 def test_correlated_prerequisites_cannot_be_reconstructed_from_display_unions():
@@ -3845,7 +4309,10 @@ def test_cli_media_full_bootstrap_uses_real_context_and_owned_persistence(
                 assert "Declare an eligible current readiness observation before execution" in content
                 assert "Observe the readiness signal before proceeding" in content
             assert CacheManager(settings.profile_layout.cache, profile_id=settings.profile).list_entries(category="media_learning") == []
-            assert any(request.action.metadata.get("platform") == "demonstration_evidence" for request in human.requests)
+            # Retaining the requested evidence and saving the draft are policy decisions, not human choices;
+            # sending the evidence to a model still is one.
+            assert not any(request.action.metadata.get("platform") == "demonstration_evidence" for request in human.requests)
+            assert bool(human.requests) is (branch != "no_model")
         finally:
             trajectories.close()
     finally:

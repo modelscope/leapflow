@@ -200,6 +200,7 @@ class _CompositeProbe:
         self.child: str = "probe_act"
         self.block: asyncio.Event | None = None
         self.note = ""  # what the child reports while its call is cancelled
+        self.run_id = ""
         self.retained: Any = None
 
     plugin_id = "composite_probe"
@@ -242,7 +243,7 @@ class _CompositeProbe:
                 await self.block.wait()
         except asyncio.CancelledError:
             if self.note:
-                note_cancellation(self.note)
+                note_cancellation(self.note, run_id=self.run_id)
             raise
         return {"ok": True, "side_effect_state": "committed", "admitted": sorted(current_child_admission())}
 
@@ -373,6 +374,7 @@ async def test_engine_writes_a_cancelled_call_verdict_where_its_result_would_sta
     dispatch = engine._tool_dispatch
     probe.block = asyncio.Event()
     probe.note = "probe_act holds its position; check it before repeating"
+    probe.run_id = "confirmed-node-run"
     parent = asyncio.create_task(dispatch._execute_tool_with_ledger(_call("probe_recipe"), handlers,
                                                                    tool_call_id="call-1"))
     while not probe.child_calls:
@@ -387,6 +389,10 @@ async def test_engine_writes_a_cancelled_call_verdict_where_its_result_would_sta
     assert rows["call-1"].tool_name == "probe_recipe" and rows["call-1/step-1"].tool_name == "probe_act"
     assert parent_row["failure_code"] == "tool_cancelled" and parent_row["side_effect_uncertain"] is True
     assert child_row["cancellation_notes"] == [probe.note]
+    assert child_row["run_ids"] == [probe.run_id]
+    records = engine._tool_execution_ledger.snapshot(turn_id=engine._current_turn_id)
+    assert next(row for row in records if row.tool_call_id == "call-1/step-1").result["run_ids"] == [probe.run_id]
+    assert "run_ids" not in parent_row  # The child's record owns its run; no double attribution.
     (record,) = [record for record in engine._tool_execution_ledger.snapshot(turn_id=engine._current_turn_id)
                  if record.tool_call_id == "call-1"]
     assert rows["call-1"].metadata["idempotency_key"] == record.idempotency_key

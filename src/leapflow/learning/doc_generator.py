@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 from leapflow.domain.skill_types import DistillationCandidate
+from leapflow.domain.task import TaskSpec
 from leapflow.learning.document import (
     ErrorHandlingEntry,
     ExampleDoc,
@@ -43,6 +44,9 @@ class DocGenContext:
     available_tools: tuple[str, ...] = ()
     dependencies_assessed: bool = False
     external_media: bool = False
+    task: TaskSpec | None = None
+    # Why the optional task side-car could not be projected; the document is still published.
+    task_error: str = ""
 
     def allowed_tools(self) -> str:
         """Only an explicit catalog-validated binding establishes dependencies."""
@@ -75,7 +79,7 @@ class EvidenceSkillDocGenerator:
     ) -> Optional[SkillDocument]:
         if not context.external_media or not candidate.steps:
             return None
-        return SkillDocument(
+        doc = SkillDocument(
             name=title_to_kebab(candidate.title), description=candidate.title[:1024],
             goal=candidate.title, instructions=list(candidate.steps),
             allowed_tools=context.allowed_tools(),
@@ -89,6 +93,11 @@ class EvidenceSkillDocGenerator:
             source_trajectory_id=candidate.source_trajectory_id,
             source_episode_id=candidate.source_episode_id,
         )
+        if context.task is not None:
+            from leapflow.learning.task_artifact import project_task
+
+            return project_task(doc, context.task)
+        return doc
 
 
 # ═══════════════════════════════════════════════════════════════════════

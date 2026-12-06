@@ -624,7 +624,7 @@ async def test_primary_reload_freezes_imports_and_updates_capability_locality_bu
         assert plugins.get_registry().last_bound_deps["settings"] is ctx.settings
         pinned = operation.handle(tasks[0])
         assert pinned.spec.model == "primary-original" and pinned.spec.processing_location == "local"
-        assert pinned.spec.limits.max_output_tokens == 4096
+        assert pinned.spec.limits.max_output_tokens == 16384
         future = await ctx.model_services.acquire_primary_operation(tasks,
             limits=MediaImportLimits.from_settings(ctx.settings), charge_request=lambda _: None)
         try:
@@ -1483,8 +1483,8 @@ async def test_hub_fallback_message_formats_command_without_literal_strip(monkey
 @pytest.mark.parametrize("local", [False, True])
 @pytest.mark.parametrize("mock_host", [False, True])
 @pytest.mark.parametrize("flag_position", ["before", "after"])
-@pytest.mark.parametrize("accept_partial", [False, True])
-def test_cli_repeatable_media_sources_preserve_options_and_runtime(monkeypatch, local, mock_host, flag_position, accept_partial):
+@pytest.mark.parametrize("explicit", ["", " --accept-partial"])
+def test_cli_repeatable_media_sources_preserve_options_and_runtime(monkeypatch, local, mock_host, flag_position, explicit):
     from leapflow.cli import cli
     from leapflow.cli.commands.teach import media_prompt_from_args
     from leapflow.learning.media_source import parse_media_command
@@ -1501,8 +1501,7 @@ def test_cli_repeatable_media_sources_preserve_options_and_runtime(monkeypatch, 
     monkeypatch.setattr(cli, "_async_daemon_main", wrong_entry if local else entry)
     argv = ["teach", "--from-video", "my file.mp4", "--from-video", "https://example.com/video?a=b&c=d",
             "--goal", "Observe readiness", "--skill", "Readiness lesson", "--workcell", "node/cell"]
-    if accept_partial:
-        argv.append("--accept-partial")
+    argv.extend(explicit.split())
     flags = (["--no-daemon"] if local else []) + (["--mock-host"] if mock_host else [])
     argv = flags + argv if flag_position == "before" else argv + flags
     assert cli.main(argv) == 0
@@ -1510,7 +1509,8 @@ def test_cli_repeatable_media_sources_preserve_options_and_runtime(monkeypatch, 
     assert captured[0].sources == ("my file.mp4", "https://example.com/video?a=b&c=d")
     assert captured[0].goal == "Observe readiness" and captured[0].skill_name == "Readiness lesson"
     assert captured[0].workcell == "node/cell"
-    assert captured[0].accept_partial is accept_partial
+    # A draft is published with its visible gaps unless the caller narrows that.
+    assert captured[0].accept_partial is True
 
 
 @pytest.mark.parametrize("argv", [["teach", "--accept-partial"],
@@ -1804,6 +1804,8 @@ def _drive_media_cli_terminal(workspace, env, locator, name):
 def _inspect_cli_media_imports(daemon, workspace, source_digest, names):
     """Read durable receipts only after leapd releases its single-writer database."""
     from leapflow.evolution.artifact_store import ContentAddressedArtifactStore
+    from leapflow.learning.document import SkillDocParser
+    from leapflow.learning.task_artifact import validate_pair
     from leapflow.layout import workspace_id_for_path
     from leapflow.storage.skill_docs import SkillDocStore
     from leapflow.storage.trajectory_store import TrajectoryStore
@@ -1831,7 +1833,11 @@ def _inspect_cli_media_imports(daemon, workspace, source_digest, names):
             result = json.loads(manifest["result_json"])
             name = result["skill"]["name"]
             assert result["status"] == "draft_saved" and name in names and name not in scopes, result
-            content = documents.read_content(name)
+            content, companion = documents.read_pair(name)
+            task = validate_pair(SkillDocParser().parse(content), companion)
+            assert task.task_goal == "Observe readiness" and task.content_digest() == result["skill"]["task_digest"]
+            assert len(task.references) == len({ref.ref_id for ref in task.references}) == 3
+            assert len({ref.interval for ref in task.references}) == 3
             assert "Readiness was observed" in content
             assert str(workspace) not in content and "readiness with spaces.mp4" not in content
             assert manifest["acquisition"]
@@ -1904,7 +1910,7 @@ async def test_standalone_cli_media_local_and_http_use_real_daemon_and_terminal_
                         code, output, decisions = await asyncio.to_thread(_drive_media_cli_terminal,
                             workspace, {**daemon.env, "COLUMNS": "160", "TERM": "xterm-256color"}, locator, name)
                         assert code == 0, output + daemon.tail_log()
-                        assert "Draft saved" in output and "Learning does not actuate hardware" in output
+                        assert "Draft saved" in output and "Learning does not actuate hardware" in output, output + daemon.tail_log()
                         assert decisions >= 2 and "Action Approval" in output
                         assert "volatile" not in output.lower() and "fallback" not in output.lower()
                 media = [request for request in raw if isinstance(request["messages"][-1]["content"], list)]

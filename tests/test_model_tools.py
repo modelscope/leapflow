@@ -357,7 +357,8 @@ async def test_denial_and_unknown_id_never_execute(tmp_path):
         result = await registry.tool_handlers["model_query"]("specialist", {
             "goal": "choose", "candidates": [{"id": "a", "description": "eligible"}]})
         assert result["failure_code"] == "model_invalid_output"
-        assert len(requests) == 1
+        # A refused answer gets exactly one repair pass that is told why.
+        assert len(requests) == 2 and "_result_feedback" in json.dumps(requests[1])
         assert not owner._handles
     finally:
         reset_tool_context(token)
@@ -565,7 +566,7 @@ async def test_fixture_failures_identify_validation_stage(tmp_path, payload, cod
         path = fixture(tmp_path / "case.json", expected={"properties": {"selected_id": {"enum": ["b"]}}})
         result = await check_fixture(owner, "specialist", path)
         assert result["failure_code"] == code and result["failed_stage"] == stage, result
-        assert len(requests) == 1 and not owner._handles
+        assert len(requests) == (2 if stage == "task_result_schema" else 1) and not owner._handles
     finally:
         reset_tool_context(token)
         await owner.aclose()
@@ -812,7 +813,7 @@ async def test_query_phase_timing_retains_failed_and_cancelled_consultations(tmp
             assert not requests and "network_inference_ms" not in timing
             assert "encoding_ms" not in timing and "validation_ms" not in timing
         else:
-            assert len(requests) == 1
+            assert len(requests) == (2 if mode == "invalid" else 1)
             assert timing["network_inference_ms"] == sum(item.elapsed_ms for item in capture.attempts)
             assert ("validation_ms" in timing) is (mode != "timeout")
         if mode != "cancel":
@@ -1047,7 +1048,7 @@ async def test_unified_skill_delegate_optional_consultation(tmp_path, monkeypatc
         if behavior == "decline":
             assert not queries and not requests and not human.requests
         else:
-            assert len(queries) == 1 and len(requests) == 1
+            assert len(queries) == 1 and len(requests) == (2 if behavior == "invalid" else 1)
             query = queries[0]
             assert "consultation" in query, query
             assert query["consultation"]["scope"]["session_id"] == sid
@@ -1060,7 +1061,9 @@ async def test_unified_skill_delegate_optional_consultation(tmp_path, monkeypatc
             assert len(llm.calls) == 4  # failure returns to the same primary loop
         usage = parent_usage.combined_usage()
         assert usage["primary"]["calls"] == len(llm.calls)
-        assert usage["specialist"]["calls"] == len(requests)
+        # A repair pass is a second provider attempt of the same logical call.
+        assert usage["specialist"]["calls"] == (0 if behavior == "decline" else 1)
+        assert usage["specialist"]["attempts"] == len(requests)
         assert len(parent_usage.inference_records()) == len(llm.calls) + len(requests)
         assert not any(row.tool_name == "hw_skill_run" for row in rows)
         if route == "delegate":

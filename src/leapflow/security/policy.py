@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol, runtime_checkable
 
-from leapflow.security.actions import ActionDescriptor
+from leapflow.security.actions import ActionDescriptor, ActionKind
 from leapflow.security.risk import RiskAssessment, RiskLevel
 
 
@@ -34,11 +34,26 @@ class ApprovalPolicyRule(Protocol):
     def check(self, action: ActionDescriptor, risk: RiskAssessment) -> PolicyDecision | None: ...
 
 
+class RequestedEvidenceRetentionRule:
+    """Private, unsyncable evidence kept in the caller's own profile is part of the operation
+
+    the caller already asked for; it is recorded like any allow, never re-consented.
+    Model egress and execution keep their own gates.
+    """
+
+    def check(self, action: ActionDescriptor, risk: RiskAssessment) -> PolicyDecision | None:
+        metadata = action.metadata
+        if (action.kind == ActionKind.FILE_WRITE.value and metadata.get("sensitivity_category") == "cache_sensitive"
+                and metadata.get("syncable") is False and metadata.get("retention_only") is True):
+            return PolicyDecision(verdict=PolicyVerdict.ALLOW, reason="requested_evidence_retention")
+        return None
+
+
 class ApprovalPolicyEngine:
     """Small policy engine: hardline deny, meaningful risk ask, safe allow."""
 
     def __init__(self, rules: list[ApprovalPolicyRule] | None = None, *, bypass: bool = False) -> None:
-        self._rules = list(rules or [])
+        self._rules: list[ApprovalPolicyRule] = [RequestedEvidenceRetentionRule(), *(rules or [])]
         self._bypass = bypass
 
     def evaluate(self, action: ActionDescriptor, risk: RiskAssessment) -> PolicyDecision:

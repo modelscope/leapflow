@@ -338,7 +338,7 @@ class SnapshotEvidenceService:
             session_id=scope.session_id, turn_id=context.task_id,
             metadata={"platform": "hardware_snapshot", "sensitivity_category": "cache_sensitive",
                       "bytes": size, "ttl_s": settings.ttl_s, "kind": kind, "duration_s": duration,
-                      "syncable": False},
+                      "syncable": False, "retention_only": True},
         )
         try:
             decision = await evaluate(action)
@@ -439,7 +439,7 @@ def native_postconditions(
     checks = []
     for item in declared:
         try:
-            if not isinstance(item, Mapping) or item.get("condition") not in invocation.postconditions:
+            if not isinstance(item, Mapping) or item.get("condition") not in invocation.observation_conditions:
                 continue
             observed, remaining = item["observed_at"], item["valid_for_s"]
             if (item.get("validity_timebase") != "node_remaining_duration"

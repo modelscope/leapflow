@@ -15,6 +15,107 @@ from leapflow.storage.skill_library import SkillExecution, SkillLibraryStore
 pytestmark = pytest.mark.component
 
 
+def test_task_milestones_survive_later_effects_but_terminal_proof_must_be_fresh():
+    from tests.test_task_contract import example_task
+    from leapflow.engine.session.task_progress import checkpoints, guard_effect
+
+    task = example_task()
+    active = invocation(skill_id=task.skill_id, revision=task.revision,
+        postconditions=("Returned and released",), task_contract_json=task.canonical_bytes().decode(),
+        task_digest=task.content_digest())
+    records = []
+    for index, stage in enumerate(("pick", "display", "return")):
+        at = 101 + index * 4
+        effect = record(active, execution_id=stage + "-effect", task_subtask_id=stage,
+            policy="mutating_once", created_at=at, completed_at=at + 1,
+            result={"ok": True, "side_effect_state": "committed", "run_id": stage + "-run"})
+        check = observation(active, condition=stage + " achieved", subject=task.task_id,
+            observed_at=at + 2, expires_at=at + 3.5)
+        check_record = record(active, (check,), execution_id=stage + "-check", task_subtask_id=stage,
+            created_at=at + 1.5, completed_at=at + 3)
+        records.extend((effect, check_record))
+        assert guard_effect(active, tuple(records), stage, {"digest": "planned", "skill_id": "capability"}, now=at + 3) is None
+    terminal = observation(active, subject=task.task_id, observed_at=114, expires_at=120)
+    final = record(active, (terminal,), created_at=113, completed_at=115)
+    outcome = assemble_skill_outcome(active, (*records, final), "completed", now=116)
+    assert len(outcome.checkpoints) == 3 and outcome.checkpoints_verified and outcome.verified_success
+    assert {item.subtask_id for item in outcome.task_runs} == {"pick", "display", "return"}
+    assert SkillOutcomeEvidence.from_mapping(outcome.to_dict()) == outcome
+    assert all(item.observation.expires_at < outcome.completed_at for item in outcome.checkpoints)
+    earlier = replace(final, created_at=103, completed_at=104,
+                      postcondition_evidence=(replace(terminal, observed_at=103.5),))
+    stale = assemble_skill_outcome(active, (*records, earlier), "completed", now=116)
+    assert stale.checkpoints_verified and not stale.verified_success
+    uncertain = replace(records[-2], result={"ok": False, "side_effect_state": "unknown"})
+    missing = assemble_skill_outcome(active, (*records[:-2], uncertain, records[-1], final), "completed", now=116)
+    assert not missing.checkpoints_verified and not missing.verified_success
+    assert guard_effect(active, (uncertain,), "return", {"digest": "planned", "skill_id": "capability"}, now=116)
+    assert checkpoints(active, (replace(records[1], postcondition_evidence=(replace(records[1].postcondition_evidence[0], basis="model_assessed"),)),), now=116) == ()
+
+
+def test_cancelled_task_retains_confirmed_runs_without_promoting_outcome(tmp_path):
+    from tests.test_task_contract import example_task
+
+    task = example_task()
+    active = invocation(skill_id=task.skill_id, revision=task.revision,
+        task_contract_json=task.canonical_bytes().decode(), task_digest=task.content_digest())
+    cancelled = record(active, task_subtask_id="pick", result={
+        "ok": False, "failure_code": "tool_cancelled", "side_effect_state": "unknown",
+        "run_ids": ["confirmed-run", "confirmed-run", "other-confirmed-run"]})
+    foreign = replace(cancelled, skill_invocation=replace(active, invocation_id="foreign"))
+    unbound = replace(cancelled, task_subtask_id="")
+    outcome = assemble_skill_outcome(active, (cancelled, foreign, unbound), "cancelled", now=104)
+    assert [item.run_id for item in outcome.task_runs] == ["confirmed-run", "other-confirmed-run"]
+    assert all(item.subtask_id == "pick" and item.invocation_id == active.invocation_id for item in outcome.task_runs)
+    assert outcome.task_status == "unknown" and not outcome.verified_success
+    path = tmp_path / "cancelled-task.duckdb"
+    store = SkillLibraryStore(path)
+    try:
+        store.save_runtime_outcome(outcome)
+    finally:
+        store.close()
+    store = SkillLibraryStore(path)
+    try:
+        assert store.load_runtime_outcome(active.invocation_id, scope=active.scope) == outcome
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("omission", ["terminal", "clauses"])
+def test_root_success_requires_full_terminal_and_clause_coverage(omission):
+    from leapflow.domain.demonstration import IntentCondition
+    from leapflow.domain.skill_types import TaskCheckpoint
+    from tests.test_task_contract import example_task
+
+    task = example_task()
+    if omission == "terminal":
+        task = replace(task, conditions=(*task.conditions, IntentCondition("extra", "Placement equality measured", "", "terminal")))
+    else:
+        task = replace(task, subtasks=tuple(replace(node, goal_clause_ids=()) for node in task.subtasks))
+    active = invocation(skill_id=task.skill_id, revision=task.revision,
+        task_contract_json=task.canonical_bytes().decode(), task_digest=task.content_digest(),
+        postconditions=("Returned and released",))
+    receipts = tuple(TaskCheckpoint(active.invocation_id, active.task_digest, stage, stage + "-verified",
+        observation(active, condition=stage + " achieved", subject=task.task_id,
+                    observed_at=101 + index, expires_at=109), 101.5 + index, (stage + "-execution",))
+        for index, stage in enumerate(("pick", "display", "return")))
+    terminal = observation(active, subject=task.task_id, observed_at=104, expires_at=110)
+    result = SkillOutcomeEvidence(active, "completed", (terminal,), completed_at=105, checkpoints=receipts)
+    assert result.task_status == "unknown" and not result.postconditions_verified and not result.verified_success
+
+
+def test_task_terminal_metric_and_subject_are_not_verified_by_human_opinion():
+    from tests.test_task_contract import example_task
+
+    task = example_task()
+    task = replace(task, conditions=(*task.conditions[:-1], replace(task.conditions[-1], metric_required=True)))
+    active = invocation(skill_id=task.skill_id, revision=task.revision, task_contract_json=task.canonical_bytes().decode(),
+        task_digest=task.content_digest(), postconditions=(task.conditions[-1].text,))
+    human = observation(active, subject=task.task_id, basis="user_observed")
+    outcome = SkillOutcomeEvidence(active, "completed", (human,), completed_at=104)
+    assert not outcome.postconditions_verified and not outcome.verified_success
+
+
 def invocation(**overrides):
     return replace(SkillInvocation("inv-1", "turn-1", RecordScope("p", "w", "s"),
         "skill-1", "inspect", 7, "digest-7", evidence_refs=("historical-1",),

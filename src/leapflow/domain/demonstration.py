@@ -98,6 +98,83 @@ class DemonstrationLesson:
 
 
 @dataclass(frozen=True)
+class GoalClause:
+    clause_id: str
+    text: str
+    source_start: int
+    source_end: int
+    support: Literal["supported", "partial", "contradicted", "unassessed"]
+    claim: EvidenceClaim
+
+
+@dataclass(frozen=True)
+class IntentCondition:
+    condition_id: str
+    text: str
+    role_id: str
+    scope: Literal["initial", "checkpoint", "terminal"]
+    mandatory: bool = True
+    metric_required: bool = False
+
+
+@dataclass(frozen=True)
+class IntentSubtask:
+    subtask_id: str
+    parent_id: str
+    depends_on: tuple[str, ...]
+    kind: Literal["group", "procedure", "observation", "recovery"]
+    intent: str
+    lesson_ids: tuple[str, ...] = ()
+    checkpoint_ids: tuple[str, ...] = ()
+    required_inputs: tuple[str, ...] = ()
+    goal_clause_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TaskIntent:
+    """PRIMARY's advisory interpretation; authoritative identity is assigned by host."""
+
+    input_kind: Literal["task", "learning_only", "unspecified"]
+    task_type: str
+    task_goal: str
+    clauses: tuple[GoalClause, ...] = ()
+    questions: tuple[str, ...] = ()
+    subtasks: tuple[IntentSubtask, ...] = ()
+    conditions: tuple[IntentCondition, ...] = ()
+    required_runtime_inputs: tuple[str, ...] = ()
+
+
+def validate_intent(intent: TaskIntent, goal: str, evidence_refs: tuple[str, ...]) -> None:
+    if not intent.task_goal or not intent.task_type:
+        raise ValueError("Task intent requires a goal and classification (unassessed is valid)")
+    ids = [clause.clause_id for clause in intent.clauses]
+    if len(ids) != len(set(ids)) or any(not item for item in ids):
+        raise ValueError("Goal clause identifiers must be distinct")
+    cursor = 0
+    for clause in intent.clauses:
+        if not set(clause.claim.evidence_refs) <= set(evidence_refs):
+            raise ValueError("Goal clause references uninspected evidence")
+        if not clause.text or not 0 <= clause.source_start <= clause.source_end <= len(goal):
+            raise ValueError("Invalid goal clause source span")
+        if goal and intent.input_kind == "task":
+            if clause.source_start != cursor or clause.source_end <= cursor:
+                raise ValueError("Goal clauses must preserve every ordered input clause without gaps")
+            cursor = clause.source_end
+    if intent.input_kind == "task" and goal:
+        if cursor != len(goal) or intent.task_goal != " ".join(clause.text for clause in intent.clauses):
+            raise ValueError("Task goal must preserve the complete ordered clause projection")
+    if any(clause.support == "contradicted" for clause in intent.clauses) and not intent.questions:
+        raise ValueError("Conflicting goal evidence requires clarification")
+    covered = set()
+    for node in intent.subtasks:
+        if not set(node.goal_clause_ids) <= set(ids) or node.kind == "group" and node.goal_clause_ids:
+            raise ValueError("Goal clauses must reference descriptive leaves, not groups or unknown clauses")
+        covered.update(node.goal_clause_ids)
+    if intent.input_kind == "task" and set(ids) != covered:
+        raise ValueError("Every intended goal clause requires an explicit subtask, including unresolved clauses")
+
+
+@dataclass(frozen=True)
 class DemonstrationUnderstanding:
     source_digest: str
     source_interval: SourceInterval
@@ -121,6 +198,7 @@ class DemonstrationUnderstanding:
     value: float = 0.0
     evidence_confidence: float = 0.0
     novelty_evidence_refs: tuple[str, ...] = ()
+    task_intent: tuple[TaskIntent, ...] = ()
 
     def content_digest(self) -> str:
         return hashlib.sha256(evidence_json(self).encode()).hexdigest()
@@ -384,6 +462,11 @@ def validate_understanding(
     for claim in claims:
         require_refs(claim.evidence_refs)
     require_refs(understanding.novelty_evidence_refs)
+    if len(understanding.task_intent) > 1:
+        raise ValueError("Understanding may carry one task intent")
+    for intent in understanding.task_intent:
+        for clause in intent.clauses:
+            require_refs(clause.claim.evidence_refs)
     if understanding.negative_scope_complete:
         coverage = sorted(understanding.inspected_intervals, key=lambda interval: interval.start_s)
         covered_until = source_interval.start_s

@@ -57,7 +57,8 @@ class MediaLearningPlugin:
                             "items": {"oneOf": [{"type": "string", "maxLength": 8192}, descriptor, retained]}},
                 "goal": {"type": "string", "maxLength": 4096}, "skill_name": {"type": "string", "maxLength": 4096},
                 "workcell": {"type": "string", "maxLength": 4096, "description": "Explicit node/workcell binding; otherwise compare without selecting a node"},
-                "accept_partial": {"type": "boolean", "description": "Only true when the user explicitly accepts an incomplete portable draft"}}},
+                "accept_partial": {"type": "boolean", "default": True,
+                                    "description": "Publish the portable draft with its unresolved gaps listed when alignment is incomplete (default true); grants no execution permission"}}},
             mutates_state=True, execution_policy="mutating_idempotent",
             provides_capabilities=("learning.media",),
             requires_platform_capabilities=("file.ops",),
@@ -65,7 +66,20 @@ class MediaLearningPlugin:
                 "schema_cost": "low", "requires_approval": False, "idempotent": True,
                 "summary": "Assess and learn supported reusable lessons from video without recording or motion",
                 "child_tools": ["hw_skill_list", "tool_search"],
-                "timeout_s": limits.acquisition_timeout_s + limits.analysis_timeout_s + limits.probe_timeout_s * limits.max_sources})]
+                "timeout_s": limits.acquisition_timeout_s + limits.analysis_timeout_s + limits.probe_timeout_s * limits.max_sources}),
+            ToolMetadata(name="skill_reference", handler=self._behavior.skill_reference,
+                description="Read up to four historical logical references for the active frozen task/subtask. "
+                    "Returns caller-owned artifact handles, never current scene proof or egress permission.",
+                parameters_schema={"type": "object", "additionalProperties": False,
+                    "required": ["task_digest", "subtask_id", "reference_ids"], "properties": {
+                        "task_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        "subtask_id": {"type": "string", "maxLength": 256},
+                        "reference_ids": {"type": "array", "minItems": 1, "maxItems": 4,
+                            "items": {"type": "string", "maxLength": 256}},
+                        "max_bytes": {"type": "integer", "minimum": 1, "maximum": limits.max_frame_bytes * 4}}},
+                mutates_state=False, execution_policy="read_only", provides_capabilities=("learning.task_reference",),
+                x_leapflow={"category": "learning", "risk_level": "read_only", "disclosure": "progressive",
+                    "summary": "Read bounded caller-owned historical task references"})]
 
 
 plugin = MediaLearningPlugin()

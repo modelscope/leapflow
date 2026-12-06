@@ -70,6 +70,192 @@ _ANGLES = {"ee.rx", "ee.ry", "ee.rz"}
 _CONVERTER = Path(__file__).parents[1] / "temp" / "devices" / "deployment" / "convert_to_lerobot.py"
 
 
+def test_neutral_rows_mask_gaps_and_keep_command_proxy_and_label_provenance(labelled):
+    from leapflow.hardware.skills.episode_dataset import EpisodeQuality, neutral_episode
+
+    episode = read_episodes(labelled, EpisodeFilter(verified_only=True))[0]
+    sample = neutral_episode(episode, quality=EpisodeQuality(0.05, 10))
+    assert sample["sample_family"] == "recorded_execution_episode"
+    assert not sample["positive_control_training_eligible"]
+    assert sample["label"]["basis"] == "recorded_label_not_independent_verification"
+    assert not any(sample["rows"][1]["state_valid"].values())
+    assert "rows" in sample["source_hashes"] and "label" in sample["source_hashes"]
+    demo = RecordedEpisode(_entry("demonstration", True, commanded=False),
+        (_row(0, 200), _row(0.1, 220)), True)
+    projected = neutral_episode(demo, quality=EpisodeQuality(0.2, 10))
+    assert projected["rows"][0]["proxy_target"]["ee.z"] == 220
+    assert projected["rows"][0]["measured_state"]["ee.z"] == 200
+    assert projected["rows"][0]["action_provenance"] == "next_observed_state_proxy"
+    assert not projected["rows"][-1]["proxy_valid"]
+    assert projected["rows"][-1]["proxy_target"] == {}  # no fabricated final action
+
+
+@pytest.mark.parametrize("value", [None, float("nan"), float("inf"), True])
+def test_neutral_proxy_masks_missing_or_nonfinite_values(value):
+    from leapflow.hardware.skills.episode_dataset import EpisodeQuality, neutral_episode
+
+    demo = RecordedEpisode(_entry("demo", True, commanded=False, dropped={}),
+        (_row(0, 200), _row(0.1, value)), True, source_hashes={"rows": "retained-source-hash"})
+    sample = neutral_episode(demo, quality=EpisodeQuality(0.2, 10))
+    first = sample["rows"][0]
+    assert first["proxy_target"]["ee.z"] is None and not first["proxy_channel_valid"]["ee.z"]
+    assert not first["proxy_valid"] and not first["action_valid"]
+    assert not sample["quality"]["action_complete"] and not sample["quality"]["complete"]
+    assert not sample["rows"][-1]["action_valid"]
+
+
+def test_neutral_export_metadata_distinguishes_raw_values_from_policy_encoding():
+    from leapflow.hardware.skills.episode_dataset import EpisodeQuality, neutral_episode
+
+    policy = {"encoding": {"version": 1, "scale": 100}, "adapter_digest": "recorded-adapter"}
+    entry = _entry("run", True, annotations={"policy": policy}, dropped={})
+    events = {"commands": [{"t": 0, "device": "arm", "commands": {"ee.z": 220}}]}
+    episode = RecordedEpisode(entry, (_row(0, 200, **{"ee.z": 220}), _row(0.1, 210)),
+        True, command_events=events)
+    sample = neutral_episode(episode, quality=EpisodeQuality(0.2, 10))
+    assert sample["normalization"] == "none_raw_recorded_channels"
+    assert sample["encoding"] == policy["encoding"] and sample["encoding_digest"]
+    assert sample["transformations"]["policy_encoding"] == "retained_provenance_only_not_applied"
+    assert sample["rows"][0]["commanded_target"]["ee.z"] == 220
+    assert sample["rows"][0]["command_valid"]["ee.z"] and sample["rows"][0]["action_valid"]
+    assert sample["dimensions"]["commanded_target"] == 1
+    assert all(item["unit"] is None and item["frame"] is None and item["shape"] == []
+               for item in sample["channel_metadata"].values())
+    assert sample["frame_convention"] is None and sample["metadata_validity"]["units"] == "unknown"
+    assert not sample["positive_control_training_eligible"]
+    missing = neutral_episode(RecordedEpisode(entry, episode.rows, True), quality=EpisodeQuality(0.2, 10))
+    assert not missing["quality"]["action_complete"] and not missing["quality"]["complete"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["before_link", "after_link"])
+async def test_neutral_export_cancellation_settles_private_publication(tmp_path, monkeypatch, stage):
+    import asyncio
+    import os
+    import threading
+    from leapflow.domain.events import RecordScope
+    from leapflow.domain.skill_types import SkillInvocation
+    from leapflow.robot.episode_export import EpisodeExporter
+    from leapflow.security.approval import ApprovalDecision
+    from leapflow.security.orchestrator import ApprovalOrchestrator
+    from tests.test_task_contract import example_task
+
+    reached, release = threading.Event(), threading.Event()
+    link = os.link
+
+    def pause_link(*args, **kwargs):
+        if stage == "after_link":
+            link(*args, **kwargs)
+        reached.set()
+        if not release.wait(10):
+            raise OSError("Test publication barrier timed out")
+        if stage == "before_link":
+            link(*args, **kwargs)
+
+    class Human:
+        async def request_approval(self, request):
+            return ApprovalDecision.ALLOW_ONCE
+
+    task = example_task()
+    scope = RecordScope("p", "w", "s")
+    active = SkillInvocation("inv", "turn", scope, task.skill_id, "box", 1, "md",
+        task_contract_json=task.canonical_bytes().decode(), task_digest=task.content_digest())
+    exporter = EpisodeExporter(tmp_path / "export")
+    monkeypatch.setattr(os, "link", pause_link)
+    pending = asyncio.create_task(exporter.export_task_sample(active, scope=scope, approval=ApprovalOrchestrator(Human())))
+    try:
+        assert await asyncio.to_thread(reached.wait, 5)
+        pending.cancel()
+        await asyncio.sleep(0)
+        assert not pending.done()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+    files = list(exporter.export_dir.iterdir())
+    assert len(files) == 1 and files[0].suffix == ".json"
+    assert json.loads(files[0].read_text())["task_digest"] == task.content_digest()
+    assert not list(exporter.export_dir.glob(".export-*"))
+
+
+@pytest.mark.asyncio
+async def test_neutral_task_export_requires_real_orchestrator_scope_and_exact_run_join(tmp_path):
+    from dataclasses import replace
+    from leapflow.domain.events import RecordScope
+    from leapflow.domain.skill_types import SkillInvocation, SkillOutcomeEvidence, TaskRunAssociation
+    from leapflow.hardware.skills.episode_dataset import EpisodeQuality
+    from leapflow.robot.episode_export import EpisodeExporter
+    from leapflow.security.approval import ApprovalDecision
+    from leapflow.security.orchestrator import ApprovalOrchestrator
+    from tests.test_task_contract import example_task
+
+    task = example_task()
+    scope = RecordScope("profile", "workspace", "session")
+    active = SkillInvocation("invocation", "turn", scope, task.skill_id, "box-task", 1, "markdown-digest",
+        task_contract_json=task.canonical_bytes().decode(), task_digest=task.content_digest())
+    exporter = EpisodeExporter(tmp_path / "export")
+    refused = await exporter.export_task_sample(active, scope=scope, approval=None)
+    assert not refused["ok"] and not exporter.export_dir.exists()
+    class Human:
+        async def request_approval(self, request):
+            return ApprovalDecision.DENY
+    denied = await exporter.export_task_sample(active, scope=scope, approval=ApprovalOrchestrator(Human()))
+    assert not denied["ok"] and not exporter.export_dir.exists()
+    class ConsentingHuman:
+        async def request_approval(self, request):
+            assert "No private media" in request.action.detail
+            return ApprovalDecision.ALLOW_ONCE
+    gate = ApprovalOrchestrator(ConsentingHuman())
+    foreign = await exporter.export_task_sample(active, scope=replace(scope, session_id="foreign"), approval=gate)
+    assert not foreign["ok"] and not exporter.export_dir.exists()
+    saved = await exporter.export_task_sample(active, scope=scope, approval=gate)
+    assert saved["ok"] and saved["format"] == "neutral_json"
+    payload = json.loads(Path(saved["files_written"][0]).read_text())
+    assert payload["task"]["task_goal"] == task.task_goal and payload["action_labels"] is None
+    assert payload["split_groups"] == ["source:" + task.sources[0].sha256]
+    episode = RecordedEpisode(_entry("run", True), (_row(0, 200),), True, True)
+    outcome = SkillOutcomeEvidence(active, "completed", task_runs=(TaskRunAssociation(
+        active.invocation_id, active.task_digest, "pick", "execution", "run"),))
+    saved = await exporter.export_recorded_episode(episode, invocation=active, outcome=outcome,
+        scope=scope, approval=gate, quality=EpisodeQuality(0.2, 10))
+    assert saved["ok"]
+    payload = json.loads(Path(saved["files_written"][0]).read_text())
+    assert payload["subtask_ids"] == ["pick"] and not payload["positive_control_training_eligible"]
+    assert payload["outcome"]["task_status"] == "unknown"
+
+
+@pytest.mark.parametrize("failure", ["file_fsync", "link"])
+def test_neutral_export_cleans_temporary_bytes_before_and_after_link_failure(tmp_path, monkeypatch, failure):
+    import os
+    import stat
+    from leapflow.robot.episode_export import EpisodeExporter
+
+    path = tmp_path / "private" / "sample.json"
+    fsync = os.fsync
+
+    def fail_file_fsync(fd):
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("File durability unavailable")
+        return fsync(fd)
+
+    def fail_link(*args, **kwargs):
+        raise OSError("Publication unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync" if failure == "file_fsync" else "link",
+            fail_file_fsync if failure == "file_fsync" else fail_link)
+        with pytest.raises(OSError):
+            EpisodeExporter._write_neutral(path, b"private-sample")
+    assert list(path.parent.iterdir()) == []
+    EpisodeExporter._write_neutral(path, b"private-sample")
+    EpisodeExporter._write_neutral(path, b"private-sample")
+    assert path.read_bytes() == b"private-sample" and list(path.parent.iterdir()) == [path]
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    with pytest.raises(OSError, match="differs"):
+        EpisodeExporter._write_neutral(path, b"different-sample")
+    assert path.read_bytes() == b"private-sample" and list(path.parent.iterdir()) == [path]
+
+
 # ── A synthetic dataset ──────────────────────────────────────────────────────
 
 

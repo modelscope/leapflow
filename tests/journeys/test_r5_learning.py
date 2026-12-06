@@ -192,7 +192,7 @@ def _media_script(script: Script) -> None:
                 "basis": "inferred", "evidence_refs": [ref, last_ref]}, "effect": after, "evidence_refs": [ref, last_ref],
             "uncertainties": ["Sparse keyframes do not establish the intervening causal action"]}],
         "lessons": [{"lesson_id": "readiness-lesson", "description": "Observe readiness before continuing",
-            "interval": interval, "transition_ids": ["readiness"], "evidence_refs": [ref, last_ref],
+            "kind": "procedure", "interval": interval, "transition_ids": ["readiness"], "evidence_refs": [ref, last_ref],
             "procedure": ["Observe the selected readiness indication before continuing"],
             "preconditions": ["An observable indication is available"], "postconditions": ["Readiness was observed"],
             "evidence_sufficient": True, "goal_relevance": "relevant", "novelty": "new"}],
@@ -499,6 +499,8 @@ async def _accept_media_revision(journey: Journey, client: Any, command: Any, sa
     receipt = after["revision_history"][0]
     assert receipt["suggestion_id"] == proposal_id and receipt["kind"] == "runtime_refinement", receipt
     assert receipt["before_digest"] == outcome["invocation"]["document_digest"]
+    assert receipt["before_task_digest"] == outcome["invocation"]["task_digest"]
+    assert receipt["after_task_digest"] != receipt["before_task_digest"]
     assert receipt["after_digest"] == hashlib.sha256(after["content"].encode()).hexdigest()
     assert instruction in after["content"] and after["content"] != original
     assert after["maturity"]["document_digest"] == receipt["after_digest"]
@@ -512,8 +514,22 @@ async def _accept_media_revision(journey: Journey, client: Any, command: Any, sa
 async def _assert_media_revision(journey: Journey, client: Any, workspace: Path, command: Any,
                                  saved: dict, terminal: dict, expected: dict, metrics: dict) -> None:
     """Read fresh daemon projections; restart must not grade or rewrite frozen evidence."""
+    from leapflow.domain.task import TaskSpec
+    from leapflow.learning.document import SkillDocParser
+    from leapflow.learning.task_artifact import validate_pair
+    from leapflow.storage.skill_docs import SkillDocStore
+
     detail = await command("skill", "show " + saved["skill"]["name"])
     assert detail["version"] == expected["version"] and detail["content"] == expected["content"], detail
+    documents = SkillDocStore(journey.daemon.profile_layout.skills_dir)
+    markdown, companion = await asyncio.to_thread(documents.read_pair, saved["skill"]["name"])
+    current_task = validate_pair(SkillDocParser().parse(markdown), companion)
+    frozen = terminal["metadata"]["skill_outcome"]["invocation"]
+    frozen_task = TaskSpec.parse(frozen["task_contract_json"])
+    assert markdown == detail["content"] and current_task.revision == detail["version"]
+    assert current_task.task_goal == frozen_task.task_goal
+    assert frozen_task.content_digest() == frozen["task_digest"]
+    assert frozen_task.revision == saved["skill"]["revision"]
     assert detail["revision_history"] == expected["revision_history"]
     assert detail["maturity"] == expected["maturity"]
     listing = await command("skill", "list")

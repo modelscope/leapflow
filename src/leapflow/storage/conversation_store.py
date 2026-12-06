@@ -944,6 +944,7 @@ class DuckDBConversationStore:
         return json.dumps({
             "invocation": asdict(record.skill_invocation) if record.skill_invocation else None,
             "postconditions": [asdict(item) for item in record.postcondition_evidence],
+            "task_subtask_id": record.task_subtask_id,
         }, ensure_ascii=False, allow_nan=False)
 
     def _row_to_tool_execution(self, row: tuple) -> "ToolExecutionRecord":
@@ -981,6 +982,7 @@ class DuckDBConversationStore:
             completed_at=row[12] or 0.0,
             skill_invocation=SkillInvocation.from_mapping(attribution["invocation"]) if attribution.get("invocation") else None,
             postcondition_evidence=tuple(PostconditionEvidence.from_mapping(item) for item in attribution.get("postconditions", ())),
+            task_subtask_id=str(attribution.get("task_subtask_id") or ""),
         )
 
     def _row_to_message(self, row: tuple) -> ConversationMessage:

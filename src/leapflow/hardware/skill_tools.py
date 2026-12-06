@@ -111,7 +111,7 @@ from leapflow.hardware.view_priors import ViewPriorPort
 from leapflow.hardware.write_governor import WriteGovernanceRequest, WriteGovernor
 from leapflow.security.actions import ActionDescriptor
 from leapflow.llm.services.telemetry import GovernedPlanRecord, record_governed_outcome, record_governed_plan
-from leapflow.tools.execution_context import note_cancellation
+from leapflow.tools.execution_context import current_tool_context, note_cancellation
 
 logger = logging.getLogger(__name__)
 
@@ -322,6 +322,11 @@ class SkillService:
         except SkillRefusal as refusal:
             return refusal_result(refusal.failure_code, refusal.message, skill=skill)
         result = await self._run(target, request, planned, started_at=started_at)
+        context = current_tool_context()
+        if context is not None and context.skill_invocation is not None and context.skill_invocation.task_digest:
+            result["task_association"] = {"invocation_id": context.skill_invocation.invocation_id,
+                "task_digest": context.skill_invocation.task_digest, "task_subtask_id": context.task_subtask_id,
+                "run_id": str(result.get("run_id") or "")}
         declare_task_progress(result, program_identity(target.qualified, skill, planned, request))
         if "batch" in planned:
             result["batch"] = dict(as_mapping(planned["batch"]))
@@ -442,6 +447,10 @@ class SkillService:
         try:
             result = await self._run_verified(target, request, plan, permit_digest, planned, result)
             return result
+        except asyncio.CancelledError:
+            if run_id := str(result.get("run_id") or ""):
+                note_cancellation("", run_id=run_id)
+            raise
         finally:
             lineage = record_governed_plan(workcell=target.qualified, skill_id=skill,
                 plan_digest=str(plan["digest"]), permit_digest=permit_digest,
@@ -472,6 +481,13 @@ class SkillService:
                 "side_effect_state": SIDE_EFFECT_NONE,
                 "next_step": "Call hw_skill_run again without dry_run to run it (needs approval).",
             }
+        context = current_tool_context()
+        if context is not None and context.skill_invocation is not None and context.skill_invocation.task_digest:
+            if context.task_effect_guard is None:
+                return refusal_result(FAILURE_INVALID_REQUEST, "Task-aware physical execution requires the owning host checkpoint guard", skill=skill)
+            blocked = context.task_effect_guard(plan)
+            if blocked is not None:
+                return blocked
         gated = await self._approve(target, plan, base)
         if isinstance(gated, dict):
             if self._view_priors is not None and skill == 'perceive.survey':

@@ -18,6 +18,7 @@ from leapflow.domain.demonstration import (
     DemonstrationTransition, DemonstrationUnderstanding, FlowAlignment, FlowMatch, parse_evidence,
 )
 from leapflow.domain.skill_types import DistillationCandidate
+from leapflow.domain.task import TaskSpec
 from leapflow.learning.doc_generator import DocGenContext, SkillDocGenerator
 from leapflow.learning.document import SkillDocument, SkillDocParser, SkillDocRenderer, canonical_metadata, leapflow_metadata
 from leapflow.learning.flow_alignment import AlignmentCapability, AlignmentRequest, DemonstrationAlignmentContract
@@ -25,6 +26,9 @@ from leapflow.learning.media_evidence import MediaCheckpoint, MediaEvidenceRepos
 from leapflow.learning.media_contract import CompositionSource, DemonstrationComposition, DemonstrationCompositionContract
 from leapflow.learning.media_source import MediaSourceError
 from leapflow.llm.services.protocol import canonical
+from leapflow.learning.task_artifact import (
+    task_from_media, compose_tasks, reference_bindings, merge_bindings, supplemental_task, project_task, validate_pair,
+)
 
 
 @runtime_checkable
@@ -32,7 +36,8 @@ class MediaDocumentStore(Protocol):
     def load(self, name: str) -> SkillDocument | None: ...
     def load_all(self) -> list[SkillDocument]: ...
     def read_content(self, name: str) -> str: ...
-    def save(self, doc: SkillDocument, *, overwrite: bool = True) -> Path: ...
+    def read_pair(self, name: str) -> tuple[str, bytes | None]: ...
+    def save(self, doc: SkillDocument, *, overwrite: bool = True, task_content: bytes | None = None) -> Path: ...
 
 
 def _portable_text(record: MediaCheckpoint, request: AlignmentRequest | None,
@@ -62,7 +67,9 @@ def _portable_text(record: MediaCheckpoint, request: AlignmentRequest | None,
     def portable(text: str) -> str:
         for identity in identities:
             text = text.replace(identity, "[fresh runtime binding]")
-        return text
+        from leapflow.security.redact import redact_sensitive_text
+
+        return redact_sensitive_text(text, force=True)
 
     return portable
 
@@ -134,7 +141,7 @@ def _transition_projection(transition: DemonstrationTransition, match: FlowMatch
     return steps, conditions
 
 
-def draft_candidate(record: MediaCheckpoint, *, name: str = "", lesson_ids: tuple[str, ...] = ()
+def draft_candidate(record: MediaCheckpoint, *, name: str = "", lesson_ids: tuple[str, ...] = (), alias: str = "source-1"
                     ) -> tuple[DistillationCandidate, DocGenContext]:
     manifest = record.manifest
     if not manifest.assessment_json or not json.loads(manifest.assessment_json)["details"].get("generation_eligible"):
@@ -193,8 +200,15 @@ def draft_candidate(record: MediaCheckpoint, *, name: str = "", lesson_ids: tupl
                      "description": "Current user-selected role/object/target selectors, resolved freshly: " + roles}],
         pre_conditions=list(dict.fromkeys(conditions)), post_conditions=list(dict.fromkeys(outcomes)),
         source_trajectory_id=record.trajectory_id, confidence=understanding.evidence_confidence)
+    try:
+        task = task_from_media(record, request, alignment, lesson_ids=tuple(item.lesson_id for item in selected),
+            portable=portable, skill_id=hashlib.sha256(record.trajectory_id.encode()).hexdigest(), alias=alias)
+        task_error = ""
+    except ValueError as exc:
+        # The reviewed procedure stands on its own; a side-car projection gap is reported.
+        task, task_error = None, str(exc)
     context = DocGenContext(requires_tools=dependencies, available_tools=tuple(sorted({item.tool_id for item in capabilities.values()})),
-                            dependencies_assessed=complete, external_media=True)
+                            dependencies_assessed=complete, external_media=True, task=task, task_error=task_error)
     return candidate, context
 
 
@@ -208,8 +222,8 @@ def composed_candidate(records: tuple[MediaCheckpoint, ...], composition: Demons
             or any(ref.trajectory_id not in by_id for ref in composition.selected_lessons)):
         raise MediaSourceError("draft_ineligible", "Joint draft references must resolve to distinct owned source lessons")
     candidates, contexts = [], []
-    for ref in composition.selected_lessons:
-        candidate, context = draft_candidate(by_id[ref.trajectory_id], lesson_ids=(ref.lesson_id,))
+    for index, ref in enumerate(composition.selected_lessons, 1):
+        candidate, context = draft_candidate(by_id[ref.trajectory_id], lesson_ids=(ref.lesson_id,), alias=f"source-{index}")
         candidates.append(candidate)
         contexts.append(context)
     steps, preconditions, postconditions, roles = [], [], [], []
@@ -237,7 +251,8 @@ def composed_candidate(records: tuple[MediaCheckpoint, ...], composition: Demons
         confidence=min(item.confidence for item in candidates))
     context = DocGenContext(requires_tools=tuple(sorted({tool for item in contexts for tool in item.requires_tools})),
         available_tools=tuple(sorted({tool for item in contexts for tool in item.available_tools})),
-        dependencies_assessed=all(item.dependencies_assessed for item in contexts), external_media=True)
+        dependencies_assessed=all(item.dependencies_assessed for item in contexts), external_media=True,
+        task=compose_tasks(tuple(item.task for item in contexts if item.task), skill_id="pending-composition"))
     return candidate, context
 
 
@@ -357,8 +372,9 @@ class MediaDraftPublisher:
             if current is None:
                 preview.update(status="artifact_changed_or_unavailable", next_step="The selected document is unavailable; select its current revision for review")
                 return record, preview
+            content, companion = await asyncio.to_thread(self.documents.read_pair, skill_name)
+            current = SkillDocParser().parse(content)
             metadata = leapflow_metadata(current.metadata)
-            content = await asyncio.to_thread(self.documents.read_content, skill_name)
             digest = hashlib.sha256(content.encode()).hexdigest()
             reference = f"skill:{metadata.get('skill_id') or current.name}:{metadata.get('revision', 1)}:{digest}"
             if reference != record.manifest.target_skill_ref:
@@ -376,12 +392,28 @@ class MediaDraftPublisher:
                 return record, preview
             proposal = contribution_document(current, record)
             changed = SkillDocRenderer().render(proposal) != SkillDocRenderer().render(current)
+            proposed_task = None
+            task_bindings = record.manifest.task_bindings_json
             if changed:
-                proposal.metadata = canonical_metadata(proposal.metadata, revision=await asyncio.to_thread(revisions.next_revision, current), maturity="draft")
+                revision = await asyncio.to_thread(revisions.next_revision, current)
+                base_task = validate_pair(current, companion)
+                if base_task is not None:
+                    if alignment is None:
+                        preview["next_step"] = "Retain this evidence; align its references before structured contribution review"
+                        return record, preview
+                    try:
+                        proposal, proposed_task, task_bindings = await self._task_contribution(
+                            current, base_task, record, revision=revision)
+                    except (MediaSourceError, ValueError) as exc:
+                        preview["next_step"] = "Structured contribution is unassessed: " + str(exc) + "; re-admit missing sources in this caller scope"
+                        return record, preview
+                else:
+                    proposal.metadata = canonical_metadata(proposal.metadata, revision=revision, maturity="draft")
             identity = hashlib.sha256(canonical([asdict(record.manifest.scope), record.trajectory_id, reference, "media-contribution-1"]).encode()).hexdigest()
             item = SkillUpdateSuggestion(suggestion_id=identity, existing_skill_id=str(metadata.get("skill_id") or current.name),
                 existing_skill_title=current.name, suggestion_type="media_contribution", source_trajectory_id=record.trajectory_id,
                 proposed_changes={"base_document_digest": digest, "proposed_document": SkillDocRenderer().render(proposal) if changed else "",
+                    **({"proposed_task": proposed_task} if proposed_task is not None else {}),
                     "contribution_kind": "supplemental_lesson" if changed else "reinforcement", "media_evidence": {
                         "scope": asdict(record.manifest.scope), "trajectory_id": record.trajectory_id,
                         "source_digest": record.manifest.source_digest, "source_interval": asdict(record.manifest.source_interval),
@@ -389,19 +421,47 @@ class MediaDraftPublisher:
                         "lesson_ids": list(understanding.selected_lesson_ids), "target_skill_ref": reference}})
             pending = asdict(item)
             record = await self.evidence.checkpoint(record,
-                replace(record.manifest, result_json=canonical({"contribution": pending})), stage="contribution_pending")
+                replace(record.manifest, result_json=canonical({"contribution": pending}),
+                    task_bindings_json=task_bindings), stage="contribution_pending")
         item = SkillUpdateSuggestion(**pending)
         saved = await asyncio.to_thread(revisions.library.load_suggestion, item.suggestion_id)
         if saved is None:
             await _settle_io(revisions.library.save_suggestion, item)
             saved = await asyncio.to_thread(revisions.library.load_suggestion, item.suggestion_id)
         if (saved.source_trajectory_id != record.trajectory_id
-                or saved.proposed_changes.get("media_evidence") != item.proposed_changes.get("media_evidence")):
+                or saved.proposed_changes != item.proposed_changes):
             raise MediaSourceError("evidence_changed", "Review queue entry differs from its owned contribution receipt")
         preview.update(contribution=pending, suggestion={"id": saved.suggestion_id, "status": saved.status,
             "kind": saved.proposed_changes["contribution_kind"]},
             next_step="Review with /skill review; explicitly approve or reject the contribution. Import never rewrites the skill.")
         return record, preview
+
+    async def _task_contribution(self, current: SkillDocument, base_task: TaskSpec, record: MediaCheckpoint,
+                                 *, revision: int) -> tuple[SkillDocument, str, str]:
+        understanding = parse_evidence(DemonstrationUnderstanding, record.manifest.understanding_json)
+        lesson_ids = tuple(item.lesson_id for item in understanding.selected_lessons() if item.novelty == "new")
+        request = DemonstrationAlignmentContract.parse_request(json.loads(record.manifest.alignment_context_json))
+        alignment = parse_evidence(FlowAlignment, record.manifest.alignment_json)
+        alias = "supplement-" + hashlib.sha256(record.trajectory_id.encode()).hexdigest()[:16]
+        evidence = task_from_media(record, request, alignment, lesson_ids=lesson_ids,
+            portable=_portable_text(record, request, alignment), skill_id=base_task.skill_id, alias=alias)
+        task = supplemental_task(base_task, evidence, revision=revision)
+        provenance = leapflow_metadata(current.metadata).get("provenance", {})
+        identities = {current.source_trajectory_id, provenance.get("trajectory_id", "")}
+        identities.update(item["trajectory_id"] for item in provenance.get("sources", ()))
+        # Accepted additions retain their sources in the existing review journal.
+        revisions = getattr(self.documents, "revisions", None)
+        if revisions is not None:
+            identities.update(item.source_trajectory_id for item in revisions.library.document_revisions(base_task.skill_id)
+                if item.status in {"accepted", "approved"} and item.suggestion_type == "media_contribution")
+        records = [record]
+        for identity in sorted(identities - {"", record.trajectory_id}):
+            records.append(await self.evidence.load(identity, scope=record.manifest.scope))
+        bindings = merge_bindings(record.manifest.task_bindings_json, reference_bindings(task, tuple(records)))
+        doc = project_task(current, task)
+        doc.metadata = canonical_metadata(doc.metadata, maturity="draft", provenance={**provenance,
+            "sources": [{"trajectory_id": item.trajectory_id} for item in records]})
+        return doc, task.canonical_bytes().decode(), bindings
 
     async def finish(self, record: MediaCheckpoint, *, skill_name: str, accept_partial: bool,
                      single_source: bool) -> tuple[MediaCheckpoint, dict[str, Any]]:
@@ -420,11 +480,10 @@ class MediaDraftPublisher:
                     next_step="Revalidate correspondence before completing the pending portable draft")
             else:
                 doc = SkillDocParser().parse(previous["publication"]["document"])
-                preview = await self._publish(doc, previous["publication"]["skill"], preview)
+                preview = await self._publish(doc, previous["publication"]["skill"], preview, previous["publication"].get("task"))
         elif previous.get("skill"):
             # A topology refresh is a private binding result, not a content revision.
-            current = await asyncio.to_thread(self.documents.load, previous["skill"]["name"])
-            valid = current is not None and hashlib.sha256(SkillDocRenderer().render(current).encode()).hexdigest() == previous["skill"]["document_digest"]
+            valid = await self._retained_valid(previous["skill"])
             preview.update(status="draft_saved" if valid else "artifact_changed_or_unavailable", skill=previous["skill"],
                 readiness=("requires_fresh_supervised_grounding" if record.manifest.alignment_json else "alignment_unassessed")
                 if valid else "review_required")
@@ -441,30 +500,56 @@ class MediaDraftPublisher:
                 preview.update(status="adaptation_required", next_step="Resolve the shown gaps or explicitly accept a partial portable draft")
             else:
                 await self._stage("Drafting and saving supported portable procedure")
-                candidate, context = draft_candidate(record, name=skill_name)
+                try:
+                    candidate, context = draft_candidate(record, name=skill_name)
+                except ValueError as exc:
+                    preview.update(status="evidence_retained_unassessed", readiness="review_required",
+                        contract_error=str(exc), next_step="Review the full intent and retained evidence; select a bounded "
+                        "task without dropping intended clauses. No draft was published.")
+                    record = await self.evidence.checkpoint(record,
+                        replace(record.manifest, result_json=canonical(preview)), stage="completed")
+                    return record, preview
                 doc = await self.generator.generate(candidate, context)
                 if doc is None:
                     raise MediaSourceError("draft_ineligible", "No supported procedure was produced; evidence remains retained")
+                if context.task_error:
+                    preview["contract_error"] = "task.json was not projected (" + context.task_error + "); the SKILL.md draft is published without it"
                 doc.metadata = canonical_metadata(doc.metadata,
                     skill_id=hashlib.sha256(record.trajectory_id.encode()).hexdigest(), maturity="draft",
                     media_owner_digest=hashlib.sha256(canonical(asdict(record.manifest.scope)).encode()).hexdigest(),
-                    media_source_digest=record.manifest.source_digest, media_goal=record.manifest.goal,
+                    media_source_digest=record.manifest.source_digest,
+                    media_goal_digest=hashlib.sha256(record.manifest.goal.encode()).hexdigest(),
                     media_source_interval=asdict(record.manifest.source_interval), media_analysis_revision=record.manifest.analysis_revision,
                     provenance={"trajectory_id": record.trajectory_id, "understanding_revision": alignment.demonstration_revision,
                                 "transition_ids": list(alignment.coverage)})
+                task_text = context.task.canonical_bytes().decode() if context.task else None
                 skill = {"name": doc.name, "skill_id": leapflow_metadata(doc.metadata)["skill_id"], "revision": 1,
-                         "document_digest": hashlib.sha256(SkillDocRenderer().render(doc).encode()).hexdigest()}
-                pending = {"publication": {"document": SkillDocRenderer().render(doc), "skill": skill}}
+                         "document_digest": hashlib.sha256(SkillDocRenderer().render(doc).encode()).hexdigest(),
+                         "task_digest": context.task.content_digest() if context.task else ""}
+                pending = {"publication": {"document": SkillDocRenderer().render(doc), "skill": skill, "task": task_text}}
                 record = await self.evidence.checkpoint(record,
-                    replace(record.manifest, result_json=canonical(pending)), stage="publication_pending")
-                preview = await self._publish(doc, skill, preview)
+                    replace(record.manifest, result_json=canonical(pending),
+                        task_bindings_json=merge_bindings(record.manifest.task_bindings_json,
+                            reference_bindings(context.task, (record,))) if context.task else record.manifest.task_bindings_json), stage="publication_pending")
+                preview = await self._publish(doc, skill, preview, task_text)
         record = await self.evidence.checkpoint(record, replace(record.manifest, result_json=canonical(preview)), stage="completed")
         return record, {key: value for key, value in preview.items() if key not in ("contribution", "publication")}
 
-    async def _publish(self, doc: SkillDocument, skill: dict[str, Any], preview: dict[str, Any]) -> dict[str, Any]:
+    async def _retained_valid(self, skill: dict[str, Any]) -> bool:
+        try:
+            content, _ = await asyncio.to_thread(self.documents.read_pair, skill["name"])
+            return hashlib.sha256(content.encode()).hexdigest() == skill["document_digest"]
+        except (OSError, ValueError, TypeError):
+            return False
+
+    async def _publish(self, doc: SkillDocument, skill: dict[str, Any], preview: dict[str, Any],
+                       task_text: str | None = None) -> dict[str, Any]:
         if hashlib.sha256(SkillDocRenderer().render(doc).encode()).hexdigest() != skill["document_digest"]:
             raise MediaSourceError("evidence_changed", "Pending document no longer matches its exact publication identity")
-        await _settle_io(self.documents.save, doc, overwrite=False)
+        if task_text is not None:
+            await _settle_io(self.documents.save, doc, overwrite=False, task_content=task_text.encode())
+        else:
+            await _settle_io(self.documents.save, doc, overwrite=False)
         await _settle_io(self.index.invalidate)
         preview.update(status="draft_saved", skill=skill, readiness="requires_fresh_supervised_grounding")
         return preview
@@ -528,8 +613,7 @@ class MediaDraftPublisher:
         aligned = [record for record in records if record.trajectory_id in selected]
         current_alignment = bool(aligned) and all(record.manifest.alignment_json for record in aligned)
         if previous.get("skill"):
-            current = await asyncio.to_thread(self.documents.load, previous["skill"]["name"])
-            valid = current is not None and hashlib.sha256(SkillDocRenderer().render(current).encode()).hexdigest() == previous["skill"]["document_digest"]
+            valid = await self._retained_valid(previous["skill"])
             preview.update(status="draft_saved" if valid else "artifact_changed_or_unavailable", skill=previous["skill"],
                 readiness=("requires_fresh_supervised_grounding" if current_alignment else "alignment_unassessed")
                 if valid else "review_required")
@@ -538,7 +622,7 @@ class MediaDraftPublisher:
                 preview.update(status="alignment_unassessed", next_step="Revalidate correspondence before completing the pending joint draft")
             else:
                 publication = entry["publication"]
-                preview = await self._publish(SkillDocParser().parse(publication["document"]), publication["skill"], preview)
+                preview = await self._publish(SkillDocParser().parse(publication["document"]), publication["skill"], preview, publication.get("task"))
         elif composition.decision != "learn":
             preview["status"] = {"skip": "no_skill", "ask": "clarification_needed", "unassessed": "evidence_retained_unassessed"}[composition.decision]
         else:
@@ -550,20 +634,42 @@ class MediaDraftPublisher:
                 preview.update(status="adaptation_required", next_step="Resolve the shown gaps or explicitly accept a partial portable draft")
             else:
                 await self._stage("Drafting and saving supported joint portable procedure")
-                candidate, context = composed_candidate(tuple(records), composition, name=skill_name)
+                try:
+                    candidate, context = composed_candidate(tuple(records), composition, name=skill_name)
+                except ValueError as exc:
+                    preview.update(status="evidence_retained_unassessed", readiness="review_required",
+                        contract_error=str(exc), next_step="Review the joint intent, source correspondence and retained "
+                        "evidence; select a bounded task without dropping intended clauses. No draft was published.")
+                    entry["result"] = preview
+                    anchor = await self._collection_checkpoint(anchor, key, entry, stage="collection_completed")
+                    records[next(index for index, record in enumerate(records)
+                                 if record.trajectory_id == anchor.trajectory_id)] = anchor
+                    return preview
+                context = replace(context, task=replace(context.task, skill_id=key,
+                    task_id="task-" + hashlib.sha256(key.encode()).hexdigest(),
+                    subtasks=tuple(replace(node, parent_id="task-" + hashlib.sha256(key.encode()).hexdigest())
+                        if node.parent_id == context.task.task_id else node for node in context.task.subtasks),
+                    requirements=tuple(replace(item, blocking_scope="task-" + hashlib.sha256(key.encode()).hexdigest())
+                        if item.blocking_scope == context.task.task_id else item for item in context.task.requirements)))
                 doc = await self.generator.generate(candidate, context)
                 if doc is None:
                     raise MediaSourceError("draft_ineligible", "Joint evidence does not support a procedural draft")
-                doc.metadata = canonical_metadata(doc.metadata, skill_id=key, maturity="draft", media_goal=anchor.manifest.goal,
+                doc.metadata = canonical_metadata(doc.metadata, skill_id=key, maturity="draft",
+                    media_goal_digest=hashlib.sha256(anchor.manifest.goal.encode()).hexdigest(),
                     media_owner_digest=hashlib.sha256(canonical(asdict(anchor.manifest.scope)).encode()).hexdigest(),
                     media_sources=[{"source_digest": record.manifest.source_digest, "source_interval": asdict(record.manifest.source_interval),
                                     "analysis_revision": record.manifest.analysis_revision} for record in records],
                     provenance={"collection_id": key, "sources": [asdict(ref) for ref in composition.selected_lessons]})
                 text = SkillDocRenderer().render(doc)
                 skill = {"name": doc.name, "skill_id": key, "revision": 1, "document_digest": hashlib.sha256(text.encode()).hexdigest()}
-                entry["publication"] = {"document": text, "skill": skill}
+                task_text = context.task.canonical_bytes().decode()
+                skill["task_digest"] = context.task.content_digest()
+                entry["publication"] = {"document": text, "skill": skill, "task": task_text}
+                anchor = await self.evidence.checkpoint(anchor, replace(anchor.manifest,
+                    task_bindings_json=merge_bindings(anchor.manifest.task_bindings_json,
+                        reference_bindings(context.task, tuple(records)))), stage="collection_publication_pending")
                 anchor = await self._collection_checkpoint(anchor, key, entry, stage="collection_publication_pending")
-                preview = await self._publish(doc, skill, preview)
+                preview = await self._publish(doc, skill, preview, task_text)
         entry["result"] = preview
         anchor = await self._collection_checkpoint(anchor, key, entry, stage="collection_completed")
         records[next(index for index, record in enumerate(records) if record.trajectory_id == anchor.trajectory_id)] = anchor
@@ -608,6 +714,10 @@ def render_media_result(result: dict[str, Any], *, nested: bool = False) -> str:
         suggestion = item.get("suggestion") or {}
         if suggestion.get("id"):
             lines.append(f"Contribution review: {suggestion['id']} ({suggestion.get('status', 'pending')}). No automatic rewrite.")
+        if item.get("contract_error"):
+            from leapflow.security.redact import redact_sensitive_text
+
+            lines.append("Task contract needs review: " + redact_sensitive_text(str(item["contract_error"]), force=True))
         if item.get("next_step"):
             lines.append(str(item["next_step"]))
         if item.get("trajectory_id"):

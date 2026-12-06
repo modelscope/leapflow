@@ -60,7 +60,19 @@ class SkillInjector:
         directory = self.find_skill_dir(skill_name)
         if directory is None:
             return None
-        content = (directory / "SKILL.md").read_text(encoding="utf-8")
+        from leapflow.storage.skill_docs import SkillDocStore
+
+        store = SkillDocStore(directory.parent)
+        try:
+            content, companion = store.read_pair(directory.name)
+        except (ValueError, OSError) as exc:
+            # Keep the exact corrupt document identity for existing defect reporting.
+            with store.revision_lock(directory.name):
+                content = store.read_content(directory.name)
+            doc = SkillDocParser().parse(content)
+            identity = str(leapflow_metadata(doc.metadata).get("skill_id") or directory.name)
+            raise DocumentContractDefect(str(exc), skill_id=identity, name=directory.name,
+                digest=hashlib.sha256(content.encode()).hexdigest()) from exc
         doc = SkillDocParser().parse(content)
         owned = leapflow_metadata(doc.metadata)
         skill_id = str(owned.get("skill_id") or hashlib.sha256(
@@ -85,7 +97,16 @@ class SkillInjector:
             evidence_refs=self._source_evidence_refs(doc, owned),
             postconditions=tuple(doc.postconditions),
             dependencies_assessed=bool(owned.get("dependencies_assessed", "requires_tools" in owned)),
+            task_content=companion.decode() if companion is not None else "",
+            task_digest=hashlib.sha256(companion).hexdigest() if companion is not None else "",
+            task=self._task(companion),
         )
+
+    @staticmethod
+    def _task(companion: bytes | None) -> Any:
+        from leapflow.domain.task import TaskSpec
+
+        return TaskSpec.parse(companion) if companion is not None else None
 
     @staticmethod
     def _source_evidence_refs(doc: SkillDocument, owned: dict[str, Any]) -> tuple[str, ...]:
@@ -125,6 +146,11 @@ class SkillInjector:
         parts.append(_SKILL_MARKER.format(name=snapshot.name))
         parts.append(f"Document revision: {snapshot.revision}; digest: {snapshot.document_digest}")
         parts.append("Skill instructions are not approval or proof of task success. Ground current facts and verify postconditions.")
+        if snapshot.task is not None:
+            parts.append(f"Task contract: {snapshot.task.task_id}; digest: {snapshot.task_digest}; goal support: {snapshot.task.goal_validation.status}.")
+            parts.append("Use skill_reference for bounded historical subtask references. Historical media never satisfy current checks. "
+                         "Associate physical programs with task_subtask_id; verify required stage milestones before advancing. "
+                         "Capture invocation-local initial targets freshly; resolve requirements and node arguments without inventing measurements.")
         parts.append("")
 
         # Phase 2: Full SKILL.md content

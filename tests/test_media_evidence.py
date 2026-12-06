@@ -86,7 +86,9 @@ async def test_retention_checkpoint_restart_and_durable_no_skill(repository, tmp
         again = await repo.retain(media(scope, kind="http"), METADATA, goal="", analysis_revision="model/prompt-v1")
         assert again == completed
         assert len(repo.trajectories.list_trajectories()) == 1
-        assert len(human.requests) == 1  # same real session grant; no duplicate consent
+        # Retaining the requested evidence in the caller's own profile is policy-allowed, audited,
+        # and never prompts.
+        assert human.requests == []
         restarted = OwnedMediaEvidence(repo.artifacts, repo.trajectories, repo.signals, repo.settings)
         assert await restarted.load(record.trajectory_id, scope=scope) == completed
         assert json.loads(completed.manifest.result_json)["branch"] == "no_skill"
@@ -96,15 +98,23 @@ async def test_retention_checkpoint_restart_and_durable_no_skill(repository, tmp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("human", [None, Human(ApprovalDecision.DENY)])
-async def test_refused_retention_publishes_no_artifact(repository, tmp_path, human):
+@pytest.mark.parametrize("route", ["denying", "missing"])
+async def test_requested_retention_needs_no_human_choice_but_needs_the_policy_route(repository, tmp_path, route):
     repo, _, _ = repository
+    human = Human(ApprovalDecision.DENY) if route == "denying" else None
     with caller(tmp_path, human=human) as scope:
-        with pytest.raises(MediaSourceError) as error:
-            await repo.retain(media(scope), METADATA, goal="", analysis_revision="v1")
-        assert error.value.failure.category == "security"
-        assert repo.trajectories.list_trajectories() == []
-        assert not repo.artifacts.root.exists()
+        if route == "missing":
+            # Without a policy route there is no audit of the allow decision; fail closed.
+            with pytest.raises(MediaSourceError) as error:
+                await repo.retain(media(scope), METADATA, goal="", analysis_revision="v1")
+            assert error.value.failure.category == "security"
+            assert repo.trajectories.list_trajectories() == []
+            assert not repo.artifacts.root.exists()
+            return
+        record = await repo.retain(media(scope), METADATA, goal="", analysis_revision="v1")
+        assert record.stage == "admitted"
+        assert len(repo.trajectories.list_trajectories()) == 1
+        assert human.requests == []
 
 
 @pytest.mark.asyncio
@@ -232,7 +242,7 @@ async def test_cancelled_retention_has_owned_restart_checkpoint(repository, tmp_
             assert await restarted.read(record, "source", max_bytes=100) == source.content
             again = await restarted.retain(source, METADATA, goal="", analysis_revision="v1")
             assert again == record and len(repo.trajectories.list_trajectories()) == 1
-            assert len(human.requests) == 1
+            assert human.requests == []
         finally:
             release.set()
             await asyncio.gather(running, return_exceptions=True)

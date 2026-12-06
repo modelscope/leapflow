@@ -68,7 +68,7 @@ from leapflow.hardware.skills.protocol import (
 from leapflow.hardware.skills.runtime import SkillRuntime, SkillRuntimeSettings
 from leapflow.security.actions import ActionDescriptor, ActionKind
 from leapflow.security.risk import RiskLevel
-from leapflow.tools.execution_context import take_cancellation_notes
+from leapflow.tools.execution_context import CancellationEvidence, take_cancellation_evidence
 from tests._harness.skill_stubs import (
     SEQUENCE,
     WORKCELL_ID,
@@ -599,20 +599,22 @@ async def test_a_host_timeout_stops_the_run(tmp_path: Path, rigs: Any) -> None:
 async def test_a_cancelled_turn_stops_the_run_and_leaves_its_account(tmp_path: Path, rigs: Any) -> None:
     rig = rigs(tmp_path, stall=True)
 
-    async def _cancelled_wait() -> tuple[str, ...]:
+    async def _cancelled_wait() -> tuple[CancellationEvidence, ...]:
         try:
             await rig.service.hw_skill_run(**MOVE)
         except asyncio.CancelledError:
-            return take_cancellation_notes()  # what the dispatcher reads as the call unwinds
+            return take_cancellation_evidence()  # what the dispatcher reads as the call unwinds
         raise AssertionError("the wait was not cancelled")
 
     task = asyncio.ensure_future(_cancelled_wait())
     await _until(lambda: rig.sim.batches)
     task.cancel()
-    (note,) = await task
+    evidence = await task
+    (note,) = [item.note for item in evidence if item.note]
     await _until(lambda: _run_ended(rig.runtime))
     (run,) = rig.runtime.status()
     assert run.outcome is not None and run.outcome.failure_code == FAILURE_STOPPED
+    assert [item.run_id for item in evidence if item.run_id] == [run.run_id]
     assert note == (
         f"{QUALIFIED} {SEQUENCE} run {run.run_id[:8]} halted (robot_piper_arm: held in place)."
         " The run was stopped. Check hw_skill_status and the arm state before anything else."

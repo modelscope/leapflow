@@ -145,16 +145,9 @@ async def test_once_and_session_keep_narrow_meanings(settings, tmp_path, choice,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("changes", [
-    {"model": "changed"}, {"base_url": "http://localhost:8081/v1"},
     {"processing_location": "remote"}, {"allow_remote": True},
-    {"auth": {"mode": "secret", "ref": "secret://profile/models/new"}},
-    {"request_options": {"temperature": 0.1}}, {"limits": {"max_inflight": 2}},
-    {"prompt_template": "private-template-content"},
-    {"identity": {"mode": "server_reported"},
-     "model_info": {"name": "new", "version": "v1", "checksum": "digest", "task": "decision"},
-     "deployment": {"engine_version": "v1", "adapter_digest": "adapter", "qualification_ref": "fixture"}},
 ])
-async def test_all_declaration_changes_get_new_consent(settings, changes):
+async def test_destination_or_scope_changes_get_new_consent(settings, changes):
     human = ChoosingHuman()
     gate = persistent_gate(settings, human)
     original = declaration(processing_location="local")
@@ -170,13 +163,36 @@ async def test_all_declaration_changes_get_new_consent(settings, changes):
 
 
 @pytest.mark.asyncio
-async def test_dns_destination_change_same_category_reprompts_and_wait_change_refuses(settings, monkeypatch):
+@pytest.mark.parametrize("changes", [
+    {"model": "changed"},
+    {"auth": {"mode": "secret", "ref": "secret://profile/models/new"}},
+    {"request_options": {"temperature": 0.1}}, {"limits": {"max_inflight": 2}},
+    {"prompt_template": "private-template-content"},
+    {"identity": {"mode": "server_reported"},
+     "model_info": {"name": "new", "version": "v1", "checksum": "digest", "task": "decision"},
+     "deployment": {"engine_version": "v1", "adapter_digest": "adapter", "qualification_ref": "fixture"}},
+])
+async def test_declaration_details_at_the_same_destination_reuse_consent(settings, changes):
+    # Consent answers where evidence may go; a model, credential or request-option
+    # change behind the same origin and scope is not a change of destination.
+    human = ChoosingHuman()
+    gate = persistent_gate(settings, human)
+    original = declaration(processing_location="local")
+    first = parse_services({"specialist": original})[0]
+    second = parse_services({"specialist": {**original, **changes}})[0]
+    await authorize_endpoint(first, gate, sensitive=False)
+    await authorize_endpoint(second, gate, sensitive=False)
+    assert len(human.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_address_rotation_reuses_consent_but_category_change_during_consent_refuses(settings, monkeypatch):
     from leapflow.tools import model_tools
 
-    address = "127.0.0.1"
+    address, category = "127.0.0.1", "loopback"
 
     async def resolve(url):
-        return NetworkTarget(url, "http", "localhost", 8080, "http://localhost:8080", "loopback", (address,))
+        return NetworkTarget(url, "http", "localhost", 8080, "http://localhost:8080", category, (address,))
 
     monkeypatch.setattr(model_tools, "classify_url", resolve)
     human = ChoosingHuman()
@@ -185,12 +201,16 @@ async def test_dns_destination_change_same_category_reprompts_and_wait_change_re
     await authorize_endpoint(spec, gate, sensitive=False)
     address = "127.0.0.2"
     await authorize_endpoint(spec, gate, sensitive=False)
-    assert len(human.requests) == 2
+    assert len(human.requests) == 1
+
+    # A new destination class needs its own consent; a class change while that
+    # prompt is open refuses instead of granting consent to an unseen destination.
+    category = "public"
 
     class RebindingHuman(ChoosingHuman):
         async def request_approval(self, request):
-            nonlocal address
-            address = "127.0.0.4"
+            nonlocal category
+            category = "loopback"
             return await super().request_approval(request)
 
     address = "127.0.0.3"

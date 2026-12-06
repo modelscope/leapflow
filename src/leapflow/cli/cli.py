@@ -277,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
     teach_parser.add_argument("--skill", help="Explicit existing skill or new draft name")
     teach_parser.add_argument("--workcell", help="Explicit node/workcell for advisory alignment")
     teach_parser.add_argument("--accept-partial", action="store_true",
-                              help="Explicitly accept an incomplete portable draft; grants no execution permission")
+                              help="Affirm publishing an incomplete portable draft with its gaps listed (the default); grants no execution permission")
     teach_parser.add_argument("--timeout", type=float, help="Idle timeout in seconds")
     teach_parser.add_argument("--resume", metavar="ID", help="Resume a previous teaching session")
     teach_parser.add_argument(

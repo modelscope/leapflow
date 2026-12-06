@@ -44,7 +44,7 @@ class MediaImportLimits:
     """One configurable acquisition/decoding envelope, shared by all sources."""
 
     max_sources: int = 4
-    max_bytes: int = 64 * 1024 * 1024
+    max_bytes: int = 512 * 1024 * 1024
     max_duration_s: float = 600.0
     acquisition_timeout_s: float = 120.0
     probe_timeout_s: float = 15.0
@@ -58,7 +58,8 @@ class MediaImportLimits:
     analysis_timeout_s: float = 300.0
     # Four source assessments, one joint selection and four alignment passes.
     max_model_calls: int = 9
-    max_output_tokens: int = 4096
+    # The primary model's declared capability remains the effective output ceiling.
+    max_output_tokens: int = 16384
     temporary_ttl_s: float = 1800.0
     max_manifest_bytes: int = 524288
     max_compared_skills: int = 8
@@ -155,7 +156,8 @@ class MediaLearningCommand:
     goal: str = ""
     skill_name: str = ""
     workcell: str = ""
-    accept_partial: bool = False
+    # A draft is supervised and non-executable; incomplete alignment is published with its gaps.
+    accept_partial: bool = True
     trajectory_ids: tuple[str, ...] = field(default=(), repr=False)
 
     def arguments(self) -> dict[str, Any]:

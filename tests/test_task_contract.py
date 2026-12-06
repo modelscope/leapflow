@@ -1,0 +1,215 @@
+# Copyright (c) Alibaba, Inc. and its affiliates.
+"""Bounded descriptive contracts, exact intent, and deterministic artifact pairs."""
+from dataclasses import replace
+import hashlib
+import json
+
+import pytest
+
+from leapflow.domain.demonstration import (
+    EvidenceClaim, EvidenceLimits, GoalClause, IntentCondition, IntentSubtask, SourceInterval,
+    TaskIntent, validate_intent,
+)
+from leapflow.domain.task import (
+    TASK_SCHEMA, GoalSource, GoalValidation, TaskReference, TaskSource, TaskSpec,
+    TaskSubtask, task_dependencies,
+)
+from leapflow.learning.document import SkillDocument, SkillDocParser, SkillDocRenderer
+from leapflow.learning.task_artifact import project_task, validate_pair
+
+pytestmark = pytest.mark.component
+
+
+def example_task() -> TaskSpec:
+    clauses = (
+        GoalClause("pick", "Pick up the box,", 0, 16, "supported", EvidenceClaim("Held box", "observed", ("frame",))),
+        GoalClause("display", "display it in the air,", 16, 38, "unassessed", EvidenceClaim("Presentation unobserved", "unknown")),
+        GoalClause("return", "and return it to its initial location.", 38, 75, "unassessed", EvidenceClaim("Initial-location equality unknown", "unknown")),
+    )
+    goal = " ".join(clause.text for clause in clauses)
+    return TaskSpec(TASK_SCHEMA, "task-example", "skill-example", 1, "pick-and-place", goal,
+        GoalSource("cli", "intent-1", "task", False), GoalValidation("partial", clauses),
+        tuple(TaskSubtask(stage, "task-example", () if index == 0 else (("pick", "display")[index - 1],),
+            "procedure", clause.text, checkpoint_ids=(stage + "-verified",), goal_clause_ids=(clause.clause_id,))
+            for index, (stage, clause) in enumerate(zip(("pick", "display", "return"), clauses))),
+        conditions=tuple(IntentCondition(stage + "-verified", stage + " achieved", "", "checkpoint")
+            for stage in ("pick", "display", "return")) + (IntentCondition("terminal", "Returned and released", "", "terminal"),),
+        sources=(TaskSource("source-1", hashlib.sha256(b"source").hexdigest(), SourceInterval(0, 2), (SourceInterval(1, 1),), ()),),
+        references=(TaskReference("frame", "source-1", hashlib.sha256(b"frame").hexdigest(), "image", SourceInterval(1, 1)),))
+
+
+def test_canonical_pair_preserves_every_clause_and_separates_stage_checks():
+    task = example_task()
+    assert TaskSpec.parse(task.canonical_bytes()) == task
+    doc = project_task(SkillDocument("box-task", "Wrong title-derived goal"), task)
+    parsed = SkillDocParser().parse(SkillDocRenderer().render(doc))
+    assert validate_pair(parsed, task.canonical_bytes()) == task
+    assert parsed.goal == task.task_goal == parsed.description
+    assert "display it in the air" in parsed.goal and "initial location" in parsed.goal
+    assert len(parsed.instructions) == 3 and len(parsed.checkpoints) == 3
+    assert parsed.postconditions == ["Returned and released"]
+    assert "sha256" in parsed.metadata["leapflow"]["task_contract"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda task: replace(task, schema_version="unsupported"),
+    lambda task: replace(task, subtasks=(*task.subtasks, task.subtasks[0])),
+    lambda task: replace(task, subtasks=(replace(task.subtasks[0], depends_on=("return",)), *task.subtasks[1:])),
+    lambda task: replace(task, subtasks=(replace(task.subtasks[0], parent_id="return"), *task.subtasks[1:])),
+    lambda task: replace(task, references=(replace(task.references[0], interval=SourceInterval(0, 2)),)),
+    lambda task: replace(task, goal_validation=replace(task.goal_validation, status="supported")),
+    lambda task: replace(task, subtasks=(replace(task.subtasks[0], evidence_refs=("missing",)), *task.subtasks[1:])),
+])
+def test_malformed_contracts_fail_closed(change):
+    with pytest.raises(ValueError):
+        change(example_task()).canonical_bytes()
+
+
+@pytest.mark.parametrize("change", [
+    lambda task: replace(task, subtasks=list(task.subtasks)),
+    lambda task: replace(task, sources=(replace(task.sources[0], inspected=list(task.sources[0].inspected)),)),
+    lambda task: replace(task, goal_validation=replace(task.goal_validation,
+        clauses=(replace(task.goal_validation.clauses[0],
+                         claim=replace(task.goal_validation.clauses[0].claim, evidence_refs=["frame"])),
+                 *task.goal_validation.clauses[1:]))),
+])
+def test_constructed_contracts_cannot_retain_mutable_nested_collections(change):
+    with pytest.raises(ValueError, match="immutable"):
+        change(example_task()).canonical_bytes()
+
+
+def test_aggregate_budget_is_not_a_per_collection_escape():
+    with pytest.raises(ValueError, match="aggregate"):
+        example_task().canonical_bytes(limits=EvidenceLimits(max_items=8))
+    # Nested goal clauses/claims count too, not just top-level collections.
+    with pytest.raises(ValueError, match="aggregate"):
+        example_task().canonical_bytes(limits=EvidenceLimits(max_items=20))
+
+
+@pytest.mark.parametrize("change", [
+    lambda task: replace(task, task_goal="Pick up the box and return it."),
+    lambda task: replace(task, goal_validation=replace(task.goal_validation,
+        clauses=(task.goal_validation.clauses[1], task.goal_validation.clauses[0], task.goal_validation.clauses[2]))),
+    lambda task: replace(task, goal_validation=replace(task.goal_validation,
+        clauses=(replace(task.goal_validation.clauses[0], source_end=15), *task.goal_validation.clauses[1:]))),
+    lambda task: replace(task, conditions=(replace(task.conditions[0], text=""), *task.conditions[1:])),
+    lambda task: replace(task, conditions=(replace(task.conditions[0], text=task.conditions[1].text), *task.conditions[1:])),
+])
+def test_task_projection_rejects_narrowing_gaps_and_ambiguous_condition_meaning(change):
+    with pytest.raises(ValueError):
+        change(example_task()).canonical_bytes()
+
+
+def test_declared_digest_cannot_admit_noncanonical_task_bytes():
+    task = example_task()
+    doc = project_task(SkillDocument("task", "Task"), task)
+    noncanonical = json.dumps(json.loads(task.canonical_bytes()), indent=2).encode()
+    doc.metadata["leapflow"]["task_contract"]["sha256"] = hashlib.sha256(noncanonical).hexdigest()
+    with pytest.raises(ValueError, match="canonical"):
+        validate_pair(doc, noncanonical)
+
+
+def test_invocation_requires_exact_canonical_frozen_companion_bytes():
+    from leapflow.domain.events import RecordScope
+    from leapflow.domain.skill_types import SkillInvocation
+
+    task = example_task()
+    active = SkillInvocation("inv", "turn", RecordScope("p", "w", "s"), task.skill_id, "box", task.revision,
+        "markdown-digest", task_contract_json=task.canonical_bytes().decode(), task_digest=task.content_digest())
+    assert SkillInvocation.from_mapping({**active.__dict__, "scope": active.scope.__dict__}) == active
+    with pytest.raises(ValueError, match="companion mismatch"):
+        replace(active, task_contract_json=json.dumps(json.loads(task.canonical_bytes()), indent=2))
+
+
+def test_parent_groups_expand_dependencies_without_execution_graph():
+    task = example_task()
+    group = TaskSubtask("group", task.task_id, (), "group", "Pick and display")
+    task = replace(task, subtasks=(group, replace(task.subtasks[0], parent_id="group"),
+        replace(task.subtasks[1], parent_id="group"), replace(task.subtasks[2], depends_on=("group",))))
+    assert TaskSpec.parse(task.canonical_bytes()) == task
+    assert task_dependencies(task, "return") == ("display", "pick")
+    invalid = replace(task, subtasks=(replace(group, depends_on=("return",)), *task.subtasks[1:]))
+    with pytest.raises(ValueError, match="Cyclic"):
+        invalid.canonical_bytes()
+
+
+def test_missing_or_tampered_companion_never_falls_back_to_markdown():
+    task = example_task()
+    doc = project_task(SkillDocument("task", "Task"), task)
+    for companion in (None, task.canonical_bytes() + b" "):
+        with pytest.raises(ValueError, match="companion"):
+            validate_pair(doc, companion)
+    legacy = SkillDocument("legacy", "Legacy")
+    assert validate_pair(legacy, None) is None
+
+
+def test_primary_clause_projection_rejects_dropped_ordered_input():
+    task = example_task()
+    original = "x" * 75
+    intent = TaskIntent("task", task.task_type, task.task_goal, task.goal_validation.clauses,
+        subtasks=tuple(IntentSubtask(node.subtask_id, "", node.depends_on, node.kind, node.intent,
+            goal_clause_ids=node.goal_clause_ids) for node in task.subtasks))
+    validate_intent(intent, original, ("frame",))
+    narrowed = replace(intent, clauses=intent.clauses[:1], task_goal=intent.clauses[0].text)
+    with pytest.raises(ValueError, match="complete"):
+        validate_intent(narrowed, original, ("frame",))
+    learning = replace(intent, input_kind="learning_only", clauses=(), subtasks=())
+    validate_intent(learning, "Learn only. Do not execute actions.", ())
+    with pytest.raises(ValueError, match="explicit subtask"):
+        validate_intent(replace(intent, subtasks=intent.subtasks[:1]), original, ("frame",))
+
+
+@pytest.mark.parametrize("invalid", ["observed_bridge", "missing_endpoint", "overlap"])
+def test_task_history_retains_sparse_coverage_without_observed_unseen_actions(invalid):
+    from leapflow.domain.demonstration import DemonstrationTransition
+    from leapflow.domain.task import ReferenceTrajectory, ReferenceTransition
+
+    task = example_task()
+    refs = (replace(task.references[0], interval=SourceInterval(0, 0)),
+            replace(task.references[0], ref_id="last", interval=SourceInterval(2, 2)))
+    transition = DemonstrationTransition("change", SourceInterval(0, 2), (),
+        (EvidenceClaim("On support", "observed", ("frame",)),),
+        (EvidenceClaim("Held", "observed", ("last",)),),
+        EvidenceClaim("Acquisition mechanics unseen", "inferred", ("frame", "last")),
+        EvidenceClaim("Relation changed", "inferred", ("frame", "last")),
+        uncertainties=("Intervening observation is missing",), evidence_refs=("frame", "last"))
+    task = replace(task, references=refs,
+        sources=(replace(task.sources[0], inspected=(SourceInterval(0, 0), SourceInterval(2, 2)),
+                         omitted=(SourceInterval(0, 2),)),),
+        reference_trajectory=ReferenceTrajectory(transitions=(ReferenceTransition("source-1", transition),)))
+    assert TaskSpec.parse(task.canonical_bytes()) == task
+    if invalid == "observed_bridge":
+        changed = replace(transition, action=replace(transition.action, basis="observed"))
+        task = replace(task, reference_trajectory=ReferenceTrajectory(transitions=(ReferenceTransition("source-1", changed),)))
+    elif invalid == "missing_endpoint":
+        task = replace(task, references=(refs[0], replace(refs[1], interval=SourceInterval(0, 0))))
+    else:
+        task = replace(task, sources=(replace(task.sources[0], inspected=(SourceInterval(0, 2),)),))
+    with pytest.raises(ValueError, match="coverage|endpoints"):
+        task.canonical_bytes()
+
+
+def test_composition_retains_each_source_clause_support_without_inventing_joint_order():
+    from leapflow.learning.task_artifact import compose_tasks
+
+    first = example_task()
+    second = replace(first, sources=(replace(first.sources[0], alias="source-2"),),
+        references=(replace(first.references[0], ref_id="frame-2", source_alias="source-2"),),
+        goal_validation=replace(first.goal_validation, status="unassessed", clauses=tuple(
+            replace(clause, support="unassessed", claim=EvidenceClaim("Not established by source two", "unknown"))
+            for clause in first.goal_validation.clauses)))
+    combined = compose_tasks((first, second), skill_id="joint-skill")
+    assert combined.task_goal == first.task_goal and combined.goal_validation.status == "partial"
+    pick = combined.goal_validation.clauses[0]
+    assert pick.support == "partial" and pick.claim.evidence_refs == ("frame",)
+    assert "source-1:" in pick.claim.text and "source-2:" in pick.claim.text
+    assert any(item.requirement_id == "composition-review" and item.blocking_scope == combined.task_id
+               for item in combined.requirements)
+    assert [source.alias for source in combined.sources] == ["source-1", "source-2"]
+    assert combined.subtasks[1].depends_on == ("source-1-pick",)
+    assert combined.subtasks[4].depends_on == ("source-2-pick",)
+    assert all(node.goal_clause_ids for node in combined.subtasks)
+    narrowed = replace(second, task_goal="Pick up the box", goal_validation=replace(second.goal_validation,
+        clauses=(replace(second.goal_validation.clauses[0], text="Pick up the box"),)))
+    with pytest.raises(ValueError):
+        compose_tasks((first, narrowed), skill_id="joint-skill")

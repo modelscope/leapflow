@@ -50,6 +50,9 @@ class ToolExecutionContext:
     tool_invoker: Any = field(default=None, compare=False, hash=False, repr=False)
     report_progress: Callable[[str], Awaitable[None]] | None = field(default=None, compare=False, hash=False, repr=False)
     skill_invocation: SkillInvocation | None = None
+    task_subtask_id: str = ""
+    task_effect_guard: Callable[[Any], dict[str, Any] | None] | None = field(
+        default=None, compare=False, hash=False, repr=False)
 
     @classmethod
     def from_strings(
@@ -70,6 +73,8 @@ class ToolExecutionContext:
         activate_skill: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         report_progress: Callable[[str], Awaitable[None]] | None = None,
         skill_invocation: SkillInvocation | None = None,
+        task_subtask_id: str = "",
+        task_effect_guard: Callable[[Any], dict[str, Any] | None] | None = None,
     ) -> "ToolExecutionContext":
         root = Path(workspace_root).expanduser().resolve()
         roots = tuple(Path(item).expanduser().resolve() for item in allowed_roots if item)
@@ -89,6 +94,8 @@ class ToolExecutionContext:
             activate_skill=activate_skill,
             report_progress=report_progress,
             skill_invocation=skill_invocation,
+            task_subtask_id=task_subtask_id,
+            task_effect_guard=task_effect_guard,
         )
 
 
@@ -116,27 +123,40 @@ def reset_tool_context(token: contextvars.Token[ToolExecutionContext | None] | N
         _current_context.reset(token)
 
 
-_cancellation_notes: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
+@dataclass(frozen=True)
+class CancellationEvidence:
+    """Producer account of cancellation; a run identity is not outcome verification."""
+
+    note: str
+    run_id: str = ""
+
+
+_cancellation_notes: contextvars.ContextVar[tuple[CancellationEvidence, ...]] = contextvars.ContextVar(
     "leapflow_tool_cancellation_notes", default=(),
 )
 
 
-def note_cancellation(note: str) -> None:
+def note_cancellation(note: str, *, run_id: str = "") -> None:
     """Record what a tool observed while its call was being cancelled.
 
     A cancelled call returns no result, so what it left behind -- a device holding
     in place, an effect that may have landed -- would be lost with it. The
     dispatcher attaches the notes to the cancelled record and the final notice.
     """
-    if note:
-        _cancellation_notes.set((*_cancellation_notes.get(), note))
+    if note or run_id:
+        _cancellation_notes.set((*_cancellation_notes.get(), CancellationEvidence(note, run_id)))
+
+
+def take_cancellation_evidence() -> tuple[CancellationEvidence, ...]:
+    """Consume the cancelled call's notes and confirmed run identities once."""
+    evidence = _cancellation_notes.get()
+    _cancellation_notes.set(())
+    return evidence
 
 
 def take_cancellation_notes() -> tuple[str, ...]:
     """Return and clear the notes recorded by the call that was just cancelled."""
-    notes = _cancellation_notes.get()
-    _cancellation_notes.set(())
-    return notes
+    return tuple(item.note for item in take_cancellation_evidence() if item.note)
 
 
 def resolve_workspace_path(value: Any, *, default: str = ".") -> Path:

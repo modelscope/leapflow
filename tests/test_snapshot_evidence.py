@@ -88,7 +88,7 @@ def clip_snapshot():
     return shot
 
 
-@pytest.mark.parametrize("fault", ["none", "denied", "stale", "quota", "oversize", "missing_cv2"])
+@pytest.mark.parametrize("fault", ["none", "stale", "quota", "oversize", "missing_cv2"])
 async def test_video_retention_obeys_same_session_gates(settings, monkeypatch, fault):
     import sys
     shot = clip_snapshot()
@@ -101,20 +101,21 @@ async def test_video_retention_obeys_same_session_gates(settings, monkeypatch, f
         shot["video"]["data"] = base64.b64encode(bytes(701 * 1024)).decode()
     if fault == "missing_cv2":
         monkeypatch.setitem(sys.modules, "cv2", None)
-    human = Human(allow=fault != "denied")
+    human = Human()
     token = context(settings, ApprovalOrchestrator(human))
     sink = SnapshotEvidenceService(lambda: runtime, bus())
     try:
         result = await export_snapshot_result(sink, {"ok": True, "result": shot},
             workcell="node/cell", started_at=time.monotonic(), share_frames=True)
         assert "video" not in result["result"] and "_attachments" not in result
+        # Session-local retention is policy-allowed and audited; it never prompts.
+        assert not human.requests
         if fault == "none":
             assert result["ok"] and result["evidence"]["kind"] == "video"
             assert result["evidence"]["duration_s"] == pytest.approx(2)
             entry = cache(settings).resolve_session_entry(result["evidence"]["artifact_id"],
                 workspace_id=workspace_id_for_path(settings.workspace_root), session_id="own", max_bytes=700 * 1024)
             assert entry.metadata["record"]["quantity"] == "clip_reference"
-            assert "Clip bytes are not attached" in human.requests[0].action.detail
         else:
             assert not result["ok"] and not cache(settings).list_entries(category="snapshot_evidence")
     finally:
@@ -197,7 +198,8 @@ async def test_retention_then_specialist_uses_opaque_id_and_independent_consent(
         assert answer["ok"], answer
         assert len(requests) == 1 and not answer["provenance"]["physical_authority"]
         kinds = [request.action.kind for request in human.requests]
-        assert kinds == ["file.write", "network.fetch"]
+        # Retention itself is policy-allowed; only the evidence transfer asks for consent.
+        assert kinds == ["network.fetch"]
         assert human.requests[-1].action.metadata["approval_binding"]["evidence_scope"] == "evidence"
         assert "You decide" in result["next_step"] and "duplicate consent" in result["next_step"]
         assert all(request.action.session_id == "own" for request in human.requests)
@@ -209,12 +211,12 @@ async def test_retention_then_specialist_uses_opaque_id_and_independent_consent(
     assert not cache(settings).list_entries(category="snapshot_evidence")
 
 
-@pytest.mark.parametrize("fault", ["denied", "missing", "broken", "sharing", "stale", "image"])
+@pytest.mark.parametrize("fault", ["missing", "broken", "sharing", "stale", "image"])
 async def test_retention_refusals_do_not_retain_or_attach(settings, fault):
     class Broken:
         async def evaluate(self, action):
             raise RuntimeError("test-only broken route")
-    human = Human(allow=fault != "denied")
+    human = Human()
     gate = None if fault == "missing" else Broken() if fault == "broken" else ApprovalOrchestrator(human)
     runtime = replace(settings, hardware_share_frames=False) if fault == "sharing" else settings
     sink = SnapshotEvidenceService(lambda: runtime, bus())
@@ -229,7 +231,7 @@ async def test_retention_refusals_do_not_retain_or_attach(settings, fault):
                                                workcell="node/cell", started_at=time.monotonic())
         assert not result["ok"] and "image" not in result["result"] and "_attachments" not in result
         assert not cache(settings).list_entries(category="snapshot_evidence")
-        if fault in ("denied", "missing", "broken"):
+        if fault in ("missing", "broken"):
             assert "Do not retry" in result["next_step"]
         else:
             assert not human.requests
@@ -279,26 +281,6 @@ async def test_concurrent_sessions_retain_independent_authority(settings, tmp_pa
             manager.resolve_session_entry(left.artifact_id, workspace_id=workspace_id_for_path(tmp_path / "right"),
                                           session_id="right", max_bytes=1048576)
     finally:
-        await sink.aclose()
-
-
-async def test_cancel_during_real_approval_retains_nothing(settings):
-    entered = asyncio.Event()
-    class WaitingHuman(Human):
-        async def request_approval(self, request):
-            entered.set()
-            await asyncio.Event().wait()
-    sink = SnapshotEvidenceService(lambda: settings, bus())
-    token = context(settings, ApprovalOrchestrator(WaitingHuman()))
-    try:
-        call = asyncio.create_task(sink.retain_snapshot(snapshot(), workcell="node/cell", started_at=time.monotonic()))
-        await asyncio.wait_for(entered.wait(), 3)
-        call.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(call, 1)
-        assert not cache(settings).list_entries(category="snapshot_evidence")
-    finally:
-        reset_tool_context(token)
         await sink.aclose()
 
 
@@ -387,24 +369,6 @@ def test_transient_reference_invalidated_by_runtime_restart(settings, monkeypatc
     monkeypatch.setattr("leapflow.cache.manager._VALIDITY_PROCESS", "another-runtime")
     with pytest.raises(ValueError, match="restarted"):
         manager.resolve_session_entry(entry.entry_id, workspace_id="workspace", session_id="own", max_bytes=100)
-
-
-async def test_expiry_during_human_consent_is_not_extended(settings):
-    class SlowHuman(Human):
-        async def request_approval(self, request):
-            await asyncio.sleep(.3)
-            return await super().request_approval(request)
-    runtime = replace(settings, hardware_snapshot_evidence='{"ttl_s":0.2}')
-    sink = SnapshotEvidenceService(lambda: runtime, bus())
-    human = SlowHuman()
-    token = context(settings, ApprovalOrchestrator(human))
-    try:
-        with pytest.raises(EvidenceError, match="expired"):
-            await sink.retain_snapshot(snapshot(), workcell="node/cell", started_at=time.monotonic())
-        assert not cache(settings).list_entries(category="snapshot_evidence")
-    finally:
-        reset_tool_context(token)
-        await sink.aclose()
 
 
 async def test_failed_export_consumes_images_without_calling_sink():

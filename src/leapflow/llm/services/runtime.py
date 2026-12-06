@@ -31,6 +31,8 @@ logger = logging.getLogger(__name__)
 SecretResolver = Callable[[str], str | None]
 ClientFactory = Callable[[ServiceSpec], httpx.AsyncClient]
 _wire_refusal: contextvars.ContextVar[Exception | None] = contextvars.ContextVar("model_wire_refusal", default=None)
+# Below this a squeezed structured answer would truncate; refuse the request instead.
+MIN_OUTPUT_TOKENS = 4096
 
 
 def _provider_failure(exc: Exception, service_id: str) -> ServiceError | None:
@@ -446,11 +448,21 @@ class ModelServiceHandle:
                      validate: Validator | None = None) -> StructuredResult:
         call_id = uuid.uuid4().hex
         with capture_inference(provider_accounting=False) as capture:
-            result = await self._invoke_bounded(request, schema, validate=validate, call_id=call_id)
+            try:
+                result = await self._invoke_bounded(request, schema, validate=validate, call_id=call_id)
+            except ServiceError as exc:
+                if validate is None or exc.failure.code != "model_invalid_output" or not exc.failure.recoverable:
+                    raise
+                # One repair pass on the same admitted handle: a refused answer is told
+                # why, and the corrected answer is validated again like the first.
+                repaired = dict(request)
+                repaired["_result_feedback"] = str(exc)
+                result = await self._invoke_bounded(repaired, schema, validate=validate, call_id=call_id,
+                                                    attempt_offset=self.spec.limits.attempts)
         return replace(result, call_id=call_id, attempts=tuple(capture.attempts))
 
     async def _invoke_bounded(self, request: Mapping[str, Any], schema: Mapping[str, Any], *,
-                              validate: Validator | None, call_id: str) -> StructuredResult:
+                              validate: Validator | None, call_id: str, attempt_offset: int = 0) -> StructuredResult:
         start = time.monotonic()
         gen = self._generation
         if self._closed or gen.closed:
@@ -460,7 +472,7 @@ class ModelServiceHandle:
             raise ServiceError("Service busy; wait for the admitted request to finish",
                                service_id=self.spec.service_id, code="model_busy", recoverable=True)
         gen.admitted += 1
-        task = asyncio.create_task(self._invoke(request, schema, validate, start, call_id))
+        task = asyncio.create_task(self._invoke(request, schema, validate, start, call_id, attempt_offset))
         self._tasks.add(task)
         try:
             result = await asyncio.wait_for(task, timeout=self.spec.limits.deadline_s)
@@ -503,7 +515,7 @@ class ModelServiceHandle:
                                service_id=self.spec.service_id, code="model_capability_removed")
 
     async def _invoke(self, request: Mapping[str, Any], schema: Mapping[str, Any],
-                      validate: Validator | None, start: float, call_id: str) -> StructuredResult:
+                      validate: Validator | None, start: float, call_id: str, attempt_offset: int = 0) -> StructuredResult:
         spec, gen = self.spec, self._generation
         async with gen.semaphore:
             queue_ms = (time.monotonic() - start) * 1000
@@ -523,7 +535,7 @@ class ModelServiceHandle:
                 encoding_ms = (time.monotonic() - encoding_started) * 1000
                 record_phase("encoding_ms", encoding_ms)
             self.check_admission()
-            response = await self._call(messages, options, call_id)
+            response = await self._call(messages, options, call_id, attempt_offset)
             self.check_admission()
             validation_started = time.monotonic()
             try:
@@ -536,16 +548,21 @@ class ModelServiceHandle:
                 if len(encoded.encode()) > spec.limits.max_response_bytes:
                     raise ValueError("decoded result exceeds byte budget")
             except ValueError as exc:
+                # The validator's own reason is fixed contract text or a schema path,
+                # never private response text; truncation cannot be repaired by feedback.
+                reason = f"{type(exc).__name__}: {exc}"[:240]
+                truncated = response.finish_reason in {"length", "max_tokens"}
                 # Describe bounded transport status, never log private response text.
-                logger.warning("Model result rejected service=%s finish=%s error_type=%s text_chars=%d reasoning_chars=%d",
+                logger.warning("Model result rejected service=%s finish=%s error_type=%s text_chars=%d reasoning_chars=%d reason=%s",
                                spec.service_id, response.finish_reason, type(exc).__name__,
-                               len(response.content), len(response.thinking_content or ""))
+                               len(response.content), len(response.thinking_content or ""), reason)
                 detail = ("Model output was truncated; narrow the selected lesson or configure an admitted output allowance"
-                          if response.finish_reason in {"length", "max_tokens"} else
+                          if truncated else
                           "Model output was filtered; use an allowed source or clarify the requested lesson"
                           if response.finish_reason == "content_filter" else
-                          "Invalid model result; check the task codec and serving adapter")
-                raise ServiceError(detail, service_id=spec.service_id, code="model_invalid_output") from exc
+                          "Model result was refused by its task contract")
+                raise ServiceError(f"{detail} ({reason})", service_id=spec.service_id, code="model_invalid_output",
+                                   recoverable=not truncated) from exc
             finally:
                 validation_ms = (time.monotonic() - validation_started) * 1000
                 record_phase("validation_ms", validation_ms)
@@ -584,6 +601,7 @@ class ModelServiceHandle:
             self._tasks.discard(task)
 
     def _admit_wire(self, messages: list[dict[str, Any]], options: dict[str, Any]) -> None:
+        """Admit the wire request; the output allowance may shrink to fit the context."""
         if self._generation.primary_epoch is None:
             return
         declaration = self.spec.declaration()["primary_binding"]
@@ -608,7 +626,16 @@ class ModelServiceHandle:
         if images > self.spec.media.max_images:
             raise ServiceError("Primary request exceeds its image-slot limit", code="model_invalid_request")
         estimated = text_bytes + len(canonical(options).encode()) + images * declaration["tokens_per_image"] + output
-        if estimated > declaration["context_length"]:
+        context = declaration["context_length"]
+        if estimated > context:
+            # The output allowance yields to the context before the request is refused: whatever
+            # room remains is still a usable answer, while a refusal here is not user-fixable.
+            room = context - (estimated - output)
+            if room >= MIN_OUTPUT_TOKENS:
+                logger.info("Primary output allowance reduced to fit the context task=%s output_tokens=%d",
+                            self.spec.task, room)
+                options["max_tokens"] = room
+                return
             logger.warning("Primary context refused task=%s text_bytes=%d image_tokens=%d output_tokens=%d",
                            self.spec.task, text_bytes, images * declaration["tokens_per_image"], output)
             for message in messages:
@@ -645,7 +672,7 @@ class ModelServiceHandle:
             raise
 
     async def _call(self, messages: list[dict[str, Any]], options: dict[str, Any],
-                    call_id: str) -> LLMChatResponse:
+                    call_id: str, attempt_offset: int = 0) -> LLMChatResponse:
         for attempt in range(self.spec.limits.attempts):
             self.check_admission()
             self._admit_wire(messages, options)
@@ -654,10 +681,10 @@ class ModelServiceHandle:
             try:
                 response = await self._generation.provider.achat(messages, stream=False, **options)
             except asyncio.CancelledError:
-                self._record_attempt(call_id, attempt, started, status="cancelled")
+                self._record_attempt(call_id, attempt + attempt_offset, started, status="cancelled")
                 raise
             except Exception as exc:
-                self._record_attempt(call_id, attempt, started, status="failed", error_type=type(exc).__name__)
+                self._record_attempt(call_id, attempt + attempt_offset, started, status="failed", error_type=type(exc).__name__)
                 refusal = _wire_refusal.get()
                 if refusal is not None:
                     raise refusal from exc
@@ -669,7 +696,7 @@ class ModelServiceHandle:
                     raise failure from exc
                 await asyncio.sleep(min(0.1 * 2 ** min(attempt, 6), 1.0))
             else:
-                self._record_attempt(call_id, attempt, started, status="returned", response=response)
+                self._record_attempt(call_id, attempt + attempt_offset, started, status="returned", response=response)
                 self.check_admission()
                 if len(canonical(asdict(response)).encode()) > self.spec.limits.max_response_bytes:
                     raise ServiceError("Model response exceeds its admitted byte bound", code="model_invalid_output")

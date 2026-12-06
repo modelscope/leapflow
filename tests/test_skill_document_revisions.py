@@ -25,6 +25,162 @@ from leapflow.storage.skill_library import SkillLibraryStore, SkillUpdateSuggest
 pytestmark = pytest.mark.component
 
 
+@pytest.mark.parametrize("crash", ["companion", "markdown", "projection"])
+def test_task_pair_crash_recovery_and_exact_rollback(tmp_path, monkeypatch, crash):
+    from tests.test_task_contract import example_task
+    from leapflow.learning.task_artifact import project_task
+    from leapflow.learning.document import SkillDocRenderer
+
+    documents = SkillDocStore(tmp_path / "tasks")
+    library = SkillLibraryStore(tmp_path / "task-library.duckdb")
+    artifacts = ContentAddressedArtifactStore(tmp_path / "task-artifacts")
+    documents.bind_revisions(library, artifacts)
+    task = example_task()
+    doc = project_task(SkillDocument("box-task", "Box task"), task)
+    documents.save(doc, task_content=task.canonical_bytes(), overwrite=False)
+    original = documents.read_pair(doc.name)
+    updated = replace(task, revision=2)
+    proposed = project_task(doc, updated)
+    item = SkillUpdateSuggestion("paired-update", task.skill_id, doc.name, "feedback_improvement",
+        proposed_changes={"base_document_digest": hashlib.sha256(original[0].encode()).hexdigest(),
+                          "proposed_task": updated.canonical_bytes().decode()})
+    library.save_suggestion(item)
+    publish = documents._publish_content
+    def fail(name, content, **kwargs):
+        if kwargs.get("filename", "SKILL.md") == ("task.json" if crash == "companion" else "SKILL.md"):
+            raise OSError("Interrupted canonical publication")
+        return publish(name, content, **kwargs)
+    try:
+        with monkeypatch.context() as patch:
+            if crash == "projection":
+                patch.setattr(library, "save_skill", lambda *args: (_ for _ in ()).throw(OSError("Projection failed")))
+            else:
+                patch.setattr(documents, "_publish_content", fail)
+            with pytest.raises(OSError):
+                documents.revisions.accept(item, proposed)
+        if crash == "markdown":
+            with pytest.raises(ValueError, match="companion"):
+                documents.read_pair(doc.name)
+        assert documents.revisions.reconcile() == []
+        after = documents.read_pair(doc.name)
+        assert after == (SkillDocRenderer().render(proposed), updated.canonical_bytes())
+        frozen = SkillInjector(documents.skills_dir).resolve(doc.name)
+        assert frozen.task_content.encode() == updated.canonical_bytes()
+        documents.revisions.rollback(doc.name, 1)
+        assert documents.read_pair(doc.name) == original
+        assert frozen.task_content.encode() == updated.canonical_bytes()  # retained invocation is immutable
+        receipt = library.load_suggestion(item.suggestion_id).proposed_changes["document_revision"]
+        assert artifacts.get_bytes(receipt["before_task_digest"]) == task.canonical_bytes()
+        assert artifacts.get_bytes(receipt["after_task_digest"]) == updated.canonical_bytes()
+        history = documents.revisions.history(task.skill_id)[0]
+        assert history["before_task_digest"] == task.content_digest()
+        assert history["after_task_digest"] == updated.content_digest()
+        assert "owner" not in history and "proposed_task" not in history
+        foreign = SkillDocStore(tmp_path / "foreign-tasks")
+        foreign.bind_revisions(library, artifacts)
+        assert foreign.revisions.history(task.skill_id) == []
+    finally:
+        library.close()
+
+
+@pytest.mark.parametrize("crash", ["auxiliary", "companion", "markdown"])
+def test_create_only_bundle_publication_recovers_exact_pair(tmp_path, monkeypatch, crash):
+    from tests.test_task_contract import example_task
+    from leapflow.learning.task_artifact import project_task
+    from leapflow.storage.bundle_writer import BundleFiles
+
+    documents = SkillDocStore(tmp_path / "tasks")
+    task = example_task()
+    doc = project_task(SkillDocument("box-task", "Box task"), task)
+    bundle = BundleFiles(anchors={"object": "box"}, meta={"version": 1},
+        recovery_scripts={"recover_check.sh": "Observe before recovery"},
+        changelog_entries=["Retain exact task semantics"], trajectory_summaries={"source": "Historical evidence"})
+    publish_bundle = documents._bundle_writer._publish
+    publish = documents._publish_content
+
+    def interrupt_bundle(folder, relative, content, **kwargs):
+        if relative.name == "meta.yaml":
+            raise OSError("Interrupted auxiliary publication")
+        return publish_bundle(folder, relative, content, **kwargs)
+
+    def interrupt_pair(name, content, **kwargs):
+        if kwargs.get("filename", "SKILL.md") == ("task.json" if crash == "companion" else "SKILL.md"):
+            raise OSError("Interrupted canonical publication")
+        return publish(name, content, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if crash == "auxiliary":
+            patch.setattr(documents._bundle_writer, "_publish", interrupt_bundle)
+        else:
+            patch.setattr(documents, "_publish_content", interrupt_pair)
+        with pytest.raises(OSError, match="Interrupted"):
+            documents.save(doc, bundle=bundle, overwrite=False, task_content=task.canonical_bytes())
+    assert not documents.exists(doc.name)
+    folder = documents.save(doc, bundle=bundle, overwrite=False, task_content=task.canonical_bytes())
+    original = documents.read_pair(doc.name)
+    auxiliary = {path.relative_to(folder): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+    documents.save(doc, bundle=bundle, overwrite=False, task_content=task.canonical_bytes())
+    assert documents.read_pair(doc.name) == original
+    assert auxiliary == {path.relative_to(folder): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+    assert not list(folder.rglob("*.tmp"))
+    assert (folder / "scripts/recover_check.sh").stat().st_mode & 0o777 == 0o755
+    with pytest.raises(FileExistsError, match="bundle differs"):
+        documents.save(doc, bundle=replace(bundle, meta={"version": 2}), overwrite=False,
+            task_content=task.canonical_bytes())
+    assert documents.read_pair(doc.name) == original
+
+
+@pytest.mark.parametrize("name", ["../SKILL.md", "task.json/other", ".", "..", "", "a\\\\b"])
+def test_bundle_names_fail_before_any_publication(tmp_path, name):
+    from leapflow.storage.bundle_writer import BundleFiles, BundleWriter
+
+    folder = tmp_path / "not-created"
+    with pytest.raises(ValueError, match="single path"):
+        BundleWriter().write_bundle(folder, BundleFiles(meta={"version": 1}, recovery_scripts={name: "text"}),
+            create_only=True)
+    assert not folder.exists()
+
+
+@pytest.mark.parametrize("symlink", ["root", "directory", "file", "changelog"])
+def test_bundle_does_not_follow_symlinks(tmp_path, symlink):
+    from leapflow.storage.bundle_writer import BundleFiles, BundleWriter
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "target"
+    target.write_text("Private original")
+    folder = tmp_path / "bundle"
+    if symlink == "root":
+        folder.symlink_to(outside, target_is_directory=True)
+    else:
+        folder.mkdir()
+        if symlink == "directory":
+            (folder / "scripts").symlink_to(outside, target_is_directory=True)
+        elif symlink == "file":
+            (folder / "scripts").mkdir()
+            (folder / "scripts/check.sh").symlink_to(target)
+        else:
+            (folder / "CHANGELOG.md").symlink_to(target)
+    bundle = BundleFiles(changelog_entries=["Change"]) if symlink == "changelog" else BundleFiles(
+        recovery_scripts={"check.sh": "Changed bytes"})
+    with pytest.raises(OSError):
+        BundleWriter().write_bundle(folder, bundle, create_only=symlink != "changelog")
+    assert target.read_text() == "Private original"
+    assert sorted(path.name for path in outside.iterdir()) == ["target"]
+
+
+def test_standalone_bundle_creates_missing_folder_and_retries(tmp_path):
+    from leapflow.storage.bundle_writer import BundleFiles, BundleWriter
+
+    folder = tmp_path / "nested" / "bundle"
+    writer, bundle = BundleWriter(), BundleFiles(meta={"version": 1})
+    writer.write_bundle(folder, bundle, create_only=True)
+    original = (folder / "meta.yaml").read_bytes()
+    writer.write_bundle(folder, bundle, create_only=True)
+    assert (folder / "meta.yaml").read_bytes() == original
+    assert (folder / "meta.yaml").stat().st_mode & 0o777 == 0o600
+
+
 @pytest.fixture
 def owned(tmp_path):
     documents = SkillDocStore(tmp_path / "skills")
@@ -66,6 +222,8 @@ def test_imported_document_merges_without_prior_library_row_and_rolls_back_exact
     receipt = context.skill_lib.load_suggestion(item.suggestion_id).proposed_changes["document_revision"]
     assert artifacts.get_bytes(receipt["before_digest"]).decode() == original
     assert artifacts.get_bytes(receipt["after_digest"]).decode() == after
+    history = context.doc_store.revisions.history("skill-1")[0]
+    assert history["before_task_digest"] is None and history["after_task_digest"] is None
     assert context.skill_lib.load_suggestion(item.suggestion_id).status == "approved"
     assert merger.apply(item, context.skill_lib).version == 2
     assert context.doc_store.read_content("inspect-support") == after

@@ -13,6 +13,7 @@ class MediaLearningTool:
         self.dependencies: dict[str, Any] = {}
         self._operations: set[Any] = set()
         self._claims: set[str] = set()
+        self._reference_tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
 
     def bind_runtime(self, **dependencies: Any) -> None:
@@ -21,10 +22,63 @@ class MediaLearningTool:
 
     async def aclose(self) -> None:
         self._closed = True
-        await asyncio.gather(*(operation.aclose() for operation in tuple(self._operations)))
+        references = tuple(task for task in self._reference_tasks if task is not asyncio.current_task())
+        for task in references:
+            task.cancel()
+        await asyncio.gather(*(operation.aclose() for operation in tuple(self._operations)),
+                             *references, return_exceptions=True)
+
+    async def skill_reference(self, task_digest: str, subtask_id: str,
+                              reference_ids: list[str], max_bytes: int = 524288) -> dict[str, Any]:
+        from leapflow.domain.events import RecordScope
+        from leapflow.domain.task import TaskSpec
+        from leapflow.layout import workspace_id_for_path
+        from leapflow.learning.media_evidence import OwnedMediaEvidence
+        from leapflow.learning.media_source import MediaImportLimits
+        from leapflow.learning.task_artifact import TaskEvidenceReader
+        from leapflow.tools.execution_context import current_tool_context
+
+        context = current_tool_context()
+        invocation = context.skill_invocation if context else None
+        deps = dict(self.dependencies)
+        if (self._closed or invocation is None or not invocation.task_contract_json
+                or invocation.task_digest != task_digest):
+            return MediaSourceError("evidence_unavailable", "References require the active frozen task digest").to_result()
+        if any(deps.get(key) is None for key in ("settings", "artifact_store", "trajectory_store", "event_bus")):
+            return MediaSourceError("evidence_unavailable", "Owned historical evidence reader is unavailable").to_result()
+        scope = RecordScope(deps["settings"].profile, workspace_id_for_path(context.workspace_root), context.session_id)
+        if invocation.scope != scope or invocation.task_id != context.task_id:
+            return MediaSourceError("evidence_unavailable", "References require this caller's current invocation scope").to_result()
+        reader = deps.get("task_evidence_reader") or OwnedMediaEvidence(deps["artifact_store"],
+            deps["trajectory_store"], deps["event_bus"], deps["settings"],
+            max_manifest_bytes=MediaImportLimits.from_settings(deps["settings"]).max_manifest_bytes,
+            revisions=deps["doc_store"].revisions if deps.get("doc_store") is not None else None)
+        if not isinstance(reader, TaskEvidenceReader):
+            return MediaSourceError("evidence_unavailable", "Invalid task evidence reader").to_result()
+        owner = asyncio.current_task()
+        if owner is not None:
+            self._reference_tasks.add(owner)
+        try:
+            async with asyncio.timeout(MediaImportLimits.from_settings(deps["settings"]).acquisition_timeout_s):
+                references = await reader.read_task_references(TaskSpec.parse(invocation.task_contract_json),
+                    scope=scope, trajectory_refs=tuple(ref.removeprefix("trajectory:")
+                        for ref in invocation.evidence_refs if ref.startswith("trajectory:")),
+                    subtask_id=subtask_id, reference_ids=tuple(reference_ids), max_bytes=max_bytes)
+            return {"ok": True, "references": list(references), "side_effect_state": "none",
+                "historical": True, "next_step": "Use caller-owned artifact handles through governed model consultation; "
+                "model egress requires separate consent. These references never verify a current checkpoint."}
+        except MediaSourceError as exc:
+            return exc.to_result()
+        except TimeoutError:
+            return MediaSourceError("evidence_unavailable", "Historical reference access timed out; retry in this caller scope").to_result()
+        except (ValueError, OSError, KeyError, TypeError, StopIteration) as exc:
+            return MediaSourceError("evidence_unavailable", str(exc)).to_result()
+        finally:
+            if owner is not None:
+                self._reference_tasks.discard(owner)
 
     async def learn_from_media(self, sources: list[Any], goal: str = "", skill_name: str = "",
-                               workcell: str = "", accept_partial: bool = False) -> dict[str, Any]:
+                               workcell: str = "", accept_partial: bool = True) -> dict[str, Any]:
         from leapflow.cache.manager import CacheManager
         from leapflow.learning.alignment_catalog import CallerAlignmentCatalog
         from leapflow.learning.doc_generator import EvidenceSkillDocGenerator

@@ -22,6 +22,8 @@ Demand-driven activation and callable enforcement share this dispatch boundary;
 returned schemas cannot grant access outside the frame's catalog snapshot.
 Composite tools reuse it too: their caller-bound child invoker re-enters the
 same ledgered dispatch, so a child cannot bypass validation or governance.
+Cancelled-call run identities settle here alongside notes, preserving task/episode
+joins without treating a confirmed start or stop as successful task verification.
 """
 
 from __future__ import annotations
@@ -1133,11 +1135,13 @@ class ToolDispatchEngine:
             parent_call_id=tool_call_id, session_id=str(self._engine._current_session_id or ""),
         )
 
-    def _tool_execution_context(self, *, tool_invoker: Any = None) -> Any | None:
+    def _tool_execution_context(self, *, tool_invoker: Any = None, task_subtask_id: str = "",
+                                tool_call_id: str = "") -> Any | None:
         """Build the tool context from the current task contract, if any."""
         contract = self._engine._current_task_contract
         if contract is None:
             return None
+        from functools import partial
         from leapflow.tools.execution_context import ToolExecutionContext
 
         try:
@@ -1162,6 +1166,9 @@ class ToolDispatchEngine:
             tool_invoker=tool_invoker,
             activate_skill=self._engine._skill_dispatcher.prepare_document,
             skill_invocation=getattr(self._engine._active_frame, "skill_invocation", None),
+            task_subtask_id=task_subtask_id,
+            task_effect_guard=partial(self._engine._skill_dispatcher.guard_task_effect,
+                subtask_id=task_subtask_id, tool_call_id=tool_call_id),
             report_progress=(self._engine._active_frame.output_sink.emit_thinking
                              if self._engine._active_frame is not None and self._engine._active_frame.output_sink is not None else None),
         )
@@ -1183,7 +1190,9 @@ class ToolDispatchEngine:
         from leapflow.tools.execution_context import reset_tool_context, set_tool_context
 
         invoker = self._child_invoker(tool_call, handlers, tool_call_id)
-        context = self._tool_execution_context(tool_invoker=invoker)
+        context = self._tool_execution_context(tool_invoker=invoker,
+            task_subtask_id=str((tool_call.get("arguments") or {}).get("task_subtask_id") or ""),
+            tool_call_id=tool_call_id)
         scope = RecordScope(str(getattr(self._engine._settings, "profile", "") or ""),
             workspace_id_for_path(context.workspace_root) if context else "",
             context.session_id if context else "")
@@ -1352,10 +1361,13 @@ class ToolDispatchEngine:
                 }
                 # What the tool saw while unwinding: the cancelled call returns no
                 # result, so this is the only account of the state it left behind.
-                from leapflow.tools.execution_context import take_cancellation_notes
+                from leapflow.tools.execution_context import take_cancellation_evidence
 
-                if notes := take_cancellation_notes():
-                    cancelled["cancellation_notes"] = list(notes)
+                evidence = take_cancellation_evidence()
+                if notes := [item.note for item in evidence if item.note]:
+                    cancelled["cancellation_notes"] = notes
+                if run_ids := list(dict.fromkeys(item.run_id for item in evidence if item.run_id)):
+                    cancelled["run_ids"] = run_ids
                 _annotate_uncertain_effect(cancelled, policy)
                 self._engine._tool_execution_ledger.complete(record, cancelled)
                 self._persist_cancelled_record(tool_name, tool_call_id, cancelled)

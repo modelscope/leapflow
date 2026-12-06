@@ -955,7 +955,7 @@ async def test_primary_bundle_uses_one_credential_and_ignores_specialist_reload(
     assert await ModelTools().qualify_primary(operation, budget)
     assert len(configs) == 3 and len({config["api_key"] for config in configs}) == 1
     assert {config["model"] for config in configs} == {settings.llm_model}
-    assert all(config["max_retries"] == 1 and config["max_tokens"] == 4096 for config in configs)
+    assert all(config["max_retries"] == 1 and config["max_tokens"] == 16384 for config in configs)
     declaration_text = json.dumps([asdict(handle.spec) for handle in operation.handles.values()])
     assert "test-primary" not in declaration_text and "api_key" not in declaration_text
     assert all(handle.spec.media.max_videos == 0 for handle in operation.handles.values())

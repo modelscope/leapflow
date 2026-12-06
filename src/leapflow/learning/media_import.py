@@ -107,7 +107,9 @@ class FiniteMediaImporter:
             if not isinstance(sources, (list, tuple)) or any(not isinstance(item, dict) for item in sources):
                 return False
             return (owned.get("media_owner_digest") == hashlib.sha256(canonical(asdict(scope)).encode()).hexdigest()
-                    and owned.get("media_goal") == goal and all(item.get("analysis_revision") == revision for item in sources)
+                    and (owned.get("media_goal_digest") == hashlib.sha256(goal.encode()).hexdigest()
+                         if "media_goal_digest" in owned else owned.get("media_goal") == goal)
+                    and all(item.get("analysis_revision") == revision for item in sources)
                     and self._source_basis(sources) == source_basis)
         target = selected if selected is not None and not own_import(selected) else None
         # Before visual understanding, only an explicit goal can guide recall.
@@ -501,7 +503,7 @@ class FiniteMediaImporter:
         return results
 
     async def learn_from_media(self, sources: list[Any], goal: str = "", skill_name: str = "",
-                               workcell: str = "", accept_partial: bool = False) -> dict[str, Any]:
+                               workcell: str = "", accept_partial: bool = True) -> dict[str, Any]:
         records: list[MediaCheckpoint] = []
         claims: set[str] = set()
         task = asyncio.current_task()
@@ -513,7 +515,7 @@ class FiniteMediaImporter:
             if not isinstance(sources, (list, tuple)) or not 0 < len(sources) <= self.limits.max_sources:
                 raise MediaSourceError("invalid_source", "Supply a bounded nonempty collection of local paths or HTTP(S) sources")
             if any(not isinstance(value, str) or len(value) > 4096 for value in (goal, skill_name, workcell)) or type(accept_partial) is not bool:
-                raise MediaSourceError("invalid_request", "Goal, skill and workcell must be bounded text; partial acceptance must be explicit")
+                raise MediaSourceError("invalid_request", "Goal, skill and workcell must be bounded text; partial acceptance must be a boolean")
             parsed = tuple(dict.fromkeys(MediaSource.parse(item) for item in sources))
             context = current_tool_context()
             scope = RecordScope(self.settings.profile, workspace_id_for_path(context.workspace_root) if context else "",

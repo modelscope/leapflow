@@ -23,7 +23,7 @@ _BUILTIN_SKILLS_DIR = Path(__file__).resolve().parent / "builtin_skills"
 
 # Bumped when the snapshot layout or signing scheme changes; a mismatch forces
 # a fresh L3 rescan so an old on-disk snapshot can never mask new skills.
-_SNAPSHOT_SCHEMA = 4
+_SNAPSHOT_SCHEMA = 6
 
 
 @dataclass(frozen=True)
@@ -45,6 +45,10 @@ class SkillEntry:
     dependencies_assessed: bool = False
     readiness_error: str = ""
     curation_state: str = "active"
+    task_schema: str = ""
+    task_type: str = ""
+    task_goal: str = ""
+    task_digest: str = ""
 
 
 class SkillIndex:
@@ -205,7 +209,16 @@ class SkillIndex:
     def _parse_skill_md(self, path: Path, skill_dir: Path) -> Optional[SkillEntry]:
         """Parse SKILL.md frontmatter YAML into SkillEntry."""
         try:
-            content = path.read_text(encoding="utf-8", errors="replace")
+            from leapflow.storage.skill_docs import SkillDocStore
+
+            pair_error = ""
+            store = SkillDocStore(skill_dir.parent)
+            try:
+                content, _ = store.read_pair(skill_dir.name)
+            except ValueError as exc:
+                pair_error = str(exc)
+                with store.revision_lock(skill_dir.name):
+                    content = store.read_content(skill_dir.name)
 
             # No frontmatter — use directory name and first heading
             if not content.startswith("---"):
@@ -240,7 +253,7 @@ class SkillIndex:
             if not isinstance(hermes_meta, dict):
                 hermes_meta = {}
             leapflow_meta = leapflow_metadata(metadata)
-            readiness_error = ""
+            readiness_error = pair_error
             try:
                 dependencies = declared_tool_dependencies(metadata)
             except ValueError as exc:
@@ -263,6 +276,11 @@ class SkillIndex:
                 dependencies_assessed=bool(leapflow_meta.get(
                     "dependencies_assessed", "requires_tools" in leapflow_meta)),
                 readiness_error=readiness_error,
+                task_schema=str(leapflow_meta.get("task_schema", "")),
+                task_type=str(leapflow_meta.get("task_type", "")),
+                task_goal=str(leapflow_meta.get("task_goal", "")),
+                task_digest=str(leapflow_meta["task_contract"].get("sha256", ""))
+                    if isinstance(leapflow_meta.get("task_contract"), dict) else "",
             )
         except Exception as exc:
             logger.debug("skill_index.parse_failed path=%s error=%s", path, exc)
@@ -306,6 +324,10 @@ class SkillIndex:
                 except OSError:
                     continue
                 parts.append(f"{label}/{skill_dir.name}:{st.st_mtime_ns}:{st.st_size}")
+                companion = skill_dir / "task.json"
+                if companion.exists() or companion.is_symlink():
+                    task_stat = companion.lstat()
+                    parts.append(f"{label}/{skill_dir.name}/task:{task_stat.st_mtime_ns}:{task_stat.st_size}:{task_stat.st_mode}")
         digest = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
         return f"{_SNAPSHOT_SCHEMA}:{digest}"
 

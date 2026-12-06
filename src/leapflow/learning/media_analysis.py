@@ -259,7 +259,8 @@ class GovernedDemonstrationAnalyzer:
                         raise MediaSourceError("analysis_budget", "Coarse sampling cannot consume reserved refinement frames")
                     budget.admit_media(kind, len(view.content))
                     record = await budget.work.run(self.evidence.retain_derived(record, label=label, content=view.content,
-                        interval=retained_interval, origin_s=origin, kind=kind, mime=view.mime))
+                        interval=retained_interval, origin_s=origin, kind=kind, mime=view.mime,
+                        transformations=view.transformations))
             return record
         except asyncio.CancelledError:
             # Earlier derived views may already be durable; interrupt the latest
@@ -320,7 +321,8 @@ class GovernedDemonstrationAnalyzer:
                         continue
                     budget.admit_media(kind, len(view.content))
                     current = await budget.work.run(self.evidence.retain_derived(current, label=label, content=view.content,
-                        interval=retained, origin_s=origin, kind=kind, mime=view.mime))
+                        interval=retained, origin_s=origin, kind=kind, mime=view.mime,
+                        transformations=view.transformations))
                     retained_labels.append(label)
             if not retained_labels:
                 raise MediaSourceError("invalid_evidence", "Refinement supplied no distinct source frames; the correspondence remains unresolved")

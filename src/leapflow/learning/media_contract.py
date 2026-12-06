@@ -7,12 +7,12 @@ from typing import Any, Literal, Mapping
 
 from leapflow.domain.demonstration import (
     DemonstrationUnderstanding, EvidenceLimits, SourceInterval, evidence_schema,
-    parse_evidence, validate_understanding,
+    parse_evidence, validate_understanding, validate_intent,
 )
 from leapflow.perception.video.prompts import DemonstrationAnalysisPrompts
 
 UNDERSTANDING_TASK = "demonstration_understanding"
-UNDERSTANDING_REVISION = "12"
+UNDERSTANDING_REVISION = "14"
 COMPOSITION_TASK = "demonstration_composition"
 COMPOSITION_REVISION = "2"
 
@@ -105,6 +105,9 @@ class DemonstrationUnderstandingContract:
         result_schema = evidence_schema(DemonstrationUnderstanding)
         result_schema["required"].append("selected_lesson_ids")
         result_schema["properties"]["lessons"]["items"]["required"].append("kind")
+        result_schema["properties"]["task_intent"]["maxItems"] = 1
+        intent_subtask = result_schema["properties"]["task_intent"]["items"]["properties"]["subtasks"]["items"]
+        intent_subtask["required"].append("goal_clause_ids")
         transition = result_schema["properties"]["transitions"]["items"]
         # Transport output must name its evidence explicitly; legacy domain values
         # may still omit it for continuously inspected intervals.
@@ -150,6 +153,8 @@ class DemonstrationUnderstandingContract:
         if (understanding.revision != data.revision or understanding.inspected_intervals != data.inspected_intervals
                 or understanding.omitted_intervals != data.omitted_intervals):
             raise ValueError("Model altered the pinned analysis revision or actual inspected coverage")
+        for intent in understanding.task_intent:
+            validate_intent(intent, data.goal, tuple(item.evidence_ref for item in data.views))
         if data.prior_understanding:
             prior = data.prior_understanding[0]
             if len(understanding.lessons) != len(prior.lessons):

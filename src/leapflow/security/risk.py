@@ -289,7 +289,8 @@ class DefaultRiskClassifier:
         scope = action.metadata["approval_binding"].get("evidence_scope", "text")
         explanation = (f"Query configured model service {service_id} at {origin} ({category}); "
                        f"declared processing location: {location}. Consent covers {scope.replace('_', ' ')} "
-                       "for this exact declaration and resolved destination. "
+                       "for this service at this destination; model or credential changes behind it "
+                       "reuse the same consent. "
                        "Loopback may be forwarded; it does not establish local processing.")
         medium = qualified_local or category == "public" and scope == "text"
         return RiskAssessment(

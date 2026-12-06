@@ -12,10 +12,21 @@ falls back to JSON + individual frame files and logs a degradation warning.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from leapflow.hardware.skills.episode_dataset import EpisodeQuality, RecordedEpisode
+
+from leapflow.domain.events import RecordScope
+from leapflow.domain.skill_types import SkillInvocation, SkillOutcomeEvidence
+from leapflow.domain.task import TaskSpec
+from leapflow.security.actions import ActionDescriptor, ActionEffect, ActionKind
+from leapflow.security.orchestrator import ApprovalResult
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +64,11 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # EpisodeExporter
 # ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class ExportApproval(Protocol):
+    async def evaluate(self, action: ActionDescriptor) -> ApprovalResult: ...
 
 
 class EpisodeExporter:
@@ -195,6 +211,148 @@ class EpisodeExporter:
 
         shim = _MinimalEpisode(trajectory, task)
         return await self.export_episode(shim)
+
+    async def export_task_sample(self, invocation: SkillInvocation, *, scope: RecordScope,
+                                 approval: ExportApproval | None, max_bytes: int = 16777216) -> dict[str, Any]:
+        """Explicit local semantic export; media handles remain logical, not copied."""
+        if scope != invocation.scope or not invocation.task_contract_json:
+            return self._export_failure("ownership", "Export requires this caller's frozen task contract")
+        task = TaskSpec.parse(invocation.task_contract_json)
+        payload = {"schema_version": "leapflow.dataset.v1", "sample_family": "semantic_teaching_sample",
+            "task": json.loads(task.canonical_bytes()), "task_digest": invocation.task_digest,
+            "document_digest": invocation.document_digest,
+            "source_hashes": [source.sha256 for source in task.sources],
+            "split_groups": ["source:" + source.sha256 for source in task.sources],
+            "observation_time_basis": "source_pts_seconds", "action_labels": None, "reward": None,
+            "outcome": "unassessed", "reference_media": "logical_handles_only",
+            "usage": "local_review_only; no publication or training permission implied",
+            "target_conformance": {"lerobot_v3": "unassessed", "rlds": "unassessed"}}
+        return await self._export_neutral(payload, scope=scope, approval=approval, max_bytes=max_bytes)
+
+    async def export_recorded_episode(self, episode: RecordedEpisode, *, invocation: SkillInvocation,
+                                      outcome: SkillOutcomeEvidence | None, scope: RecordScope,
+                                      quality: EpisodeQuality, approval: ExportApproval | None,
+                                      max_bytes: int = 16777216) -> dict[str, Any]:
+        """Join existing native episode/run IDs offline, without node or recorder changes."""
+        from leapflow.hardware.skills.episode_dataset import neutral_episode
+
+        if scope != invocation.scope or not invocation.task_contract_json:
+            return self._export_failure("ownership", "Export requires this caller's frozen task contract")
+        if outcome is not None and outcome.invocation != invocation:
+            return self._export_failure("ownership", "Outcome does not belong to the exported invocation")
+        try:
+            payload = neutral_episode(episode, quality=quality)
+        except (ValueError, TypeError, KeyError):
+            return self._export_failure("invalid_episode", "Recorded data is malformed; inspect its native source without export")
+        associations = tuple(item for item in outcome.task_runs if item.run_id == episode.episode_id) if outcome else ()
+        if not associations:
+            return self._export_failure("missing_task_join", "No host-owned task/run association for this episode")
+        task = TaskSpec.parse(invocation.task_contract_json)
+        payload.update({"task": json.loads(task.canonical_bytes()), "task_digest": invocation.task_digest,
+            "document_digest": invocation.document_digest, "invocation_id": invocation.invocation_id,
+            "subtask_ids": sorted({item.subtask_id for item in associations}),
+            "execution_ids": sorted({item.execution_id for item in associations}),
+            "outcome": {"terminal_status": outcome.terminal_status, "task_status": outcome.task_status,
+                        "verified_success": outcome.verified_success,
+                        "verification": ["native_measured" if item.basis == "native_measured" else item.basis
+                                         for item in outcome.postconditions]},
+            "outcome_digest": hashlib.sha256(json.dumps(outcome.to_dict(), sort_keys=True).encode()).hexdigest(),
+            "positive_control_training_eligible": False,
+            "qualification": {"run_join": "host_identity_join_not_native_byte_attestation",
+                "control_training": "requires native data integrity, channel declarations, action timing and task proof review"},
+            "usage": "local_review_only; eligibility does not grant training or publication permission"})
+        return await self._export_neutral(payload, scope=scope, approval=approval, max_bytes=max_bytes)
+
+    @staticmethod
+    def _export_failure(code: str, message: str) -> dict[str, Any]:
+        return {"ok": False, "failure_code": code, "error": message, "side_effect_state": "none"}
+
+    async def _export_neutral(self, payload: dict[str, Any], *, scope: RecordScope,
+                              approval: ExportApproval | None, max_bytes: int) -> dict[str, Any]:
+        if not all((scope.profile_id, scope.workspace_id, scope.session_id)):
+            return self._export_failure("ownership", "Export requires an explicit caller scope")
+        try:
+            content = (json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode()
+        except (ValueError, TypeError):
+            return self._export_failure("invalid_sample", "Sample contains invalid values; no data was written")
+        if max_bytes <= 0 or len(content) > max_bytes:
+            return self._export_failure("export_budget", "Export exceeds its byte budget")
+        if not isinstance(approval, ExportApproval):
+            return self._export_failure("approval_unavailable", "Local export requires the ordinary approval orchestrator")
+        digest = hashlib.sha256(content).hexdigest()
+        destination = self._export_dir.resolve() / (digest + ".json")
+        action = ActionDescriptor(kind=ActionKind.FILE_WRITE.value, effect=ActionEffect.WRITE.value,
+            summary="Export a private neutral task sample locally",
+            detail="Write task semantics and quality/provenance metadata locally. No private media is copied; "
+                   "retention does not authorize publication, model egress or training.",
+            resource=str(destination), session_id=scope.session_id,
+            metadata={"platform": "task_dataset_export", "sensitivity_category": "cache_sensitive",
+                      "scope": {"profile_id": scope.profile_id, "workspace_id": scope.workspace_id,
+                                "session_id": scope.session_id}, "sha256": digest, "bytes": len(content), "syncable": False,
+                      "retention_only": True})
+        try:
+            result = await approval.evaluate(action)
+        except (ValueError, RuntimeError, OSError, TypeError):
+            return self._export_failure("approval_unavailable", "Export approval failed; no data was written")
+        if not isinstance(result, ApprovalResult) or result.action != action or not result.approved:
+            return self._export_failure("approval_denied", getattr(result, "denial_message", "Export was not approved"))
+        try:
+            write = asyncio.create_task(asyncio.to_thread(self._write_neutral, destination, content))
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                while not write.done():
+                    try:
+                        await asyncio.shield(write)
+                    except asyncio.CancelledError:
+                        continue
+                write.result()
+                raise
+        except OSError:
+            return {"ok": False, "failure_code": "export_write", "error": "Local export write failed; inspect the destination",
+                    "side_effect_state": "unknown"}
+        self._episodes_exported += 1
+        return {"ok": True, "format": "neutral_json", "sha256": digest, "files_written": [str(destination)],
+                "sample_family": payload["sample_family"], "side_effect_state": "committed",
+                "target_conformance": payload["target_conformance"]}
+
+    @staticmethod
+    def _write_neutral(path: Path, content: bytes) -> None:
+        import os
+
+        import uuid
+
+        directory = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
+        temporary = ".export-" + uuid.uuid4().hex + ".tmp"
+        try:
+            for component in path.parent.parts[1:]:
+                try:
+                    child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                except FileNotFoundError:
+                    os.mkdir(component, 0o700, dir_fd=directory)
+                    os.fsync(directory)
+                    child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    os.fchmod(handle.fileno(), 0o600)
+                    handle.write(content)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                try:
+                    os.link(temporary, path.name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                except FileExistsError:
+                    fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+                    with os.fdopen(fd, "rb") as handle:
+                        if handle.read(len(content) + 1) != content:
+                            raise OSError("Existing export differs from digest-bound bytes")
+            finally:
+                os.unlink(temporary, dir_fd=directory)
+                os.fsync(directory)
+        finally:
+            os.close(directory)
 
     # -- Internal: Parquet / JSON writers -------------------------------------
 

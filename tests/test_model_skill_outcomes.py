@@ -86,7 +86,8 @@ async def test_live_evaluation_reaches_typed_ledger_without_native_authority(set
         json.dumps(completed.result)
         outcome = assemble_skill_outcome(active, (completed,), "completed")
         assert outcome.task_status == status and not outcome.verified_success
-        assert [request.action.kind for request in human.requests] == ["file.write", "network.fetch"]
+        # Session-local retention is policy-allowed; only the evidence transfer asks for consent.
+        assert [request.action.kind for request in human.requests] == ["network.fetch"]
         assert len(requests) == 1 and result["provenance"]["contract_revision"] == "advisory.v2"
 
 
@@ -110,7 +111,7 @@ async def test_binding_refused_before_destination_consent_or_inference(settings,
         try:
             result = await registry.tool_handlers["model_query"]("specialist", data, artifacts)
             assert not result["ok"] and result["failure_code"] == "model_invalid_request", result
-            assert not requests and len(human.requests) == 1
+            assert not requests and not human.requests
         finally:
             reset_tool_context(token)
 

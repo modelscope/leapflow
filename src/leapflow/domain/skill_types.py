@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Literal, Mapping, Optional
 
 from leapflow.domain.events import RecordScope
+from leapflow.domain.task import TaskSpec
 
 
 @enum.unique
@@ -64,6 +65,9 @@ class ResolvedSkillDocument:
     evidence_refs: tuple[str, ...] = ()
     postconditions: tuple[str, ...] = ()
     dependencies_assessed: bool = False
+    task_content: str = ""
+    task_digest: str = ""
+    task: TaskSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -81,6 +85,8 @@ class SkillInvocation:
     evidence_refs: tuple[str, ...] = ()
     postconditions: tuple[str, ...] = ()
     started_at: float = field(default_factory=time.time)
+    task_contract_json: str = ""
+    task_digest: str = ""
 
     def __post_init__(self) -> None:
         import math
@@ -89,11 +95,35 @@ class SkillInvocation:
             raise ValueError("Invocation time must be finite and nonnegative")
         if not self.invocation_id or not self.skill_id or not self.document_digest or self.revision < 1:
             raise ValueError("Invocation requires an exact skill revision identity")
+        import json
+        from leapflow.domain.demonstration import EvidenceLimits
+
+        limits = EvidenceLimits()
+        if len(self.parameters_json.encode()) > limits.max_bytes:
+            raise ValueError("Invocation inputs exceed contract byte budget")
+        try:
+            parameters = json.loads(self.parameters_json)
+        except (ValueError, TypeError) as exc:
+            raise ValueError("Invocation inputs must be a JSON object") from exc
+        if not isinstance(parameters, dict):
+            raise ValueError("Invocation inputs must be a JSON object")
+        if self.task_contract_json:
+            task = TaskSpec.parse(self.task_contract_json)
+            if (task.content_digest() != self.task_digest or task.skill_id != self.skill_id or task.revision != self.revision
+                    or task.canonical_bytes().decode() != self.task_contract_json):
+                raise ValueError("Invocation task companion mismatch")
+        elif self.task_digest:
+            raise ValueError("Invocation task digest lacks frozen bytes")
         for name in ("evidence_refs", "postconditions"):
             values = tuple(getattr(self, name))
             if any(not isinstance(item, str) or not item for item in values):
                 raise ValueError(f"Invalid invocation {name}")
             object.__setattr__(self, name, tuple(dict.fromkeys(values)))
+
+    @property
+    def observation_conditions(self) -> tuple[str, ...]:
+        task = TaskSpec.parse(self.task_contract_json) if self.task_contract_json else None
+        return tuple(dict.fromkeys((*self.postconditions, *(item.text for item in task.conditions)))) if task else self.postconditions
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "SkillInvocation":
@@ -163,7 +193,7 @@ class UserObservationRequest:
     def __post_init__(self) -> None:
         if (not isinstance(self.request_id, str) or not self.request_id or len(self.request_id) > 4096
                 or not isinstance(self.invocation, SkillInvocation)
-                or not isinstance(self.condition, str) or self.condition not in self.invocation.postconditions
+                or not isinstance(self.condition, str) or self.condition not in self.invocation.observation_conditions
                 or not isinstance(self.subject, str) or len(self.subject) > 4096):
             raise ValueError("Observation request must name one declared invocation condition")
 
@@ -217,6 +247,42 @@ class UserObservationResponse:
 
 
 @dataclass(frozen=True)
+class TaskCheckpoint:
+    """Host stage receipt: a past achievement, not a current-state observation."""
+
+    invocation_id: str
+    task_digest: str
+    subtask_id: str
+    condition_id: str
+    observation: PostconditionEvidence
+    verified_at: float
+    execution_ids: tuple[str, ...] = ()
+    run_ids: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if (self.observation.invocation_id != self.invocation_id or not self.task_digest
+                or not self.subtask_id or not self.condition_id or not self.execution_ids
+                or not self.observation.observed_at <= self.verified_at < self.observation.expires_at):
+            raise ValueError("Invalid task checkpoint receipt")
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> TaskCheckpoint:
+        return cls(**{**value, "observation": PostconditionEvidence.from_mapping(value["observation"]),
+            "execution_ids": tuple(value.get("execution_ids", ())), "run_ids": tuple(value.get("run_ids", ()))})
+
+
+@dataclass(frozen=True)
+class TaskRunAssociation:
+    """Host-owned join to a node run; episode availability remains unassessed until read."""
+
+    invocation_id: str
+    task_digest: str
+    subtask_id: str
+    execution_id: str
+    run_id: str
+
+
+@dataclass(frozen=True)
 class SkillOutcomeEvidence:
     """One terminal invocation with task conclusions separate from transport status."""
 
@@ -226,6 +292,8 @@ class SkillOutcomeEvidence:
     evidence_refs: tuple[str, ...] = ()
     side_effect_state: Literal["none", "committed", "partial", "unknown"] = "none"
     completed_at: float = field(default_factory=time.time)
+    checkpoints: tuple[TaskCheckpoint, ...] = ()
+    task_runs: tuple[TaskRunAssociation, ...] = ()
 
     def __post_init__(self) -> None:
         import math
@@ -238,6 +306,14 @@ class SkillOutcomeEvidence:
             raise ValueError("Invalid invocation completion time")
         object.__setattr__(self, "postconditions", tuple(self.postconditions))
         object.__setattr__(self, "evidence_refs", tuple(self.evidence_refs))
+        object.__setattr__(self, "checkpoints", tuple(self.checkpoints))
+        object.__setattr__(self, "task_runs", tuple(self.task_runs))
+        task = TaskSpec.parse(self.invocation.task_contract_json) if self.invocation.task_contract_json else None
+        nodes = {node.subtask_id for node in task.subtasks if node.kind != "group"} if task else set()
+        for item in self.task_runs:
+            if (item.invocation_id != self.invocation.invocation_id or item.task_digest != self.invocation.task_digest
+                    or item.subtask_id not in nodes or not item.execution_id or not item.run_id):
+                raise ValueError("Invalid host task/run association")
         seen: set[str] = set()
         for item in self.postconditions:
             if (item.invocation_id != self.invocation.invocation_id or item.scope != self.invocation.scope
@@ -246,10 +322,49 @@ class SkillOutcomeEvidence:
             seen.add(item.condition)
 
     @property
+    def checkpoints_verified(self) -> bool:
+        if not self.invocation.task_contract_json:
+            return True
+        task = TaskSpec.parse(self.invocation.task_contract_json)
+        mapped = {ref for node in task.subtasks if node.kind != "group" for ref in node.goal_clause_ids}
+        if not task.goal_validation.clauses or mapped != {item.clause_id for item in task.goal_validation.clauses}:
+            return False
+        declared = {(node.subtask_id, ref) for node in task.subtasks for ref in node.checkpoint_ids}
+        required = {key for key in declared if next(item for item in task.conditions if item.condition_id == key[1]).mandatory}
+        if any(node.kind in {"procedure", "recovery"} and not any(key[0] == node.subtask_id for key in required)
+               for node in task.subtasks):
+            return False
+        proofs = {}
+        for item in self.checkpoints:
+            key = (item.subtask_id, item.condition_id)
+            declaration = next((condition for condition in task.conditions if condition.condition_id == item.condition_id), None)
+            if (key not in declared or key in proofs or declaration is None
+                    or item.invocation_id != self.invocation.invocation_id or item.task_digest != self.invocation.task_digest
+                    or item.observation.scope != self.invocation.scope or item.observation.status != "satisfied"
+                    or item.observation.condition != declaration.text
+                    or item.observation.subject != task_condition_subject(task, self.invocation, declaration.role_id)
+                    or not item.observation.evidence_refs or set(item.observation.evidence_refs).intersection(self.invocation.evidence_refs)
+                    or item.observation.basis not in ({"native_measured"} if declaration.metric_required else {"native_measured", "user_observed"})
+                    or not self.invocation.started_at <= item.observation.observed_at <= item.verified_at <= self.completed_at):
+                return False
+            proofs[key] = item
+        if not required or not required <= proofs.keys():
+            return False
+        for node in task.subtasks:
+            current = [proofs[key].verified_at for key in required if key[0] == node.subtask_id]
+            from leapflow.domain.task import task_dependencies
+
+            for dependency in task_dependencies(task, node.subtask_id) if node.kind != "group" else ():
+                previous = [proofs[key].verified_at for key in required if key[0] == dependency]
+                if not previous or not current or max(previous) >= min(current):
+                    return False
+        return True
+
+    @property
     def task_status(self) -> PostconditionStatus:
-        if any(item.status == "violated" for item in self.postconditions):
+        if any(item.status == "violated" for item in (*self.postconditions, *(receipt.observation for receipt in self.checkpoints))):
             return "violated"
-        if (self.invocation.postconditions
+        if (self.invocation.postconditions and self.checkpoints_verified and self._terminal_conditions_complete()
                 and {item.condition for item in self.postconditions} == set(self.invocation.postconditions)
                 and all(item.status == "satisfied" for item in self.postconditions)):
             return "satisfied"
@@ -260,16 +375,34 @@ class SkillOutcomeEvidence:
         """Complete, current measured/human coverage, including negative conclusions."""
         return (self.task_status != "unknown"
                 and {item.condition for item in self.postconditions} == set(self.invocation.postconditions)
-                and self.side_effect_state not in ("partial", "unknown")
+                and self.side_effect_state not in ("partial", "unknown") and self._terminal_conditions_complete()
                 and all(item.status != "unknown" and item.basis in ("native_measured", "user_observed") and item.subject
                         and item.evidence_refs and not set(item.evidence_refs).intersection(self.invocation.evidence_refs)
                         and self.invocation.started_at <= item.observed_at <= self.completed_at < item.expires_at
-                        for item in self.postconditions))
+                        and self._terminal_contract_matches(item) for item in self.postconditions))
+
+    def _terminal_conditions_complete(self) -> bool:
+        if not self.invocation.task_contract_json:
+            return True
+        task = TaskSpec.parse(self.invocation.task_contract_json)
+        required = {item.text for item in task.conditions if item.scope == "terminal" and item.mandatory}
+        return bool(required) and required <= {item.condition for item in self.postconditions}
+
+    def _terminal_contract_matches(self, observation: PostconditionEvidence) -> bool:
+        if not self.invocation.task_contract_json:
+            return True
+        task = TaskSpec.parse(self.invocation.task_contract_json)
+        declarations = [item for item in task.conditions if item.scope == "terminal" and item.text == observation.condition]
+        return bool(declarations) and all(
+            observation.subject == task_condition_subject(task, self.invocation, item.role_id)
+            and (not item.metric_required or observation.basis == "native_measured") for item in declarations)
 
     @property
     def verified_success(self) -> bool:
+        task = TaskSpec.parse(self.invocation.task_contract_json) if self.invocation.task_contract_json else None
         return (self.terminal_status == "completed" and self.task_status == "satisfied"
-                and self.postconditions_verified)
+                and self.postconditions_verified and (task is None or not task.goal_source.confirmation_required
+                and task.goal_validation.status != "contradicted"))
 
     def to_dict(self) -> Dict[str, Any]:
         return {**asdict(self), "task_status": self.task_status, "verified_success": self.verified_success}
@@ -280,7 +413,21 @@ class SkillOutcomeEvidence:
         data["invocation"] = SkillInvocation.from_mapping(data["invocation"])
         data["postconditions"] = tuple(PostconditionEvidence.from_mapping(item) for item in data.get("postconditions", ()))
         data["evidence_refs"] = tuple(data.get("evidence_refs", ()))
+        data["checkpoints"] = tuple(TaskCheckpoint.from_mapping(item) for item in data.get("checkpoints", ()))
+        data["task_runs"] = tuple(TaskRunAssociation(**item) for item in data.get("task_runs", ()))
         return cls(**data)
+
+
+def task_condition_subject(task: TaskSpec, invocation: SkillInvocation, role_id: str) -> str:
+    """Resolve only the invocation's supplied selector, never historical scene identities."""
+    import json
+
+    if not role_id:
+        return task.task_id
+    role = next(item for item in task.roles if item.role_id == role_id)
+    value = json.loads(invocation.parameters_json).get(role.selector_input)
+    subject = value.get("subject", "") if isinstance(value, dict) else value
+    return subject if isinstance(subject, str) else ""
 
 
 @dataclass(frozen=True)

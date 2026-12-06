@@ -12,6 +12,7 @@ class ModelServicesPlugin:
     def __init__(self) -> None:
         self._behavior = ModelTools()
         self._scope: Any = None
+        self._evidence_deps: dict[str, Any] = {}
 
     @property
     def plugin_id(self) -> str:
@@ -23,7 +24,8 @@ class ModelServicesPlugin:
 
     @property
     def dependencies(self) -> list[str]:
-        return ["model_services", "settings", "model_approval_gate", "effect_scope"]
+        return ["model_services", "settings", "model_approval_gate", "effect_scope",
+                "artifact_store", "trajectory_store", "event_bus", "doc_store"]
 
     def bind_runtime(self, **deps: Any) -> None:
         if "model_services" in deps:
@@ -32,6 +34,18 @@ class ModelServicesPlugin:
             self._behavior.settings = deps["settings"]
         if "model_approval_gate" in deps:
             self._behavior.gate = deps["model_approval_gate"]
+        self._evidence_deps.update({key: value for key, value in deps.items()
+            if key in {"settings", "artifact_store", "trajectory_store", "event_bus", "doc_store"}})
+        evidence = self._evidence_deps
+        if all(evidence.get(key) is not None for key in ("settings", "artifact_store", "trajectory_store", "event_bus")):
+            from leapflow.learning.media_evidence import OwnedMediaEvidence
+            from leapflow.learning.media_source import MediaImportLimits
+
+            self._behavior.task_evidence_reader = OwnedMediaEvidence(evidence["artifact_store"], evidence["trajectory_store"],
+                evidence["event_bus"], evidence["settings"], max_manifest_bytes=MediaImportLimits.from_settings(evidence["settings"]).max_manifest_bytes,
+                revisions=evidence["doc_store"].revisions if evidence.get("doc_store") is not None else None)
+        else:
+            self._behavior.task_evidence_reader = None
         scope = deps.get("effect_scope")
         if scope is not None and scope is not self._scope:
             self._scope = scope

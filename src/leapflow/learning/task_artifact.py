@@ -1,0 +1,363 @@
+# Copyright (c) Alibaba, Inc. and its affiliates.
+"""Canonical task projections and narrow evidence access using existing owned stores."""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import fields, is_dataclass, replace
+from typing import Any, Callable, Literal, Protocol, get_origin, get_type_hints, runtime_checkable
+
+from leapflow.domain.demonstration import (
+    DemonstrationUnderstanding, EvidenceClaim, GoalClause, IntentCondition,
+    IntentSubtask, parse_evidence,
+)
+from leapflow.domain.events import RecordScope
+from leapflow.domain.task import (
+    TASK_FILENAME, TASK_SCHEMA, CapabilityAdvice, CapabilitySnapshot, GoalSource,
+    GoalValidation, ReferenceTrajectory, ReferenceTransition, TaskInput, TaskReference,
+    TaskRequirement, TaskRole, TaskSource, TaskSpec, TaskSubtask,
+)
+from leapflow.learning.document import (
+    ParameterDoc, SkillDocument, canonical_metadata, leapflow_metadata,
+)
+
+
+@runtime_checkable
+class TaskRevisionReader(Protocol):
+    def task_reference_lineage(self, task: TaskSpec, *, scope: RecordScope) -> tuple[TaskSpec, ...]: ...
+
+
+@runtime_checkable
+class TaskEvidenceReader(Protocol):
+    async def read_task_references(self, task: TaskSpec, *, scope: RecordScope,
+                                   trajectory_refs: tuple[str, ...], subtask_id: str,
+                                   reference_ids: tuple[str, ...], max_bytes: int) -> tuple[dict[str, Any], ...]: ...
+    async def verify_task_reference(self, task: TaskSpec, entry: Any, *, scope: RecordScope) -> None: ...
+
+
+def _reference_ids(values: tuple[str, ...], references: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(identity for value in values for identity in references[value]))
+
+
+def _map_strings(value: Any, transform: Callable[[str], str], references: dict[str, tuple[str, ...]]) -> Any:
+    if isinstance(value, str):
+        return transform(value)
+    if is_dataclass(value):
+        hints = get_type_hints(type(value))
+        return replace(value, **{field.name: _reference_ids(getattr(value, field.name), references)
+            if field.name == "evidence_refs" else _map_strings(getattr(value, field.name), transform, references)
+            for field in fields(value) if get_origin(hints[field.name]) is not Literal})
+    if isinstance(value, tuple):
+        return tuple(_map_strings(item, transform, references) for item in value)
+    return value
+
+
+def task_from_media(record: Any, request: Any, alignment: Any, *, lesson_ids: tuple[str, ...],
+                    portable: Callable[[str], str], skill_id: str, alias: str = "source-1") -> TaskSpec:
+    """Project inspected evidence, never use the skill title as the goal."""
+    understanding = parse_evidence(DemonstrationUnderstanding, record.manifest.understanding_json)
+    selected = tuple(item for item in understanding.lessons if item.lesson_id in lesson_ids)
+    selected_transitions = {ref for lesson in selected for ref in lesson.transition_ids}
+    # Keep prerequisite transitions as historical context; all evidence remains source qualified.
+    retained = {(item.artifact.artifact_id, item.source_interval, item.kind): item for item in record.manifest.artifacts}
+    # Identical bytes can occur at distinct PTS. Preserve every inspected occurrence.
+    ref_map = {view.evidence_ref: tuple(f"{alias}-ref-{index}" for index, item in enumerate(request.views, 1)
+        if item.evidence_ref == view.evidence_ref) for view in request.views}
+    role_map = {role.role_id: f"{alias}-{role.role_id}" for role in understanding.roles}
+    transition_map = {item.transition_id: f"{alias}-{item.transition_id}" for item in understanding.transitions}
+    identifiers = {**role_map, **transition_map}
+
+    def transform(text: str) -> str:
+        return identifiers.get(text, portable(text))
+
+    references = []
+    for index, view in enumerate(request.views, 1):
+        artifact = retained.get((view.evidence_ref, view.interval, view.kind))
+        if artifact is None:
+            raise ValueError("Inspected task reference lacks retained exact media")
+        references.append(TaskReference(f"{alias}-ref-{index}", alias, artifact.artifact.digest,
+            view.kind, view.interval, artifact.transformations or ("Derivative transformation metadata unavailable; not an original recording",)))
+    intent = understanding.task_intent[0] if understanding.task_intent else None
+    # Old understandings remain inspectable but cannot acquire assumed intent or readiness.
+    original = record.manifest.goal
+    goal = intent.task_goal if intent else original or (understanding.task_candidates[0].text
+        if understanding.task_candidates else understanding.summary)
+    kind = intent.input_kind if intent else "unspecified"
+    origin = "cli" if original else "video_inferred"
+    if kind == "learning_only":
+        goal = understanding.task_candidates[0].text if understanding.task_candidates else selected[0].description
+    clauses = tuple(_map_strings(item, transform, ref_map) for item in intent.clauses) if intent and kind == "task" else ()
+    statuses = {item.support for item in clauses}
+    status = "contradicted" if "contradicted" in statuses else "supported" if statuses == {"supported"} else "partial" if statuses - {"unassessed"} else "unassessed"
+    task_id = "task-" + hashlib.sha256(skill_id.encode()).hexdigest()
+    inputs = tuple(TaskInput(f"role_{index}", "selector", portable(role.description))
+                   for index, role in enumerate(understanding.roles, 1))
+    extra = tuple(dict.fromkeys(intent.required_runtime_inputs if intent else ()))
+    inputs += tuple(TaskInput(name, "requirement", "Resolve from user requirements and current declared capabilities")
+                    for name in extra if name not in {item.name for item in inputs})
+    roles = tuple(TaskRole(role_map[role.role_id], portable(role.description), alias, inputs[index].name)
+                  for index, role in enumerate(understanding.roles))
+    conditions = tuple(replace(item, role_id=role_map.get(item.role_id, item.role_id), text=portable(item.text))
+                       for item in intent.conditions) if intent else tuple(
+        IntentCondition(f"{scope}-{index}", portable(text), "", scope)
+        for scope, values in (("initial", tuple(dict.fromkeys(value for lesson in selected for value in lesson.preconditions))),
+                              ("terminal", tuple(dict.fromkeys(value for lesson in selected for value in lesson.postconditions))))
+        for index, text in enumerate(values, 1))
+    leaves = intent.subtasks if intent and intent.subtasks else tuple(IntentSubtask(
+        f"lesson-{index}", "", (), lesson.kind, portable(lesson.description), (lesson.lesson_id,))
+        for index, lesson in enumerate(selected, 1) if lesson.kind != "constraint")
+    lesson_map = {item.lesson_id: item for item in selected}
+    subtasks = []
+    for node in leaves:
+        if not set(node.lesson_ids) <= lesson_map.keys():
+            raise ValueError("Task subtask exceeds selected supported lessons")
+        lessons = [lesson_map[ref] for ref in node.lesson_ids]
+        subtasks.append(TaskSubtask(node.subtask_id, node.parent_id or task_id, node.depends_on,
+            node.kind, portable(node.intent), tuple(portable(step) for lesson in lessons for step in lesson.procedure),
+            tuple(dict.fromkeys(transition_map[ref] for lesson in lessons for ref in lesson.transition_ids)),
+            node.checkpoint_ids, node.required_inputs,
+            _reference_ids(tuple(ref for lesson in lessons for ref in lesson.evidence_refs), ref_map),
+            node.goal_clause_ids))
+    if not subtasks:
+        subtasks.append(TaskSubtask("observe", task_id, (), "observation", portable(goal)))
+    requirements = [TaskRequirement(f"constraint-{index}", portable(lesson.description), "constraint", "none",
+                    EvidenceClaim(portable(lesson.description), "inferred", _reference_ids(lesson.evidence_refs, ref_map)))
+                    for index, lesson in enumerate(selected, 1) if lesson.kind == "constraint"]
+    unknowns = tuple(dict.fromkeys((*understanding.unknowns, *alignment.remaining_questions,
+                                   *(value for lesson in selected for value in lesson.uncertainties),
+                                   *(value for transition in understanding.transitions
+                                     if transition.transition_id in selected_transitions for value in transition.uncertainties),
+                                   *(value for match in alignment.matches if match.transition_id in selected_transitions
+                                     for value in (*match.adaptations, *match.unresolved_requirements)))))
+    requirements.extend(TaskRequirement(f"gap-{index}", portable(text), "historical_gap", task_id,
+                                        EvidenceClaim(portable(text), "unknown")) for index, text in enumerate(unknowns, 1))
+    if not intent or kind != "task":
+        requirements.append(TaskRequirement("confirm-intent", "Confirm physical task intent before execution",
+            "runtime_unknown", task_id, EvidenceClaim("Physical task intent is unconfirmed", "unknown")))
+    advice = _capability_advice(request, alignment, selected_transitions, transition_map, portable)
+    task = TaskSpec(TASK_SCHEMA, task_id, skill_id, 1, intent.task_type if intent else "unassessed", portable(goal),
+        GoalSource(origin, "intent-1", kind, kind != "task"),
+        GoalValidation(status, clauses, tuple(portable(value) for value in intent.questions) if intent else ()),
+        tuple(subtasks), roles, inputs, conditions, tuple(requirements),
+        (TaskSource(alias, record.manifest.source_digest, understanding.source_interval,
+            tuple(dict.fromkeys((*understanding.inspected_intervals, *(view.interval for view in request.views)))),
+                        understanding.omitted_intervals, tuple(portable(value) for value in record.manifest.limitations)),),
+        tuple(references), ReferenceTrajectory(transitions=tuple(ReferenceTransition(alias, _map_strings(item, transform, ref_map))
+            for item in understanding.transitions)), CapabilitySnapshot(advice))
+    task.canonical_bytes()
+    return task
+
+
+def _capability_advice(request: Any, alignment: Any, selected_transitions: set[str],
+                       transition_map: dict[str, str], portable: Callable[[str], str]) -> tuple[CapabilityAdvice, ...]:
+    capabilities = {item.reference: item for item in request.topology.capabilities}
+    return tuple(CapabilityAdvice(transition_map[match.transition_id], match.status,
+        tuple(portable(capabilities[ref].tool_id + (" / " + capabilities[ref].skill_id + "@" +
+              str(json.loads(capabilities[ref].declaration_json).get("version", "unknown"))
+              if capabilities[ref].skill_id else "")) for ref in match.capability_chain),
+        tuple(portable(capabilities[ref].declaration_json)
+              for ref in dict.fromkeys((*match.capability_chain, *match.required_observations))),
+        tuple(portable(value) for value in match.expected_conditions),
+        tuple(portable(value) for value in (*match.adaptations, *match.unresolved_requirements)),
+        tuple(portable(capabilities[ref].tool_id) for ref in match.required_observations),
+        tuple(portable(value) for value in match.verification_conditions))
+        for match in alignment.matches if match.transition_id in selected_transitions)
+
+
+def supplemental_task(base: TaskSpec, evidence: TaskSpec, *, revision: int) -> TaskSpec:
+    """Add historical knowledge without changing the root intent or required execution stages."""
+    prefix = evidence.sources[0].alias + "-"
+    notes = tuple(TaskSubtask(prefix + "note-" + str(index), base.task_id, (), "observation",
+        "Supplemental historical lesson (not an executable replacement): " + node.intent,
+        transition_ids=node.transition_ids, evidence_refs=node.evidence_refs)
+        for index, node in enumerate(evidence.subtasks, 1) if node.kind != "group")
+    requirements = tuple(replace(item, requirement_id=prefix + item.requirement_id, blocking_scope="none")
+        for item in evidence.requirements if item.requirement_id != "confirm-intent")
+    inputs = tuple(replace(item, name=prefix + item.name, required=False) for item in evidence.inputs)
+    roles = tuple(replace(role, selector_input=prefix + role.selector_input) for role in evidence.roles)
+    result = replace(base, revision=revision, subtasks=(*base.subtasks, *notes),
+        roles=(*base.roles, *roles), inputs=(*base.inputs, *inputs),
+        requirements=(*base.requirements, *requirements), sources=(*base.sources, *evidence.sources),
+        references=(*base.references, *evidence.references),
+        reference_trajectory=ReferenceTrajectory(transitions=(*base.reference_trajectory.transitions,
+            *evidence.reference_trajectory.transitions)),
+        capability_snapshot=CapabilitySnapshot((*base.capability_snapshot.references, *evidence.capability_snapshot.references)))
+    result.canonical_bytes()
+    return result
+
+
+def compose_tasks(tasks: tuple[TaskSpec, ...], *, skill_id: str) -> TaskSpec:
+    """Combine independently qualified source clocks/roles without inferred identity."""
+    if not tasks:
+        raise ValueError("No task sources")
+    first = tasks[0]
+    task_id = "task-" + hashlib.sha256(skill_id.encode()).hexdigest()
+    nodes, inputs, conditions, requirements = [], [], [], []
+    for index, task in enumerate(tasks, 1):
+        task.canonical_bytes()
+        prefix = f"source-{index}-"
+        mapping = {node.subtask_id: prefix + node.subtask_id for node in task.subtasks}
+        mapping.update({item.name: prefix + item.name for item in task.inputs})
+        mapping.update({item.condition_id: prefix + item.condition_id for item in task.conditions})
+        mapping.update({item.requirement_id: prefix + item.requirement_id for item in task.requirements})
+        mapping[task.task_id] = task_id
+        nodes.extend(replace(node, subtask_id=mapping[node.subtask_id], parent_id=mapping[node.parent_id],
+            depends_on=tuple(mapping[ref] for ref in node.depends_on),
+            checkpoint_ids=tuple(mapping[ref] for ref in node.checkpoint_ids),
+            required_inputs=tuple(mapping[ref] for ref in node.required_inputs)) for node in task.subtasks)
+        inputs.extend(replace(item, name=mapping[item.name]) for item in task.inputs)
+        conditions.extend(replace(item, condition_id=mapping[item.condition_id], text=f"Source {index}: " + item.text)
+                          for item in task.conditions)
+        requirements.extend(replace(item, requirement_id=mapping[item.requirement_id],
+            blocking_scope=mapping.get(item.blocking_scope, item.blocking_scope)) for item in task.requirements)
+    # Selection of independent lessons does not establish a cross-source physical sequence.
+    if any((item.task_goal, item.task_type, item.goal_source.input_kind) != (
+            first.task_goal, first.task_type, first.goal_source.input_kind) for item in tasks):
+        raise ValueError("Composed task goals differ; clarify the intended root task")
+    validation = _compose_goal_validation(tasks)
+    if len(tasks) > 1:
+        requirements.append(TaskRequirement("composition-review", "Review the joint task order, role identity and "
+            "clause-to-stage correspondence before physical execution", "runtime_unknown", task_id,
+            EvidenceClaim("Independent source clocks do not establish one executable sequence", "unknown")))
+    roles = tuple(replace(role, selector_input=f"source-{index}-" + role.selector_input)
+                  for index, task in enumerate(tasks, 1) for role in task.roles)
+    result = replace(first, task_id=task_id, skill_id=skill_id, goal_validation=validation,
+        subtasks=tuple(nodes), roles=roles, inputs=tuple(inputs), conditions=tuple(conditions), requirements=tuple(requirements),
+        sources=tuple(source for task in tasks for source in task.sources),
+        references=tuple(ref for task in tasks for ref in task.references),
+        reference_trajectory=ReferenceTrajectory(transitions=tuple(item for task in tasks for item in task.reference_trajectory.transitions)),
+        capability_snapshot=CapabilitySnapshot(tuple(item for task in tasks for item in task.capability_snapshot.references)))
+    result.canonical_bytes()
+    return result
+
+
+def _compose_goal_validation(tasks: tuple[TaskSpec, ...]) -> GoalValidation:
+    """Retain every source-qualified clause claim; never let the first source grade the rest."""
+    first = tasks[0].goal_validation
+
+    def signature(clause: GoalClause) -> tuple[str, str, int, int]:
+        return clause.clause_id, clause.text, clause.source_start, clause.source_end
+
+    if any(tuple(map(signature, task.goal_validation.clauses)) != tuple(map(signature, first.clauses)) for task in tasks):
+        raise ValueError("Composed goal clauses differ; clarify intent instead of narrowing it")
+    if len(tasks) == 1:
+        return first
+    clauses = []
+    for index, clause in enumerate(first.clauses):
+        values = [task.goal_validation.clauses[index] for task in tasks]
+        statuses = {value.support for value in values}
+        status = ("contradicted" if "contradicted" in statuses else "supported" if statuses == {"supported"}
+                  else "partial" if statuses - {"unassessed"} else "unassessed")
+        refs = tuple(dict.fromkeys(ref for value in values for ref in value.claim.evidence_refs))
+        basis = "unknown" if not refs else "inferred" if any(value.claim.basis != "observed" for value in values) else "observed"
+        text = "; ".join("/".join(source.alias for source in task.sources) + ": " + value.claim.text
+                         for task, value in zip(tasks, values))
+        clauses.append(replace(clause, support=status, claim=EvidenceClaim(text, basis, refs)))
+    statuses = {clause.support for clause in clauses}
+    status = ("contradicted" if "contradicted" in statuses else "supported" if statuses == {"supported"}
+              else "partial" if statuses - {"unassessed"} else "unassessed")
+    return GoalValidation(status, tuple(clauses), tuple(dict.fromkeys(question for task in tasks
+        for question in task.goal_validation.questions)))
+
+
+def project_task(doc: SkillDocument, task: TaskSpec) -> SkillDocument:
+    """Both published files are projections of the same validated contract."""
+    content = task.canonical_bytes()
+    metadata = canonical_metadata(doc.metadata, task_schema=TASK_SCHEMA, task_type=task.task_type,
+        task_goal=task.task_goal, skill_id=task.skill_id, revision=task.revision,
+        task_contract={"path": TASK_FILENAME, "sha256": hashlib.sha256(content).hexdigest()})
+    guidance = []
+    cards = tuple(dict.fromkeys(json.loads(declaration).get("card", "")
+        for advice in task.capability_snapshot.references for declaration in advice.declarations))
+    guidance.extend("Advisory only: " + card for card in cards if isinstance(card, str) and card)
+    guidance.append("Historical correspondence grants no approval or motion permission; obtain fresh current grounding and authoritative planning.")
+    for advice in task.capability_snapshot.references:
+        label = "transition " + advice.transition_id
+        if advice.chain:
+            guidance.append(f"Advisory chain for {label} ({advice.status}): " + " → ".join(advice.chain)
+                + ". Re-resolve current full argument schemas, fresh bindings and governance before use.")
+        guidance.extend(f"Before {label}, establish the aligned starting condition from fresh current evidence: " + text
+                        for text in advice.prerequisites)
+        guidance.extend(f"Required runtime observation for {label}: " + text for text in advice.observations)
+        guidance.extend(f"Verification obligation for {label}: " + text
+                        + ". Historical states and tool success cannot satisfy this check." for text in advice.verification)
+        guidance.extend(f"Unresolved runtime requirement for {label}: " + text for text in advice.gaps)
+        for declaration in advice.declarations:
+            declared = json.loads(declaration)
+            restrictions = {key: declared[key] for key in (
+                "requires", "effect", "leased", "motion_allowed", "consent", "region", "provides", "provides_when")
+                if declared.get(key) is not None}
+            guidance.append(f"Declared contract for {label}: " + json.dumps(restrictions, ensure_ascii=False, sort_keys=True)
+                            + ". Advisory only; recheck current applicability and governance.")
+    return replace(doc, description=task.task_goal, goal=task.task_goal, metadata=metadata,
+        capability_guidance=list(dict.fromkeys(guidance)),
+        instructions=[f"[{node.subtask_id}] {node.intent}\nParent: {node.parent_id}; after: {', '.join(node.depends_on) or 'none'}; kind: {node.kind}."
+                      + ("\n" + "\n".join(node.procedure) if node.procedure else "\nProcedure unresolved; do not invent historical mechanics.")
+                      for node in task.subtasks],
+        parameters=[ParameterDoc(item.name, item.type, item.required, description=item.description) for item in task.inputs],
+        preconditions=[item.text for item in task.conditions if item.scope == "initial"],
+        postconditions=[item.text for item in task.conditions if item.scope == "terminal"]
+                       or ["Task postconditions are unknown; obtain the smallest useful observation or user confirmation"],
+        constraints=[item.text for item in task.requirements if item.category == "constraint"],
+        unresolved_requirements=[item.text for item in task.requirements if item.category != "constraint"],
+        checkpoints=[f"{item.condition_id}: {item.text}; subject={item.role_id or 'task'}; mandatory={item.mandatory}; metric={item.metric_required}"
+                     for item in task.conditions if item.scope == "checkpoint"],
+        references=[f"{item.ref_id}: historical {item.kind}, {item.source_alias}, source PTS {item.interval.start_s}–{item.interval.end_s}s"
+                    for item in task.references] + [
+            f"Historical transition {item.transition.transition_id} ({item.source_alias}, source PTS "
+            f"{item.transition.interval.start_s}–{item.transition.interval.end_s}s): "
+            + "Before: " + "; ".join(claim.text + " [" + claim.basis + "]" for claim in item.transition.before)
+            + ". After: " + "; ".join(claim.text + " [" + claim.basis + "]" for claim in item.transition.after)
+            + ". Action: " + item.transition.action.text + " [" + item.transition.action.basis + "]"
+            + ". Effect: " + item.transition.effect.text + " [" + item.transition.effect.basis + "]"
+            for item in task.reference_trajectory.transitions])
+
+
+def validate_pair(doc: SkillDocument, companion: bytes | None) -> TaskSpec | None:
+    owned = leapflow_metadata(doc.metadata)
+    if "task_contract" not in owned:
+        if companion is not None:
+            raise ValueError("Undeclared task companion")
+        return None
+    declaration = owned["task_contract"]
+    if (not isinstance(declaration, dict) or set(declaration) != {"path", "sha256"}
+            or declaration.get("path") != TASK_FILENAME or companion is None
+            or hashlib.sha256(companion).hexdigest() != declaration.get("sha256")):
+        raise ValueError("Declared task companion is missing or fails digest validation; restore the accepted pair")
+    task = TaskSpec.parse(companion)
+    if companion != task.canonical_bytes():
+        raise ValueError("Task companion must use canonical bytes; regenerate the reviewed pair")
+    if task.skill_id != owned.get("skill_id") or task.revision != owned.get("revision"):
+        raise ValueError("Task companion identity/revision mismatch")
+    projected = project_task(doc, task)
+    for field in ("goal", "description", "instructions", "parameters", "preconditions", "postconditions",
+                  "constraints", "unresolved_requirements", "checkpoints", "references", "capability_guidance"):
+        if getattr(doc, field) != getattr(projected, field):
+            raise ValueError(f"Markdown {field} differs from validated task projection")
+    if any(owned.get(key) != projected.metadata["leapflow"][key] for key in ("task_schema", "task_type", "task_goal")):
+        raise ValueError("Markdown task metadata differs from companion")
+    return task
+
+
+def reference_bindings(task: TaskSpec, records: tuple[Any, ...]) -> str:
+    """Private bindings in an existing owned manifest, keyed by exact task digest."""
+    bindings = {}
+    for ref in task.references:
+        source = next(item for item in task.sources if item.alias == ref.source_alias)
+        candidates = [(record, artifact) for record in records for artifact in record.manifest.artifacts
+                      if record.manifest.source_digest == source.sha256
+                      and artifact.artifact.digest == ref.sha256 and artifact.source_interval == ref.interval]
+        if not candidates:
+            raise ValueError("Task reference lacks owned private binding")
+        record, artifact = candidates[0]
+        bindings[ref.ref_id] = {"trajectory_id": record.trajectory_id, "label": artifact.label,
+            "sha256": ref.sha256, "interval": {"start_s": ref.interval.start_s, "end_s": ref.interval.end_s}}
+    return json.dumps({task.content_digest(): {"task": task.canonical_bytes().decode(), "references": bindings}},
+                      sort_keys=True, separators=(",", ":"))
+
+
+def merge_bindings(previous: str, addition: str) -> str:
+    old, new = json.loads(previous or "{}"), json.loads(addition)
+    if any(key in old and old[key] != value for key, value in new.items()):
+        raise ValueError("Task publication binding cannot change")
+    return json.dumps({**old, **new}, sort_keys=True, separators=(",", ":"))

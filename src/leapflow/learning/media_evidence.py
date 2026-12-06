@@ -23,6 +23,7 @@ from leapflow.domain.events import DEMONSTRATION_ASSESSED, DEMONSTRATION_IMPORTE
 from leapflow.domain.trajectory import Episode, SemanticAction, Trajectory
 from leapflow.evolution.artifact_store import ArtifactRef, ContentAddressedArtifactStore
 from leapflow.learning.media_source import AcquiredMedia, AcquisitionFact, MediaImportLimits, MediaSourceError, _approve, _caller
+from leapflow.learning.task_artifact import TaskRevisionReader
 from leapflow.perception.video.media import MediaMetadata
 from leapflow.security.actions import ActionDescriptor, ActionEffect, ActionKind
 from leapflow.monitor.signal_noise import SignalNoiseConfig, SignalNoiseGate
@@ -36,6 +37,7 @@ class RetainedMediaEvidence:
     source_interval: SourceInterval
     source_time_origin_s: float
     kind: str
+    transformations: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -61,6 +63,7 @@ class MediaAnalysisManifest:
     model_provenance_json: str = ""
     alignment_context_json: str = ""
     collections_json: str = ""
+    task_bindings_json: str = ""
 
 
 @dataclass(frozen=True)
@@ -86,7 +89,8 @@ class MediaEvidenceRepository(Protocol):
     async def checkpoint(self, previous: MediaCheckpoint, manifest: MediaAnalysisManifest,
                          *, stage: str) -> MediaCheckpoint: ...
     async def retain_derived(self, previous: MediaCheckpoint, *, label: str, content: bytes,
-                             interval: SourceInterval, origin_s: float, kind: str, mime: str) -> MediaCheckpoint: ...
+                             interval: SourceInterval, origin_s: float, kind: str, mime: str,
+                             transformations: tuple[str, ...] = ()) -> MediaCheckpoint: ...
     async def admit(self, event_type: str, value: dict[str, Any], *, scope: RecordScope,
                     dedup_key: str) -> RecordAdmission: ...
     async def interrupt(self, record: MediaCheckpoint) -> None: ...
@@ -126,12 +130,14 @@ async def _settle_task(task: asyncio.Task[Any]) -> Any:
 
 class OwnedMediaEvidence:
     def __init__(self, artifacts: ContentAddressedArtifactStore, trajectories: TrajectoryStore,
-                 signals: RecordSignalPort, settings: Any, *, max_manifest_bytes: int = 524288) -> None:
+                 signals: RecordSignalPort, settings: Any, *, max_manifest_bytes: int = 524288,
+                 revisions: TaskRevisionReader | None = None) -> None:
         self.artifacts = artifacts
         self.trajectories = trajectories
         self.signals = signals
         self.settings = settings
         self.max_manifest_bytes = max_manifest_bytes
+        self.revisions = revisions
         self.limits = MediaImportLimits.from_settings(settings)
 
     def _scope(self, scope: RecordScope) -> None:
@@ -147,7 +153,7 @@ class OwnedMediaEvidence:
         return "media-" + hashlib.sha256(json.dumps(basis, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
     async def consent(self, scope: RecordScope, *, size: int) -> None:
-        """Revalidate retention in the active route; ordinary grants avoid re-prompts."""
+        """Record retention in the active route; requested retention is policy-allowed and audited."""
         self._scope(scope)
         context = _caller(scope)
         await _approve(context, ActionDescriptor(
@@ -158,7 +164,7 @@ class OwnedMediaEvidence:
             resource=f"demonstration-evidence:{scope.profile_id}/{scope.workspace_id}/{scope.session_id}",
             session_id=scope.session_id, turn_id=context.task_id,
             metadata={"platform": "demonstration_evidence", "sensitivity_category": "cache_sensitive",
-                      "bytes": size, "syncable": False, "historical": True},
+                      "bytes": size, "syncable": False, "historical": True, "retention_only": True},
         ))
 
     async def admit(self, event_type: str, value: dict[str, Any], *, scope: RecordScope,
@@ -224,6 +230,11 @@ class OwnedMediaEvidence:
             raise
 
     def _put_manifest(self, manifest: MediaAnalysisManifest) -> ArtifactRef:
+        from leapflow.domain.task import TaskSpec
+
+        for entry in json.loads(manifest.task_bindings_json or "{}").values():
+            task = TaskSpec.parse(entry["task"])
+            self.artifacts.put_bytes(task.canonical_bytes(), media_type="application/json", privacy_class="private")
         encoded = evidence_json(manifest).encode()
         if len(encoded) > self.max_manifest_bytes:
             raise MediaSourceError("evidence_budget_exceeded", "Analysis manifest exceeds its configured byte budget")
@@ -302,6 +313,7 @@ class OwnedMediaEvidence:
             if request.understanding != parse_evidence(DemonstrationUnderstanding, manifest.understanding_json):
                 raise MediaSourceError("evidence_changed", "Alignment context changed historical understanding")
             validate_alignment(request, parse_evidence(FlowAlignment, manifest.alignment_json))
+        await self._validate_task_bindings(previous.manifest, manifest)
         self._validate_contribution(previous.manifest, manifest)
         if manifest.collections_json or previous.manifest.collections_json:
             self._validate_collections(previous.manifest, manifest)
@@ -317,6 +329,143 @@ class OwnedMediaEvidence:
         if not committed:
             raise MediaSourceError("evidence_changed", "A concurrent import changed this checkpoint; reload or retry")
         return result
+
+    async def _validate_task_bindings(self, previous: MediaAnalysisManifest, manifest: MediaAnalysisManifest) -> None:
+        from leapflow.domain.task import TaskSpec
+
+        try:
+            old = json.loads(previous.task_bindings_json or "{}")
+            bindings = json.loads(manifest.task_bindings_json or "{}")
+            if not isinstance(bindings, dict) or any(bindings.get(key) != value for key, value in old.items()):
+                raise ValueError("Publication bindings are immutable")
+            for digest, entry in bindings.items():
+                task = TaskSpec.parse(entry["task"])
+                if digest != task.content_digest() or set(entry["references"]) != {ref.ref_id for ref in task.references}:
+                    raise ValueError("Publication identity/references differ")
+                for ref in task.references:
+                    binding = entry["references"][ref.ref_id]
+                    owned = manifest if binding["trajectory_id"] == manifest.trajectory_id else (
+                        await self.load(binding["trajectory_id"], scope=manifest.scope)).manifest
+                    source = next(item for item in task.sources if item.alias == ref.source_alias)
+                    views = [item for item in owned.artifacts if item.label == binding["label"]]
+                    if (owned.source_digest != source.sha256 or len(views) != 1
+                            or views[0].artifact.digest != ref.sha256 or views[0].source_interval != ref.interval
+                            or binding["sha256"] != ref.sha256 or binding["interval"] != asdict(ref.interval)):
+                        raise ValueError("Reference differs from admitted owned bytes")
+        except (ValueError, TypeError, KeyError, StopIteration) as exc:
+            raise MediaSourceError("evidence_changed", "Task publication bindings are invalid or changed") from exc
+
+    async def read_task_references(self, task: Any, *, scope: RecordScope,
+                                   trajectory_refs: tuple[str, ...], subtask_id: str,
+                                   reference_ids: tuple[str, ...], max_bytes: int) -> tuple[dict[str, Any], ...]:
+        """Resolve only caller-owned frozen logical handles; this grants no egress."""
+        from leapflow.cache.manager import CacheManager
+
+        self._scope(scope)
+        task.canonical_bytes()
+        node = next((item for item in task.subtasks if item.subtask_id == subtask_id), None)
+        if (node is None or not reference_ids or len(set(reference_ids)) != len(reference_ids)
+                or len(reference_ids) > 4 or not 0 < max_bytes <= self.limits.max_frame_bytes * 4):
+            raise MediaSourceError("invalid_request", "Choose a valid subtask and at most four bounded references")
+        allowed = set(node.evidence_refs)
+        for transition in task.reference_trajectory.transitions:
+            if transition.transition.transition_id in node.transition_ids:
+                allowed.update(transition.transition.evidence_refs)
+        if not set(reference_ids) <= allowed:
+            raise MediaSourceError("evidence_unavailable", "References are not associated with the requested subtask")
+        publications = (task,)
+        if isinstance(self.revisions, TaskRevisionReader):
+            publications += await asyncio.to_thread(self.revisions.task_reference_lineage, task, scope=scope)
+        receipt = None
+        for identity in trajectory_refs[:self.limits.max_sources]:
+            checkpoint = await self.load(identity, scope=scope)
+            bindings = json.loads(checkpoint.manifest.task_bindings_json or "{}")
+            for publication in publications:
+                if publication.sources != task.sources or publication.references != task.references:
+                    continue
+                candidate = bindings.get(publication.content_digest())
+                if candidate and candidate["task"].encode() == publication.canonical_bytes():
+                    receipt = candidate
+                    break
+            if receipt:
+                break
+        if receipt is None:
+            raise MediaSourceError("evidence_unavailable", "No exact task publication in this caller's scope; re-admit the source")
+        cache = CacheManager(self.settings.profile_layout.cache, profile_id=self.settings.profile)
+        entries = []
+        result = []
+        remaining = max_bytes
+
+        async def materialize() -> None:
+            nonlocal remaining
+            for identity in reference_ids:
+                ref = next(item for item in task.references if item.ref_id == identity)
+                binding = receipt["references"][identity]
+                owned = await self.load(binding["trajectory_id"], scope=scope)
+                view = next(item for item in owned.manifest.artifacts if item.label == binding["label"])
+                if view.artifact.digest != ref.sha256 or view.source_interval != ref.interval:
+                    raise MediaSourceError("evidence_changed", "Historical reference binding no longer matches")
+                content = await self.read(owned, binding["label"], max_bytes=remaining)
+                remaining -= len(content)
+                metadata = {"task_digest": task.content_digest(), "ref_id": identity,
+                    "trajectory_id": owned.trajectory_id, "label": binding["label"]}
+
+                def persist() -> Any:
+                    entry = cache.persist_session_content(content,
+                        workspace_id=scope.workspace_id, session_id=scope.session_id, category="media_learning",
+                        source="demonstration", suffix=".jpg" if ref.kind == "image" else ".mp4",
+                        expires_at=time.time() + self.limits.temporary_ttl_s,
+                        monotonic_deadline=time.monotonic() + self.limits.temporary_ttl_s,
+                        max_session_bytes=self.limits.max_bytes,
+                        metadata={"task_reference": metadata, "record": {"value": {"historical": True,
+                            "kind": ref.kind, "task_digest": task.content_digest(), "source_pts": asdict(ref.interval)}}})
+                    # Capture ownership in the worker before a cancelled await can lose its result.
+                    entries.append(entry)
+                    return entry
+
+                entry = await _settle_io(persist)
+                result.append({"ref_id": identity, "historical": True, "task_digest": task.content_digest(),
+                    "source_alias": ref.source_alias, "source_pts": asdict(ref.interval), "sha256": ref.sha256,
+                    "transformations": list(ref.transformations), "mime": view.artifact.media_type,
+                    "artifact_id": entry.entry_id, "egress_authorized": False})
+
+        def discard() -> None:
+            import logging
+
+            for entry in reversed(entries):
+                try:
+                    cache.discard_session_content(entry)
+                except (OSError, ValueError):
+                    logging.getLogger(__name__).warning("Historical reference cleanup failed; TTL still applies", exc_info=True)
+
+        completed = False
+        try:
+            await materialize()
+            references = tuple(result)
+            completed = True
+            return references
+        finally:
+            if not completed:
+                await _settle_io(discard)
+
+    async def verify_task_reference(self, task: Any, entry: Any, *, scope: RecordScope) -> None:
+        """Revalidate admitted source ownership/retention at consultation time, not just cache TTL."""
+        self._scope(scope)
+        binding = entry.metadata.get("task_reference")
+        if (not isinstance(binding, dict) or binding.get("task_digest") != task.content_digest()
+                or entry.profile_id != scope.profile_id or entry.workspace_id != scope.workspace_id
+                or entry.session_id != scope.session_id):
+            raise MediaSourceError("evidence_unavailable", "Historical cache handle differs from this frozen task/caller")
+        ref = next((item for item in task.references if item.ref_id == binding.get("ref_id")), None)
+        if ref is None:
+            raise MediaSourceError("evidence_unavailable", "Historical cache handle is not a frozen logical reference")
+        owned = await self.load(binding.get("trajectory_id", ""), scope=scope)
+        view = next((item for item in owned.manifest.artifacts if item.label == binding.get("label")), None)
+        source = next(item for item in task.sources if item.alias == ref.source_alias)
+        if (view is None or owned.manifest.source_digest != source.sha256 or view.artifact.digest != ref.sha256
+                or view.source_interval != ref.interval or (view.transformations and view.transformations != ref.transformations)
+                or entry.content_hash != ref.sha256):
+            raise MediaSourceError("evidence_changed", "Historical source or derivative binding changed")
 
     @staticmethod
     def _validate_contribution(previous: MediaAnalysisManifest, manifest: MediaAnalysisManifest) -> None:
@@ -387,7 +536,8 @@ class OwnedMediaEvidence:
             raise MediaSourceError("evidence_changed", "Collection receipt is invalid or changed; reload owned evidence") from exc
 
     async def retain_derived(self, previous: MediaCheckpoint, *, label: str, content: bytes,
-                             interval: SourceInterval, origin_s: float, kind: str, mime: str) -> MediaCheckpoint:
+                             interval: SourceInterval, origin_s: float, kind: str, mime: str,
+                             transformations: tuple[str, ...] = ()) -> MediaCheckpoint:
         """Retain only bounded decoded historical views under the source consent."""
         self._scope(previous.manifest.scope)
         if (not content or not label or not previous.manifest.source_interval.contains(interval)
@@ -403,7 +553,7 @@ class OwnedMediaEvidence:
                 or any(item.label == label for item in previous.manifest.artifacts)):
             raise MediaSourceError("evidence_budget_exceeded", "Derived evidence exceeds retained view/byte limits or reuses a label")
         ref = await _settle_io(self.artifacts.put_bytes, content, media_type=mime, privacy_class="private")
-        item = RetainedMediaEvidence(label, ref, interval, origin_s, kind)
+        item = RetainedMediaEvidence(label, ref, interval, origin_s, kind, transformations)
         return await self.checkpoint(previous, replace(previous.manifest,
             artifacts=(*previous.manifest.artifacts, item)), stage="materialized")
 

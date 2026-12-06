@@ -327,6 +327,23 @@ TTL/quota/media/cleanup and is read per export; frame-sharing switch changes sti
 The Context owns the sink's EffectScope and closes it in both runtime modes. Cancellation
 suppresses references and schedules cleanup for disk work that cannot be preempted.
 
+Task-aware learned skills declare `metadata.leapflow.task_contract` with `path: task.json`
+and its exact SHA-256. The companion is a bounded descriptive `leapflow.task.v1`
+contract, not an executable TaskGraph. Activation freezes the validated Markdown/JSON
+pair under the existing revision lock; legacy documents without the declaration remain
+unassessed, and a missing or mismatched declared companion fails closed.
+`media_learning.skill_reference(task_digest, subtask_id, reference_ids, max_bytes)` reads
+one to four caller-owned historical handles through the runtime-checkable
+`learning.task_artifact.TaskEvidenceReader` Protocol. The plugin obtains owned-store
+services through `bind_runtime`, uses the existing acquisition deadline, and registers
+cancellation/cache cleanup with `effect_scope`. No private locator, current-state proof,
+sharing permission, or model-egress grant is supplied by a logical handle or digest.
+Cancelled tools may retain a confirmed native run through
+`tools.execution_context.note_cancellation(note, run_id=...)`; the ordinary dispatcher
+consumes this evidence once into the existing ledger's `run_ids` and readable notes.
+Task outcomes join only caller-bound, eligible subtask records. A confirmed run or
+controlled stop never supplies a successful-task label or checkpoint verification.
+
 `ServiceSpec`, `ServiceLimits`, and `StructuredResult` are immutable. Expected refusals
 use mutable `ServiceError` carrying a frozen `ServiceFailure`; tool adapters convert them
 into the existing typed failure/recovery boundary. Never execute generated tool calls.
@@ -345,6 +362,11 @@ in `dependencies` and accepts them through `bind_runtime`, without capturing glo
 settings or opening clients at import time. Use the existing wrapper in
 `plugins/tool_plugins/model_services.py` as a reference: domain behavior lives in
 `tools/model_tools.py`; publication and cleanup belong to the plugin wrapper.
+The built-in wrapper also accepts `artifact_store`, `trajectory_store`, `event_bus`,
+and `doc_store` to revalidate caller-owned historical task references before model
+consultation. Such references require the active frozen task, admitted retained sources,
+and ordinary endpoint consent; a cached digest or local retention never grants egress.
+Missing evidence dependencies refuse historical references without affecting live evidence.
 Acquire a handle for one consumer and release it in `finally`; register longer-lived
 cleanup with `effect_scope.async_effect(...)`. Register a codec using
 `ModelServiceRuntime.register_codec(name, codec)` and attach its returned undo callback

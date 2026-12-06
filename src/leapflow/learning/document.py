@@ -76,12 +76,17 @@ class SkillDocument:
     source_trajectory_id: str = ""
     source_episode_id: str = ""
     learned_pattern: str = ""
+    constraints: List[str] = field(default_factory=list)
+    unresolved_requirements: List[str] = field(default_factory=list)
+    checkpoints: List[str] = field(default_factory=list)
+    references: List[str] = field(default_factory=list)
+    capability_guidance: List[str] = field(default_factory=list)
 
 
 _OWNED_METADATA_FIELDS = (
     "skill_id", "source", "revision", "confidence", "quality_score", "version",
     "author", "pattern", "source_trajectory_id", "source_episode_id", "provenance",
-    "requires_tools", "dependencies_assessed",
+    "requires_tools", "dependencies_assessed", "task_contract", "task_schema", "task_type", "task_goal",
 )
 
 
@@ -214,6 +219,12 @@ class SkillDocRenderer:
                 lines.append(f"- {cond}")
             sections.append("\n".join(lines) + "\n")
 
+        for title, values in (("Constraints", doc.constraints), ("Unresolved Requirements", doc.unresolved_requirements),
+                              ("Checkpoints", doc.checkpoints), ("References", doc.references),
+                              ("Capability Guidance", doc.capability_guidance)):
+            if values:
+                sections.append(f"## {title}\n\n" + "\n".join(f"- {value}" for value in values) + "\n")
+
         if doc.error_handling:
             lines = [
                 "## Error Handling\n",
@@ -324,6 +335,8 @@ class SkillDocParser:
             doc.preconditions = self._parse_list(lines)
         elif section_lower == "postconditions":
             doc.postconditions = self._parse_list(lines)
+        elif section_lower in {"constraints", "unresolved requirements", "checkpoints", "references", "capability guidance"}:
+            setattr(doc, section_lower.replace(" ", "_"), self._parse_list(lines))
         elif section_lower == "error handling":
             doc.error_handling = self._parse_error_handling(lines)
         elif section_lower == "examples":
@@ -335,7 +348,7 @@ class SkillDocParser:
         params: List[ParameterDoc] = []
         for line in lines:
             match = re.match(
-                r"^- \*\*(\w+)\*\*\s*\(`(\w+)`(\s*\(required\))?\):\s*(.*)",
+                r"^- \*\*([\w-]+)\*\*\s*\(`([\w-]+)`(\s*\(required\))?\):\s*(.*)",
                 line.strip(),
             )
             if match:

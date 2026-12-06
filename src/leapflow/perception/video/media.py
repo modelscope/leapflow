@@ -54,6 +54,7 @@ class SampledFrame:
     content_digest: str
     content: bytes = field(repr=False, compare=False)
     mime: str = "image/jpeg"
+    transformations: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,7 @@ class MaterializedClip:
     content_digest: str
     content: bytes = field(repr=False, compare=False)
     mime: str = "video/mp4"
+    transformations: tuple[str, ...] = ()
 
 
 @runtime_checkable
@@ -221,9 +223,12 @@ class FFmpegMediaDecoder:
             raise MediaSourceError("invalid_interval", "Sample only bounded selected original-source times")
         frames = []
         for requested in times:
-            # select/showinfo retain the actual source PTS; -ss labels alone
-            # would incorrectly attribute a neighboring frame to requested time.
-            output, diagnostics = await budget.run(_run((self._binary("ffmpeg"), "-v", "info", *self._input(path),
+            # Input seeking lands on the preceding keyframe so the work is one GOP,
+            # not the whole prefix of a long or high-resolution recording; -copyts
+            # keeps the actual source PTS for select/showinfo, and the frame is the
+            # same one a prefix decode selects (both decode from a keyframe).
+            output, diagnostics = await budget.run(_run((self._binary("ffmpeg"), "-v", "info",
+                "-ss", f"{requested:.17g}", "-copyts", *self._input(path),
                 "-map", "0:v:0", "-an", "-sn", "-vf", f"select=gte(t\\,{requested:.17g}),showinfo",
                 "-fps_mode", "vfr", "-frames:v", "1", "-f", "image2pipe", "-c:v", "mjpeg", "-"),
                 output_limit=limits.max_frame_bytes, timeout_s=limits.probe_timeout_s))
@@ -240,7 +245,10 @@ class FFmpegMediaDecoder:
                 actual = float(timestamps[0])
             if not math.isfinite(actual) or not requested <= actual < interval.end_s:
                 raise MediaSourceError("evidence_unavailable", "Nearest decoded frame is outside the selected source interval")
-            frames.append(SampledFrame(actual, hashlib.sha256(output).hexdigest(), output))
+            frames.append(SampledFrame(actual, hashlib.sha256(output).hexdigest(), output,
+                transformations=("ffmpeg stream 0:v:0; input seek then nearest source PTS selection",
+                    "decoder auto-orientation; no explicit crop or resize", "mjpeg encoding; audio/subtitles omitted",
+                    "color conversion uncalibrated; no metric depth")))
         return tuple(frames)
 
     async def clip(self, path: Path, *, interval: SourceInterval, limits: MediaImportLimits,
@@ -265,4 +273,7 @@ class FFmpegMediaDecoder:
             raise MediaSourceError("invalid_interval", "Encoded clip extends beyond the user-selected source interval")
         actual_interval = SourceInterval(origin, min(interval.end_s, origin + metadata.duration_s))
         return MaterializedClip(actual_interval, origin, metadata.duration_s,
-                                hashlib.sha256(output).hexdigest(), output)
+                                hashlib.sha256(output).hexdigest(), output,
+                                transformations=("ffmpeg stream 0:v:0; trim and rebase PTS to source origin",
+                                    "decoder auto-orientation; no explicit crop or resize",
+                                    "libx264 MP4 encoding; audio/subtitles omitted; color uncalibrated; no metric depth"))

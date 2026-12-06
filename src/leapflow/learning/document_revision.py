@@ -11,13 +11,16 @@ import hashlib
 import logging
 import time
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, Any, Mapping
 
 from leapflow.learning.document import (
     SkillDocParser, SkillDocRenderer, SkillDocument, canonical_metadata, declared_tool_dependencies, leapflow_metadata,
 )
 from leapflow.storage.skill_library import SkillUpdateSuggestion, StoredSkill
+from leapflow.learning.task_artifact import project_task, validate_pair
+from leapflow.domain.task import TASK_FILENAME, TaskSpec, TaskSubtask
+from leapflow.domain.events import RecordScope
 
 if TYPE_CHECKING:
     from leapflow.evolution.artifact_store import ContentAddressedArtifactStore
@@ -64,6 +67,8 @@ class DocumentRevisionService:
             result.append({"suggestion_id": suggestion.suggestion_id, "status": suggestion.status,
                            "before_revision": receipt["before_revision"], "after_revision": receipt["after_revision"],
                            "before_digest": receipt["before_digest"], "after_digest": receipt["after_digest"],
+                           "before_task_digest": receipt.get("before_task_digest"),
+                           "after_task_digest": receipt.get("after_task_digest"),
                            "accepted_at": receipt["accepted_at"], "kind": suggestion.suggestion_type})
         return result
 
@@ -169,13 +174,23 @@ class DocumentRevisionService:
             doc = self.find(invocation["skill_id"])
             if doc is not None:
                 with self.documents.revision_lock(doc.name):
-                    content = self.documents.read_content(doc.name)
+                    content, companion = self.documents.read_pair_unlocked(doc.name)
                     if hashlib.sha256(content.encode()).hexdigest() == invocation["document_digest"]:
                         base = SkillDocParser().parse(content)
-                        if instruction in base.instructions:
+                        if any(instruction in value for value in base.instructions):
                             continue  # Already covered; no content revision or reward.
-                        base.metadata = canonical_metadata(base.metadata, revision=self.next_revision(base))
-                        base.instructions = [*base.instructions, instruction]
+                        revision = self.next_revision(base)
+                        task = validate_pair(base, companion)
+                        if task is not None:
+                            # Runtime hypotheses are reviewed additions, not recovered historical actions.
+                            node = TaskSubtask("review-" + content_hash(instruction)[:16], task.task_id, (),
+                                "observation", instruction)
+                            task = replace(task, revision=revision, subtasks=(*task.subtasks, node))
+                            base = project_task(base, task)
+                            changes["proposed_task"] = task.canonical_bytes().decode()
+                        else:
+                            base.metadata = canonical_metadata(base.metadata, revision=revision)
+                            base.instructions = [*base.instructions, instruction]
                         changes["proposed_document"] = SkillDocRenderer().render(base)
             suggestion = SkillUpdateSuggestion(suggestion_id=identity, existing_skill_id=invocation["skill_id"],
                 existing_skill_title=invocation["name"], suggestion_type="runtime_refinement", proposed_changes=changes,
@@ -240,18 +255,19 @@ class DocumentRevisionService:
                 return self._resume_locked(saved)
             if saved.status != "pending":
                 raise ValueError("Rejected suggestions cannot be applied")
-            if saved.suggestion_type == "runtime_refinement":
-                self._validate_runtime_receipt(saved)
+            if saved.suggestion_type in {"runtime_refinement", "media_contribution"}:
+                if saved.suggestion_type == "runtime_refinement":
+                    self._validate_runtime_receipt(saved)
                 frozen = saved.proposed_changes.get("proposed_document")
                 if not isinstance(frozen, str) or not frozen:
-                    raise ValueError("Runtime refinement requires its frozen proposed document")
+                    raise ValueError("Refinement requires its frozen proposed document")
                 if SkillDocRenderer().render(doc) != SkillDocRenderer().render(SkillDocParser().parse(frozen)):
-                    raise ValueError("Accepted prose differs from the frozen runtime proposal")
+                    raise ValueError("Accepted prose differs from the frozen reviewed proposal")
             # Finish an earlier interrupted acceptance before accepting another base.
             for pending in self.library.document_revisions(saved.existing_skill_id):
                 if pending.status == "accepted":
                     self._resume_locked(pending)
-            before = self.documents.read_content(doc.name)
+            before, before_task = self.documents.read_pair_unlocked(doc.name)
             previous = SkillDocParser().parse(before)
             old = leapflow_metadata(previous.metadata)
             new = leapflow_metadata(doc.metadata)
@@ -273,6 +289,23 @@ class DocumentRevisionService:
                 after = self._owned_bytes(saved.proposed_changes["rollback_receipt"],
                                           saved.proposed_changes["rollback_digest"]).decode("utf-8")
                 doc = SkillDocParser().parse(after)
+            after_task = None
+            declaration = leapflow_metadata(doc.metadata).get("task_contract")
+            if declaration is not None:
+                if saved.suggestion_type == "document_rollback":
+                    source = self.library.load_suggestion(saved.proposed_changes["rollback_receipt"])
+                    archived = source.proposed_changes["document_revision"]
+                    side = "before" if saved.proposed_changes["rollback_digest"] == archived["before_digest"] else "after"
+                    task_digest = archived.get(side + "_task_digest")
+                    after_task = self._owned_bytes(source.suggestion_id, task_digest) if task_digest else None
+                else:
+                    raw_task = saved.proposed_changes.get("proposed_task")
+                    if not isinstance(raw_task, str):
+                        raise ValueError("Task-aware revisions require an explicitly reviewed matching proposed_task")
+                    after_task = raw_task.encode("utf-8")
+            elif before_task is not None and saved.suggestion_type != "document_rollback":
+                raise ValueError("Task-aware revisions cannot silently remove the structured contract")
+            validate_pair(doc, after_task)
             if len(before.encode()) > self.max_document_bytes or len(after.encode()) > self.max_document_bytes:
                 raise ValueError("Document revision exceeds its archive budget")
             before_ref = self.artifacts.put_text(before, media_type="text/markdown", privacy_class="private")
@@ -281,7 +314,9 @@ class DocumentRevisionService:
                        "before_digest": before_ref.digest, "after_digest": after_ref.digest,
                        "before_revision": int(old.get("revision", 1)),
                        "after_revision": int(leapflow_metadata(doc.metadata).get("revision", 1)),
-                       "accepted_at": time.time()}
+                       "accepted_at": time.time(),
+                       "before_task_digest": self.artifacts.put_bytes(before_task, media_type="application/json", privacy_class="private").digest if before_task else None,
+                       "after_task_digest": self.artifacts.put_bytes(after_task, media_type="application/json", privacy_class="private").digest if after_task else None}
             self.library.accept_document_revision(saved.suggestion_id,
                 {**saved.proposed_changes, "document_revision": receipt})
             return self._resume_locked(self.library.load_suggestion(saved.suggestion_id))
@@ -305,20 +340,35 @@ class DocumentRevisionService:
         metadata = leapflow_metadata(doc.metadata)
         if doc.name != receipt["name"] or metadata.get("skill_id") != suggestion.existing_skill_id:
             raise ValueError("Archived document identity differs from its acceptance receipt")
+        companion = self._owned_bytes(suggestion.suggestion_id, receipt["after_task_digest"]) if receipt.get("after_task_digest") else None
+        validate_pair(doc, companion)
         projection = document_projection(doc)
         if suggestion.status == "approved":
             # An idempotent retry reports the current revision, never replays an old one.
-            current = self.documents.load(doc.name)
+            current = SkillDocParser().parse(self.documents.read_pair_unlocked(doc.name)[0]) if self.documents.exists(doc.name) else None
             if current is None or leapflow_metadata(current.metadata).get("skill_id") != suggestion.existing_skill_id:
                 raise ValueError("Current skill identity differs from the accepted revision")
             return document_projection(current)
         if suggestion.status != "accepted":
             raise ValueError("Revision lacks explicit acceptance")
         current_digest = hashlib.sha256(self.documents.read_content(doc.name).encode()).hexdigest()
-        if current_digest == receipt["before_digest"]:
-            self.documents._publish_content(doc.name, after)
-        elif current_digest != receipt["after_digest"]:
+        if current_digest not in (receipt["before_digest"], receipt["after_digest"]):
             raise ValueError("Interrupted acceptance conflicts with changed prose; review before retrying")
+        # A crash may leave before-Markdown with after-JSON. Only an owned accepted
+        # receipt permits completing that pair; unrelated tampered bytes are refused.
+        if receipt.get("before_task_digest") or receipt.get("after_task_digest"):
+            import os
+
+            path = self.documents._folder(doc.name) / TASK_FILENAME
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(fd, "rb") as handle:
+                    actual_task = hashlib.sha256(handle.read(self.max_document_bytes + 1)).hexdigest()
+            except FileNotFoundError:
+                actual_task = None
+            if actual_task not in (None, receipt.get("before_task_digest"), receipt.get("after_task_digest")):
+                raise ValueError("Interrupted acceptance conflicts with changed task companion")
+        self.documents._publish_pair(doc.name, after, companion)
         self.library.save_skill(projection)
         self.library.resolve_suggestion(suggestion.suggestion_id, "approved")
         return projection
@@ -330,9 +380,36 @@ class DocumentRevisionService:
         if (not receipt or receipt.get("owner") != self._owner
                 or suggestion.status not in ("accepted", "approved")
                 or receipt.get("skill_id") != suggestion.existing_skill_id
-                or digest not in (receipt["before_digest"], receipt["after_digest"])):
+                or digest not in (receipt["before_digest"], receipt["after_digest"],
+                                  receipt.get("before_task_digest"), receipt.get("after_task_digest"))):
             raise ValueError("Archived revision is not owned by this receipt")
         return self.artifacts.get_bytes(digest, max_bytes=self.max_document_bytes)
+
+    def task_reference_lineage(self, task: TaskSpec, *, scope: RecordScope) -> tuple[TaskSpec, ...]:
+        """Accepted owned receipts may retain unchanged historical bindings, never new media."""
+        result: list[TaskSpec] = []
+        current = task
+        for _ in range(32):
+            parent = None
+            for suggestion in self.library.document_revisions(task.skill_id):
+                receipt = suggestion.proposed_changes.get("document_revision", {})
+                evidence = suggestion.proposed_changes.get("runtime_evidence", {})
+                if (suggestion.status not in {"accepted", "approved"} or receipt.get("owner") != self._owner
+                        or evidence.get("scope") != asdict(scope)
+                        or receipt.get("after_task_digest") != current.content_digest()
+                        or not receipt.get("before_task_digest")):
+                    continue
+                before = TaskSpec.parse(self._owned_bytes(suggestion.suggestion_id, receipt["before_task_digest"]))
+                after = TaskSpec.parse(self._owned_bytes(suggestion.suggestion_id, receipt["after_task_digest"]))
+                if after != current or before.sources != after.sources or before.references != after.references:
+                    continue
+                parent = before
+                break
+            if parent is None or parent.content_digest() in {item.content_digest() for item in result}:
+                break
+            result.append(parent)
+            current = parent
+        return tuple(result)
 
     def reconcile(self) -> list[dict[str, str]]:
         """Resume accepted writes on startup; unaccepted suggestions never publish."""

@@ -91,14 +91,15 @@ async def authorize_endpoint(spec: ServiceSpec, gate: Any, *, sensitive: bool,
     categories = sorted({_category_for_address(address) for address in target.addresses})
     qualified_local = spec.processing_location == "local" and categories == ["loopback"] and not spec.allow_remote
     scope = "text_and_evidence" if qualified_local else ("evidence" if sensitive else "text")
+    # Consent answers where this service's evidence may go. The declaration digest and the
+    # resolved address set are recorded for audit; they are not a change of destination.
     binding = {"platform": "model_services", "service_id": spec.service_id,
-               "declaration_digest": hashlib.sha256(canonical(asdict(spec)).encode()).hexdigest(),
                "origin": target.origin, "target_category": target.category,
-               "resolved_addresses": sorted(set(target.addresses)),
                "processing_location": spec.processing_location, "evidence_scope": scope}
     action = ActionDescriptor.network_fetch(
         spec.base_url, origin=target.origin, method="POST",
         metadata={**target.to_metadata(), "platform": "model_services", "service_id": spec.service_id,
+                  "declaration_digest": hashlib.sha256(canonical(asdict(spec)).encode()).hexdigest(),
                   "allow_remote": spec.allow_remote, "approval_binding": binding, "resolved_categories": categories,
                   "processing_location": spec.processing_location, "sensitive_payload": sensitive})
     with measure_phase("approval_wait_ms"):
@@ -109,8 +110,8 @@ async def authorize_endpoint(spec: ServiceSpec, gate: Any, *, sensitive: bool,
     if check_admission is not None:
         check_admission()
     current = await (budget or ActiveCallBudget(spec.limits.deadline_s)).run(classify_url(spec.base_url))
-    if current.origin != target.origin or current.category != target.category or set(current.addresses) != set(target.addresses):
-        raise ServiceError("Model destination changed during consent; retry to authorize the new destination",
+    if current.origin != target.origin or current.category != target.category:
+        raise ServiceError("Model destination changed class during consent; retry to authorize the new destination",
                            code="permission_denied", category="security")
     if check_admission is not None:
         check_admission()
@@ -160,6 +161,7 @@ class ModelTools:
         self.client: StructuredModelClient | None = None
         self.settings: Any = None
         self.gate: Any = None
+        self.task_evidence_reader: Any = None
         self._calls: set[asyncio.Task[Any]] = set()
 
     async def describe(self, service_id: str = "", **_: Any) -> dict[str, Any]:
@@ -461,9 +463,11 @@ class ModelTools:
                 request = provider_request(task, request, dict(zip(labels, media)))
                 output_schema = provider_result_schema(task)
                 validator = partial(parse_response, task)
+            await self._verify_task_references(snapshots, budget)
             handle.check_admission()
             result = await budget.run(handle.invoke(request, output_schema, validate=validator))
             handle.check_admission()
+            await self._verify_task_references(snapshots, budget)
             payload = {"ok": True, "service_id": service_id, "task": task, "result": result.payload(),
                     "provenance": {"generation": result.generation, "api_model": result.api_model,
                                    "identity_mode": result.identity_mode, "advisory": True,
@@ -497,7 +501,7 @@ class ModelTools:
         scope = RecordScope(str(getattr(self.settings, "profile", "") or ""),
                             workspace_id_for_path(context.workspace_root), context.session_id)
         if (active is None or active.scope != scope or context.task_id != active.task_id
-                or data["postcondition"]["condition"] not in active.postconditions):
+                or data["postcondition"]["condition"] not in active.observation_conditions):
             raise ValueError("Postcondition evaluation requires the exact active invocation and declared condition")
 
     @staticmethod
@@ -619,7 +623,27 @@ class ModelTools:
             check_admission()
             snapshots.append((label, entry))
             budget -= entry.size_bytes
+        await self._verify_task_references(snapshots, deadline)
         return cache, snapshots
+
+    async def _verify_task_references(self, snapshots: list[tuple[str, Any]], deadline: ActiveCallBudget) -> None:
+        from leapflow.domain.task import TaskSpec
+        from leapflow.learning.media_source import MediaSourceError
+        from leapflow.learning.task_artifact import TaskEvidenceReader
+
+        historical = [entry for _, entry in snapshots if "task_reference" in entry.metadata]
+        if not historical:
+            return
+        context = current_tool_context()
+        invocation = context.skill_invocation if context else None
+        if invocation is None or not invocation.task_contract_json or not isinstance(self.task_evidence_reader, TaskEvidenceReader):
+            raise ValueError("Historical references require an active frozen task and an owned evidence reader")
+        task = TaskSpec.parse(invocation.task_contract_json)
+        try:
+            for entry in historical:
+                await deadline.run(self.task_evidence_reader.verify_task_reference(task, entry, scope=invocation.scope))
+        except MediaSourceError as exc:
+            raise ValueError("Historical evidence is unavailable or revoked; re-admit it in this caller scope") from exc
 
     async def _artifacts(self, artifacts: dict[str, str], cache: Any, snapshots: list[tuple[str, Any]],
                          budget: int, deadline: ActiveCallBudget, *,
@@ -632,6 +656,7 @@ class ModelTools:
                 check_admission()
                 if current != entry:
                     raise ValueError("artifact changed while assembling the request")
+            await self._verify_task_references(snapshots, deadline)
 
         # Check the entire selection after consent before reading even the first entry.
         await verify()

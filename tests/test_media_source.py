@@ -485,17 +485,18 @@ async def test_strict_curl_overflow_terminates_and_drains_process(monkeypatch):
 
 
 @pytest.mark.parametrize("prefix", ["/teach", "/teach import", "  /TEACH import"])
-@pytest.mark.parametrize("accept_partial", [False, True])
-def test_source_command_preserves_quoted_data_and_roundtrips(prefix, accept_partial):
+@pytest.mark.parametrize("explicit", ["", " --accept-partial"])
+def test_source_command_preserves_quoted_data_and_roundtrips(prefix, explicit):
     from leapflow.learning.media_source import parse_media_command
 
+    # An import publishes its draft with its visible gaps by default.
     command = parse_media_command(prefix + ' "demo with spaces.mp4" "https://example.com/v?token=secret&a=1" '
                                   '--goal "Observe readiness" --skill "Readiness lesson" --workcell node/cell'
-                                  + (' --accept-partial' if accept_partial else ''))
+                                  + explicit)
     assert command.sources == ("demo with spaces.mp4", "https://example.com/v?token=secret&a=1")
     assert command.goal == "Observe readiness" and command.skill_name == "Readiness lesson"
-    assert command.accept_partial is accept_partial
-    assert command.arguments()["accept_partial"] is accept_partial
+    assert command.accept_partial is True
+    assert command.arguments()["accept_partial"] is True
     assert parse_media_command(command.slash_text()) == command
     assert "secret" not in repr(command)
 
@@ -547,7 +548,7 @@ def test_partial_flag_cannot_reinterpret_a_positional_source():
 
     command = MediaLearningCommand(("--accept-partial", "-source.mp4"))
     assert parse_media_command(command.slash_text()) == command
-    assert not command.accept_partial
+    assert command.accept_partial
 
 
 @pytest.mark.parametrize("category, source", [("validation", "tool"), ("security", "security"), ("privacy", "security")])

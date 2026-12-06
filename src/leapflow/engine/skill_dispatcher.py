@@ -8,6 +8,11 @@ action-execution boundary (``execute_action`` and its per-type dispatch). It
 holds a back-reference to the owning engine so every access reads the engine's
 *live* mutable state (stores/session injected at runtime via ``set_*`` methods),
 preserving exact runtime semantics.
+
+This orchestrator remains slightly above the 800-line soft limit because legacy
+intent dispatch and document action lifecycle share the owning engine's mutable
+state. Task-specific progress validation is delegated to session/task_progress;
+this root adds only the live-ledger handoff, not a second execution subsystem.
 """
 
 from __future__ import annotations
@@ -136,6 +141,7 @@ class SkillDispatcher:
             document_digest=snapshot.document_digest,
             parameters_json=parameters_json,
             evidence_refs=snapshot.evidence_refs, postconditions=snapshot.postconditions,
+            task_contract_json=snapshot.task_content, task_digest=snapshot.task_digest,
         )
         engine._active_skill_invocation = invocation
         if frame is not None:
@@ -149,7 +155,9 @@ class SkillDispatcher:
         }
         return {"ok": True, "name": snapshot.name, "revision": snapshot.revision,
                 "document_digest": snapshot.document_digest, "invocation_id": invocation.invocation_id,
-                "content": content, "maturity": maturity,
+                "content": content, "maturity": maturity, "task_digest": snapshot.task_digest,
+                "task_goal": snapshot.task.task_goal if snapshot.task else "",
+                "task_qualification": "contract_valid" if snapshot.task else "legacy_unassessed",
                 "requires_tools": list(snapshot.requires_tools),
                 "readiness": "dependencies_resolved" if snapshot.dependencies_assessed else "unassessed",
                 "hint": "Continue in this loop. Disclose dependencies with tool_describe if needed; all approvals still apply."}
@@ -651,6 +659,14 @@ class SkillDispatcher:
             self._document_actions[invocation.invocation_id] = (action, started)
             if cancellation is not None:
                 raise cancellation
+
+    def guard_task_effect(self, plan: Any, *, subtask_id: str, tool_call_id: str) -> dict[str, Any] | None:
+        from leapflow.engine.session.task_progress import guard_effect
+
+        engine = self._engine
+        invocation = getattr(engine._active_frame, "skill_invocation", None)
+        rows = engine._tool_execution_ledger.snapshot(turn_id=engine._current_turn_id or "", invocation=invocation)
+        return guard_effect(invocation, tuple(row for row in rows if row.tool_call_id != tool_call_id), subtask_id, plan)
 
     async def finish_document_action(self, outcome: SkillOutcomeEvidence) -> None:
         """Use the frozen terminal envelope even after active session state is cleared."""

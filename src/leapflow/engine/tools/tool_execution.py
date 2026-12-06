@@ -270,6 +270,7 @@ class ToolExecutionRecord:
     completed_at: float = 0.0
     skill_invocation: SkillInvocation | None = None
     postcondition_evidence: tuple[PostconditionEvidence, ...] = ()
+    task_subtask_id: str = ""
 
     @classmethod
     def create(
@@ -298,6 +299,7 @@ class ToolExecutionRecord:
             status="running",
             created_at=time.time(),
             skill_invocation=skill_invocation,
+            task_subtask_id=validated_subtask(skill_invocation, arguments or {}),
         )
 
     def mark_completed(self, result: Any) -> "ToolExecutionRecord":
@@ -310,6 +312,16 @@ class ToolExecutionRecord:
             result=result,
             completed_at=time.time(),
         )
+
+
+def validated_subtask(invocation: SkillInvocation | None, arguments: Mapping[str, Any]) -> str:
+    if invocation is None or not invocation.task_contract_json:
+        return ""
+    from leapflow.domain.task import TaskSpec
+
+    selected = arguments.get("task_subtask_id", "")
+    return selected if isinstance(selected, str) and selected in {
+        node.subtask_id for node in TaskSpec.parse(invocation.task_contract_json).subtasks} else ""
 
 
 @dataclass(frozen=True)
