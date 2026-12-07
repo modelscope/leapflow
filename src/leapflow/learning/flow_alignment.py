@@ -314,6 +314,10 @@ def _validate_match_bindings(match: Any, capabilities: Mapping[str, AlignmentCap
                 raise ValueError("Matched correspondence has unbound prerequisite arguments")
 
 
+_IDENTITY_FIELDS = ("demonstration_revision", "structural_digest", "selected_workcell",
+                   "compared_workcells", "model_revision", "policy_revision")
+
+
 def validate_alignment(request: AlignmentRequest, alignment: FlowAlignment) -> None:
     understanding, topology = request.understanding, request.topology
     identity = (understanding.content_digest(), topology.content_digest(), topology.selected_workcell,
@@ -321,7 +325,10 @@ def validate_alignment(request: AlignmentRequest, alignment: FlowAlignment) -> N
     actual = (alignment.demonstration_revision, alignment.structural_digest, alignment.selected_workcell,
               alignment.compared_workcells, alignment.model_revision, alignment.policy_revision)
     if actual != identity:
-        raise ValueError("Alignment changed the pinned demonstration/topology/model/policy scope")
+        # A copied digest can slip by one character; the repair needs to know which field.
+        changed = [name for name, want, got in zip(_IDENTITY_FIELDS, identity, actual) if want != got]
+        raise ValueError("Alignment changed the pinned demonstration/topology/model/policy scope: "
+                         + ", ".join(changed))
     selected = {ref for lesson in request.selected_lessons() for ref in lesson.transition_ids}
     matches = {item.transition_id: item for item in alignment.matches}
     if len(matches) != len(alignment.matches) or set(matches) != selected:

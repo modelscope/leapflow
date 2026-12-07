@@ -17,7 +17,7 @@ import httpx
 from leapflow.llm.base import AsyncCloseableProvider, LLMChatResponse, LLMProvider
 from leapflow.llm.provider_registry import LLMProviderPlugin, LLMProviderRegistry
 from leapflow.domain.effect_scope import EffectScope
-from leapflow.llm.services.codec import JsonCodec, strict_wire_schema
+from leapflow.llm.services.codec import JsonCodec, ResultRefused, strict_wire_schema
 from leapflow.llm.services.contracts import RegisteredContract, TaskContract, TaskContractRegistry
 from leapflow.llm.services.http_client import build_client
 from leapflow.llm.services.telemetry import (
@@ -449,7 +449,7 @@ class ModelServiceHandle:
         call_id = uuid.uuid4().hex
         request, feedback, passes = dict(request), "", 0
         with capture_inference(provider_accounting=False) as capture:
-            # A refused answer is told why and validated again like the first. A repair that
+            # A refused answer is shown its reason and validated again like the first. A repair that
             # comes back as broken JSON says nothing about the content, so it earns one more
             # pass; a second semantic refusal is the model's considered answer and stands.
             while True:
@@ -462,8 +462,9 @@ class ModelServiceHandle:
                             or passes >= 2 or passes and "JSONDecodeError" not in str(exc)):
                         raise
                     passes += 1
-                    feedback = f"{feedback} | {exc}" if feedback else str(exc)
-                    request = {**request, "_result_feedback": feedback}
+                    feedback = f"{feedback} | {exc.reason}" if feedback else exc.reason
+                    request = {**request, "_result_feedback": feedback,
+                               "_refused_result": exc.refused_result if isinstance(exc.refused_result, Mapping) else None}
         return replace(result, call_id=call_id, attempts=tuple(capture.attempts))
 
     async def _invoke_bounded(self, request: Mapping[str, Any], schema: Mapping[str, Any], *,
@@ -543,9 +544,11 @@ class ModelServiceHandle:
             response = await self._call(messages, options, call_id, attempt_offset)
             self.check_admission()
             validation_started = time.monotonic()
+            refused: Mapping[str, Any] | None = None
             try:
                 payload = await asyncio.to_thread(gen.codec.decode, spec, response, schema)
                 self.check_admission()
+                refused = payload
                 if validate is not None:
                     await asyncio.to_thread(validate, payload)
                     self.check_admission()
@@ -555,6 +558,7 @@ class ModelServiceHandle:
             except ValueError as exc:
                 # The validator's own reason is fixed contract text or a schema path,
                 # never private response text; truncation cannot be repaired by feedback.
+                refused = exc.result if isinstance(exc, ResultRefused) else refused
                 reason = f"{type(exc).__name__}: {exc}"[:240]
                 if isinstance(exc, json.JSONDecodeError) and exc.msg == "Extra data":
                     # Classify, never quote: prose after the object is commentary, a second
@@ -573,7 +577,7 @@ class ModelServiceHandle:
                           if response.finish_reason == "content_filter" else
                           "Model result was refused by its task contract")
                 raise ServiceError(f"{detail} ({reason})", service_id=spec.service_id, code="model_invalid_output",
-                                   recoverable=not truncated) from exc
+                                   recoverable=not truncated, refused_result=refused, reason=reason) from exc
             finally:
                 validation_ms = (time.monotonic() - validation_started) * 1000
                 record_phase("validation_ms", validation_ms)

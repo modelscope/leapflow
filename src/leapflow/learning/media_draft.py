@@ -193,7 +193,8 @@ def draft_candidate(record: MediaCheckpoint, *, name: str = "", lesson_ids: tupl
     refs = {ref for match in matches for ref in (*match.capability_chain, *match.required_observations)}
     dependencies = tuple(sorted({capabilities[ref].tool_id for ref in refs}))
     complete = bool(matches) and all(match.status == "matched" for match in matches)
-    title = name or portable(selected[0].description)
+    # Without a given name, the user's own goal names the skill; a lesson description is too long to call.
+    title = name or portable(manifest.goal) or portable(selected[0].description)
     roles = "; ".join(portable(f"{role.role_id}: {role.description}") for role in understanding.roles)
     candidate = DistillationCandidate(title=title, trigger_phrases=[], steps=list(dict.fromkeys(steps)),
         parameters=[{"name": "role_bindings", "type": "dict", "required": "true",

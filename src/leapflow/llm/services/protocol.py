@@ -40,9 +40,13 @@ class ServiceError(Exception):
     """Expected invocation refusal; exceptions must remain mutable for tracebacks."""
 
     def __init__(self, message: str, *, service_id: str = "", code: str = "model_unavailable",
-                 category: str = "capability_unavailable", recoverable: bool = False) -> None:
+                 category: str = "capability_unavailable", recoverable: bool = False,
+                 refused_result: Mapping[str, Any] | None = None, reason: str = "") -> None:
         super().__init__(message)
         self.failure = ServiceFailure(service_id, code, category, recoverable)
+        # What a contract refused and the model's own decoded answer, for a told-why repair.
+        self.reason = reason
+        self.refused_result = refused_result
 
 
 @dataclass(frozen=True)

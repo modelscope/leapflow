@@ -132,6 +132,10 @@ class SkillIndex:
         if entry is not None and entry.state == CurationState.ARCHIVED:
             self._curator.reactivate(name)
 
+    def archived_names(self) -> set[str]:
+        """Documents the user deleted; the coverage they stood for was withdrawn with them."""
+        return set(self._curator.get_archived_names()) if self._curator is not None else set()
+
     def compact_index_text(self, entries: Optional[List[SkillEntry]] = None) -> str:
         """Generate compact index for system prompt (~100 bytes/skill)."""
         if entries is None:

@@ -57,7 +57,7 @@ class FiniteMediaImporter:
         self.evidence, self.analyzer, self.aligner = evidence, analyzer, aligner
         self.catalog_factory, self.models, self.cache = catalog_factory, models, cache
         self.primary_models = primary_models or (models if isinstance(models, PrimaryModelClient) else None)
-        self.documents = documents
+        self.documents, self.index = documents, index
         self._publisher = MediaDraftPublisher(evidence=evidence, documents=documents, generator=generator,
                                              index=index, stage=self._stage)
         self.limits = MediaImportLimits.from_settings(settings)
@@ -98,7 +98,9 @@ class FiniteMediaImporter:
     async def _comparisons(self, *, source_basis: str, scope: RecordScope, goal: str, revision: str,
                            skill_name: str, understanding: DemonstrationUnderstanding | None = None
                            ) -> tuple[tuple[ComparedSkillEvidence, ...], str]:
-        documents = await asyncio.to_thread(self.documents.load_all)
+        # A deleted document is coverage the user withdrew; it cannot absorb a new lesson.
+        archived = self.index.archived_names()
+        documents = [doc for doc in await asyncio.to_thread(self.documents.load_all) if doc.name not in archived]
         selected = next((doc for doc in documents if doc.name == skill_name), None)
         def own_import(doc: SkillDocument) -> bool:
             owned = leapflow_metadata(doc.metadata)

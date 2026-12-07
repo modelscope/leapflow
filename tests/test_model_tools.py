@@ -148,6 +148,12 @@ async def test_background_approval_inherited_context_cannot_suspend_parent_work_
         await asyncio.gather(*tasks)
 
 
+def repair_text(wire):
+    """The note that follows the unchanged request on a repair pass."""
+    parts = wire["messages"][-1]["content"]
+    return parts[-1]["text"] if len(parts) > 1 else ""
+
+
 def compose(payload, *, task="decision", transport_error=None, contents=None, **changes):
     providers = LLMProviderRegistry()
     providers.discover_builtin()
@@ -362,8 +368,16 @@ async def test_denial_and_unknown_id_never_execute(tmp_path):
         result = await registry.tool_handlers["model_query"]("specialist", {
             "goal": "choose", "candidates": [{"id": "a", "description": "eligible"}]})
         assert result["failure_code"] == "model_invalid_output"
-        # A refused answer gets exactly one repair pass that is told why.
-        assert len(requests) == 2 and "_result_feedback" in json.dumps(requests[1])
+        # A refused answer gets exactly one repair pass that is told why, after an unchanged request.
+        assert len(requests) == 2
+        assert repair_text(requests[1]) == (
+            "Your previous result was refused by the task contract: "
+            "ValueError: decision contains an unknown or duplicate eligible identifier\n"
+            "Return the complete corrected result as one JSON object that satisfies the schema and this reason.\n"
+            "Refused result, to repair where the reason applies and keep elsewhere:\n"
+            '{"rationale":"invalid","selected_id":"unknown"}')
+        assert requests[1]["messages"][0]["content"][0] == requests[0]["messages"][0]["content"][0]
+        assert "_result_feedback" not in json.dumps(requests[1])
         assert not owner._handles
     finally:
         reset_tool_context(token)
@@ -383,8 +397,31 @@ async def test_repair_that_returns_broken_json_earns_one_more_pass(tmp_path):
         result = await registry.tool_handlers["model_query"]("specialist", {
             "goal": "choose", "candidates": [{"id": "a", "description": "eligible"}]})
         assert result.get("ok", True) and "failure_code" not in result and len(requests) == 3, result
-        last = json.dumps(requests[2])
-        assert "JSONDecodeError" in last and " | " in last and "_result_feedback" in last, last
+        last = repair_text(requests[2])
+        assert last.startswith("Your previous result was refused by the task contract: "
+                             "ValueError: decision contains an unknown or duplicate eligible identifier | ")
+        assert "JSONDecodeError" in last and "Refused result" not in last, last
+    finally:
+        reset_tool_context(token)
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_schema_refusal_hands_back_the_refused_result_to_be_edited(tmp_path):
+    # An extra field is a slip to undo, not a reason to regenerate the whole answer.
+    owner, registry, _, _, requests = compose(None, contents=iter([
+        {"selected_id": "a", "rationale": "eligible", "invented": 1},
+        {"selected_id": "a", "rationale": "eligible"}]))
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path), session_id="s",
+                                                               orchestrator=ApprovalOrchestrator(Human())))
+    try:
+        result = await registry.tool_handlers["model_query"]("specialist", {
+            "goal": "choose", "candidates": [{"id": "a", "description": "eligible"}]})
+        assert result.get("ok", True) and "failure_code" not in result and len(requests) == 2, result
+        note = repair_text(requests[1])
+        assert "unexpected fields: invented" in note, note
+        assert note.endswith('Refused result, to repair where the reason applies and keep elsewhere:\n'
+                            '{"invented":1,"rationale":"eligible","selected_id":"a"}'), note
     finally:
         reset_tool_context(token)
         await owner.aclose()

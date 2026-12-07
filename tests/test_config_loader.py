@@ -417,7 +417,7 @@ def test_media_import_mapping_and_process_overrides_share_one_typed_value(monkey
     assert overridden.values["llm"]["processing_location"] == "unknown"
     settings = load_config()
     assert MediaImportLimits.from_settings(settings).max_output_tokens == 1024
-    assert MediaImportLimits.from_settings(settings).max_frames == 16
+    assert MediaImportLimits.from_settings(settings).max_frames == 28
     assert settings.llm_processing_location == "unknown"
 
 

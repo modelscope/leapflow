@@ -11,6 +11,14 @@ from leapflow.llm.base import LLMChatResponse
 from leapflow.llm.services.protocol import ServiceError, ServiceSpec, canonical
 
 
+class ResultRefused(ValueError):
+    """A decoded result the schema refused; it is kept so a repair edits it instead of starting over."""
+
+    def __init__(self, message: str, result: Mapping[str, Any]) -> None:
+        super().__init__(message)
+        self.result = result
+
+
 def validate_schema(value: Any, schema: Mapping[str, Any], path: str = "result", depth: int = 0) -> None:
     """Validate the bounded JSON-schema subset used by domain result contracts."""
     if depth > 32:
@@ -227,6 +235,21 @@ def image_block(image: Mapping[str, Any], provider: str) -> dict[str, Any]:
     return media_block(image, provider)
 
 
+def repair_note(feedback: str, refused: Any) -> dict[str, Any] | None:
+    """Show the model which answer was refused and why, after the unchanged request.
+
+    The request text stays byte-identical, so the repair shares the first pass's prefix
+    cache; only the model's own answer and the validator's reason are repeated back.
+    """
+    if not feedback:
+        return None
+    text = ("Your previous result was refused by the task contract: " + feedback
+            + "\nReturn the complete corrected result as one JSON object that satisfies the schema and this reason.")
+    if isinstance(refused, Mapping):
+        text += "\nRefused result, to repair where the reason applies and keep elsewhere:\n" + canonical(refused)
+    return {"type": "text", "text": text}
+
+
 class JsonCodec:
     """Portable JSON/text/schema/tool encoding; no generated call ever executes."""
 
@@ -235,6 +258,7 @@ class JsonCodec:
         body = dict(request)
         # ``_media`` is the single ordered, kind-neutral carrier set by the tool layer.
         media = body.pop("_media", [])
+        feedback, refused = body.pop("_result_feedback", ""), body.pop("_refused_result", None)
         if not isinstance(media, list):
             raise ValueError("media must be an ordered list")
         kinds = [media_kind(item.get("media_type")) if isinstance(item, Mapping) else "" for item in media]
@@ -244,6 +268,9 @@ class JsonCodec:
                 raise refusal
         content = [{"type": "text", "text": canonical(body)}]
         content.extend(media_block(item, spec.provider, service_id=spec.service_id) for item in media)
+        note = repair_note(str(feedback or ""), refused)
+        if note is not None:
+            content.append(note)
         messages: list[dict[str, Any]] = []
         declaration = spec.declaration()
         if spec.identity_mode == "unverified":
@@ -283,6 +310,9 @@ class JsonCodec:
         if spec.output == "json_schema":
             strict_wire_schema(schema)
             result = normalize_strict_result(result, schema)
-        validate_schema(result, schema)
+        try:
+            validate_schema(result, schema)
+        except ValueError as exc:
+            raise ResultRefused(str(exc), result) from exc
         canonical(result)
         return result

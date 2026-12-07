@@ -32,6 +32,9 @@ from leapflow.learning.media_source import MediaImportLimits, MediaSourceError
 from leapflow.llm.services.protocol import ActiveCallBudget, PrimaryOperation, ServiceHandle, canonical
 from leapflow.perception.video.media import MediaDecoder
 
+# Target spacing of the dense re-inspection of a transition the coarse overview could not observe.
+DENSE_SPACING_S = 0.5
+
 
 @runtime_checkable
 class OwnedModelConsultation(Protocol):
@@ -55,7 +58,9 @@ class MediaAnalysisBudget:
     def _share_frames(self, sources: int) -> None:
         sources = max(1, sources)
         self.refinement_reserve = min(4, max(0, self.limits.max_frames - sources))
-        self.coarse_frames = max(1, (self.limits.max_frames - self.refinement_reserve) // sources)
+        # The coarse overview takes at most half of the unreserved frames per source:
+        # the rest stays for the dense re-inspection of what the overview could not observe.
+        self.coarse_frames = max(1, (self.limits.max_frames - self.refinement_reserve) // sources // 2)
 
     def allocate_coarse(self, records: tuple[MediaCheckpoint, ...], handle: ServiceHandle) -> None:
         if handle.spec.media.max_videos or not handle.spec.media.max_images:
@@ -131,8 +136,8 @@ class GovernedDemonstrationAnalyzer:
         """Content-relevant model/prompt identity, never editable confidence/trust."""
         return hashlib.sha256(canonical([UNDERSTANDING_TASK, UNDERSTANDING_REVISION, asdict(handle.spec),
                                          handle.contract.revision, handle.codec_revision,
-                                         "coarse-reserved-pts.v3", self.limits.max_frames,
-                                         self.limits.max_sources]).encode()).hexdigest()
+                                         "coarse-dense-pts.v4", self.limits.max_frames,
+                                         self.limits.max_sources, DENSE_SPACING_S]).encode()).hexdigest()
 
     async def assess(self, record: MediaCheckpoint, *, handle: ServiceHandle, budget: MediaAnalysisBudget,
                      compared_skills: tuple[ComparedSkillEvidence, ...] = (),
@@ -145,9 +150,17 @@ class GovernedDemonstrationAnalyzer:
         current = record
         try:
             if not current.manifest.understanding_json:
-                current = await self._materialize(current, handle=handle, budget=budget)
-                current = await self._understand(current, handle=handle, budget=budget, compared_skills=compared_skills,
-                                                 prior_understanding=prior_understanding)
+                current, _ = await self._materialize(current, handle=handle, budget=budget)
+                understanding, provenance = await self._understand(current, handle=handle, budget=budget,
+                                                                    compared_skills=compared_skills, prior_understanding=prior_understanding)
+                reinspection: tuple[SourceInterval, ...] = ()
+                # Only the recording can show what happened between two coarse frames, so
+                # mechanics the overview could not observe are re-inspected before anyone is asked.
+                dense = (None if prior_understanding else await self._resolve_mechanics(
+                    current, understanding, handle=handle, budget=budget, compared_skills=compared_skills))
+                if dense is not None:
+                    current, understanding, provenance, reinspection = dense
+                current = await self._commit_understanding(current, understanding, provenance, reinspection=reinspection)
             understanding = parse_evidence(DemonstrationUnderstanding, current.manifest.understanding_json)
             inputs = LearnabilityInput(trajectory=None, external_media=True, goal=current.manifest.goal,
                 understanding=understanding, admission=current.manifest.admission,
@@ -238,16 +251,64 @@ class GovernedDemonstrationAnalyzer:
             collections_json=canonical(collections)), stage="collection_assessed")
         return anchor, key, result
 
+    async def _resolve_mechanics(self, record: MediaCheckpoint, overview: DemonstrationUnderstanding, *,
+                                 handle: ServiceHandle, budget: MediaAnalysisBudget,
+                                 compared_skills: tuple[ComparedSkillEvidence, ...]
+                                 ) -> tuple[MediaCheckpoint, DemonstrationUnderstanding, dict[str, Any], tuple[SourceInterval, ...]] | None:
+        """Re-inspect densely the transitions whose mechanics the coarse overview could not observe.
+
+        A question to the user would forward what the recording itself answers, so the
+        unknown intervals are sampled densely and shown with the coarse frames bracketing
+        them and a thinned remainder of the overview. The account committed is this one;
+        the overview is never persisted as a historical fact. A supported procedure needs
+        no denser look: sampled views leave its mechanics inferred either way.
+        """
+        if (handle.spec.media.max_videos or not handle.spec.media.max_images
+                or any(lesson.kind in ("procedure", "recovery") and lesson.procedure
+                       for lesson in overview.selected_lessons())):
+            return None
+        gaps = _mechanics_gaps(overview)
+        coarse = {item.label: item.source_interval.start_s for item in record.manifest.artifacts
+                  if item.kind == "image" and item.label.startswith("frame_")}
+        times, context = _dense_plan(gaps, coarse, handle.spec.media.max_images, budget)
+        if not times or handle.spec.limits.attempts > budget.remaining_calls:
+            return None
+        plan: dict[str, SourceInterval] = {}
+        for stamp in times:
+            plan.setdefault(f"dense_{round(stamp * 1000)}", SourceInterval(stamp, stamp))
+        current, labels = await self._materialize(record, handle=handle, budget=budget, plan=tuple(plan.items()))
+        if not any(item.label in plan for item in current.manifest.artifacts):
+            return None  # Every requested instant is already an overview frame.
+        understanding, provenance = await self._understand(current, handle=handle, budget=budget,
+            compared_skills=compared_skills, only=(*context, *labels))
+        return current, understanding, {**provenance, "reinspected_intervals": [asdict(item) for item in gaps]}, gaps
+
+    async def _commit_understanding(self, record: MediaCheckpoint, understanding: DemonstrationUnderstanding,
+                                    provenance: dict[str, Any], *, reinspection: tuple[SourceInterval, ...]) -> MediaCheckpoint:
+        await self.evidence.admit(DEMONSTRATION_UNDERSTOOD,
+            {"source_digest": record.manifest.source_digest, "understanding_digest": understanding.content_digest(),
+             "analysis_revision": record.manifest.analysis_revision,
+             "inspected_intervals": [asdict(item) for item in understanding.inspected_intervals],
+             "reinspected_intervals": [asdict(item) for item in reinspection]},
+            scope=record.manifest.scope, dedup_key=record.trajectory_id + ":understanding")
+        return await self.evidence.checkpoint(record, replace(record.manifest,
+            understanding_json=evidence_json(understanding), model_provenance_json=canonical(provenance)), stage="understood")
+
     async def _materialize(self, record: MediaCheckpoint, *, handle: ServiceHandle,
-                           budget: MediaAnalysisBudget) -> MediaCheckpoint:
+                           budget: MediaAnalysisBudget,
+                           plan: tuple[tuple[str, SourceInterval], ...] | None = None) -> tuple[MediaCheckpoint, tuple[str, ...]]:
         interval = record.manifest.source_interval
+        if plan is None:
+            plan = self._view_plan(interval, handle, record.manifest.metadata.frame_rate, budget)
+        available: list[str] = []
         try:
             content = await budget.work.run(self.evidence.read(record, "source", max_bytes=self.limits.max_bytes))
             handle.check_admission()
             async with temporary_media(self.cache, content, scope=record.manifest.scope, limits=self.limits,
                     suffix=".mp4", metadata={"kind": "source", "historical": True}, budget=budget.work) as source:
-                for label, selected in self._view_plan(interval, handle, record.manifest.metadata.frame_rate, budget):
+                for label, selected in plan:
                     if any(item.label == label for item in record.manifest.artifacts):
+                        available.append(label)
                         continue
                     handle.check_admission()
                     if handle.spec.media.max_videos:
@@ -260,16 +321,21 @@ class GovernedDemonstrationAnalyzer:
                         retained_interval = SourceInterval(view.source_time_s, view.source_time_s)
                         origin, kind = view.source_time_s, "image"
                     handle.check_admission()
-                    if kind == "image" and any(item.kind == "image" and item.source_interval == retained_interval
-                                                for item in record.manifest.artifacts):
-                        continue
-                    if kind == "image" and budget.remaining_frames <= budget.refinement_reserve:
-                        raise MediaSourceError("analysis_budget", "Coarse sampling cannot consume reserved refinement frames")
+                    if kind == "image":
+                        # The decoder reports the actual PTS; the same instant is one view whatever was requested.
+                        same = next((item for item in record.manifest.artifacts
+                                     if item.kind == "image" and item.source_interval == retained_interval), None)
+                        if same is not None:
+                            available.append(same.label)
+                            continue
+                        if budget.remaining_frames <= budget.refinement_reserve:
+                            raise MediaSourceError("analysis_budget", "Sampling cannot consume reserved refinement frames")
                     budget.admit_media(kind, len(view.content))
                     record = await budget.work.run(self.evidence.retain_derived(record, label=label, content=view.content,
                         interval=retained_interval, origin_s=origin, kind=kind, mime=view.mime,
                         transformations=view.transformations))
-            return record
+                    available.append(label)
+            return record, tuple(available)
         except asyncio.CancelledError:
             # Earlier derived views may already be durable; interrupt the latest
             # checkpoint rather than the stale pointer held by the outer caller.
@@ -359,11 +425,14 @@ class GovernedDemonstrationAnalyzer:
 
     async def _understand(self, record: MediaCheckpoint, *, handle: ServiceHandle, budget: MediaAnalysisBudget,
                           compared_skills: tuple[ComparedSkillEvidence, ...],
-                          prior_understanding: tuple[DemonstrationUnderstanding, ...] = ()) -> MediaCheckpoint:
+                          prior_understanding: tuple[DemonstrationUnderstanding, ...] = (),
+                          only: tuple[str, ...] | None = None) -> tuple[DemonstrationUnderstanding, dict[str, Any]]:
+        """Validate one model account over the selected views; persistence is the caller's."""
         from contextlib import AsyncExitStack
 
         selected = tuple(sorted(
-            (item for item in record.manifest.artifacts if item.kind in ("image", "video")),
+            (item for item in record.manifest.artifacts
+             if item.kind in ("image", "video") and (only is None or item.label in only)),
             key=lambda item: (item.source_interval.start_s, item.source_interval.end_s, item.label)))
         views = tuple(HistoricalMediaView(item.label, item.artifact.artifact_id, item.kind,
             item.source_interval, item.source_time_origin_s) for item in selected)
@@ -395,10 +464,6 @@ class GovernedDemonstrationAnalyzer:
         handle.check_admission()
         DemonstrationUnderstandingContract().validate_result(data, answer["result"])
         understanding = parse_evidence(DemonstrationUnderstanding, answer["result"])
-        await self.evidence.admit(DEMONSTRATION_UNDERSTOOD,
-            {"source_digest": record.manifest.source_digest, "understanding_digest": understanding.content_digest(),
-             "analysis_revision": record.manifest.analysis_revision, "inspected_intervals": [asdict(item) for item in inspected]},
-            scope=record.manifest.scope, dedup_key=record.trajectory_id + ":understanding")
         provenance = {**json.loads(record.manifest.model_provenance_json or "{}"),
             "service_id": handle.spec.service_id, "analysis_revision": record.manifest.analysis_revision,
             "model": handle.spec.model, "generation": handle.generation,
@@ -406,5 +471,55 @@ class GovernedDemonstrationAnalyzer:
             "consultation": answer.get("consultation", {}), "provenance": answer.get("provenance", {})}
         if prior_understanding:
             provenance["prior_understanding_digest"] = prior_understanding[0].content_digest()
-        return await self.evidence.checkpoint(record, replace(record.manifest,
-            understanding_json=evidence_json(understanding), model_provenance_json=canonical(provenance)), stage="understood")
+        return understanding, provenance
+
+
+def _mechanics_gaps(understanding: DemonstrationUnderstanding) -> tuple[SourceInterval, ...]:
+    """Transitions whose action or effect the inspected views did not show; overlapping ones merge."""
+    bounds = understanding.source_interval
+    gaps: list[SourceInterval] = []
+    for transition in sorted(understanding.transitions, key=lambda item: (item.interval.start_s, item.interval.end_s)):
+        if transition.action.basis == transition.effect.basis == "observed":
+            continue
+        gap = SourceInterval(max(bounds.start_s, transition.interval.start_s), min(bounds.end_s, transition.interval.end_s))
+        if gap.end_s <= gap.start_s:
+            continue
+        if gaps and gap.start_s < gaps[-1].end_s:
+            gaps[-1] = SourceInterval(gaps[-1].start_s, max(gaps[-1].end_s, gap.end_s))
+        else:
+            gaps.append(gap)
+    return tuple(gaps)
+
+
+def _dense_plan(gaps: tuple[SourceInterval, ...], coarse: dict[str, float], max_images: int,
+                budget: MediaAnalysisBudget) -> tuple[tuple[float, ...], tuple[str, ...]]:
+    """Interior sample times for each gap, plus the coarse labels shown beside them.
+
+    Each gap gets an equal share of the frames it can use at the dense spacing, so a
+    short grasp is sampled as closely as a long hold; the coarse frames bracketing the
+    gaps stay, and leftover slots keep an evenly thinned rest of the overview.
+    """
+    brackets: dict[str, float] = {}
+    for gap in gaps:
+        before = [(time, label) for label, time in coarse.items() if time <= gap.start_s]
+        after = [(time, label) for label, time in coarse.items() if time >= gap.end_s]
+        for neighbour in (max(before) if before else None, min(after) if after else None):
+            if neighbour is not None:
+                brackets[neighbour[1]] = neighbour[0]
+    others = sorted((time, label) for label, time in coarse.items() if label not in brackets)
+    capacity = min(budget.remaining_frames - budget.refinement_reserve, max_images - len(brackets))
+    if capacity <= 0:
+        return (), ()
+    wanted = [max(1, math.ceil((gap.end_s - gap.start_s) / DENSE_SPACING_S) - 1) for gap in gaps]
+    total = min(capacity, sum(wanted))
+    counts = [min(want, total // len(gaps)) for want in wanted]
+    room = [want - count for want, count in zip(wanted, counts)]
+    for _ in range(total - sum(counts)):
+        index = max(range(len(gaps)), key=lambda item: room[item])
+        counts[index] += 1
+        room[index] -= 1
+    times = tuple(gap.start_s + (gap.end_s - gap.start_s) * (index + 1) / (count + 1)
+                  for gap, count in zip(gaps, counts) for index in range(count))
+    keep = min(len(others), max_images - len(brackets) - total)
+    thinned = {others[round(step * (len(others) - 1) / max(1, keep - 1))][1] for step in range(keep)}
+    return times, (*brackets, *thinned)

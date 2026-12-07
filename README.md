@@ -101,12 +101,64 @@ Locate → read → edit → verify code, out of the box:
 
 ### Teach & Learn
 
+Show LeapFlow how a task is done — by demonstrating it on your desktop, by importing a recording, or with a robot — and it distills the demonstration into a reusable skill. Skills earn autonomy through observed success:
+`DRAFT → CANDIDATE → VERIFIED → PRODUCTION`.
+
+**Record what you do** (TUI or CLI, same result):
+
 ```bash
 leap teach "open Safari and bookmark this page"
 ```
 
-Record your actions → distill into parameterized skills → earn autonomy through success:
-`DRAFT → CANDIDATE → VERIFIED → PRODUCTION`.
+```text
+❯ /teach open Safari and bookmark this page
+Teaching started — session 3f2a…
+Commands: /teach stop │ /teach discard │ /teach pause │ /teach resume │ /teach skip [n] │ /annotate <text>
+
+❯ /annotate switch to reader view first      # optional hints while recording
+❯ /teach stop
+Recording stopped — 14 steps, 96.3s
+Distillation started in background.
+```
+
+**Learn from a video or recording** — point at a file or URL, add a goal so the draft is grounded:
+
+```text
+❯ /teach import ./demo/organize-inbox.mp4 --goal "sort inbox into project folders"
+```
+
+```bash
+leap teach --from-video ./demo/organize-inbox.mp4 --goal "sort inbox into project folders"
+```
+
+Both produce a portable draft (`SKILL.md` + `task.json`) you can review before anything runs:
+
+```text
+❯ /skill                         # list skills, drafts included
+❯ /skill show organize-inbox      # read the draft and its gaps
+❯ /skill review                   # pending refinements, one at a time
+❯ /skill approve <suggestion_id>  # accept exactly what you reviewed
+```
+
+<details>
+<summary>Evolve from execution evidence</summary>
+
+Every action leaves execution evidence behind. `leap evolve` seals one finished session and hands its evidence to the durable teacher, which proposes skill refinements when it finds a reproducible gap. Proposals still go through review, approval and trust before anything changes — nothing runs on its own.
+
+```bash
+leap evolve --session <session_id> --reason manual --wait      # finalize now, wait for grading
+leap board evolution                                        # watch durable progress
+```
+
+Proposals require self-evolution to be enabled; grading runs either way:
+
+```bash
+leap config set evolution.enabled true
+```
+
+</details>
+
+Full option reference: [Learn & Evolve reference](#learn--evolve-reference).
 
 ### LeapBoard
 
@@ -324,6 +376,8 @@ Every capability arrives behind a `typing.Protocol` (`@runtime_checkable`). One 
 
 | Command | Description |
 |---------|-------------|
+| `/teach` | Learn from a video or recording, or start live teaching |
+| `/skill` | List, review and approve skills and drafts |
 | `/status` | Runtime and backend status |
 | `/tool` | Inspect available tools |
 | `/config` | View or update settings (tab-completion) |
@@ -332,6 +386,55 @@ Every capability arrives behind a `typing.Protocol` (`@runtime_checkable`). One 
 | `/board` | Open the monitoring dashboard |
 | `/gateway` | Platform connection status |
 | `/orient` | Layered orientation and re-entries |
+
+### Learn & Evolve Reference
+
+<details>
+<summary>Full command reference</summary>
+
+**Learn from media** — `/teach import <path-or-url>` (TUI) or `leap teach --from-video <path-or-url>` (CLI, repeatable). The same source can be a local file or an HTTP(S) URL. Options:
+
+| Option | Meaning |
+|---|---|
+| `--goal <text>` | What the demonstration shows; grounds the draft's task intent |
+| `--skill <name>` | Refine an existing skill or name a new draft |
+| `--workcell <node/cell>` | Align the draft against a specific workcell (advisory) |
+| `--accept-partial` | Publish the draft even if incomplete; its gaps are listed (default) |
+| `--trajectory <id>` | Re-learn from a retained teleop trajectory (TUI only) |
+
+Limits (overridable via the JSON object `LEAPFLOW_LEARNING_MEDIA_IMPORT`): at most `max_sources` 4 sources, `max_bytes` 512 MiB and `max_duration_s` 600 s each. Drafts land in `<profile>/skills/<name>/` as a `SKILL.md` + `task.json` pair bound by digest.
+
+**Live teaching** — `/teach start [goal]` or `leap teach "<goal>"`. While recording:
+
+| Command | Effect |
+|---|---|
+| `/teach stop` | Stop and distill into a draft |
+| `/teach pause` / `/teach resume` | Pause / resume capture |
+| `/teach discard` | Drop the recording without distilling |
+| `/teach skip [n]` | Mark the last *n* steps as noise (default 1) |
+| `/annotate <text>` | Attach a hint to the current step |
+| `/teach status` | Steps captured, or distillation progress |
+
+Robot teaching adds physical modes (see [Physical AI](#physical-ai)):
+
+```text
+❯ /teach start "pick and place" --mode=teleop --leader=leader_arm --follower=follower_arm
+❯ /teach start "pick and place" --mode=kinesthetic --device=follower_arm
+```
+
+A stopped physical session returns a `trajectory_id`; `leap relearn <trajectory_id>` re-processes it later.
+
+**Evolve from evidence** — `leap evolve --session <id> [--reason <label>] [--wait [--timeout <s>]] [--json]`. Requires a running `leapd` (it owns the event store). `--wait` blocks until the teacher job reaches a terminal state (default timeout 180 s); `--json` emits machine-readable output. Progress: `leap board evolution`.
+
+**Config**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `evolution.enabled` | `false` | Allow teacher output to become capability proposals. Grading always runs. |
+| `LEAPFLOW_LEARNING_MEDIA_IMPORT` | 4 sources · 512 MiB · 600 s each | Media import limits (JSON) |
+| `robot.episode_export_dir` | unset | Export stopped teleop trajectories as training episodes |
+
+</details>
 
 ### Safety
 

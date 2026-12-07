@@ -51,13 +51,15 @@ class MediaImportLimits:
     max_page_bytes: int = 1024 * 1024
     max_media_refs: int = 16
     max_pixels: int = 4096 * 4096
-    max_frames: int = 16
+    # A 12-frame coarse overview, a 12-frame dense re-inspection of transitions the overview
+    # could not observe, and a 4-frame refinement reserve for one source.
+    max_frames: int = 28
     max_frame_bytes: int = 1024 * 1024
     max_clip_bytes: int = 8 * 1024 * 1024
     max_clip_s: float = 60.0
     analysis_timeout_s: float = 300.0
-    # Four source assessments, one joint selection and four alignment passes.
-    max_model_calls: int = 9
+    # Four coarse assessments, four dense re-inspections, four novelty comparisons and one joint selection.
+    max_model_calls: int = 13
     # The primary model's declared capability remains the effective output ceiling.
     max_output_tokens: int = 16384
     temporary_ttl_s: float = 1800.0

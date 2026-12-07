@@ -29,7 +29,9 @@ from leapflow.learning.flow_alignment import (
 )
 from leapflow.hardware.skills.protocol import SkillSpec
 from leapflow.hardware.skill_results import workcell_view
-from leapflow.learning.media_analysis import GovernedDemonstrationAnalyzer, MediaAnalysisBudget, temporary_media
+from leapflow.learning.media_analysis import (
+    GovernedDemonstrationAnalyzer, MediaAnalysisBudget, _dense_plan, _mechanics_gaps, temporary_media,
+)
 from leapflow.learning.media_contract import (
     CompositionRequest, DemonstrationComposition, DemonstrationCompositionContract,
     DemonstrationUnderstandingContract, SourceLessonRef, UnderstandingRequest,
@@ -358,7 +360,7 @@ async def test_identical_sample_bytes_keep_distinct_pts_and_owned_task_reference
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("frames,sources,capacity,quota,reserve", [(16, 4, 16, 3, 4), (5, 4, 16, 1, 1), (3, 4, 16, 1, 0), (16, 4, 1, 1, 4)])
+@pytest.mark.parametrize("frames,sources,capacity,quota,reserve", [(16, 4, 16, 1, 4), (5, 4, 16, 1, 1), (3, 4, 16, 1, 0), (16, 4, 1, 1, 4)])
 async def test_primary_coarse_policy_is_stable_and_refuses_infeasible_collection(composition, frames, sources, capacity, quota, reserve):
     analyzer, owner, repo, scope, human, requests, mode, settings = composition
     limits = replace(analyzer.limits, max_frames=frames, max_sources=sources)
@@ -374,6 +376,7 @@ async def test_primary_coarse_policy_is_stable_and_refuses_infeasible_collection
             source = AcquiredMedia(scope, "local", hashlib.sha256(content).hexdigest(), "video/mp4", content)
             records.append(await repo.retain(source, METADATA, goal="", analysis_revision=analyzer.revision(handle)))
         assert budget.refinement_reserve == reserve
+        # The overview never takes more than half of the unreserved per-source share.
         assert len(analyzer._view_plan(SourceInterval(0, 8), handle, 10, budget)) == quota
         if quota * sources > frames - reserve:
             with pytest.raises(MediaSourceError, match="cannot share"):
@@ -480,7 +483,9 @@ async def test_refusal_invalid_output_budget_remain_unassessed(composition, fail
         # A refused answer gets exactly one repair pass that is told why it was refused.
         assert len(requests) == (2 if failure in {"invalid", "false-negative"} else 0)
         if failure in {"invalid", "false-negative"}:
-            assert requests[1][0]["_result_feedback"] and requests[1][0]["omitted_intervals"] == requests[0][0]["omitted_intervals"]
+            # The request is repeated unchanged; a note names the refusal, and the refused answer when one was decoded.
+            assert requests[1][0] == requests[0][0]
+            assert requests[1][1][-1]["text"].startswith("Your previous result was refused by the task contract: ")
         assert error.value.failure.failure_code in {"permission_denied", "model_invalid_output", "analysis_budget"}
         if failure == "false-negative":
             assert requests[0][0]["omitted_intervals"]
@@ -1120,6 +1125,9 @@ async def test_alignment_structural_validation_and_cancellation(composition):
         for invalid in variants:
             with pytest.raises(ValueError):
                 validate_alignment(request, invalid)
+        # A copied digest that slipped names the field, so the repair knows what to restore.
+        with pytest.raises(ValueError, match="scope: structural_digest"):
+            validate_alignment(request, replace(result, structural_digest="changed"))
         gap = replace(result, matches=(replace(match, status="unresolved", unresolved_requirements=("Inspect decisive evidence",)),))
         for restricted in (topology_fixture(full=False)[0], topology_fixture(available=False)[0]):
             with pytest.raises(ValueError, match="available complete"):
@@ -2584,6 +2592,17 @@ async def test_comparison_target_first_skips_oversized_and_refuses_changed_snaps
     kwargs.update(goal="", skill_name="")
     compared, target = await operation._comparisons(**kwargs)
     assert json.loads(compared[0].summary)["name"] == "a-unrelated" and target == ""
+    # A deleted document is coverage the user withdrew, so it is compared no longer.
+    from leapflow.skills.curator import SkillCurator
+    from tests.test_skill_curator import InMemoryCurationStore
+    index._curator = SkillCurator(InMemoryCurationStore())
+    index._curator.record_activity("a-unrelated")
+    index._curator.archive("a-unrelated", "user deleted")
+    compared, target = await operation._comparisons(**{**kwargs, "goal": "Observe readiness before continuing",
+                                                        "skill_name": "a-unrelated"})
+    assert "a-unrelated" not in [json.loads(item.summary)["name"] for item in compared] and target == ""
+    assert compared
+    index._curator = None
     original = documents.read_content
     disclosed = documents.load_all()
     monkeypatch.setattr(documents, "load_all", lambda: disclosed)
@@ -3678,7 +3697,9 @@ async def test_existing_skill_constraint_or_conflict_does_not_invent_a_successfu
     mode["branch"] = branch
     result = await operation.learn_from_media([str(source)], skill_name="existing-readiness")
     assert result["ok"] and result["results"][0]["status"] == expected, result
-    assert len(requests) == 1 and not port.calls
+    # A constraint alone selects no procedure, so the unseen mechanics get one dense look
+    # before the constraint stands; a conflict asks the user straight away.
+    assert len(requests) == (2 if branch == "constraint" else 1) and not port.calls
     if branch == "constraint":
         item = contribution_store.load_suggestion(result["results"][0]["suggestion"]["id"])
         assert "The readiness indication must remain visible" in item.proposed_changes["proposed_document"]
@@ -4410,10 +4431,119 @@ async def test_frame_budget_is_shared_among_the_sources_actually_analysed(compos
         content = b"single-demonstration-frame-budget"
         record = await repo.retain(AcquiredMedia(scope, "local", hashlib.sha256(content).hexdigest(),
                                                 "video/mp4", content), METADATA, goal="", analysis_revision=analyzer.revision(handle))
-        # Four sources are merely permitted; the one demonstration that is analysed gets their share.
-        assert MediaAnalysisBudget(limits).coarse_frames == 3
+        # The overview takes half of the unreserved share; the dense re-inspection keeps the rest.
+        assert MediaAnalysisBudget(limits).coarse_frames == 1
         budget.allocate_coarse((record,), handle)
-        assert budget.coarse_frames == 12 and budget.refinement_reserve == 4
-        assert len(analyzer._view_plan(SourceInterval(0, 8), handle, 10, budget)) == 12
+        assert budget.coarse_frames == 6 and budget.refinement_reserve == 4
+        assert len(analyzer._view_plan(SourceInterval(0, 8), handle, 10, budget)) == 6
     finally:
         await operation.aclose()
+
+
+def grasp_account(data: UnderstandingRequest, *, dense: bool) -> dict:
+    """The coarse overview cannot see the grasp; the dense views show it step by step."""
+    refs = tuple(item.evidence_ref for item in data.views)
+    shown = tuple(item.evidence_ref for item in data.views if item.label.startswith("dense_"))
+    # The grasp lies between the first two overview frames in either pass.
+    grasp_end = next(view for view in data.views if view.label == "frame_1")
+    interval = SourceInterval(data.views[0].interval.start_s, grasp_end.interval.start_s)
+    endpoints = (refs[0], grasp_end.evidence_ref)
+    before = EvidenceClaim("Box rests on the table", "observed", (refs[0],))
+    after = EvidenceClaim("Box is held above the table", "observed", (refs[-1],))
+    action = EvidenceClaim("Gripper closes on the box and lifts it" if dense else "Grasp and lift (intervening motion unobserved)",
+                           "inferred", (*endpoints, *shown))
+    transition = DemonstrationTransition("grasp", interval, ("gripper",), (before,), (after,),
+                                        action, after, evidence_refs=(*endpoints, *shown),
+                                        uncertainties=("Jaw closure lies between dense frames",) if dense else ("The grasp between the frames is not seen",))
+    lesson = DemonstrationLesson("grasp-lesson", "Grasp and lift the box", interval, ("grasp",),
+        ("Close the gripper on the box", "Lift the box until it clears the table") if dense else (),
+        (*endpoints, *shown) if dense else endpoints, kind="procedure" if dense else "observation",
+        evidence_sufficient=True, goal_relevance="relevant" if data.goal else "unspecified")
+    return asdict(DemonstrationUnderstanding(data.source_digest, data.source_interval, data.revision,
+        "Box is grasped and lifted" if dense else "The box leaves the table by an unseen action",
+        data.inspected_intervals, data.omitted_intervals, (DemonstrationRole("gripper", "Gripper"),),
+        (transition,), (lesson,), "learn", "A supported grasp is reusable", selected_lesson_ids=("grasp-lesson",),
+        value=.8, evidence_confidence=.7))
+
+
+@pytest.mark.asyncio
+async def test_unseen_transition_mechanics_are_reinspected_densely_before_assessment(composition):
+    analyzer, owner, repo, scope, human, requests, mode, settings = composition
+    analyzer.limits = replace(analyzer.limits, max_frames=12)
+    budget = MediaAnalysisBudget(analyzer.limits)
+    operation = await owner.acquire_primary_operation(primary_tasks_for_media(), limits=analyzer.limits,
+                                                      charge_request=budget.charge_request)
+    try:
+        await analyzer.consultation.qualify_primary(operation, budget)
+        handle = operation.handle("demonstration_understanding")
+        mode["http_response"] = lambda payload, data: httpx.Response(200, json=recorded_response(
+            grasp_account(DemonstrationUnderstandingContract.parse_request(
+                {key: data[key] for key in UnderstandingRequest.__dataclass_fields__}),
+                dense=any(item["label"].startswith("dense_") for item in data["views"]))))
+        content = b"grasp-between-coarse-frames"
+        record = await repo.retain(AcquiredMedia(scope, "local", hashlib.sha256(content).hexdigest(),
+            "video/mp4", content), METADATA, goal="Pick the box", analysis_revision=analyzer.revision(handle))
+        budget.allocate_coarse((record,), handle)
+        result, report = await analyzer.assess(record, handle=handle, budget=budget)
+        assert report.decision is LearnabilityDecision.LEARN and report.details["generation_eligible"] is True
+        overview, dense = (data for data, _ in requests)
+        assert [view["label"] for view in overview["views"]] == [f"frame_{index}" for index in range(4)]
+        # The gap between frame_0 and frame_1 is re-inspected inside itself, beside the overview that remains.
+        gap = SourceInterval(0, overview["views"][1]["interval"]["start_s"])
+        labels = [view["label"] for view in dense["views"]]
+        assert labels[:1] == ["frame_0"] and labels[-3:] == ["frame_1", "frame_2", "frame_3"]
+        stamps = [view["interval"]["start_s"] for view in dense["views"] if view["label"].startswith("dense_")]
+        assert len(stamps) == 4 and all(gap.start_s < stamp < gap.end_s for stamp in stamps)
+        assert stamps == sorted(stamps) and len(set(stamps)) == 4
+        assert sum(len(times) for _, times in analyzer.decoder.calls) == 8 and budget.remaining_frames == 4
+        understanding = parse_evidence(DemonstrationUnderstanding, result.manifest.understanding_json)
+        assert understanding.transitions[0].action.basis == "inferred"
+        assert {view["evidence_ref"] for view in dense["views"] if view["label"].startswith("dense_")} <= set(
+            understanding.transitions[0].action.evidence_refs)
+        assert understanding.selected_lessons()[0].procedure == ("Close the gripper on the box", "Lift the box until it clears the table")
+        assert json.loads(result.manifest.model_provenance_json)["reinspected_intervals"] == [asdict(gap)]
+        again, _ = await analyzer.assess(await repo.load(record.trajectory_id, scope=scope), handle=handle,
+                                          budget=MediaAnalysisBudget(analyzer.limits))
+        assert again == result and len(requests) == 2
+    finally:
+        await operation.aclose()
+
+
+def test_dense_plan_follows_unseen_transitions_and_the_remaining_frame_capacity():
+    def account(*pairs):
+        return DemonstrationUnderstanding("a" * 64, SourceInterval(0, 45.5), "r", "s", (), (), (),
+            tuple(DemonstrationTransition(f"t{index}", SourceInterval(*interval), (), (), (),
+                EvidenceClaim("step", basis, ("ref",)), EvidenceClaim("effect", basis, ("ref")))
+                for index, (interval, basis) in enumerate(pairs)), (), "learn", "supported")
+    coarse = {f"frame_{index}": 45.5 * index / 11 for index in range(12)}
+    budget = MediaAnalysisBudget(MediaImportLimits(max_frames=28))
+    budget.remaining_frames = 16
+    # Sampled views never show an action, so every bridged transition is re-inspected;
+    # touching ones stay separate and overlapping ones merge. Seen transitions need nothing.
+    gaps = _mechanics_gaps(account(((0, coarse["frame_1"]), "unknown"), ((coarse["frame_1"], coarse["frame_10"]), "inferred"),
+                                   ((coarse["frame_10"], 45.5), "unknown")))
+    assert gaps == (SourceInterval(0, coarse["frame_1"]), SourceInterval(coarse["frame_1"], coarse["frame_10"]),
+                    SourceInterval(coarse["frame_10"], 45.5))
+    assert _mechanics_gaps(account(((0, 3), "unknown"), ((3, 6), "inferred"), ((6, 9), "observed"))) == (
+        SourceInterval(0, 3), SourceInterval(3, 6))
+    assert _mechanics_gaps(account(((0, 6), "unknown"), ((3, 9), "inferred"))) == (SourceInterval(0, 9),)
+    assert _mechanics_gaps(account(((0, 9), "observed"))) == ()
+    # Twelve unreserved frames are shared equally: the short grasp and release are sampled
+    # as closely as the long hold, and the overview keeps the leftover slots.
+    times, context = _dense_plan(gaps, coarse, 16, budget)
+    assert len(times) == 12 and len(set(times)) == 12
+    inside = [sum(gap.start_s < stamp < gap.end_s for stamp in times) for gap in gaps]
+    assert inside == [4, 4, 4] and sorted(context) == ["frame_0", "frame_1", "frame_10", "frame_11"]
+    assert len(_dense_plan(gaps[:1], coarse, 16, budget)[0]) == 8
+    # A gap that is already dense keeps only what it can use; the rest goes to the others.
+    short, long = SourceInterval(0, 0.5), SourceInterval(0.5, 45.5)
+    times = _dense_plan((short, long), coarse, 16, budget)[0]
+    assert [sum(gap.start_s < stamp < gap.end_s for stamp in times) for gap in (short, long)] == [1, 11]
+    budget.remaining_frames = 10
+    times, context = _dense_plan(gaps, coarse, 16, budget)
+    assert len(times) == 6 and len(context) == 10
+    # The refinement reserve and the request capacity are both hard limits.
+    budget.remaining_frames = 4
+    assert _dense_plan(gaps, coarse, 16, budget) == ((), ())
+    budget.remaining_frames = 16
+    assert _dense_plan(gaps, coarse, 4, budget) == ((), ())
