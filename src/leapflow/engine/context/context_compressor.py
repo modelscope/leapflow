@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Protocol, runtime_checkable
 
 from leapflow.llm.image_tokens import IMAGE_PART_TYPES, image_part_tokens
+from leapflow.llm.model_capabilities import estimate_text_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -80,23 +81,6 @@ def adaptive_tool_result_chars(base: int, context_length: int) -> int:
     if proportional < base:
         return max(_RESULT_FLOOR_CHARS, proportional)
     return min(_RESULT_CEILING_CHARS, proportional)
-
-
-def estimate_text_tokens(text: str) -> int:
-    """CJK-aware token estimate for a single text string.
-
-    CJK characters map roughly 1:1 to tokens; Latin text uses the
-    standard ~4 characters per token heuristic.  Shared across the
-    compression pipeline and budget estimator for consistency.
-    """
-    if not text:
-        return 0
-    cjk = sum(
-        1 for ch in text
-        if "\u4e00" <= ch <= "\u9fff" or "\u3000" <= ch <= "\u303f"
-    )
-    latin = len(text) - cjk
-    return max(1, cjk + latin // 4)
 
 
 def adaptive_trim_chars(base: int, context_length: int) -> int:

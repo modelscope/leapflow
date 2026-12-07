@@ -335,15 +335,18 @@ class LeapApp:
         self._console.system(f"Observe /{invocation.name} revision {invocation.revision}: {request.condition}")
         if request.subject:
             self._console.system(f"Observed subject: {request.subject}")
-        status = await self._request_observation_input(
-            "Current condition: satisfied / violated / unknown. Escape skips; /cancel stops the task.")
-        if status is None:
+        answer = await self._request_observation_input(
+            "Current condition: reply satisfied, violated or unknown, optionally followed by the subject you observed "
+            "(e.g. 'satisfied box-1'). Escape skips; /cancel stops the task.")
+        if answer is None:
             return None
         # This is a fixed response-form vocabulary, not natural-language intent fitting.
+        parts = answer.split(" ", 1)
+        status = parts[0]
         if status not in ("satisfied", "violated", "unknown"):
             self._console.system("Observation not recorded: choose satisfied, violated, or unknown.")
             return None
-        subject = request.subject
+        subject = (parts[1].strip() if len(parts) > 1 else "") or request.subject
         if status != "unknown" and not subject:
             subject = await self._request_observation_input("Identify the actual subject you just observed:")
             if not subject:

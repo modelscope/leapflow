@@ -2,14 +2,14 @@
 """Governed visual understanding/assessment composed from owned historical media.
 
 No provider-specific upload, live recording state, workcell selection, or document
-fallback lives here. Selected supported lessons must still pass flow alignment
-before the import operation can publish a procedural draft.
+fallback lives here. Historical learning does not depend on current workcell readiness.
 """
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import time
 from contextlib import asynccontextmanager
@@ -34,6 +34,7 @@ from leapflow.perception.video.media import MediaDecoder
 
 # Target spacing of the dense re-inspection of a transition the coarse overview could not observe.
 DENSE_SPACING_S = 0.5
+logger = logging.getLogger(__name__)
 
 
 @runtime_checkable
@@ -52,6 +53,7 @@ class MediaAnalysisBudget:
         self.remaining_frames = limits.max_frames
         self.remaining_media_bytes = limits.max_bytes
         self.remaining_wire_bytes = limits.max_bytes
+        self.refinement_quota: int | None = None
         self.limits = limits
         self._share_frames(limits.max_sources)
 
@@ -73,6 +75,10 @@ class MediaAnalysisBudget:
                      for record in records if not record.manifest.understanding_json)
         if needed > self.remaining_frames - self.refinement_reserve:
             raise MediaSourceError("analysis_budget", "Selected sources cannot share the coarse frame budget; narrow the source collection")
+        pending = sum(not record.manifest.understanding_json for record in records)
+        # Reserve every pending source's overview and fair refinement allocation
+        # before the first source can consume another source's evidence budget.
+        self.refinement_quota = max(0, (self.remaining_frames - self.refinement_reserve - needed) // max(1, pending))
 
     def charge_request(self, size: int) -> None:
         if size > self.remaining_wire_bytes:
@@ -136,7 +142,7 @@ class GovernedDemonstrationAnalyzer:
         """Content-relevant model/prompt identity, never editable confidence/trust."""
         return hashlib.sha256(canonical([UNDERSTANDING_TASK, UNDERSTANDING_REVISION, asdict(handle.spec),
                                          handle.contract.revision, handle.codec_revision,
-                                         "coarse-dense-pts.v4", self.limits.max_frames,
+                                         "temporal-display-pts.v10", getattr(self.decoder, "preparation_revision", "declared-decoder"), self.limits.max_frames,
                                          self.limits.max_sources, DENSE_SPACING_S]).encode()).hexdigest()
 
     async def assess(self, record: MediaCheckpoint, *, handle: ServiceHandle, budget: MediaAnalysisBudget,
@@ -156,8 +162,25 @@ class GovernedDemonstrationAnalyzer:
                 reinspection: tuple[SourceInterval, ...] = ()
                 # Only the recording can show what happened between two coarse frames, so
                 # mechanics the overview could not observe are re-inspected before anyone is asked.
-                dense = (None if prior_understanding else await self._resolve_mechanics(
-                    current, understanding, handle=handle, budget=budget, compared_skills=compared_skills))
+                dense = None
+                if not prior_understanding:
+                    try:
+                        dense = await self._resolve_mechanics(current, understanding, handle=handle,
+                            budget=budget, compared_skills=compared_skills)
+                    except (MediaSourceError, ValueError) as exc:
+                        if isinstance(exc, MediaSourceError) and (
+                                exc.failure.category in {"security", "authorization"} or
+                                exc.failure.failure_code in {"permission_denied", "model_changed", "evidence_changed"}):
+                            raise
+                        # Failed bounded refinement cannot erase a validated overview.
+                        # Its incompleteness is retained, never promoted to full meaning.
+                        logger.warning("Temporal reinspection retained an incomplete overview: %s",
+                                       exc.failure.failure_code if isinstance(exc, MediaSourceError) else type(exc).__name__)
+                        current = await self.evidence.load(current.trajectory_id, scope=current.manifest.scope)
+                    if dense is None and handle.spec.media.max_images and _mechanics_gaps(understanding):
+                        current = await self.evidence.checkpoint(current, replace(current.manifest,
+                            limitations=tuple(dict.fromkeys((*current.manifest.limitations,
+                                "Temporal reinspection incomplete within the shared budget; overview evidence retained")))), stage="materialized")
                 if dense is not None:
                     current, understanding, provenance, reinspection = dense
                 current = await self._commit_understanding(current, understanding, provenance, reinspection=reinspection)
@@ -168,7 +191,8 @@ class GovernedDemonstrationAnalyzer:
                 evidence_refs=tuple(item.artifact.artifact_id for item in current.manifest.artifacts if item.kind != "source"),
                 evidence_intervals=tuple((item.artifact.artifact_id, item.source_interval)
                                          for item in current.manifest.artifacts if item.kind != "source"),
-                compared_skill_refs=current.manifest.compared_skill_refs, target_skill_ref=current.manifest.target_skill_ref)
+                compared_skill_refs=current.manifest.compared_skill_refs, target_skill_ref=current.manifest.target_skill_ref,
+                relearn=bool(current.manifest.target_skill_ref))
             report = await budget.work.run(self.assessor.assess(inputs))
             if not current.manifest.assessment_json:
                 assessment = {"decision": report.decision.value, "score": report.score,
@@ -255,22 +279,51 @@ class GovernedDemonstrationAnalyzer:
                                  handle: ServiceHandle, budget: MediaAnalysisBudget,
                                  compared_skills: tuple[ComparedSkillEvidence, ...]
                                  ) -> tuple[MediaCheckpoint, DemonstrationUnderstanding, dict[str, Any], tuple[SourceInterval, ...]] | None:
-        """Re-inspect densely the transitions whose mechanics the coarse overview could not observe.
-
-        A question to the user would forward what the recording itself answers, so the
-        unknown intervals are sampled densely and shown with the coarse frames bracketing
-        them and a thinned remainder of the overview. The account committed is this one;
-        the overview is never persisted as a historical fact. A supported procedure needs
-        no denser look: sampled views leave its mechanics inferred either way.
-        """
-        if (handle.spec.media.max_videos or not handle.spec.media.max_images
-                or any(lesson.kind in ("procedure", "recovery") and lesson.procedure
-                       for lesson in overview.selected_lessons())):
+        """One temporal reinspection before commitment, including already-procedural overviews."""
+        if handle.spec.media.max_videos or not handle.spec.media.max_images:
             return None
-        gaps = _mechanics_gaps(overview)
         coarse = {item.label: item.source_interval.start_s for item in record.manifest.artifacts
                   if item.kind == "image" and item.label.startswith("frame_")}
-        times, context = _dense_plan(gaps, coarse, handle.spec.media.max_images, budget)
+        if not coarse:
+            return None
+        # The overview includes the last decodable PTS. Container duration may
+        # extend beyond it; that unsampled tail is not a frame we can re-inspect.
+        last = max(coarse.values())
+        gaps = tuple(SourceInterval(gap.start_s, min(gap.end_s, last))
+                     for gap in _mechanics_gaps(overview) if gap.start_s < last)
+        max_images = handle.spec.media.max_images
+        binding = handle.spec.declaration().get("primary_binding")
+        schema = DemonstrationUnderstandingContract().schemas()[1]
+        if binding:
+            from leapflow.llm.model_capabilities import estimate_text_tokens
+            from leapflow.llm.services.runtime import MIN_OUTPUT_TOKENS
+
+            # Include PRIMARY's existing complete-answer minimum and transport text.
+            # Planning uses the same text/image costs as admission; no budget rises.
+            output = min(handle.spec.limits.max_output_tokens,
+                         max(MIN_OUTPUT_TOKENS, estimate_text_tokens(canonical(schema))))
+            while max_images > 1:
+                times, context = _dense_plan(gaps, coarse, max_images, budget)
+                planned = tuple(HistoricalMediaView(label, next(iter(record.manifest.artifacts)).artifact.artifact_id,
+                    "image", SourceInterval(stamp, stamp), stamp)
+                    for label, stamp in (*((label, coarse[label]) for label in context),
+                                         *((f"dense_{round(stamp * 1000)}", stamp) for stamp in times)))
+                coverage, omitted = inspected_coverage(planned, record.manifest.source_interval)
+                request = UnderstandingRequest(record.manifest.source_digest, record.manifest.source_interval,
+                    record.manifest.analysis_revision, record.manifest.goal, planned, coverage, omitted,
+                    compared_skills, overview=(overview,)).with_instruction()
+                body = {**asdict(request), "artifact_order": [view.label for view in planned],
+                        "context": {"session_id": record.manifest.scope.session_id, "run_id": record.trajectory_id}}
+                text = (estimate_text_tokens(canonical(body)) + estimate_text_tokens(
+                    "system Return only the declared JSON result, not executable instructions.\nResult schema: " + canonical(schema))
+                    + estimate_text_tokens("user") + estimate_text_tokens(canonical(
+                        {**handle.spec.declaration().get("request_options", {}), "max_tokens": output})))
+                if text + len(planned) * binding["tokens_per_image"] + output <= binding["context_length"]:
+                    break
+                max_images -= 1
+            else:
+                return None  # No request can retain overview anchors and a new interior.
+        times, context = _dense_plan(gaps, coarse, max_images, budget)
         if not times or handle.spec.limits.attempts > budget.remaining_calls:
             return None
         plan: dict[str, SourceInterval] = {}
@@ -280,7 +333,7 @@ class GovernedDemonstrationAnalyzer:
         if not any(item.label in plan for item in current.manifest.artifacts):
             return None  # Every requested instant is already an overview frame.
         understanding, provenance = await self._understand(current, handle=handle, budget=budget,
-            compared_skills=compared_skills, only=(*context, *labels))
+            compared_skills=compared_skills, only=(*context, *labels), overview=(overview,))
         return current, understanding, {**provenance, "reinspected_intervals": [asdict(item) for item in gaps]}, gaps
 
     async def _commit_understanding(self, record: MediaCheckpoint, understanding: DemonstrationUnderstanding,
@@ -426,7 +479,8 @@ class GovernedDemonstrationAnalyzer:
     async def _understand(self, record: MediaCheckpoint, *, handle: ServiceHandle, budget: MediaAnalysisBudget,
                           compared_skills: tuple[ComparedSkillEvidence, ...],
                           prior_understanding: tuple[DemonstrationUnderstanding, ...] = (),
-                          only: tuple[str, ...] | None = None) -> tuple[DemonstrationUnderstanding, dict[str, Any]]:
+                          only: tuple[str, ...] | None = None,
+                          overview: tuple[DemonstrationUnderstanding, ...] = ()) -> tuple[DemonstrationUnderstanding, dict[str, Any]]:
         """Validate one model account over the selected views; persistence is the caller's."""
         from contextlib import AsyncExitStack
 
@@ -439,7 +493,7 @@ class GovernedDemonstrationAnalyzer:
         inspected, omitted = inspected_coverage(views, record.manifest.source_interval)
         request = UnderstandingRequest(record.manifest.source_digest, record.manifest.source_interval,
             record.manifest.analysis_revision, record.manifest.goal, views, inspected, omitted, compared_skills,
-            prior_understanding=prior_understanding).with_instruction()
+            prior_understanding=prior_understanding, overview=overview).with_instruction()
         data = json.loads(evidence_json(request))
         DemonstrationUnderstandingContract().validate_input(data)
         async with AsyncExitStack() as stack:
@@ -468,7 +522,8 @@ class GovernedDemonstrationAnalyzer:
             "service_id": handle.spec.service_id, "analysis_revision": record.manifest.analysis_revision,
             "model": handle.spec.model, "generation": handle.generation,
             "contract_revision": handle.contract.revision, "codec_revision": handle.codec_revision,
-            "consultation": answer.get("consultation", {}), "provenance": answer.get("provenance", {})}
+            "consultation": answer.get("consultation", {}), "provenance": answer.get("provenance", {}),
+            "inspected_views": [asdict(view) for view in views]}
         if prior_understanding:
             provenance["prior_understanding_digest"] = prior_understanding[0].content_digest()
         return understanding, provenance
@@ -479,8 +534,8 @@ def _mechanics_gaps(understanding: DemonstrationUnderstanding) -> tuple[SourceIn
     bounds = understanding.source_interval
     gaps: list[SourceInterval] = []
     for transition in sorted(understanding.transitions, key=lambda item: (item.interval.start_s, item.interval.end_s)):
-        if transition.action.basis == transition.effect.basis == "observed":
-            continue
+        # A long observed action may hide repetitions or orientation changes. Its
+        # interior remains a candidate even when the overview already has steps.
         gap = SourceInterval(max(bounds.start_s, transition.interval.start_s), min(bounds.end_s, transition.interval.end_s))
         if gap.end_s <= gap.start_s:
             continue
@@ -488,7 +543,39 @@ def _mechanics_gaps(understanding: DemonstrationUnderstanding) -> tuple[SourceIn
             gaps[-1] = SourceInterval(gaps[-1].start_s, max(gaps[-1].end_s, gap.end_s))
         else:
             gaps.append(gap)
-    return tuple(gaps)
+    # Missing stages have no transition to label them. Retain uncovered temporal
+    # intervals as candidates rather than treating an omitted stage as no event.
+    cursor = bounds.start_s
+    uncovered = []
+    for gap in gaps:
+        if gap.start_s > cursor:
+            uncovered.append(SourceInterval(cursor, gap.start_s))
+        cursor = max(cursor, gap.end_s)
+    if cursor < bounds.end_s:
+        uncovered.append(SourceInterval(cursor, bounds.end_s))
+    # Unrepresented time and unknown mechanics take precedence, followed by long
+    # underspecified actions. This uses evidence structure, not confidence gates.
+    incomplete_refs: set[str] = set()
+    incomplete_transitions: set[str] = set()
+    lessons = {item.lesson_id: item for item in understanding.lessons}
+    for intent in understanding.task_intent:
+        incomplete_clauses = {clause.clause_id for clause in intent.clauses
+                              if clause.kind == "task" and clause.support != "supported"}
+        incomplete_refs.update(ref for clause in intent.clauses if clause.clause_id in incomplete_clauses
+                               for ref in clause.claim.evidence_refs)
+        for node in intent.subtasks:
+            if set(node.goal_clause_ids) & incomplete_clauses or not any(
+                    lessons[ref].procedure for ref in node.lesson_ids if ref in lessons):
+                incomplete_transitions.update(ref for identity in node.lesson_ids if identity in lessons
+                                              for ref in lessons[identity].transition_ids)
+    def priority(gap: SourceInterval) -> tuple[bool, bool, bool, float]:
+        transitions = [item for item in understanding.transitions if gap.contains(item.interval)]
+        incomplete = any(item.transition_id in incomplete_transitions or
+                         set(item.evidence_refs) & incomplete_refs for item in transitions)
+        uncertain = any(item.uncertainties or item.action.basis != "observed" for item in transitions)
+        steps = sum(len(lesson.procedure) for lesson in understanding.lessons if gap.contains(lesson.interval))
+        return incomplete, gap in uncovered, uncertain, (gap.end_s - gap.start_s) / max(1, steps)
+    return tuple(sorted((*gaps, *uncovered), key=priority, reverse=True))
 
 
 def _dense_plan(gaps: tuple[SourceInterval, ...], coarse: dict[str, float], max_images: int,
@@ -499,27 +586,39 @@ def _dense_plan(gaps: tuple[SourceInterval, ...], coarse: dict[str, float], max_
     short grasp is sampled as closely as a long hold; the coarse frames bracketing the
     gaps stay, and leftover slots keep an evenly thinned rest of the overview.
     """
-    brackets: dict[str, float] = {}
-    for gap in gaps:
-        before = [(time, label) for label, time in coarse.items() if time <= gap.start_s]
-        after = [(time, label) for label, time in coarse.items() if time >= gap.end_s]
-        for neighbour in (max(before) if before else None, min(after) if after else None):
-            if neighbour is not None:
-                brackets[neighbour[1]] = neighbour[0]
-    others = sorted((time, label) for label, time in coarse.items() if label not in brackets)
-    capacity = min(budget.remaining_frames - budget.refinement_reserve, max_images - len(brackets))
-    if capacity <= 0:
+    if not gaps or not coarse:
         return (), ()
+    ordered = sorted((time, label) for label, time in coarse.items())
+    # Preserve overview anchors across the whole source, while leaving most of
+    # the finite request for action interiors. Never attach more than its ceiling.
+    anchor_count = min(len(ordered), max(2, max_images // 4), max_images - 1)
+    brackets = {ordered[round(index * (len(ordered) - 1) / max(1, anchor_count - 1))][1]:
+                ordered[round(index * (len(ordered) - 1) / max(1, anchor_count - 1))][0]
+                for index in range(anchor_count)}
+    others = [(time, label) for time, label in ordered if label not in brackets]
+    capacity = min(budget.remaining_frames - budget.refinement_reserve, max_images - len(brackets),
+                   budget.refinement_quota if budget.refinement_quota is not None else budget.remaining_frames)
+    if capacity <= 0:
+        return (), tuple(brackets)
     wanted = [max(1, math.ceil((gap.end_s - gap.start_s) / DENSE_SPACING_S) - 1) for gap in gaps]
     total = min(capacity, sum(wanted))
-    counts = [min(want, total // len(gaps)) for want in wanted]
-    room = [want - count for want, count in zip(wanted, counts)]
-    for _ in range(total - sum(counts)):
-        index = max(range(len(gaps)), key=lambda item: room[item])
+    counts = [0] * len(gaps)
+    for _ in range(total):
+        # Give every candidate an interior before adding density to its long action.
+        available = [index for index, want in enumerate(wanted) if counts[index] < want]
+        index = min(available, key=lambda item: (counts[item], item))
         counts[index] += 1
-        room[index] -= 1
-    times = tuple(gap.start_s + (gap.end_s - gap.start_s) * (index + 1) / (count + 1)
-                  for gap, count in zip(gaps, counts) for index in range(count))
+    times: list[float] = []
+    for gap, count in zip(gaps, counts):
+        for index in range(count):
+            desired = gap.start_s + (gap.end_s - gap.start_s) * (index + 1) / (count + 1)
+            # Evenly spaced refinement can coincide with every coarse PTS when
+            # context fitting changes the batch size. Select an actual interior
+            # of the existing temporal partition, never another overview instant.
+            points = sorted({gap.start_s, gap.end_s, *(stamp for stamp in (*coarse.values(), *times)
+                if gap.start_s < stamp < gap.end_s)})
+            candidates = [(left + right) / 2 for left, right in zip(points, points[1:]) if left < right]
+            times.append(min(candidates, key=lambda stamp: abs(stamp - desired)))
     keep = min(len(others), max_images - len(brackets) - total)
     thinned = {others[round(step * (len(others) - 1) / max(1, keep - 1))][1] for step in range(keep)}
-    return times, (*brackets, *thinned)
+    return tuple(times), (*brackets, *sorted(thinned))

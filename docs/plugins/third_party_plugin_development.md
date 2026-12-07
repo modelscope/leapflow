@@ -857,7 +857,7 @@ description:
 - **`--id <plugin_id>`** — override the auto-derived plugin id (a slug of the
   description). A colliding id is rejected cleanly.
 
-Generation is controlled by `plugin.generation_enabled` and requires an LLM provider. Proposal-backed generation stores validated source in profile CAS and requires explicit content approval. Installation remains a separate mutation approval.
+Generation is controlled by `plugin.generation_enabled` and requires an LLM provider. Proposal-backed generation stores validated source in profile CAS without a separate content-review gate. Installation requires one centralized approval bound to the exact artifact, plugin identity, requirements, and concrete mutation; changed code or identity cannot reuse it.
 
 **Difference from the `plugin_generate` agent tool**: `/plugin generate` is a
 *user-initiated* control-plane command — the user's invocation is the consent, so it

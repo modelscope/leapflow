@@ -194,9 +194,9 @@ class VisionCapability:
         base_url = getattr(llm, "base_url", None) or getattr(llm, "_base_url", "") or ""
         return f"{str(base_url).rstrip('/')}|{model}"
 
-    def remembered(self, llm: Any, model: str) -> Optional[VisionVerdict]:
-        """The fresh stored verdict for *model* behind *llm*, if any."""
-        verdict = self._store.get(self.key(llm, model))
+    def remembered(self, llm: Any, model: str, *, qualification_key: str = "") -> Optional[VisionVerdict]:
+        """The fresh stored verdict for the selected capability generation, if any."""
+        verdict = self._store.get(qualification_key or self.key(llm, model))
         if verdict is None:
             return None
         ttl = self._positive_ttl_s if verdict.vision else self._negative_ttl_s
@@ -206,6 +206,7 @@ class VisionCapability:
         self, llm: Any, model: str, *, hint: bool, registry: Any = None,
         call_provider: Callable[..., Awaitable[Any]] | None = None,
         mode: str | None = None,
+        qualification_key: str = "",
     ) -> bool:
         """Whether *model* (served by *llm*) can see images; *hint* is the static guess.
 
@@ -217,12 +218,12 @@ class VisionCapability:
             return selected_mode == "true"
         if not model or llm is None or not callable(getattr(llm, "achat", None)):
             return hint
-        key = self.key(llm, model)
-        verdict = self.remembered(llm, model)
+        key = qualification_key or self.key(llm, model)
+        verdict = self.remembered(llm, model, qualification_key=key)
         if verdict is None and self._clock() >= self._retry_at.get(key, 0.0):
             lock = self._locks.setdefault(key, asyncio.Lock())
             async with lock:
-                verdict = self.remembered(llm, model) or await self._probe(
+                verdict = self.remembered(llm, model, qualification_key=key) or await self._probe(
                     llm, model, key, call_provider=call_provider
                 )
         if verdict is None:

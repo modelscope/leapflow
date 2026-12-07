@@ -45,8 +45,6 @@ class DocGenContext:
     dependencies_assessed: bool = False
     external_media: bool = False
     task: TaskSpec | None = None
-    # Why the optional task side-car could not be projected; the document is still published.
-    task_error: str = ""
 
     def allowed_tools(self) -> str:
         """Only an explicit catalog-validated binding establishes dependencies."""
@@ -79,6 +77,8 @@ class EvidenceSkillDocGenerator:
     ) -> Optional[SkillDocument]:
         if not context.external_media or not candidate.steps:
             return None
+        if context.task is None:
+            raise ValueError("Historical learning requires a canonical task before document generation")
         doc = SkillDocument(
             name=title_to_kebab(candidate.title), description=candidate.title[:1024],
             goal=candidate.title, instructions=list(candidate.steps),
@@ -93,11 +93,9 @@ class EvidenceSkillDocGenerator:
             source_trajectory_id=candidate.source_trajectory_id,
             source_episode_id=candidate.source_episode_id,
         )
-        if context.task is not None:
-            from leapflow.learning.task_artifact import project_task
+        from leapflow.learning.task_artifact import project_task
 
-            return project_task(doc, context.task)
-        return doc
+        return project_task(doc, context.task)
 
 
 # ═══════════════════════════════════════════════════════════════════════

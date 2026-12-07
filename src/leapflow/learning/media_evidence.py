@@ -487,7 +487,15 @@ class OwnedMediaEvidence:
                 "lesson_ids": list(understanding.selected_lesson_ids), "target_skill_ref": manifest.target_skill_ref}
             identity = hashlib.sha256(canonical([asdict(manifest.scope), manifest.trajectory_id,
                                                 manifest.target_skill_ref, "media-contribution-1"]).encode()).hexdigest()
-            if (pending["suggestion_id"] != identity or pending["status"] != "pending"
+            reinforcement = changes.get("contribution_kind") == "reinforcement"
+            if reinforcement:
+                lessons = understanding.selected_lessons()
+                if (not lessons or changes.get("proposed_document") != "" or "proposed_task" in changes
+                        or any(not lesson.evidence_sufficient or lesson.novelty not in {"covered", "reinforces"}
+                               or manifest.target_skill_ref not in lesson.existing_skill_refs for lesson in lessons)):
+                    raise ValueError("Reinforcement must be verified semantic no-change without a proposed mutation")
+            if (pending["suggestion_id"] != identity
+                    or pending["status"] != ("approved" if reinforcement else "pending")
                     or pending["suggestion_type"] != "media_contribution"
                     or pending["source_trajectory_id"] != manifest.trajectory_id
                     or changes["media_evidence"] != expected

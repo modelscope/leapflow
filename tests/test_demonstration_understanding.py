@@ -75,7 +75,7 @@ async def test_zero_steps_short_lesson_actor_independent(admitted_input, actor):
     observed = replace(understanding(), actor_observations=(EvidenceClaim(actor, "observed", REFS),))
     report = await DefaultLearnabilityAssessor().assess(replace(admitted_input, understanding=observed))
     assert report.decision is LearnabilityDecision.LEARN
-    assert report.details["result_branch"] == "align_before_draft"
+    assert report.details["result_branch"] == "draft_ready"
     assert report.details["execution_feasibility"] == "unassessed"
     assert report.details["trust"] == "unverified"
     assert admitted_input.trajectory.step_count == 0
@@ -283,12 +283,11 @@ def test_novelty_refinement_retains_meaning_and_validates_strict_request_schema(
     contract = DemonstrationUnderstandingContract()
     request = novelty_request()
     assert "action and effect is ONE claim object" in request.instruction
-    assert "before, after and intent are arrays" in request.instruction
-    assert "BOTH endpoint references in its own evidence_refs" in request.instruction
-    assert "User goal and compared skills are optional" in request.instruction
-    assert "sufficiency for the stated lesson" in request.instruction
-    assert "selected_lesson_ids and transition evidence_refs are required" in request.instruction
-    assert "empty or omitted selection cannot mean learn" in request.instruction
+    assert "before/after/intent are arrays" in request.instruction
+    assert "BOTH endpoint refs in transition.evidence_refs" in request.instruction
+    assert "Missing optional goal/comparison is not insufficient evidence" in request.instruction
+    assert "sufficiency for the lesson" in request.instruction
+    assert "learn with explicit nonempty selected_lesson_ids" in request.instruction
     contract.validate_input(asdict(request))
     input_schema, result_schema = contract.schemas()
     validate_schema_definition(input_schema)
@@ -349,6 +348,7 @@ async def test_actual_visual_understanding_shared_without_second_grading(admitte
         evidence_refs=REFS, inspected_intervals=(INTERVAL,))
     assert isinstance(prompts, AnalysisPromptStrategy)
     assert "action and effect is ONE claim object" in prompts.build_understanding_prompt()
+    assert "no sharing one whole-timeline lesson among stages" in prompts.build_understanding_prompt()
     messages = prompts.build_l3_messages(b"fixture-jpeg", 12.0, "Inspect readiness", "")
     analyzer = VideoAnalyzer(model, prompt_strategy=prompts)
     result = await analyzer.understand(messages, source_digest=SOURCE, source_interval=INTERVAL,
@@ -375,3 +375,31 @@ async def test_visual_failures_do_not_become_no_skill(content):
         await analyzer.understand(messages, source_digest=SOURCE, source_interval=INTERVAL,
             revision="analysis-v1", evidence_refs=REFS, inspected_intervals=(INTERVAL,))
     assert len(model.calls) == 1
+
+
+def test_novelty_may_cite_the_compared_skill_revisions_it_was_judged_against():
+    compared = ("skill:abc:1:" + "d" * 64,)
+    cited = replace(understanding(), novelty_evidence_refs=(*REFS, *compared))
+    validate_understanding(cited, source_digest=SOURCE, source_interval=INTERVAL, evidence_refs=REFS,
+                           compared_skill_refs=compared)
+    with pytest.raises(ValueError, match="novelty_evidence_refs cites evidence references that were not inspected: " + compared[0]):
+        validate_understanding(cited, source_digest=SOURCE, source_interval=INTERVAL, evidence_refs=REFS)
+
+
+def test_a_transition_cited_by_two_stages_is_refused_naming_the_shared_lesson():
+    from leapflow.domain.demonstration import IntentSubtask, TaskIntent, validate_understanding
+
+    base = understanding()
+    leaf = IntentSubtask("s1", "", (), "procedure", "Approach", ("lesson1",))
+    shared = replace(base, task_intent=(TaskIntent("task", "pick", "Pick box", subtasks=(leaf,
+        IntentSubtask("s2", "", (), "procedure", "Lift", ("lesson1",)))),))
+    # The repair pass receives this reason: it must name the lesson to split and stay within the feedback budget.
+    with pytest.raises(ValueError) as refused:
+        validate_understanding(shared, source_digest=SOURCE, source_interval=INTERVAL, evidence_refs=REFS)
+    reason = f"ValueError: {refused.value}"
+    assert "t1 (lessons lesson1 cited by s1, s2)" in reason
+    assert "cites only its own lessons" in reason and len(reason) <= 240
+    disjoint = replace(base, lessons=(*base.lessons, replace(base.lessons[0], lesson_id="lesson2",
+        transition_ids=(), evidence_sufficient=False)),
+        task_intent=(replace(shared.task_intent[0], subtasks=(leaf, replace(leaf, subtask_id="s2", lesson_ids=("lesson2",)))),))
+    validate_understanding(disjoint, source_digest=SOURCE, source_interval=INTERVAL, evidence_refs=REFS)

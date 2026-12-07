@@ -276,8 +276,6 @@ def main(argv: list[str] | None = None) -> int:
                               help="Learn from finite media (repeatable); does not start a recorder")
     teach_parser.add_argument("--skill", help="Explicit existing skill or new draft name")
     teach_parser.add_argument("--workcell", help="Explicit node/workcell for advisory alignment")
-    teach_parser.add_argument("--accept-partial", action="store_true",
-                              help="Affirm publishing an incomplete portable draft with its gaps listed (the default); grants no execution permission")
     teach_parser.add_argument("--timeout", type=float, help="Idle timeout in seconds")
     teach_parser.add_argument("--resume", metavar="ID", help="Resume a previous teaching session")
     teach_parser.add_argument(
@@ -587,8 +585,8 @@ def main(argv: list[str] | None = None) -> int:
                 media_prompt_from_args(args)
             except MediaSourceError as exc:
                 parser.error(str(exc))
-        elif args.skill or args.workcell or args.accept_partial:
-            parser.error("--skill, --workcell and --accept-partial require --from-video")
+        elif args.skill or args.workcell:
+            parser.error("--skill and --workcell require --from-video")
 
     if args.command == "run" and not args.prompt and not args.skill:
         parser.error("run requires a prompt or --skill")

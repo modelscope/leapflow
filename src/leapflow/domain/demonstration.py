@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from dataclasses import MISSING, asdict, dataclass, fields, is_dataclass, replace
 from types import UnionType
 from typing import Any, Literal, Mapping, Union, get_args, get_origin, get_type_hints
@@ -204,8 +205,8 @@ def normalized_intent(intent: TaskIntent, goal: str) -> TaskIntent:
 
 
 def validate_intent(intent: TaskIntent, goal: str, evidence_refs: tuple[str, ...]) -> None:
-    if not intent.task_goal or not intent.task_type:
-        raise ValueError("Task intent requires a goal and classification (unassessed is valid)")
+    if not intent.task_goal or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", intent.task_type):
+        raise ValueError("Task intent requires a goal and lowercase kebab-case classification (unassessed is valid)")
     intent = normalized_intent(intent, goal)
     ids = [clause.clause_id for clause in intent.clauses]
     if len(ids) != len(set(ids)) or any(not item for item in ids):
@@ -534,12 +535,32 @@ def validate_understanding(
         require_refs(lesson.evidence_refs, f"lesson {lesson.lesson_id}")
     for claim in claims:
         require_refs(claim.evidence_refs, f"claim {claim.text[:48]!r}")
-    require_refs(understanding.novelty_evidence_refs, "novelty_evidence_refs")
+    # Novelty is judged against the compared skill revisions: citing one is that evidence, not an uninspected source.
+    require_refs(tuple(ref for ref in understanding.novelty_evidence_refs if ref not in compared_skill_refs),
+                 "novelty_evidence_refs")
     if len(understanding.task_intent) > 1:
         raise ValueError("Understanding may carry one task intent")
     for intent in understanding.task_intent:
         for clause in intent.clauses:
             require_refs(clause.claim.evidence_refs, f"task clause {clause.clause_id}")
+        # A stage is a time slice: a transition demonstrated once belongs to one procedure leaf,
+        # so no stage renders the whole timeline as if it were that stage's own procedure.
+        owners: dict[str, set[str]] = {}
+        for node in intent.subtasks:
+            if node.kind in ("procedure", "recovery"):
+                for ref in {ref for lesson in understanding.lessons if lesson.lesson_id in node.lesson_ids
+                            for ref in lesson.transition_ids}:
+                    owners.setdefault(ref, set()).add(node.subtask_id)
+        shared = sorted(ref for ref, names in owners.items() if len(names) > 1)
+        if shared:
+            # The remedy is in the lessons a leaf cites, so name the lesson that carries the
+            # shared transition, not only the transition and the leaves that disagree.
+            ref = shared[0]
+            carriers = sorted(lesson.lesson_id for lesson in understanding.lessons if ref in lesson.transition_ids)
+            raise ValueError("Stages must partition the timeline: each procedure leaf cites only its own lessons, "
+                             "covering only that stage. Shared: "
+                             f"{ref} (lessons {', '.join(carriers)} cited by {', '.join(sorted(owners[ref]))})"
+                             + (f" and {len(shared) - 1} more transitions" if len(shared) > 1 else ""))
     if understanding.negative_scope_complete:
         coverage = sorted(understanding.inspected_intervals, key=lambda interval: interval.start_s)
         covered_until = source_interval.start_s
@@ -566,5 +587,9 @@ def _validate_transition_coverage(transition: DemonstrationTransition, source: S
             or len(set(transition.evidence_refs)) < 2 or not evidence_intervals):
         raise ValueError("Transition lies outside inspected source coverage")
     selected = [interval for ref, interval in evidence_intervals if ref in transition.evidence_refs]
-    if not all(any(item.start_s <= time <= item.end_s for item in selected) for time in endpoints):
-        raise ValueError("Sparse transition endpoints lack inspected evidence")
+    # The reason names the offending item so the model's repair pass can locate it.
+    missing = [time for time in endpoints if not any(item.start_s <= time <= item.end_s for item in selected)]
+    if missing:
+        raise ValueError("Sparse transition endpoints lack inspected evidence: " + transition.transition_id
+                         + " must cite an inspected view in its own evidence_refs at "
+                         + ", ".join(f"{time:g} s" for time in missing))

@@ -46,9 +46,9 @@ class MediaLearningPlugin:
                                    "start_s": {"type": "number", "minimum": 0}, "end_s": {"type": "number", "minimum": 0}}}
         return [ToolMetadata(name="learn_from_media", handler=self._behavior.learn_from_media,
             description="For an explicit request to learn a video/procedure, import bounded local files or HTTP(S) video sources. "
-                        "Understand task meaning and assess reusable value before workcell correspondence and conditional drafting. "
+                        "Understand task meaning and publish canonical learned stages independently of workcell readiness. "
                         "Can finish with no skill, clarification, retained evidence, or a portable draft. Existing skill_name selects "
-                        "evidence contribution without automatic rewrite. Not for summary-only requests. Never starts live teaching "
+                        "a frozen correction reviewed through centralized approval. Not for summary-only requests. Never starts live teaching "
                         "or executes the learned procedure. Follow-ups can use a returned caller-owned trajectory_id. "
                         "Source intervals use original video seconds; permission to retrieve "
                         "is separate from retention, model evidence egress, and camera access.",
@@ -56,9 +56,7 @@ class MediaLearningPlugin:
                 "sources": {"type": "array", "minItems": 1, "maxItems": limits.max_sources,
                             "items": {"oneOf": [{"type": "string", "maxLength": 8192}, descriptor, retained]}},
                 "goal": {"type": "string", "maxLength": 4096}, "skill_name": {"type": "string", "maxLength": 4096},
-                "workcell": {"type": "string", "maxLength": 4096, "description": "Explicit node/workcell binding; otherwise compare without selecting a node"},
-                "accept_partial": {"type": "boolean", "default": True,
-                                    "description": "Publish the portable draft with its unresolved gaps listed when alignment is incomplete (default true); grants no execution permission"}}},
+                "workcell": {"type": "string", "maxLength": 4096, "description": "Optional advisory node/workcell binding; never required for learning"}}},
             mutates_state=True, execution_policy="mutating_idempotent",
             provides_capabilities=("learning.media",),
             requires_platform_capabilities=("file.ops",),

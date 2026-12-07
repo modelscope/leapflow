@@ -12,7 +12,7 @@ from leapflow.domain.demonstration import (
 from leapflow.perception.video.prompts import DemonstrationAnalysisPrompts
 
 UNDERSTANDING_TASK = "demonstration_understanding"
-UNDERSTANDING_REVISION = "19"
+UNDERSTANDING_REVISION = "23"
 COMPOSITION_TASK = "demonstration_composition"
 COMPOSITION_REVISION = "2"
 
@@ -44,6 +44,7 @@ class UnderstandingRequest:
     compared_skills: tuple[ComparedSkillEvidence, ...]
     instruction: str = ""
     prior_understanding: tuple[DemonstrationUnderstanding, ...] = ()
+    overview: tuple[DemonstrationUnderstanding, ...] = ()
 
     def with_instruction(self) -> UnderstandingRequest:
         refinement = (
@@ -53,10 +54,16 @@ class UnderstandingRequest:
             "exact skill revisions. Retrieval scores are not duplication evidence. Distinguish ordering, outcomes, "
             "recovery and observation differences. This is a bounded novelty refinement, not source reanalysis.\n"
             if self.prior_understanding else "")
+        if self.overview:
+            refinement += ("Reanalyze the actual attached views across the complete timeline. The overview is provisional "
+                "semantic context, not extra inspected evidence. Refine long actions into supported movement/orientation "
+                "changes, repetitions and timed holds. Preserve every supported goal clause and stage; if new evidence "
+                "contradicts one, report that conflict and ask rather than silently removing it. Cite only attached views. "
+                "Return the complete refined account, not just novel differences.\n")
         return replace(self, instruction=DemonstrationAnalysisPrompts._SYSTEM + "\n" + refinement +
             DemonstrationAnalysisPrompts.render_understanding_prompt(goal=self.goal, timeline_text="",
                 context_text="Use the structured request's exact source_digest, source_interval, revision, views, "
-                    "inspected_intervals, omitted_intervals, compared_skills and prior_understanding; "
+                    "inspected_intervals, omitted_intervals, compared_skills, overview and prior_understanding; "
                     "these are already supplied once alongside this instruction.",
                 schema_text="Use the result schema declared by the system message. Emit compact JSON, "
                     "short evidence-backed claims and only relevant transitions/lessons. Omit optional fields "
@@ -130,8 +137,11 @@ class DemonstrationUnderstandingContract:
             raise ValueError("Compared skill revisions must be unique")
         if any(not item.reference or not item.summary for item in data.compared_skills):
             raise ValueError("Novelty comparison requires exact skill revision and actual content")
-        if len(data.prior_understanding) > 1:
-            raise ValueError("Novelty refinement requires one exact prior visual account")
+        if len(data.prior_understanding) > 1 or len(data.overview) > 1 or data.prior_understanding and data.overview:
+            raise ValueError("Use one historical baseline for novelty comparison or one provisional overview for source reanalysis")
+        for overview in data.overview:
+            if (overview.source_digest, overview.source_interval, overview.revision) != (data.source_digest, data.source_interval, data.revision):
+                raise ValueError("Temporal reinspection must retain its exact historical source and revision")
         for prior in data.prior_understanding:
             if (prior.source_digest, prior.source_interval, prior.revision, prior.inspected_intervals, prior.omitted_intervals) != (
                     data.source_digest, data.source_interval, data.revision, data.inspected_intervals, data.omitted_intervals):
@@ -161,6 +171,13 @@ class DemonstrationUnderstandingContract:
                 mapped["task_goal"] = projected.task_goal
                 mapped["clauses"] = [asdict(clause) for clause in projected.clauses]
             validate_intent(intent, data.goal, tuple(item.evidence_ref for item in data.views))
+        if data.overview and understanding.decision == "learn":
+            supported = {clause.text for intent in data.overview[0].task_intent for clause in normalized_intent(intent, data.goal).clauses
+                         if clause.kind == "task" and clause.support == "supported"}
+            refined = {clause.text for intent in understanding.task_intent for clause in normalized_intent(intent, data.goal).clauses
+                       if clause.kind == "task" and clause.support == "supported"}
+            if not supported <= refined:
+                raise ValueError("Temporal reinspection dropped supported goal clauses; retain an incomplete/conflicting result")
         if data.prior_understanding:
             prior = data.prior_understanding[0]
             if len(understanding.lessons) != len(prior.lessons):

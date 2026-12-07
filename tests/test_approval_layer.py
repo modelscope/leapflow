@@ -702,3 +702,13 @@ def test_policy_blocks_critical_action_before_session_bypass() -> None:
     )
 
     assert decision.verdict is PolicyVerdict.DENY
+
+
+def test_device_skill_approvals_offer_once_session_deny_only() -> None:
+    """A physical program is reviewed per run or per session; no bypass mode and no persistent grant."""
+    from leapflow.security.actions import ActionKind
+
+    for allow_permanent in (False, True):
+        choices = ApprovalOrchestrator._choices(allow_permanent=allow_permanent, kind=ActionKind.DEVICE_SKILL.value)
+        assert set(choices) == {"allow_once", "allow_session", "deny", "show_details"}
+    assert "allow_all_session" in ApprovalOrchestrator._choices(allow_permanent=True)

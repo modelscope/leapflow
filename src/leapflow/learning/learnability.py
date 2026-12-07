@@ -75,6 +75,7 @@ class LearnabilityInput:
     evidence_intervals: tuple[tuple[str, SourceInterval], ...] = ()
     compared_skill_refs: tuple[str, ...] = ()
     target_skill_ref: str = ""
+    relearn: bool = False  # explicitly targeted or semantically identified procedural correction
 
 
 @dataclass
@@ -352,10 +353,11 @@ class DefaultLearnabilityAssessor:
                 return ask("The selected existing skill revision is unavailable for comparison.", assessed=True, details=details)
             return LearnabilityReport(LearnabilityDecision.LEARN, understanding.value,
                 understanding.reason, details={**details, "result_branch": "evidence_for_existing_skill",
-                    "procedural_contribution": any(lesson.novelty == "new" for lesson in procedural)})
+                    # A re-taught skill regenerates its procedure whatever the novelty verdict against it.
+                    "procedural_contribution": input.relearn or any(lesson.novelty == "new" for lesson in procedural)})
         return LearnabilityReport(LearnabilityDecision.LEARN, understanding.value,
             understanding.reason, details={**details, "generation_eligible": bool(procedural),
-                "result_branch": "align_before_draft" if procedural else "evidence_retained"})
+                "result_branch": "draft_ready" if procedural else "evidence_retained"})
 
     def _combine_scores(
         self, rule: float, vlm: Optional[float], llm: Optional[float]

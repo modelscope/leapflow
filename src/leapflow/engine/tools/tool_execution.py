@@ -303,7 +303,11 @@ class ToolExecutionRecord:
         )
 
     def mark_completed(self, result: Any) -> "ToolExecutionRecord":
-        return replace(self, status="completed", result=result, completed_at=time.time())
+        # A run may name the task stage it acted on when its caller left that open.
+        named = validated_subtask(self.skill_invocation, {"task_subtask_id": result.get("task_subtask_id")}) \
+            if isinstance(result, dict) else ""
+        return replace(self, status="completed", result=result, completed_at=time.time(),
+                       task_subtask_id=self.task_subtask_id or named)
 
     def mark_failed(self, result: Any, *, retryable: bool) -> "ToolExecutionRecord":
         return replace(

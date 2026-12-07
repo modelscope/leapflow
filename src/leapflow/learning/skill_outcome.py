@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Literal, Protocol, runtime_chec
 
 from leapflow.domain.skill_types import (
     PostconditionEvidence, SkillInvocation, SkillOutcomeEvidence, TaskRunAssociation,
-    UserObservationRequest, UserObservationResponse, task_condition_subject,
+    UserObservationRequest, UserObservationResponse, observation_names_task_subject,
 )
 
 if TYPE_CHECKING:
@@ -160,8 +160,10 @@ def assemble_skill_outcome(
         eligible_subtasks = {item.subtask_id for item in task.subtasks if item.kind != "group"}
         declarations = {item.text: item for item in task.conditions if item.scope == "terminal"}
         conditions = tuple(replace(item, status="unknown", basis="unverified", reason="Task subject/metric proof is missing")
-            if item.status != "unknown" and item.condition in declarations and (item.subject != task_condition_subject(task, invocation, declarations[item.condition].role_id)
-                or declarations[item.condition].metric_required and item.basis != "native_measured") else item for item in conditions)
+            if item.status != "unknown" and item.condition in declarations and (
+                not observation_names_task_subject(task, invocation, declarations[item.condition].role_id, item.subject) or
+                declarations[item.condition].metric_required and item.basis != "native_measured") else item
+            for item in conditions)
     return SkillOutcomeEvidence(invocation, terminal_status, conditions,
         tuple(dict.fromkeys(references)), side_effect, finished, checkpoints(invocation, related, now=finished),
         tuple(TaskRunAssociation(invocation.invocation_id, invocation.task_digest, row.task_subtask_id,
@@ -233,6 +235,11 @@ def outcome_notice(outcome: SkillOutcomeEvidence) -> str:
         return (f"Skill outcome ({identity}): {basis}, but invocation {outcome.terminal_status} "
                 f"with side effects {outcome.side_effect_state}; not verified task success, no maturity promotion.")
     unknown = "; ".join(item.condition for item in outcome.postconditions if item.status == "unknown")
-    return (f"Skill outcome ({identity}): unverified. "
-            + (f"Obtain an observation or explicit user confirmation for: {unknown}." if unknown
-               else "Task postconditions are undeclared; review the intended outcome before retrying."))
+    if unknown:
+        return (f"Skill outcome ({identity}): unverified. "
+                f"Obtain an observation or explicit user confirmation for: {unknown}.")
+    if not outcome.postconditions:
+        return f"Skill outcome ({identity}): unverified. Task postconditions are undeclared; review the intended outcome before retrying."
+    return (f"Skill outcome ({identity}): unverified. Every declared postcondition was observed, but a stage "
+            "verification checkpoint is missing or unproven, so this is not verified task success and no maturity "
+            "promotion applies.")

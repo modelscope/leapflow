@@ -149,7 +149,8 @@ class SkillInjector:
         if snapshot.task is not None:
             parts.append(f"Task contract: {snapshot.task.task_id}; digest: {snapshot.task_digest}; goal support: {snapshot.task.goal_validation.status}.")
             parts.append("Use skill_reference for bounded historical subtask references. Historical media never satisfy current checks. "
-                         "Associate physical programs with task_subtask_id; verify required stage milestones before advancing. "
+                         "A physical program is bound to the task's open stage; pass task_subtask_id only to target another stage. "
+                         "Verify required stage milestones before advancing. "
                          "Capture invocation-local initial targets freshly; resolve requirements and node arguments without inventing measurements.")
         parts.append("")
 

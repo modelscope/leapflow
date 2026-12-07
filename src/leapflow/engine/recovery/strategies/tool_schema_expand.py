@@ -63,3 +63,25 @@ class ToolSchemaExpandStrategy:
             budget_cost=0,
             audit_metadata={"tool_name": envelope.context.tool_name},
         )
+
+
+class ToolFeedbackStrategy:
+    """Continue with failure evidence, never replay a failed effect automatically."""
+
+    key = "tool_feedback"
+    priority = 90
+    repeatable = True
+    applicable_sources = frozenset({"tool"})
+    applicable_categories = frozenset()
+
+    def can_apply(self, envelope: FailureEnvelope, state: RecoveryState,
+                  budget: RecoveryBudget | None = None) -> bool:
+        return envelope.recoverability != Recoverability.NON_RECOVERABLE
+
+    def decide(self, envelope: FailureEnvelope, state: RecoveryState) -> RecoveryDecision:
+        return RecoveryDecision.create(envelope=envelope, action=RecoveryAction.SKIP_AND_CONTINUE,
+            reason=("Continue with live resolution and governed capability evolution; re-activate after resolution"
+                if envelope.category == "capability_unavailable" else
+                "Tool failure fed back to the agent for autonomous diagnosis and changed approach"),
+            strategy_key=self.key, budget_cost=0,
+            retry_semantics=RetrySemantics(consumes_retry_budget=False))

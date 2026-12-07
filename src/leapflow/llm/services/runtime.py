@@ -447,20 +447,23 @@ class ModelServiceHandle:
     async def invoke(self, request: Mapping[str, Any], schema: Mapping[str, Any], *,
                      validate: Validator | None = None) -> StructuredResult:
         call_id = uuid.uuid4().hex
-        request, feedback, passes = dict(request), "", 0
+        request, feedback, passes, last_reason = dict(request), "", 0, ""
         with capture_inference(provider_accounting=False) as capture:
             # A refused answer is shown its reason and validated again like the first. A repair that
             # comes back as broken JSON says nothing about the content, so it earns one more
-            # pass; a second semantic refusal is the model's considered answer and stands.
+            # pass; so does one that trips a different rule, because that is progress. The same
+            # semantic refusal twice is the model's considered answer and stands.
             while True:
                 try:
                     result = await self._invoke_bounded(request, schema, validate=validate, call_id=call_id,
                                                         attempt_offset=self.spec.limits.attempts * passes)
                     break
                 except ServiceError as exc:
-                    if (validate is None or exc.failure.code != "model_invalid_output" or not exc.failure.recoverable
-                            or passes >= 2 or passes and "JSONDecodeError" not in str(exc)):
+                    if (validate is None or exc.failure.code != "model_invalid_output"
+                            or not exc.failure.recoverable or passes >= 3
+                            or passes and exc.reason == last_reason):
                         raise
+                    last_reason = exc.reason
                     passes += 1
                     feedback = f"{feedback} | {exc.reason}" if feedback else exc.reason
                     request = {**request, "_result_feedback": feedback,
@@ -623,24 +626,27 @@ class ModelServiceHandle:
         size = len(canonical({"model": self.spec.model, "messages": messages, **options}).encode())
         if size > self.spec.limits.max_request_bytes:
             raise ServiceError("Encoded primary request exceeds its byte limit", code="model_invalid_request")
-        text_bytes, images = 0, 0
+        from leapflow.llm.model_capabilities import estimate_text_tokens
+
+        text_tokens, images = 0, 0
         for message in messages:
             content = message.get("content", "")
+            text_tokens += estimate_text_tokens(str(message.get("role", "")))
             if isinstance(content, str):
-                text_bytes += len(content.encode())
+                text_tokens += estimate_text_tokens(content)
             elif isinstance(content, list):
                 for part in content:
                     if part.get("type") == "text":
-                        text_bytes += len(str(part.get("text", "")).encode())
+                        text_tokens += estimate_text_tokens(str(part.get("text", "")))
                     elif part.get("type") == "image_url":
                         images += 1
-        # Conservative upper estimate, never counting base64 as ordinary prompt text.
+        # Use the shared text estimate and declared image cost, never base64 length.
         output = options.get("max_tokens", self.spec.limits.max_output_tokens)
         if type(output) is not int or not 0 < output <= self.spec.limits.max_output_tokens:
             raise ServiceError("Primary output allowance exceeds its admitted limit", code="model_invalid_request")
         if images > self.spec.media.max_images:
             raise ServiceError("Primary request exceeds its image-slot limit", code="model_invalid_request")
-        estimated = text_bytes + len(canonical(options).encode()) + images * declaration["tokens_per_image"] + output
+        estimated = text_tokens + estimate_text_tokens(canonical(options)) + images * declaration["tokens_per_image"] + output
         context = declaration["context_length"]
         if estimated > context:
             # The output allowance yields to the context before the request is refused: whatever
@@ -651,8 +657,8 @@ class ModelServiceHandle:
                             self.spec.task, room)
                 options["max_tokens"] = room
                 return
-            logger.warning("Primary context refused task=%s text_bytes=%d image_tokens=%d output_tokens=%d",
-                           self.spec.task, text_bytes, images * declaration["tokens_per_image"], output)
+            logger.warning("Primary context refused task=%s text_tokens=%d image_tokens=%d output_tokens=%d",
+                           self.spec.task, text_tokens, images * declaration["tokens_per_image"], output)
             for message in messages:
                 content = message.get("content")
                 if message.get("role") == "user" and isinstance(content, list):

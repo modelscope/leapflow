@@ -12,7 +12,8 @@ import time
 import uuid
 from dataclasses import asdict, replace
 from functools import partial
-from typing import Any, Callable, Mapping
+from typing import Any, Awaitable, Callable, Mapping
+from urllib.parse import urlsplit
 
 from leapflow.llm.services.codec import media_capacity_error, media_kind, validate_schema
 from leapflow.llm.services.protocol import (
@@ -80,7 +81,9 @@ def _locality(spec: ServiceSpec) -> str:
 
 async def authorize_endpoint(spec: ServiceSpec, gate: Any, *, sensitive: bool,
                              budget: ActiveCallBudget | None = None,
-                             check_admission: Callable[[], None] | None = None) -> None:
+                             check_admission: Callable[[], None] | None = None,
+                             learning_scope: Mapping[str, Any] | None = None,
+                             check_consent: Callable[[dict[str, Any]], Awaitable[None]] | None = None) -> None:
     if check_admission is not None:
         check_admission()
     try:
@@ -98,17 +101,30 @@ async def authorize_endpoint(spec: ServiceSpec, gate: Any, *, sensitive: bool,
     binding = {"platform": "model_services", "service_id": spec.service_id,
                "origin": target.origin, "target_category": target.category,
                "processing_location": spec.processing_location, "evidence_scope": scope}
+    if learning_scope:
+        context = current_tool_context()
+        if not context or context.session_id != learning_scope["session_id"]:
+            raise ServiceError("Learning consent belongs to another session", code="permission_denied", category="security")
+        binding = {**dict(learning_scope), "platform": "model_services", "origin": target.origin,
+            "target_category": target.category, "processing_location": spec.processing_location,
+            "model": spec.model, "endpoint": target.origin + urlsplit(spec.base_url).path,
+            "evidence_scope": "text_and_evidence"}
+    if check_consent is not None:
+        await check_consent(binding)
     action = ActionDescriptor.network_fetch(
         spec.base_url, origin=target.origin, method="POST",
         metadata={**target.to_metadata(), "platform": "model_services", "service_id": spec.service_id,
                   "declaration_digest": hashlib.sha256(canonical(asdict(spec)).encode()).hexdigest(),
                   "allow_remote": spec.allow_remote, "approval_binding": binding, "resolved_categories": categories,
-                  "processing_location": spec.processing_location, "sensitive_payload": sensitive})
+                  "processing_location": spec.processing_location, "sensitive_payload": sensitive,
+                  "media_learning_scope": bool(learning_scope)})
     with measure_phase("approval_wait_ms"):
-        await authorize(replace(action, detail="<model-service>",
+        await authorize(replace(action, detail=canonical(binding) if learning_scope else "<model-service>",
                                 metadata={key: value for key, value in action.metadata.items() if key != "url"},
-                                summary=f"Query model service {spec.service_id} "
-                                        f"({_locality(spec)}; {scope.replace('_', ' ')}"), gate)
+                                summary=(f"Learn selected demonstrations with {spec.model} at {target.origin}; bounded qualification, analysis and correspondence"
+                                    if learning_scope else f"Query model service {spec.service_id} ({_locality(spec)}; {scope.replace('_', ' ')})")), gate)
+    if check_consent is not None:
+        await check_consent(binding)
     if check_admission is not None:
         check_admission()
     current = await (budget or ActiveCallBudget(spec.limits.deadline_s)).run(classify_url(spec.base_url))
@@ -164,7 +180,36 @@ class ModelTools:
         self.settings: Any = None
         self.gate: Any = None
         self.task_evidence_reader: Any = None
+        self.learning_scope: dict[str, Any] | None = None
+        self._learning_consent_revisions: dict[str, tuple[dict[str, Any], tuple[str, ...]]] = {}
         self._calls: set[asyncio.Task[Any]] = set()
+
+    async def check_learning_consent(self, binding: dict[str, Any] | None = None) -> None:
+        """An operation-owned consent snapshot detects revocation before further egress/publication."""
+        from leapflow.security.grants import RevocableApprovalGrantStore
+
+        if self.learning_scope is None:
+            return
+        from leapflow.layout import workspace_id_for_path
+
+        context = current_tool_context()
+        if (context is None or context.session_id != self.learning_scope["session_id"]
+                or workspace_id_for_path(context.workspace_root) != self.learning_scope["workspace_id"]
+                or self.settings.profile != self.learning_scope["profile_id"]):
+            raise ServiceError("Learning operation ownership changed", code="permission_denied", category="security")
+        store = getattr(getattr(context, "orchestrator", None) or self.gate, "grants", None)
+        if isinstance(store, RevocableApprovalGrantStore):
+            # Track complete destination bindings: endpoint/model selectors cannot
+            # be detected from a source-only selector. Never reset earlier snapshots.
+            selected = binding or self.learning_scope
+            key = canonical(selected)
+            if key not in self._learning_consent_revisions:
+                snapshot = json.loads(key)
+                self._learning_consent_revisions[key] = (snapshot, await asyncio.to_thread(store.revision, snapshot))
+            for snapshot, previous in self._learning_consent_revisions.values():
+                if await asyncio.to_thread(store.revision, snapshot) != previous:
+                    raise ServiceError("Learning consent was revoked; retain evidence without publication or further inference",
+                                       code="permission_denied", category="security")
 
     async def describe(self, service_id: str = "", **_: Any) -> dict[str, Any]:
         if self.client is None:
@@ -203,8 +248,10 @@ class ModelTools:
             raise ServiceError("Primary capability probing is unavailable")
 
         async def probe(provider: Any, messages: list[dict[str, Any]], **options: Any) -> Any:
+            await self.check_learning_consent()
             await authorize_endpoint(handle.spec, self.gate, sensitive=False,
-                                     budget=budget.work, check_admission=handle.check_admission)
+                                     budget=budget.work, check_admission=handle.check_admission,
+                                     learning_scope=self.learning_scope, check_consent=self.check_learning_consent)
             budget.admit_model(handle)
             options.pop("stream", None)
             options["max_tokens"] = min(options.get("max_tokens", handle.spec.limits.max_output_tokens),
@@ -428,8 +475,14 @@ class ModelTools:
             _check_media_counts(handle.spec, declared_counts)
             if task in GEOMETRY_INPUTS and declared_counts["video"]:
                 raise ValueError(f"{task} requires image evidence, not video")
+            await self.check_learning_consent()
+            # Fresh live private input changes the source scope and requires its own consent.
+            historical_scope = self.learning_scope
+            if historical_scope and data.get("live_views"):
+                historical_scope = {**historical_scope, "live_input_digest": hashlib.sha256(canonical(data["live_views"]).encode()).hexdigest()}
             await authorize_endpoint(handle.spec, self.gate, sensitive=sensitive, budget=budget,
-                                     check_admission=handle.check_admission)
+                                     check_admission=handle.check_admission, learning_scope=historical_scope,
+                                     check_consent=self.check_learning_consent if historical_scope else None)
             with measure_phase("artifact_encoding_ms"):
                 media, evidence = await self._artifacts(artifacts, cache, snapshots,
                     handle.spec.limits.max_request_bytes, budget, check_admission=handle.check_admission)
@@ -464,8 +517,10 @@ class ModelTools:
                 validator = partial(parse_response, task)
             await self._verify_task_references(snapshots, budget)
             handle.check_admission()
+            await self.check_learning_consent()
             result = await budget.run(handle.invoke(request, output_schema, validate=validator))
             handle.check_admission()
+            await self.check_learning_consent()
             await self._verify_task_references(snapshots, budget)
             payload = {"ok": True, "service_id": service_id, "task": task, "result": result.payload(),
                     "provenance": {"generation": result.generation, "api_model": result.api_model,

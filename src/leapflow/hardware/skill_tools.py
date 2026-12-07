@@ -325,7 +325,8 @@ class SkillService:
         context = current_tool_context()
         if context is not None and context.skill_invocation is not None and context.skill_invocation.task_digest:
             result["task_association"] = {"invocation_id": context.skill_invocation.invocation_id,
-                "task_digest": context.skill_invocation.task_digest, "task_subtask_id": context.task_subtask_id,
+                "task_digest": context.skill_invocation.task_digest,
+                "task_subtask_id": str(result.get("task_subtask_id") or context.task_subtask_id),
                 "run_id": str(result.get("run_id") or "")}
         declare_task_progress(result, program_identity(target.qualified, skill, planned, request))
         if "batch" in planned:
@@ -444,9 +445,9 @@ class SkillService:
                 FAILURE_PLAN_UNVERIFIED, problem, workcell=target.qualified, skill=skill
             )
         result: dict[str, Any] = {"status": "interrupted", "side_effect_state": SIDE_EFFECT_UNKNOWN}
+        progress = result  # the guard may name the stage a caller left open; it rides out on the result
         try:
-            result = await self._run_verified(target, request, plan, permit_digest, planned, result)
-            return result
+            result = await self._run_verified(target, request, plan, permit_digest, planned, progress)
         except asyncio.CancelledError:
             if run_id := str(result.get("run_id") or ""):
                 note_cancellation("", run_id=run_id)
@@ -460,6 +461,9 @@ class SkillService:
                 self._lineage[run_id] = lineage
                 while len(self._lineage) > _MAX_TRACKED_RUNS:
                     self._lineage.pop(next(iter(self._lineage)))
+        if progress.get("task_subtask_id"):
+            result["task_subtask_id"] = progress["task_subtask_id"]
+        return result
 
     async def _run_verified(self, target: _Target, request: RunRequest, plan: Mapping[str, Any],
                             permit_digest: str, planned: Mapping[str, Any],
@@ -484,6 +488,8 @@ class SkillService:
             if guarded is not None and guarded.get("ok") is False:
                 return guarded
             review = tuple(guarded.get("review") or ()) if guarded else ()
+            if guarded and not context.task_subtask_id:
+                progress["task_subtask_id"] = guarded["task_subtask_id"]
         if review:
             base["task_review"] = list(review)
         if request.dry_run:

@@ -1,6 +1,6 @@
 # Copyright (c) Alibaba, Inc. and its affiliates.
 """Bounded descriptive contracts, exact intent, and deterministic artifact pairs."""
-from dataclasses import replace
+from dataclasses import asdict, replace
 import hashlib
 import json
 
@@ -16,6 +16,7 @@ from leapflow.domain.task import (
 )
 from leapflow.learning.document import SkillDocument, SkillDocParser, SkillDocRenderer
 from leapflow.learning.task_artifact import project_task, validate_pair
+from leapflow.learning.media_contract import HistoricalMediaView
 
 pytestmark = pytest.mark.component
 
@@ -234,11 +235,12 @@ def test_learning_only_task_keeps_its_steps_without_dangling_clause_references()
         subtasks=(IntentSubtask("s1", "", (), "procedure", "Grasp the box", ("L1",), goal_clause_ids=("c1",)),))
     understanding = DemonstrationUnderstanding("a" * 64, interval, "r1", "A box is returned", (interval,), (), (), (), (lesson,),
         "learn", "Clear", ("L1",), task_candidates=(EvidenceClaim("Return the box", "observed", ("frame",)),), task_intent=(intent,))
-    frame = SimpleNamespace(evidence_ref="frame", interval=SourceInterval(1, 1), kind="image")
+    frame = HistoricalMediaView("frame_0", "frame", "image", SourceInterval(1, 1), 1)
     retained = SimpleNamespace(artifact=SimpleNamespace(artifact_id="frame", digest="b" * 64), transformations=(),
                                source_interval=frame.interval, kind="image")
     record = SimpleNamespace(trajectory_id="media-1", manifest=SimpleNamespace(
-        understanding_json=evidence_json(understanding), goal="", artifacts=(retained,), limitations=(), source_digest="a" * 64))
+        understanding_json=evidence_json(understanding), model_provenance_json=json.dumps({"inspected_views": [asdict(frame)]}),
+        goal="", artifacts=(retained,), limitations=(), source_digest="a" * 64))
     request = SimpleNamespace(views=(frame,), topology=SimpleNamespace(capabilities=()))
     task = task_from_media(record, request, SimpleNamespace(matches=(), remaining_questions=()),
                            lesson_ids=("L1",), portable=lambda text: text, skill_id="skill" * 8)
@@ -320,3 +322,73 @@ def test_composition_retains_each_source_clause_support_without_inventing_joint_
         clauses=(replace(second.goal_validation.clauses[0], text="Pick up the box"),)))
     with pytest.raises(ValueError):
         compose_tasks((first, narrowed), skill_id="joint-skill")
+
+
+def _media_task(lessons_by_stage):
+    """A learning-only task whose stages cite the given lessons, over one demonstrated timeline."""
+    from types import SimpleNamespace
+    from leapflow.domain.demonstration import DemonstrationLesson, DemonstrationTransition, DemonstrationUnderstanding, evidence_json
+    from leapflow.learning.task_artifact import task_from_media
+
+    whole = SourceInterval(0, 40)
+    claim = EvidenceClaim("Box moves", "observed", ("frame",))
+    transitions = tuple(DemonstrationTransition(name, span, (), (claim,), (claim,), claim, claim)
+                        for name, span in (("t1", SourceInterval(8.3, 12.4)), ("t2", SourceInterval(12.4, 20.7)),
+                                           ("t3", SourceInterval(20.7, 33.1))))
+    lessons = {name: DemonstrationLesson(name, description, whole, refs, ("Close the gripper",), ("frame",))
+               for name, description, refs in (("L1", "Grasp and raise the box", ("t1", "t2")),
+                                               ("L2", "Hold the box in the air", ("t3",)))}
+    intent = TaskIntent("learning_only", "unassessed", "Learn the demonstrated task: show the box",
+        subtasks=tuple(IntentSubtask(f"s{index}", "", (), "procedure", f"Stage {index}", (lesson,))
+                       for index, lesson in enumerate(lessons_by_stage, 1)))
+    understanding = DemonstrationUnderstanding("a" * 64, whole, "r1", "A box is shown", (whole,), (), (), transitions,
+        tuple(lessons[name] for name in dict.fromkeys(lessons_by_stage)), "learn", "Clear", tuple(lessons),
+        task_candidates=(EvidenceClaim("Show the box", "observed", ("frame",)),), task_intent=(intent,))
+    frame = HistoricalMediaView("frame_0", "frame", "image", SourceInterval(1, 1), 1)
+    retained = SimpleNamespace(artifact=SimpleNamespace(artifact_id="frame", digest="b" * 64), transformations=(),
+                               source_interval=frame.interval, kind="image")
+    record = SimpleNamespace(trajectory_id="media-1", manifest=SimpleNamespace(
+        understanding_json=evidence_json(understanding), model_provenance_json=json.dumps({"inspected_views": [asdict(frame)]}),
+        goal="", artifacts=(retained,), limitations=(), source_digest="a" * 64))
+    request = SimpleNamespace(views=(frame,), topology=SimpleNamespace(capabilities=()))
+    return task_from_media(record, request, SimpleNamespace(matches=(), remaining_questions=()),
+                           lesson_ids=tuple(lessons), portable=lambda text: text, skill_id="skill" * 8)
+
+
+def test_each_stage_renders_its_demonstrated_window_and_the_timing_guidance():
+    task = _media_task(("L1", "L2"))
+    doc = project_task(SkillDocument("box-task", "Wrong title-derived goal"), task)
+    assert doc.instructions[0].startswith("[s1] Stage 1") and "Demonstrated: 8.3 s–20.7 s (12.4 s)" in doc.instructions[0]
+    assert doc.instructions[1].startswith("[s2] Stage 2") and "Demonstrated: 20.7 s–33.1 s (12.4 s)" in doc.instructions[1]
+    assert all("keep this stage's duration, any hold or presentation included" in item for item in doc.instructions)
+    assert len(doc.capability_guidance) == 1
+    assert validate_pair(SkillDocParser().parse(SkillDocRenderer().render(doc)), task.canonical_bytes()) == task
+    # A stage built without a source timeline renders no window rather than an invented one.
+    assert "Demonstrated:" not in "\n".join(project_task(SkillDocument("box-task", "goal"), example_task()).instructions)
+
+
+def test_one_lesson_reused_by_stages_is_disclosed_as_a_gap_not_three_complete_procedures():
+    task = _media_task(("L1", "L1"))
+    gap = next(item for item in task.requirements if item.requirement_id == "gap-shared-stages")
+    assert gap.category == "historical_gap" and gap.blocking_scope == "none"
+    assert "s1, s2 share one demonstrated lesson" in gap.text
+    assert "gap-shared-stages" not in {item.requirement_id for item in _media_task(("L1", "L2")).requirements}
+
+
+def test_a_markdown_that_lags_its_companion_is_rerendered_from_the_reviewed_contract(tmp_path):
+    from leapflow.learning.document import SkillDocRenderer
+    from leapflow.storage.skill_docs import SkillDocStore
+
+    documents = SkillDocStore(tmp_path / "tasks")
+    task = example_task()
+    doc = project_task(SkillDocument("box-task", "Box task"), task)
+    documents.save(doc, task_content=task.canonical_bytes(), overwrite=False)
+    exact = documents.read_pair(doc.name)
+    # An older renderer, or an edit no review accepted: the digest-verified companion decides what loads.
+    folder = documents.skills_dir / doc.name
+    (folder / "SKILL.md").write_text(SkillDocRenderer().render(replace(doc, instructions=["Do anything"])))
+    assert documents.read_pair(doc.name) == exact and documents.read_content(doc.name) == exact[0]
+    # A companion that no longer matches its declared digest is still refused.
+    (folder / "task.json").write_bytes(task.canonical_bytes() + b" ")
+    with pytest.raises(ValueError, match="digest"):
+        documents.read_pair(doc.name)

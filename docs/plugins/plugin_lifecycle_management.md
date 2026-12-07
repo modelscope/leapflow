@@ -198,8 +198,8 @@ outcomes; refused, failed, and cancelled work is auditable, not completed work.
 **Trigger**: User or agent decides a new capability is needed.
 
 **Sequence**:
-1. **Generate**: `plugin_generate(proposal_id="...")` → LLM produces code → `PluginValidator` multi-stage check → profile CAS write → explicit proposal-content approval. No live registry mutation occurs.
-2. **Install request**: `plugin_install(proposal_id="...")` resolves the approved CAS artifact and requests a separate mutation approval. Direct code/marketplace installs still use the mutation gate.
+1. **Generate**: `plugin_generate(proposal_id="...")` → LLM produces code → `PluginValidator` multi-stage check → profile CAS write. No live registry mutation or separate content-review gate occurs.
+2. **Install request**: `plugin_install(proposal_id="...")` resolves the exact validated CAS artifact and requests one centralized approval for that artifact, plugin identity, requirements, and concrete installation. Changed code or identity is refused. Direct code/marketplace installs still use the mutation gate.
    - **Compatibility pre-gate (marketplace path only)**: the resolved manifest is run through `assess_plugin()` (the Compatibility Assessment Engine) *before* anything else. An `INCOMPATIBLE` verdict is **rejected here with a structured error, before any file write**; an `ADAPTABLE` verdict proceeds and its adaptation notes are attached to the install result.
 3. **Approval gate**: `ActionDescriptor.platform_action("plugin_management", "install", {...})` → `gate.evaluate()` → user prompted (HIGH risk, one-time).
 4. **Duplicate check**: If `plugin_id` already exists in registry → immediate rejection with error.

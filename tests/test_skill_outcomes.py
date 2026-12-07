@@ -155,6 +155,47 @@ def test_task_terminal_metric_and_subject_are_not_verified_by_human_opinion():
     assert not outcome.postconditions_verified and not outcome.verified_success
 
 
+def test_observation_of_an_unselected_role_subject_is_kept():
+    from leapflow.domain.task import TaskInput, TaskRole
+    from leapflow.engine.session.task_progress import checkpoints
+    from tests.test_task_contract import example_task
+
+    task = example_task()
+    task = replace(task, roles=(TaskRole("source-1-box", "Small blue box", "source-1", "role_2"),),
+        inputs=(TaskInput("role_2", "selector", "Box to pick", required=False),),
+        conditions=(*(replace(item, role_id="source-1-box") for item in task.conditions),))
+
+    def active(parameters):
+        return invocation(skill_id=task.skill_id, revision=task.revision,
+            task_contract_json=task.canonical_bytes().decode(), task_digest=task.content_digest(),
+            postconditions=(task.conditions[-1].text,), parameters_json=json.dumps(parameters))
+
+    def terminal(invocation_, subject):
+        seen = observation(invocation_, subject=subject, basis="user_observed", evidence_refs=("human:1",))
+        return assemble_skill_outcome(invocation_, (), "completed", now=105, user_observations=(seen,)).postconditions[0]
+
+    # A plain /skill instruction selects no role subject, so no observation could ever name one.
+    plain = active({"instruction": "Run the task"})
+    assert terminal(plain, "the blue box on the table").status == "satisfied"
+    assert terminal(plain, "").status == "unknown"
+    selected = active({"role_2": {"subject": "box-7"}})
+    assert terminal(selected, "the blue box on the table").status == "unknown"
+    assert terminal(selected, "box-7").status == "satisfied"
+    # The same rule admits a measured stage checkpoint of an unselected role.
+    effect = record(plain, execution_id="pick-effect", task_subtask_id="pick", policy="mutating_once",
+                    created_at=101, completed_at=101.5, result={"ok": True, "side_effect_state": "committed"})
+    measured = observation(plain, condition="pick achieved", subject="box-9")
+    check = record(plain, (measured,), execution_id="pick-check", task_subtask_id="pick", created_at=101.5, completed_at=103)
+    assert [item.observation.subject for item in checkpoints(plain, (effect, check), now=104)] == ["box-9"]
+    # Without declared stage checkpoints the answer is kept as evidence, but verifies nothing.
+    unchecked = replace(task, subtasks=tuple(replace(node, checkpoint_ids=()) for node in task.subtasks))
+    open_stages = replace(plain, task_contract_json=unchecked.canonical_bytes().decode(), task_digest=unchecked.content_digest())
+    outcome = assemble_skill_outcome(open_stages, (), "completed", now=105, user_observations=(
+        observation(open_stages, subject="the blue box on the table", basis="user_observed", evidence_refs=("human:1",)),))
+    assert outcome.task_status == "unknown" and not outcome.verified_success
+    assert "stage verification checkpoint is missing or unproven" in outcome_notice(outcome)
+
+
 def invocation(**overrides):
     return replace(SkillInvocation("inv-1", "turn-1", RecordScope("p", "w", "s"),
         "skill-1", "inspect", 7, "digest-7", evidence_refs=("historical-1",),
@@ -964,3 +1005,30 @@ async def test_real_context_hydrates_terminal_effectiveness_after_restart(tmp_pa
     finally:
         shell_tools.set_approval_gate(prior_gate)
     assert not attempted_network
+
+
+def test_an_unnamed_stage_binds_to_the_open_stage_and_the_run_is_attributed_to_it():
+    from tests.test_task_contract import example_task
+    from leapflow.engine.session.task_progress import guard_effect, open_stage
+
+    task = example_task()
+    active = invocation(skill_id=task.skill_id, revision=task.revision,
+        task_contract_json=task.canonical_bytes().decode(), task_digest=task.content_digest())
+    plan = {"digest": "planned", "skill_id": "capability"}
+    # The first physical leaf is the task's own state; a caller that names none is bound to it.
+    bound = guard_effect(active, (), "", plan, now=103)
+    assert bound == {"ok": True, "review": [], "task_subtask_id": "pick"}
+    unknown = guard_effect(active, (), "nowhere", plan, now=103)
+    assert unknown["failure_code"] == "task_not_ready"
+    assert "Select an eligible physical leaf using task_subtask_id: pick, display, return" in unknown["error"]
+    # A committed effect advances the open stage; a passive or failed record does not.
+    effect = record(active, execution_id="pick-effect", task_subtask_id="pick", policy="mutating_once",
+                    created_at=101, completed_at=102, result={"ok": True, "side_effect_state": "committed"})
+    passive = record(active, execution_id="survey", task_subtask_id="pick")
+    assert open_stage(task, (passive,)) == "pick"
+    assert open_stage(task, (passive, effect)) == "display"
+    assert guard_effect(active, (effect,), "", plan, now=104)["task_subtask_id"] == "display"
+    # The bound id travels with the result so the ledger attributes the run without a model spelling it.
+    completed = record(active, task_subtask_id="").mark_completed({"ok": True, "side_effect_state": "committed", "task_subtask_id": "pick"})
+    assert completed.task_subtask_id == "pick"
+    assert record(active, task_subtask_id="").mark_completed({"ok": True, "task_subtask_id": "nowhere"}).task_subtask_id == ""

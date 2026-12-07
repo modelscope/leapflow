@@ -407,6 +407,14 @@ class UnifiedErrorClassifier:
                 context=FailureContext.from_dict_args(tool_name=tool_name),
             )
 
+        if error_type == "capability_unavailable":
+            return FailureEnvelope.create(source=FailureSource.TOOL, category="capability_unavailable",
+                failure_class=failure_class or "capability_requirement", failure_code=failure_code,
+                message=error_msg, recoverability=(Recoverability.NON_RECOVERABLE
+                    if failure_code in {"dependency_restricted", "revision_changed"} else Recoverability.USER_FIXABLE),
+                side_effect_state=side_effect_state, context=FailureContext.from_dict_args(tool_name=tool_name),
+                provider_hint=RecoveryHint(hint_text=str(result.get("hint") or "")))
+
         # 5. Unknown tool with retryable flag
         if error_type == "unknown_tool" and retryable:
             return FailureEnvelope.create(

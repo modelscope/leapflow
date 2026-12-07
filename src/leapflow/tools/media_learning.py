@@ -78,7 +78,7 @@ class MediaLearningTool:
                 self._reference_tasks.discard(owner)
 
     async def learn_from_media(self, sources: list[Any], goal: str = "", skill_name: str = "",
-                               workcell: str = "", accept_partial: bool = True) -> dict[str, Any]:
+                               workcell: str = "") -> dict[str, Any]:
         from leapflow.cache.manager import CacheManager
         from leapflow.learning.alignment_catalog import CallerAlignmentCatalog
         from leapflow.learning.doc_generator import EvidenceSkillDocGenerator
@@ -119,7 +119,7 @@ class MediaLearningTool:
             primary_models=deps.get("primary_models"))
         self._operations.add(operation)
         try:
-            return await operation.learn_from_media(sources, goal, skill_name, workcell, accept_partial)
+            return await operation.learn_from_media(sources, goal, skill_name, workcell)
         finally:
             self._operations.discard(operation)
             await consultation.aclose()

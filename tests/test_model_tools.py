@@ -451,6 +451,46 @@ async def test_second_semantic_refusal_stands(tmp_path):
         await owner.aclose()
 
 
+@pytest.mark.asyncio
+async def test_a_repair_that_trips_a_different_rule_keeps_repairing_within_the_cap(tmp_path):
+    # Refused -> broken JSON -> refused for a new reason -> valid: each answer made progress, so the
+    # model is asked again; the feedback carries every reason seen so far.
+    owner, registry, _, _, requests = compose(None, contents=iter([
+        {"selected_id": "unknown", "rationale": "invalid"}, '{"selected_id": "a",',
+        {"selected_id": "a", "rationale": "eligible", "invented": 1},
+        {"selected_id": "a", "rationale": "eligible"}]))
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path), session_id="s",
+                                                               orchestrator=ApprovalOrchestrator(Human())))
+    try:
+        result = await registry.tool_handlers["model_query"]("specialist", {
+            "goal": "choose", "candidates": [{"id": "a", "description": "eligible"}]})
+        assert result.get("ok", True) and "failure_code" not in result and len(requests) == 4, result
+        last = repair_text(requests[3])
+        assert "unknown or duplicate eligible identifier | " in last and "unexpected fields: invented" in last, last
+    finally:
+        reset_tool_context(token)
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_repair_passes_are_capped_even_when_each_reason_is_new(tmp_path):
+    # Four different reasons (unknown id, syntax, extra field, syntax again): the cap stops the
+    # loop even though no reason ever repeated.
+    owner, registry, _, _, requests = compose(None, contents=iter([
+        {"selected_id": "unknown", "rationale": "r"}, '{"selected_id":',
+        {"selected_id": "a", "rationale": "r", "invented": 1}, '[1,',
+        {"selected_id": "a", "rationale": "eligible"}]))
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path), session_id="s",
+                                                               orchestrator=ApprovalOrchestrator(Human())))
+    try:
+        result = await registry.tool_handlers["model_query"]("specialist", {
+            "goal": "choose", "candidates": [{"id": "a", "description": "eligible"}]})
+        assert result["failure_code"] == "model_invalid_output" and len(requests) == 4, requests
+    finally:
+        reset_tool_context(token)
+        await owner.aclose()
+
+
 def fixture(path, *, data=None, artifacts=None, scope="synthetic", expected=None):
     path.write_text(json.dumps({"schema_version": 1, "artifact_scope": scope,
         "input": data or {"goal": "choose", "candidates": [{"id": "a", "description": "eligible"}]},

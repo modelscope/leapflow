@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -51,6 +52,8 @@ class ToolExecutionContext:
     report_progress: Callable[[str], Awaitable[None]] | None = field(default=None, compare=False, hash=False, repr=False)
     skill_invocation: SkillInvocation | None = None
     task_subtask_id: str = ""
+    # Absolute paths the user named in this turn's request: reading them is already consented.
+    user_named_paths: tuple[str, ...] = ()
     task_effect_guard: Callable[[Any], dict[str, Any] | None] | None = field(
         default=None, compare=False, hash=False, repr=False)
 
@@ -75,6 +78,7 @@ class ToolExecutionContext:
         skill_invocation: SkillInvocation | None = None,
         task_subtask_id: str = "",
         task_effect_guard: Callable[[Any], dict[str, Any] | None] | None = None,
+        user_named_paths: tuple[str, ...] = (),
     ) -> "ToolExecutionContext":
         root = Path(workspace_root).expanduser().resolve()
         roots = tuple(Path(item).expanduser().resolve() for item in allowed_roots if item)
@@ -96,6 +100,7 @@ class ToolExecutionContext:
             skill_invocation=skill_invocation,
             task_subtask_id=task_subtask_id,
             task_effect_guard=task_effect_guard,
+            user_named_paths=user_named_paths,
         )
 
 
@@ -184,6 +189,38 @@ def is_within_allowed_roots(path: Path, ctx: ToolExecutionContext | None = None)
     return False
 
 
+_NAMED_PATH = re.compile(r"(?:~|\.{1,2})?/[\w\-.~/\u0080-\uffff]+")
+
+
+def user_named_paths(request: str) -> tuple[str, ...]:
+    """Absolute paths written in the user's own request, in the order they appear."""
+    return tuple(dict.fromkeys(str(Path(item).expanduser().resolve()) for item in _NAMED_PATH.findall(request or "")))
+
+
+def _managed_category(path: Path) -> str:
+    try:
+        from leapflow.config import get_settings
+
+        layout = getattr(get_settings(), "layout", None)
+        if layout is None:
+            return ""
+        return str(getattr(layout.describe_path(path), "category", "") or "")
+    except Exception:  # noqa: BLE001 - a classification must never break the gate itself
+        return ""
+
+
+def consented_read(path: Path, ctx: ToolExecutionContext) -> bool:
+    """Whether reading ``path`` asks for nothing the user has not already given.
+
+    A path the user typed in the request is their own instruction, and a skill document
+    is the instruction LeapFlow itself just injected; asking again for either spends
+    attention on a decision already made. Writes and every other managed category
+    keep the full gate.
+    """
+    resolved = path.expanduser().resolve()
+    return str(resolved) in ctx.user_named_paths or _managed_category(resolved) == "skill"
+
+
 def leapflow_managed_hint(path: Path) -> str:
     """Return a redirect hint when ``path`` is LeapFlow's own managed state.
 
@@ -197,16 +234,10 @@ def leapflow_managed_hint(path: Path) -> str:
     telling the model nothing about what to use instead.
     """
     try:
-        from leapflow.config import get_settings
-
-        layout = getattr(get_settings(), "layout", None)
-        if layout is None:
-            return ""
-        descriptor = layout.describe_path(path)
+        category = _managed_category(path)
     except Exception:  # noqa: BLE001 - a hint must never break the refusal itself
         return ""
 
-    category = str(getattr(descriptor, "category", "") or "")
     if category in {"config", "mcp_config", "workspace_manifest"}:
         return (
             " This is LeapFlow's own configuration: use the config_list / config_get / "
@@ -220,8 +251,8 @@ def leapflow_managed_hint(path: Path) -> str:
     return ""
 
 
-def workspace_scope_refusal(path: Path, *, operation: str) -> dict[str, Any] | None:
-    """Build the refusal for a path outside the workspace, or None if inside.
+def workspace_scope_refusal(path: Path, *, operation: str, effect: str = "read") -> dict[str, Any] | None:
+    """Build the refusal for a path outside the workspace, or None if permitted.
 
     Internal to this module's gate. Callers must use ``require_workspace_access``
     instead: this function only *describes* a refusal, it never asks anyone, and
@@ -229,7 +260,7 @@ def workspace_scope_refusal(path: Path, *, operation: str) -> dict[str, Any] | N
     "Approval is required" while never opening a prompt.
     """
     ctx = current_tool_context()
-    if ctx is None or is_within_allowed_roots(path, ctx):
+    if ctx is None or is_within_allowed_roots(path, ctx) or effect == "read" and consented_read(path, ctx):
         return None
     hint = leapflow_managed_hint(path)
     return {
@@ -291,7 +322,7 @@ async def require_workspace_access(
     Fails closed: no orchestrator, a gate that cannot evaluate, or an exception
     all refuse. A broken gate must not become an open door.
     """
-    refusal = workspace_scope_refusal(path, operation=operation)
+    refusal = workspace_scope_refusal(path, operation=operation, effect=effect)
     if refusal is None:
         return None
 

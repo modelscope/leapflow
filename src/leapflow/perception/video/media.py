@@ -38,6 +38,11 @@ class MediaMetadata:
     container: str
     mime: str
     frame_rate: float | None = None
+    rotation_deg: float = 0.0
+    color_transfer: str = ""
+    color_primaries: str = ""
+    color_space: str = ""
+    color_range: str = ""
 
     def interval(self, selected: SourceInterval | None, limits: MediaImportLimits) -> SourceInterval:
         result = selected or SourceInterval(0, self.duration_s)
@@ -109,7 +114,16 @@ def parse_metadata(payload: bytes, limits: MediaImportLimits) -> MediaMetadata:
     if not isinstance(container, str) or not set(container.split(",")) & set(_INPUT_FORMATS.split(",")):
         raise MediaSourceError("unsupported_source", "Container is not a supported finite video; playlists and manifests are not decoded")
     mime = "video/webm" if "webm" in container or "matroska" in container else "video/mp4"
-    return MediaMetadata(duration, width, height, codec, container, mime, rate)
+    rotation = next((item.get("rotation", 0) for item in video.get("side_data_list", ())
+                     if item.get("side_data_type") == "Display Matrix"), video.get("tags", {}).get("rotate", 0))
+    try:
+        rotation = float(rotation)
+        if not math.isfinite(rotation):
+            raise ValueError("Invalid rotation")
+    except (TypeError, ValueError):
+        raise MediaSourceError("invalid_media", "Stream orientation metadata is malformed") from None
+    return MediaMetadata(duration, width, height, codec, container, mime, rate, rotation,
+        *(str(video.get(key) or "") for key in ("color_transfer", "color_primaries", "color_space", "color_range")))
 
 
 async def _consume(stream: Any, cap: int) -> bytes:
@@ -191,6 +205,53 @@ async def _run(argv: tuple[str, ...], *, output_limit: int, timeout_s: float,
 
 
 class FFmpegMediaDecoder:
+    # Changes supersede derived understanding without deleting original evidence.
+    preparation_revision = "oriented-bounded-bt2100-sdr.v1"
+
+    @staticmethod
+    def _preparation(metadata: MediaMetadata, limits: MediaImportLimits) -> tuple[str, tuple[str, ...]]:
+        # Bound the prepared RGB footprint by the existing frame-byte envelope.
+        # FFmpeg applies the stream display matrix before this aspect-preserving scale.
+        factor = min(1.0, math.sqrt(limits.max_frame_bytes / (3 * metadata.width * metadata.height)))
+        scale = f"scale=w='max(2,trunc(iw*{factor:.17g}/2)*2)':h='max(2,trunc(ih*{factor:.17g}/2)*2)':flags=lanczos"
+        filters = [scale]
+        facts = [f"stream display matrix auto-orientation: {metadata.rotation_deg:g} degrees",
+                 f"aspect-preserving scale factor {factor:.17g}; even dimensions; no crop"]
+        transfer = metadata.color_transfer
+        if transfer in {"arib-std-b67", "smpte2084"}:
+            primaries = {"bt2020": "bt2020", "bt709": "bt709"}.get(metadata.color_primaries)
+            if primaries is None:
+                raise MediaSourceError("decoder_unavailable", "HDR primaries are undeclared or unsupported; retain the original for supported display conversion",
+                                       category="capability_unavailable")
+            # BT.2100 reference rendering, not measured scene radiance or metric depth.
+            if transfer == "arib-std-b67":
+                def inverse(channel: str) -> str:
+                    value = f"{channel}(X,Y)"
+                    return f"if(lte({value},0.5),pow({value},2)/3,(exp(({value}-0.55991073)/0.17883277)+0.28466892)/12)"
+                linear = [inverse(channel) for channel in "rgb"]
+                weights = (0.2627, 0.6780, 0.0593) if primaries == "bt2020" else (0.2126, 0.7152, 0.0722)
+                luminance = "+".join(f"{weight}*({value})" for weight, value in zip(weights, linear))
+                expressions = [f"10*({value})*pow(max(0,{luminance}),0.2)" for value in linear]
+                peak = 10
+                facts.append("BT.2100 HLG inverse OETF and luminance OOTF; reference display 1000 cd/m2, system gamma 1.2")
+            else:
+                expressions = []
+                for channel in "rgb":
+                    value = f"pow(max(0,{channel}(X,Y)),1/78.84375)"
+                    expressions.append(f"100*pow(max(0,{value}-0.8359375)/max(0.0000001,18.8515625-18.6875*{value}),1/0.1593017578125)")
+                peak = 100
+                facts.append("SMPTE ST 2084 inverse EOTF; absolute luminance relative to 100 cd/m2 SDR")
+            filters.extend(("format=gbrpf32le", "geq=" + ":".join(
+                f"{channel}='{expression}'" for channel, expression in zip("rgb", expressions)),
+                f"tonemap=tonemap=hable:peak={peak}:desat=0", "format=gbrp16le",
+                f"colorspace=iprimaries={primaries}:itrc=linear:ispace=gbr:irange=pc:primaries=bt709:trc=srgb:space=bt709:range=pc"))
+            facts.append(f"Hable display tone mapping, declared reference peak {peak}; source primaries to BT.709, sRGB transfer")
+        else:
+            facts.append(f"SDR decode: transfer={transfer or 'undeclared'}, primaries={metadata.color_primaries or 'undeclared'}, matrix={metadata.color_space or 'undeclared'}, range={metadata.color_range or 'undeclared'}")
+        filters.append("format=yuvj420p")
+        facts.extend(("display-referred JPEG; no metric depth", "exact filter graph: " + ",".join(filters)))
+        return ",".join(filters), tuple(facts)
+
     @staticmethod
     def _binary(name: str) -> str:
         binary = shutil.which(name)
@@ -221,6 +282,8 @@ class FFmpegMediaDecoder:
         if not times or len(times) > limits.max_frames or any(type(t) not in (int, float) or not math.isfinite(t)
                 or not interval.start_s <= t < interval.end_s for t in times):
             raise MediaSourceError("invalid_interval", "Sample only bounded selected original-source times")
+        metadata = await self.probe(path, limits=limits, budget=budget)
+        preparation, transformations = self._preparation(metadata, limits)
         frames = []
         for requested in times:
             # Input seeking lands on the preceding keyframe so the work is one GOP,
@@ -229,7 +292,7 @@ class FFmpegMediaDecoder:
             # same one a prefix decode selects (both decode from a keyframe).
             output, diagnostics = await budget.run(_run((self._binary("ffmpeg"), "-v", "info",
                 "-ss", f"{requested:.17g}", "-copyts", *self._input(path),
-                "-map", "0:v:0", "-an", "-sn", "-vf", f"select=gte(t\\,{requested:.17g}),showinfo",
+                "-map", "0:v:0", "-an", "-sn", "-vf", f"select=gte(t\\,{requested:.17g}),showinfo,{preparation}",
                 "-fps_mode", "vfr", "-frames:v", "1", "-f", "image2pipe", "-c:v", "mjpeg", "-"),
                 output_limit=limits.max_frame_bytes, timeout_s=limits.probe_timeout_s))
             timestamps = _FRAME_TIMESTAMP.findall(diagnostics)
@@ -243,12 +306,13 @@ class FFmpegMediaDecoder:
                 actual = float(Fraction(int(pts[0]) * numerator, denominator))
             else:
                 actual = float(timestamps[0])
-            if not math.isfinite(actual) or not requested <= actual < interval.end_s:
+            # The end of the selected interval is inclusive, as SourceInterval.contains: the closing frame of a
+            # demonstration is inside it, and refusing it would fail an otherwise complete import.
+            if not math.isfinite(actual) or not requested <= actual <= interval.end_s:
                 raise MediaSourceError("evidence_unavailable", "Nearest decoded frame is outside the selected source interval")
             frames.append(SampledFrame(actual, hashlib.sha256(output).hexdigest(), output,
                 transformations=("ffmpeg stream 0:v:0; input seek then nearest source PTS selection",
-                    "decoder auto-orientation; no explicit crop or resize", "mjpeg encoding; audio/subtitles omitted",
-                    "color conversion uncalibrated; no metric depth")))
+                    *transformations, "mjpeg encoding; audio/subtitles omitted")))
         return tuple(frames)
 
     async def clip(self, path: Path, *, interval: SourceInterval, limits: MediaImportLimits,
@@ -257,8 +321,10 @@ class FFmpegMediaDecoder:
             raise MediaSourceError("source_budget", "Requested real clip exceeds the provider-input duration budget")
         first = (await self.sample(path, (interval.start_s,), interval=interval, limits=limits, budget=budget))[0]
         origin = first.source_time_s
+        source_metadata = await self.probe(path, limits=limits, budget=budget)
+        preparation, transformations = self._preparation(source_metadata, limits)
         output, _ = await budget.run(_run((self._binary("ffmpeg"), "-v", "error", *self._input(path),
-            "-map", "0:v:0", "-an", "-sn", "-vf", f"trim=start={origin:.9f}:end={interval.end_s:.9f},setpts=PTS-{origin:.9f}/TB",
+            "-map", "0:v:0", "-an", "-sn", "-vf", f"trim=start={origin:.9f}:end={interval.end_s:.9f},setpts=PTS-{origin:.9f}/TB,{preparation}",
             "-t", f"{interval.end_s - origin:.9f}", "-fps_mode", "passthrough", "-c:v", "libx264", "-threads", "1",
             "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "-"),
             output_limit=limits.max_clip_bytes, timeout_s=limits.acquisition_timeout_s))
@@ -275,5 +341,4 @@ class FFmpegMediaDecoder:
         return MaterializedClip(actual_interval, origin, metadata.duration_s,
                                 hashlib.sha256(output).hexdigest(), output,
                                 transformations=("ffmpeg stream 0:v:0; trim and rebase PTS to source origin",
-                                    "decoder auto-orientation; no explicit crop or resize",
-                                    "libx264 MP4 encoding; audio/subtitles omitted; color uncalibrated; no metric depth"))
+                                    *transformations, "libx264 MP4 encoding; audio/subtitles omitted"))

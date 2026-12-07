@@ -10,7 +10,7 @@ from typing import Any, Callable, Literal, Protocol, get_origin, get_type_hints,
 
 from leapflow.domain.demonstration import (
     DemonstrationUnderstanding, EvidenceClaim, GoalClause, IntentCondition,
-    IntentSubtask, parse_evidence,
+    IntentSubtask, SourceInterval, parse_evidence,
 )
 from leapflow.domain.events import RecordScope
 from leapflow.domain.task import (
@@ -62,9 +62,16 @@ def task_from_media(record: Any, request: Any, alignment: Any, *, lesson_ids: tu
     selected_transitions = {ref for lesson in selected for ref in lesson.transition_ids}
     # Keep prerequisite transitions as historical context; all evidence remains source qualified.
     retained = {(item.artifact.artifact_id, item.source_interval, item.kind): item for item in record.manifest.artifacts}
+    from leapflow.learning.media_contract import HistoricalMediaView
+
+    inspected = json.loads(record.manifest.model_provenance_json or "{}").get("inspected_views")
+    views = (tuple(parse_evidence(HistoricalMediaView, value) for value in inspected) if inspected is not None
+             else tuple(HistoricalMediaView(item.label, item.artifact.artifact_id, item.kind,
+                 item.source_interval, item.source_time_origin_s) for item in record.manifest.artifacts
+                 if item.kind in {"image", "video"} and item.source_interval in understanding.inspected_intervals))
     # Identical bytes can occur at distinct PTS. Preserve every inspected occurrence.
-    ref_map = {view.evidence_ref: tuple(f"{alias}-ref-{index}" for index, item in enumerate(request.views, 1)
-        if item.evidence_ref == view.evidence_ref) for view in request.views}
+    ref_map = {view.evidence_ref: tuple(f"{alias}-ref-{index}" for index, item in enumerate(views, 1)
+        if item.evidence_ref == view.evidence_ref) for view in views}
     role_map = {role.role_id: f"{alias}-{role.role_id}" for role in understanding.roles}
     transition_map = {item.transition_id: f"{alias}-{item.transition_id}" for item in understanding.transitions}
     identifiers = {**role_map, **transition_map}
@@ -73,7 +80,7 @@ def task_from_media(record: Any, request: Any, alignment: Any, *, lesson_ids: tu
         return identifiers.get(text, portable(text))
 
     references = []
-    for index, view in enumerate(request.views, 1):
+    for index, view in enumerate(views, 1):
         artifact = retained.get((view.evidence_ref, view.interval, view.kind))
         if artifact is None:
             raise ValueError("Inspected task reference lacks retained exact media")
@@ -146,14 +153,25 @@ def task_from_media(record: Any, request: Any, alignment: Any, *, lesson_ids: tu
     requirements = [TaskRequirement(f"constraint-{index}", portable(lesson.description), "constraint", "none",
                     EvidenceClaim(portable(lesson.description), "inferred", _reference_ids(lesson.evidence_refs, ref_map)))
                     for index, lesson in enumerate(selected, 1) if lesson.kind == "constraint"]
-    unknowns = tuple(dict.fromkeys((*understanding.unknowns, *alignment.remaining_questions,
+    # Historical uncertainty is informative, not a root-scoped execution veto.
+    # Current workcell adaptations remain exclusively in capability advice.
+    unknowns = tuple(dict.fromkeys((*understanding.unknowns,
                                    *(value for lesson in selected for value in lesson.uncertainties),
                                    *(value for transition in understanding.transitions
-                                     if transition.transition_id in selected_transitions for value in transition.uncertainties),
-                                   *(value for match in alignment.matches if match.transition_id in selected_transitions
-                                     for value in (*match.adaptations, *match.unresolved_requirements)))))
-    requirements.extend(TaskRequirement(f"gap-{index}", portable(text), "historical_gap", task_id,
+                                     if transition.transition_id in selected_transitions for value in transition.uncertainties))))
+    requirements.extend(TaskRequirement(f"gap-{index}", portable(text), "historical_gap", "none",
                                         EvidenceClaim(portable(text), "unknown")) for index, text in enumerate(unknowns, 1))
+    # One lesson reused by several stages carries no per-stage procedure or timing; say so instead of
+    # rendering the same whole-timeline procedure under every stage as if each were complete.
+    owners: dict[str, set[str]] = {}
+    for node in subtasks:
+        for ref in node.transition_ids if node.kind in {"procedure", "recovery"} else ():
+            owners.setdefault(ref, set()).add(node.subtask_id)
+    shared = sorted({name for names in owners.values() if len(names) > 1 for name in names})
+    if shared:
+        text = "Stages " + ", ".join(shared) + " share one demonstrated lesson; their procedures and timing are not separated"
+        requirements.append(TaskRequirement("gap-shared-stages", portable(text), "historical_gap", "none",
+                                            EvidenceClaim(portable(text), "unknown")))
     if not intent or kind != "task":
         requirements.append(TaskRequirement("confirm-intent", "Confirm physical task intent before execution",
             "runtime_unknown", task_id, EvidenceClaim("Physical task intent is unconfirmed", "unknown")))
@@ -163,7 +181,7 @@ def task_from_media(record: Any, request: Any, alignment: Any, *, lesson_ids: tu
         GoalValidation(status, clauses, tuple(portable(value) for value in intent.questions) if intent else ()),
         tuple(subtasks), roles, inputs, conditions, tuple(requirements),
         (TaskSource(alias, record.manifest.source_digest, understanding.source_interval,
-            tuple(dict.fromkeys((*understanding.inspected_intervals, *(view.interval for view in request.views)))),
+            tuple(dict.fromkeys((*understanding.inspected_intervals, *(view.interval for view in views)))),
                         understanding.omitted_intervals, tuple(portable(value) for value in record.manifest.limitations)),),
         tuple(references), ReferenceTrajectory(transitions=tuple(ReferenceTransition(alias, _map_strings(item, transform, ref_map))
             for item in understanding.transitions)), CapabilitySnapshot(advice))
@@ -173,7 +191,7 @@ def task_from_media(record: Any, request: Any, alignment: Any, *, lesson_ids: tu
 
 # The fields of a capability declaration that a published task quotes; the full argument schema and
 # dispatch policy stay in the live catalog, which execution must re-resolve anyway.
-_DECLARED_CONTRACT_KEYS = ("card", "requires", "effect", "leased", "motion_allowed", "consent", "region", "provides", "provides_when")
+_DECLARED_CONTRACT_KEYS = ("requires", "effect", "leased", "motion_allowed", "provides", "provides_when")
 
 
 def _declared_contract(declaration_json: str, portable: Callable[[str], str]) -> str:
@@ -185,6 +203,8 @@ def _declared_contract(declaration_json: str, portable: Callable[[str], str]) ->
 
 def _capability_advice(request: Any, alignment: Any, selected_transitions: set[str],
                        transition_map: dict[str, str], portable: Callable[[str], str]) -> tuple[CapabilityAdvice, ...]:
+    if request is None or alignment is None:
+        return ()
     capabilities = {item.reference: item for item in request.topology.capabilities}
     return tuple(CapabilityAdvice(transition_map[match.transition_id], match.status,
         tuple(portable(capabilities[ref].tool_id + (" / " + capabilities[ref].skill_id + "@" +
@@ -301,30 +321,12 @@ def project_task(doc: SkillDocument, task: TaskSpec) -> SkillDocument:
     metadata = canonical_metadata(doc.metadata, task_schema=TASK_SCHEMA, task_type=task.task_type,
         task_goal=task.task_goal, skill_id=task.skill_id, revision=task.revision,
         task_contract={"path": TASK_FILENAME, "sha256": hashlib.sha256(content).hexdigest()})
-    guidance = []
-    cards = tuple(dict.fromkeys(json.loads(declaration).get("card", "")
-        for advice in task.capability_snapshot.references for declaration in advice.declarations))
-    guidance.extend("Advisory only: " + card for card in cards if isinstance(card, str) and card)
-    guidance.append("Historical correspondence grants no approval or motion permission; obtain fresh current grounding and authoritative planning.")
-    for advice in task.capability_snapshot.references:
-        label = "transition " + advice.transition_id
-        if advice.chain:
-            guidance.append(f"Advisory chain for {label} ({advice.status}): " + " → ".join(advice.chain)
-                + ". Re-resolve current full argument schemas, fresh bindings and governance before use.")
-        guidance.extend(f"Before {label}, establish the aligned starting condition from fresh current evidence: " + text
-                        for text in advice.prerequisites)
-        guidance.extend(f"Required runtime observation for {label}: " + text for text in advice.observations)
-        guidance.extend(f"Verification obligation for {label}: " + text
-                        + ". Historical states and tool success cannot satisfy this check." for text in advice.verification)
-        guidance.extend(f"Unresolved runtime requirement for {label}: " + text for text in advice.gaps)
-        for declaration in advice.declarations:
-            declared = json.loads(declaration)
-            restrictions = {key: declared[key] for key in _DECLARED_CONTRACT_KEYS[1:] if declared.get(key) is not None}
-            guidance.append(f"Declared contract for {label}: " + json.dumps(restrictions, ensure_ascii=False, sort_keys=True)
-                            + ". Advisory only; recheck current applicability and governance.")
+    guidance = ["Resolve current capabilities and scene bindings before execution; historical learning grants no motion permission."]
+    windows = {item.transition.transition_id: item.transition.interval for item in task.reference_trajectory.transitions}
     return replace(doc, description=task.task_goal, goal=task.task_goal, metadata=metadata,
         capability_guidance=list(dict.fromkeys(guidance)),
         instructions=[f"[{node.subtask_id}] {node.intent}\nParent: {node.parent_id}; after: {', '.join(node.depends_on) or 'none'}; kind: {node.kind}."
+                      + _stage_timing(node, windows)
                       + ("\n" + "\n".join(node.procedure) if node.procedure else "\nProcedure unresolved; do not invent historical mechanics.")
                       for node in task.subtasks],
         parameters=[ParameterDoc(item.name, item.type, item.required, description=item.description) for item in task.inputs],
@@ -335,15 +337,17 @@ def project_task(doc: SkillDocument, task: TaskSpec) -> SkillDocument:
         unresolved_requirements=[item.text for item in task.requirements if item.category != "constraint"],
         checkpoints=[f"{item.condition_id}: {item.text}; subject={item.role_id or 'task'}; mandatory={item.mandatory}; metric={item.metric_required}"
                      for item in task.conditions if item.scope == "checkpoint"],
-        references=[f"{item.ref_id}: historical {item.kind}, {item.source_alias}, source PTS {item.interval.start_s}–{item.interval.end_s}s"
-                    for item in task.references] + [
-            f"Historical transition {item.transition.transition_id} ({item.source_alias}, source PTS "
-            f"{item.transition.interval.start_s}–{item.transition.interval.end_s}s): "
-            + "Before: " + "; ".join(claim.text + " [" + claim.basis + "]" for claim in item.transition.before)
-            + ". After: " + "; ".join(claim.text + " [" + claim.basis + "]" for claim in item.transition.after)
-            + ". Action: " + item.transition.action.text + " [" + item.transition.action.basis + "]"
-            + ". Effect: " + item.transition.effect.text + " [" + item.transition.effect.basis + "]"
-            for item in task.reference_trajectory.transitions])
+        references=[f"Canonical procedure and source-qualified evidence: {TASK_FILENAME}"])
+
+
+def _stage_timing(node: TaskSubtask, windows: dict[str, SourceInterval]) -> str:
+    """The source timeline a stage occupied; empty when its transitions are not on the trajectory."""
+    spans = [windows[ref] for ref in node.transition_ids if ref in windows]
+    if not spans:
+        return ""
+    start, end = min(item.start_s for item in spans), max(item.end_s for item in spans)
+    return (f"\nDemonstrated: {start:.1f} s–{end:.1f} s ({end - start:.1f} s) in the demonstration; "
+            "keep this stage's duration, any hold or presentation included.")
 
 
 def validate_pair(doc: SkillDocument, companion: bytes | None) -> TaskSpec | None:

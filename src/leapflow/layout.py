@@ -731,6 +731,8 @@ class PathLayout:
                 not sensitive,
                 "high" if sensitive else "medium",
             )
+        if "/skills/" in normalized:
+            return ManagedPathDescriptor(expanded, "skill", _scope_from_path(normalized), "skills", False, "medium")
         if name.endswith(".duckdb") or name.endswith(".duckdb.wal"):
             return ManagedPathDescriptor(
                 expanded, "runtime_database", "profile", "storage", False, "critical"

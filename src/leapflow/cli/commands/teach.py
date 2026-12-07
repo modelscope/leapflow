@@ -34,8 +34,7 @@ def media_prompt_from_args(args: Any) -> str:
     for source in sources:
         MediaSource.parse(source)
     return MediaLearningCommand(sources, goal=getattr(args, "goal", "") or "",
-        skill_name=getattr(args, "skill", "") or "", workcell=getattr(args, "workcell", "") or "",
-        accept_partial=getattr(args, "accept_partial", False)).slash_text()
+        skill_name=getattr(args, "skill", "") or "", workcell=getattr(args, "workcell", "") or "").slash_text()
 
 
 def parse_field_args(field_args: List[str]) -> "List[Any]":

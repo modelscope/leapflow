@@ -7,7 +7,7 @@ import logging
 from dataclasses import dataclass, replace
 from typing import Any
 
-from leapflow.security.actions import ActionDescriptor
+from leapflow.security.actions import ActionDescriptor, ActionKind
 from leapflow.security.grants import (
     ApprovalAuditLog,
     ApprovalGrant,
@@ -108,7 +108,8 @@ class ApprovalOrchestrator:
         action = self._bind_session(action)
         risk = self._risk.assess(action)
         policy = self._policy.evaluate(action, risk)
-        if policy.verdict == PolicyVerdict.ALLOW:
+        frozen_review = bool(action.metadata.get("frozen_change_review") and action.metadata.get("approval_binding"))
+        if policy.verdict == PolicyVerdict.ALLOW and not frozen_review:
             self._denial_breaker.record_approval()
             return await asyncio.to_thread(self._approved, action, risk, actor="policy", reason=policy.reason)
         if policy.verdict == PolicyVerdict.DENY:
@@ -132,9 +133,10 @@ class ApprovalOrchestrator:
 
         # Model-service consent is an explicit human choice, not a Guardian exemption.
         model_consent = action.metadata.get("platform") == "model_services" and action.metadata.get("approval_binding")
-        revision = (await asyncio.to_thread(self._grants.revision, model_consent)
-                    if model_consent and isinstance(self._grants, RevocableApprovalGrantStore) else None)
-        guardian_result = None if model_consent else await self._try_guardian(action, risk)
+        explicit_binding = action.metadata.get("approval_binding") if model_consent or frozen_review else None
+        revision = (await asyncio.to_thread(self._grants.revision, explicit_binding)
+                    if explicit_binding and isinstance(self._grants, RevocableApprovalGrantStore) else None)
+        guardian_result = None if explicit_binding else await self._try_guardian(action, risk)
         if guardian_result is not None:
             return guardian_result
 
@@ -145,12 +147,12 @@ class ApprovalOrchestrator:
             metadata={
                 "action": action.to_dict(),
                 "risk": risk.to_dict(),
-                "allow_permanent": policy.allow_permanent,
+                "allow_permanent": policy.allow_permanent and not (frozen_review or action.metadata.get("media_learning_scope")),
                 "grant_owner": "orchestrator",
             },
             action=action,
             risk=risk,
-            choices=self._choices(policy.allow_permanent),
+            choices=("allow_once", "deny", "show_details") if frozen_review or action.metadata.get("media_learning_scope") else self._choices(policy.allow_permanent, action.kind),
             default_choice="deny" if risk.level in {RiskLevel.HIGH, RiskLevel.CRITICAL} else "allow_once",
             display={
                 "title": self._title(risk),
@@ -174,6 +176,10 @@ class ApprovalOrchestrator:
         }:
             self._denial_breaker.record_approval()
             scope = self._scope_from_decision(decision)
+            # One concrete learning/revision decision covers its exact frozen scope,
+            # including continuation; it never grants unknown future changes.
+            if frozen_review or action.metadata.get("media_learning_scope"):
+                scope = ApprovalScope.SESSION.value
             if scope == ApprovalScope.SESSION.value and not action.session_id:
                 # Session consent must be keyed to the session that granted it. An
                 # action that names no session cannot carry it, so honor it once
@@ -183,7 +189,8 @@ class ApprovalOrchestrator:
                 return await self._remember(action, risk, decision.value, scope, revision)
             return await asyncio.to_thread(self._approved, action, risk, actor="user", scope=scope, reason=decision.value)
 
-        if decision == ApprovalDecision.DENY_ALWAYS:
+        if (decision == ApprovalDecision.DENY_ALWAYS or
+                (explicit_binding and action.session_id and decision == ApprovalDecision.DENY)):
             self._denial_breaker.record_denial()
             return await self._remember(action, risk, decision.value, ApprovalScope.SESSION.value, revision)
         self._denial_breaker.record_denial()
@@ -310,7 +317,11 @@ class ApprovalOrchestrator:
         )
 
     @staticmethod
-    def _choices(allow_permanent: bool) -> tuple[str, ...]:
+    def _choices(allow_permanent: bool, kind: str = "") -> tuple[str, ...]:
+        # A physical run is consented per plan or per skill version: a session-wide bypass or a
+        # permanent grant would stand in for reviewing motion nobody has seen.
+        if kind == ActionKind.DEVICE_SKILL.value:
+            return ("allow_once", "allow_session", "deny", "show_details")
         # Session bypass is explicit consent for every action that can reach an
         # approval prompt. ``allow_permanent`` governs only persistence beyond
         # the current session, never the meaning of “Allow ALL for this session”.

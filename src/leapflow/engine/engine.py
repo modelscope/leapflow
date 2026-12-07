@@ -1864,6 +1864,16 @@ class AgentEngine:
         self._usage_tracker.reset()
         self._cancel_requested = False
         session_id = self._session_persistence._ensure_session_for_frame(frame, frame.user_text)
+        recovery_budget = RecoveryBudget(
+            turn_deadline_s=self._settings.recovery_turn_deadline_s,
+            total_recovery_actions=self._settings.recovery_total_actions,
+            max_retry_per_category=self._settings.recovery_max_retry_per_category,
+        )
+        recovery_budget.start_deadline()
+        self._recovery_coordinator = RecoveryCoordinator(
+            strategies=default_strategies(credential_availability=self._llm
+                if hasattr(self._llm, "has_rotatable_credentials") else None), budget=recovery_budget)
+        self._recovery_coordinator.new_turn(turn_id=budget.used)
 
         # A restricted frame (e.g. a subagent) is offered only its permitted
         # tools; the root frame (tool_filter=None) sees the full registry,
@@ -1893,6 +1903,9 @@ class AgentEngine:
             activation = await self._skill_dispatcher.prepare_document(slash_name, remaining)
             if activation.get("ok"):
                 user_text = activation["content"]
+            elif activation.get("recovery_content") and not self._tool_dispatch._evaluate_tool_failures(
+                    [("skill_activate", activation)], turn_id=budget.used):
+                user_text = activation["recovery_content"]
             else:
                 answer = str(activation.get("error", "Skill activation unavailable."))
                 self._session_persistence.finalize_turn(frame.user_text, answer, status="refused")
@@ -1925,21 +1938,6 @@ class AgentEngine:
         content = ""
         fatal_error: Optional[str] = None
         terminal_refusal = ""
-        # P3: Initialize recovery coordinator for this turn
-        recovery_budget = RecoveryBudget(
-            turn_deadline_s=self._settings.recovery_turn_deadline_s,
-            total_recovery_actions=self._settings.recovery_total_actions,
-            max_retry_per_category=self._settings.recovery_max_retry_per_category,
-        )
-        recovery_budget.start_deadline()
-        self._recovery_coordinator = RecoveryCoordinator(
-            strategies=default_strategies(
-                credential_availability=self._llm
-                if hasattr(self._llm, "has_rotatable_credentials") else None,
-            ),
-            budget=recovery_budget,
-        )
-        self._recovery_coordinator.new_turn(turn_id=budget.used)
         use_native_tools = assembly.plan.native_tools
         result_budget = self._effective_tool_result_budget()
         unknown_tool_retry_used = False
@@ -2112,7 +2110,7 @@ class AgentEngine:
                     )
                     self._prompt_assembler._record_tool_call_categories(native_calls)
                     self._learning_bridge._observe_capability_results(results)
-                    tools_kwarg = self._tool_dispatch._merge_expanded_tool_schemas(tools_kwarg, results)
+                    tools_kwarg = self._tool_dispatch._merge_expanded_tool_schemas(tools_kwarg, results, tool_handlers)
 
                     # Emit tool_complete events
                     result_by_id = {str(item.get("id")): item for item in results}
@@ -2465,7 +2463,7 @@ class AgentEngine:
             self._learning_bridge._record_tool_focus(tool_name, tool_arguments, result)
             self._learning_bridge._observe_capability_result(result)
             tools_kwarg = self._tool_dispatch._merge_expanded_tool_schemas(
-                tools_kwarg, [{"name": tool_name, "result": result}]
+                tools_kwarg, [{"name": tool_name, "result": result}], tool_handlers
             )
             result_payload = self._tool_dispatch._compact_tool_result(tool_name, tool_arguments, result)
             result_text = _truncate_result_for_budget(result_payload, result_budget)

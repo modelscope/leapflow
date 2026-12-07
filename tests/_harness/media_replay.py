@@ -160,7 +160,29 @@ def bind_request_symbols(payload: dict[str, Any], response: CassetteResponse) ->
     (source/revision/coverage and admitted evidence IDs) follow the current input.
     No domain validation or production state is fabricated by this adapter.
     """
-    if response.status != 200 or response.is_stream or b"$request:" not in response.body:
+    if response.status != 200 or response.is_stream:
+        return response
+    if b"$probe_colors" in response.body:
+        # Decode the actual synthetic image at the external provider boundary.
+        # This never qualifies a production model or handles private source frames.
+        import base64
+        import io
+        from PIL import Image
+        from leapflow.llm.vision_capability import _PALETTE
+
+        blocks = [block for message in payload.get("messages", ()) if message.get("role") == "user"
+                  and isinstance(message.get("content"), list) for block in message["content"]]
+        images = [block["image_url"]["url"] for block in blocks if block.get("type") == "image_url"]
+        if len(images) != 1 or not images[0].startswith("data:image/png;base64,"):
+            raise ValueError("qualification replay requires the actual generated probe image")
+        with Image.open(io.BytesIO(base64.b64decode(images[0].split(",", 1)[1]))) as image:
+            pixels = image.convert("RGB")
+            names = {value: name for name, value in _PALETTE.items()}
+            answer = f"left={names[pixels.getpixel((0, 0))]} right={names[pixels.getpixel((image.width - 1, 0))]}"
+        decoded = json.loads(response.body)
+        decoded["choices"][0]["message"]["content"] = answer
+        return replace(response, body=json.dumps(decoded).encode())
+    if b"$request:" not in response.body:
         return response
     messages = [item for item in payload.get("messages", ()) if item.get("role") == "user"]
     blocks = messages[-1].get("content") if messages else None

@@ -342,7 +342,7 @@ class SkillOutcomeEvidence:
                     or item.invocation_id != self.invocation.invocation_id or item.task_digest != self.invocation.task_digest
                     or item.observation.scope != self.invocation.scope or item.observation.status != "satisfied"
                     or item.observation.condition != declaration.text
-                    or item.observation.subject != task_condition_subject(task, self.invocation, declaration.role_id)
+                    or not observation_names_task_subject(task, self.invocation, declaration.role_id, item.observation.subject)
                     or not item.observation.evidence_refs or set(item.observation.evidence_refs).intersection(self.invocation.evidence_refs)
                     or item.observation.basis not in ({"native_measured"} if declaration.metric_required else {"native_measured", "user_observed"})
                     or not self.invocation.started_at <= item.observation.observed_at <= item.verified_at <= self.completed_at):
@@ -394,7 +394,7 @@ class SkillOutcomeEvidence:
         task = TaskSpec.parse(self.invocation.task_contract_json)
         declarations = [item for item in task.conditions if item.scope == "terminal" and item.text == observation.condition]
         return bool(declarations) and all(
-            observation.subject == task_condition_subject(task, self.invocation, item.role_id)
+            observation_names_task_subject(task, self.invocation, item.role_id, observation.subject)
             and (not item.metric_required or observation.basis == "native_measured") for item in declarations)
 
     @property
@@ -428,6 +428,18 @@ def task_condition_subject(task: TaskSpec, invocation: SkillInvocation, role_id:
     value = json.loads(invocation.parameters_json).get(role.selector_input)
     subject = value.get("subject", "") if isinstance(value, dict) else value
     return subject if isinstance(subject, str) else ""
+
+
+def observation_names_task_subject(task: TaskSpec, invocation: SkillInvocation, role_id: str, subject: str) -> bool:
+    """Whether an observation may speak for a task condition's subject.
+
+    A subject can only disagree with one this invocation declared. A role whose
+    selector the caller did not supply declares no subject (a plain ``/skill``
+    instruction supplies none), so nothing can be compared against it; the
+    observation then only has to name its own subject.
+    """
+    declared = task_condition_subject(task, invocation, role_id)
+    return bool(subject) if not declared else subject == declared
 
 
 @dataclass(frozen=True)

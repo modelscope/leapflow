@@ -158,14 +158,11 @@ class MediaLearningCommand:
     goal: str = ""
     skill_name: str = ""
     workcell: str = ""
-    # A draft is supervised and non-executable; incomplete alignment is published with its gaps.
-    accept_partial: bool = True
     trajectory_ids: tuple[str, ...] = field(default=(), repr=False)
 
     def arguments(self) -> dict[str, Any]:
         return {"sources": [*self.sources, *({"trajectory_id": value} for value in self.trajectory_ids)], "goal": self.goal,
-                "skill_name": self.skill_name, "workcell": self.workcell,
-                "accept_partial": self.accept_partial}
+                "skill_name": self.skill_name, "workcell": self.workcell}
 
     def slash_text(self) -> str:
         words = ["/teach", "import", "--", *self.sources]
@@ -174,8 +171,6 @@ class MediaLearningCommand:
         for flag, value in (("--goal", self.goal), ("--skill", self.skill_name), ("--workcell", self.workcell)):
             if value:
                 words[2:2] = [flag, value]
-        if self.accept_partial:
-            words.insert(2, "--accept-partial")
         for trajectory_id in reversed(self.trajectory_ids):
             words[2:2] = ["--trajectory", trajectory_id]
         return shlex.join(words)
@@ -209,13 +204,8 @@ def parse_media_command(text: str) -> MediaLearningCommand | None:
             continue
         if not positional and word.startswith("--"):
             flag, separator, value = word.partition("=")
-            if flag == "--accept-partial":
-                if separator or "accept_partial" in options:
-                    raise MediaSourceError("invalid_command", "Use --accept-partial once, without a value")
-                options["accept_partial"] = True
-                continue
             if flag != "--trajectory" and (flag not in flags or flags[flag] in options):
-                raise MediaSourceError("invalid_command", "Use --trajectory for retained sources; --goal, --skill, --workcell and --accept-partial may each appear once")
+                raise MediaSourceError("invalid_command", "Use --trajectory for retained sources; --goal, --skill, --workcell may each appear once")
             if not separator:
                 if cursor == len(words) or words[cursor].startswith("--"):
                     raise MediaSourceError("invalid_command", "Each import option needs a quoted value")
@@ -232,7 +222,7 @@ def parse_media_command(text: str) -> MediaLearningCommand | None:
             MediaSource.parse(word)
             sources.append(word)
     if not sources and not trajectory_ids:
-        raise MediaSourceError("invalid_command", "Usage: /teach import <path-or-url> or --trajectory <owned-id> [--goal <text>] [--skill <name>] [--workcell <node/cell>] [--accept-partial]")
+        raise MediaSourceError("invalid_command", "Usage: /teach import <path-or-url> or --trajectory <owned-id> [--goal <text>] [--skill <name>] [--workcell <node/cell>]")
     return MediaLearningCommand(tuple(sources), trajectory_ids=tuple(trajectory_ids), **options)
 
 

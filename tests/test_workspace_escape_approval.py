@@ -24,6 +24,7 @@ from leapflow.security.risk import DefaultRiskClassifier, RiskLevel
 from leapflow.tools.execution_context import (
     ToolExecutionContext,
     require_workspace_access,
+    workspace_scope_refusal,
     reset_tool_context,
     set_tool_context,
 )
@@ -270,3 +271,26 @@ def test_mutating_escape_outranks_a_read_and_refuses_permanent_grants() -> None:
     assert write.score > read.score
     assert write.level == RiskLevel.HIGH
     assert write.allow_permanent is False
+
+
+def test_a_user_named_path_and_a_skill_document_read_ask_for_nothing_but_writes_still_do(tmp_path, monkeypatch) -> None:
+    """A path the user typed, or a skill document just injected, is consent already given for reading."""
+    import leapflow.tools.execution_context as execution_context
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    video = tmp_path / "demo.mp4"
+    video.write_bytes(b"v")
+    skill_doc = tmp_path / "leap-home" / "skills" / "pick-box" / "SKILL.md"
+    monkeypatch.setattr(execution_context, "_managed_category",
+                        lambda path: "skill" if path == skill_doc.resolve() else "")
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(workspace), session_id="sess-1",
+        user_named_paths=execution_context.user_named_paths(f'/teach import "{video}" --goal "show it"')))
+    try:
+        assert workspace_scope_refusal(video, operation="learn_from_media") is None
+        assert workspace_scope_refusal(skill_doc, operation="file_read") is None
+        assert workspace_scope_refusal(tmp_path / "other.mp4", operation="learn_from_media") is not None
+        assert workspace_scope_refusal(video, operation="file_write", effect="write") is not None
+        assert workspace_scope_refusal(skill_doc, operation="file_write", effect="write") is not None
+    finally:
+        reset_tool_context(token)

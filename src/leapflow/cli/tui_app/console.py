@@ -426,6 +426,13 @@ class LeapConsole:
             label.append(f" {args_summary}", style="leap.dim")
         self._console.print(label)
 
+    def tool_progress(self, text: str) -> None:
+        """Show a running tool's stage at once, one quiet line per stage."""
+        label = Text()
+        label.append("  ⋯ ", style="leap.dim")
+        label.append(" ".join(text.split())[:160], style="leap.dim")
+        self._console.print(label)
+
     def tool_result(self, name: str, output: str, *, is_error: bool = False) -> None:
         """Display a tool call result, truncated if very long."""
         max_lines = 20

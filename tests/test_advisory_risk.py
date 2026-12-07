@@ -319,7 +319,7 @@ def test_render_shows_task_review_without_full_details(capsys) -> None:
     ):
         _render(request, build_approval_choices(request), show_details=False)
     err = capsys.readouterr().err
-    assert "Your approval confirms: Stage s1 declares no verification checkpoint" in err
+    assert "Open point (approval does not verify it): Stage s1 declares no verification checkpoint" in err
     modal = ApprovalModal(request, build_approval_choices(request), 0, False, None)  # rendering never touches the future
     text = "".join(fragment[1] for fragment in modal.fragments())
-    assert "Your approval is the task review; it confirms:" in text and "verification checkpoint" in text
+    assert "Open points for this run (approval does not verify them):" in text and "verification checkpoint" in text

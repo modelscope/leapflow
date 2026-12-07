@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping
 from urllib.parse import urlsplit
@@ -109,14 +109,21 @@ class PrimaryModelOperation:
         if self._qualified is not None:
             return self._qualified
         binding = self.config.binding
-        result = await self.config.vision.sees_images(handle._generation.provider, binding.model,
-            hint=False, mode=binding.vision_mode, call_provider=probe)
+        generation = handle._generation
+        qualification_key = "primary:" + hashlib.sha256(canonical([
+            asdict(binding), generation.primary_epoch, generation.provider_revision,
+            generation.codec_revision, type(generation.provider).__module__,
+            type(generation.provider).__qualname__, handle.codec_revision,
+        ]).encode()).hexdigest()
+        # An operator declaration enables image admission; only a successful probe
+        # establishes support for this exact configured provider/codec generation.
+        result = await self.config.vision.sees_images(generation.provider, binding.model,
+            hint=False, mode="false" if binding.vision_mode == "false" else "auto",
+            qualification_key=qualification_key, call_provider=probe)
         for selected in self.handles.values():
             selected.check_admission()
-            spec = selected.spec
-            declaration = spec.declaration()
-            declaration["image_capability"] = "supported" if result else "unassessed_or_unsupported"
-            selected._generation.spec = replace(spec, declaration_json=canonical(declaration))
+        # Qualification is operation state, not a change to the admitted declaration.
+        # Mutating the spec here invalidates already-retained analysis fingerprints.
         self._qualified = result
         return result
 

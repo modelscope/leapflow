@@ -29,8 +29,9 @@ State-mutating (REQUIRES approval — routed through the plugin_approval_gate):
 Concurrency note: plugin_install, plugin_disable, plugin_reload, and plugin_enable
 operate at the process-global registry level; changes affect all sessions in this
 daemon, not just the current conversation. In-flight turns keep using their
-per-turn handler snapshot so they finish safely; only NEW turns started after the
-change see the new plugin set.
+per-turn handler snapshot so they finish safely. Governed installation may add
+newly available, caller-allowed tools to the installing turn; retained handlers
+are never replaced, and other turns see changes only when they next start.
 
 Approval note: In non-daemon (in-process CLI) mode, no plugin_approval_gate is
 installed, so mutation tools will always fail-closed. Self-modification is
@@ -359,11 +360,20 @@ class SelfManagementPlugin:
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """Create a side-effect-free plugin proposal from explicit evidence."""
+        if not requested_capability.strip():
+            return {"ok": False, "error": "requested_capability is required"}
         try:
             from leapflow.learning.capability_gap_detector import CapabilityGapDetector
         except ImportError as exc:
             return {"ok": False, "error": f"Capability gap detector unavailable: {exc}"}
 
+        try:
+            requirement, environment, resolution, terminal = self._resolve_proposal_requirement(
+                requested_capability, risk_level, evidence or {})
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            return {"ok": False, "error": f"Live capability resolution failed: {exc}"}
+        if terminal is not None:
+            return terminal
         detector = CapabilityGapDetector()
         try:
             proposal = None
@@ -412,24 +422,81 @@ class SelfManagementPlugin:
             except (TypeError, ValueError) as exc:
                 return {"ok": False, "error": f"Proposal test case parsing failed: {exc}"}
 
-        lifecycle_id = self._open_lifecycle_record(proposal, requested_capability)
-        if not lifecycle_id:
+        lifecycle = self._open_lifecycle_record(proposal, requirement, environment)
+        if lifecycle is None:
             return {
                 "ok": False,
                 "error": "Proposal persistence failed: lifecycle store unavailable",
             }
 
+        retained = dict(lifecycle.metadata).get("review_proposal", proposal.to_dict())
+        if lifecycle.status in {"REJECTED", "FAILED", "SUPERSEDED", "EXPIRED", "QUARANTINED"}:
+            return {"ok": False, "action": "proposal_retained", "status": lifecycle.status,
+                "lifecycle_proposal_id": lifecycle.proposal_id, "failure_code": "permission_denied",
+                "failure_class": "authorization", "side_effect_state": "none",
+                "error": "This scoped proposal is terminal; it cannot be retried through a different route."}
         return {
             "ok": True,
             "action": "propose",
-            "proposal": proposal.to_dict(),
-            "lifecycle_proposal_id": lifecycle_id,
+            "proposal": retained,
+            "resolution": resolution,
+            "lifecycle_proposal_id": lifecycle.proposal_id,
             "next_actions": [
                 "Review proposal fields and risk level.",
                 "If acceptable, call plugin_generate with proposal_id to preserve review metadata.",
                 "Install generated code separately with plugin_install(proposal_id=...) after validation and approval.",
             ],
         }
+
+    def _resolve_proposal_requirement(self, capability: str, risk: str, evidence: dict[str, Any]) -> tuple[Any, Any, dict, dict | None]:
+        """Resolve live declarations before creating a scoped, stable acquisition record."""
+        import hashlib
+        import json
+        from leapflow.analysis.environment_probe import EnvironmentProbe
+        from leapflow.domain.capability_requirement import CapabilityRequirement
+        from leapflow.plugins import get_registry
+        from leapflow.plugins.adaptive_loop import AdaptiveLoopRequest, AdaptivePluginLoop, live_learning_signals
+        from leapflow.tools.execution_context import current_tool_context
+
+        context = current_tool_context()
+        root = str(context.workspace_root) if context else ""
+        session = context.session_id if context else ""
+        environment = EnvironmentProbe().probe(workspace_root=root)
+        supplied = next((item for item in evidence.get("requirements", ())
+            if isinstance(item, Mapping) and item.get("capability") == capability), {})
+        required_tool = str(dict(supplied.get("metadata") or {}).get("required_tool") or "")
+        metadata = {"profile_id": self._evolution_profile_id, "workspace_root": root, "session_id": session}
+        if required_tool:
+            metadata["required_tool"] = required_tool
+        basis = str(supplied.get("evidence") or "")
+        identity = hashlib.sha256(json.dumps([capability, risk, metadata, basis, environment.fingerprint_id], sort_keys=True).encode()).hexdigest()
+        requirement = CapabilityRequirement.create(capability, "task_contract" if required_tool else "explicit_request",
+            requirement_id="req-propose-" + identity, max_risk_level=risk, evidence=basis,
+            metadata=metadata)
+        registry = get_registry()
+        trust, usage = live_learning_signals()
+        allowed = ({item["function"]["name"] for item in context.capability_catalog()}
+            if context and context.capability_catalog else None)
+        decision = AdaptivePluginLoop(registry=registry, plan_store=self._capability_plan_store_resolved(),
+            trust_ledger=trust, usage_tracker=usage).resolve_once(AdaptiveLoopRequest(
+                environment=environment, requirements=(requirement,), source="plugin_propose",
+                loop_id="propose-" + identity, candidate_filter=(
+                    (lambda candidate: candidate.tool_name in allowed) if allowed is not None else None)),
+            mutation={"action": "resolve", **metadata})
+        result = decision.resolutions[0].to_dict()
+        if not result["unmet"]:
+            return requirement, environment, result, {"ok": True, "action": "no_op",
+                "reason": "capability_satisfied", "resolution": result, "next_actions": []}
+        from leapflow.plugins.capability_resolver import candidates_from_registry
+        present = [candidate for candidate in candidates_from_registry(registry)
+            if (candidate.tool_name == required_tool if required_tool else capability in candidate.provides_capabilities)]
+        if present:
+            restricted = allowed is not None and all(candidate.tool_name not in allowed for candidate in present)
+            return requirement, environment, result, {"ok": False, "action": "resolution_blocked",
+                "readiness": "policy_restricted" if restricted else "present_unready", "resolution": result,
+                "error": "A declared provider exists; resolve its policy, grounding or readiness instead of regenerating it.",
+                "side_effect_state": "none"}
+        return requirement, environment, result, None
 
     async def _plugin_generate_handler(
         self, plugin_id: str = "", description: str = "", proposal_id: str = "", **kwargs: Any
@@ -504,29 +571,17 @@ class SelfManagementPlugin:
                             "exposed_tools": list(result.get("exposed_tools") or ()),
                         },
                     )
-                    content_approval = await self._proposal_orchestrator.approve_content(
-                        lifecycle_id
-                    )
-                    result.update(
-                        {
-                            "generated_code_ref": item.generated_code_ref,
-                            "content_approved": content_approval.approved,
-                            "content_approval_id": content_approval.approval_id,
-                        }
-                    )
-                    if not content_approval.approved:
-                        result.update(
-                            {
-                                "ok": False,
-                                "error": content_approval.denial_message,
-                                "requires_approval": True,
-                            }
-                        )
+                    result.update({
+                        "generated_code_ref": item.generated_code_ref,
+                        "status": "generated",
+                        "next_actions": ["Install this frozen artifact with plugin_install(proposal_id=...); "
+                                         "the concrete change receives one centralized approval."],
+                    })
                 elif result.get("ok"):
                     result.update(
                         {
                             "ok": False,
-                            "error": "proposal orchestration unavailable; content approval cannot be recorded",
+                            "error": "proposal orchestration unavailable; validated artifact cannot be retained",
                             "requires_approval": True,
                         }
                     )
@@ -548,7 +603,7 @@ class SelfManagementPlugin:
         except (RuntimeError, OSError, ValueError, AttributeError):
             item = None
             source = ""
-        if item is None:
+        if item is None or item.status in {"REJECTED", "FAILED", "SUPERSEDED", "EXPIRED", "NO_OP", "QUARANTINED"}:
             return ("", "", "", ())
         metadata = dict(item.metadata or {})
         review_payload = metadata.get("review_proposal")
@@ -797,6 +852,15 @@ class SelfManagementPlugin:
                     "requires_approval": True,
                 }
             try:
+                frozen_code = self._proposal_orchestrator.generated_code(lifecycle_id)
+                if marketplace_name or source_path or code != frozen_code:
+                    return {"ok": False, "failure_code": "proposal_artifact_changed",
+                            "error": "Installation must use the exact validated proposal artifact.",
+                            "side_effect_state": "none"}
+                if proposal is not None and plugin_id != proposal.plugin_id:
+                    return {"ok": False, "failure_code": "proposal_artifact_changed",
+                            "error": "Installation identity differs from the frozen proposal.",
+                            "side_effect_state": "none"}
                 mutation_approval = await self._proposal_orchestrator.authorize_mutation(
                     lifecycle_id
                 )
@@ -935,29 +999,20 @@ class SelfManagementPlugin:
             return self._capability_lifecycle_store
         raise RuntimeError("capability lifecycle store was not injected by the runtime")
 
-    def _open_lifecycle_record(self, proposal: Any, capability: str) -> str:
+    def _open_lifecycle_record(self, proposal: Any, requirement: Any, environment: Any) -> Any:
         """Open a PENDING lifecycle record correlated with a review proposal.
 
         This is what makes the trust/probation/quarantine tier reachable: without a
         lifecycle record there is nothing for ``AdaptiveEvolutionPolicy`` to decide
-        about or for ``LifecycleGovernor`` to transition. Returns the lifecycle
-        proposal id, or ``""`` when no ledger is available.
+        about or for ``LifecycleGovernor`` to transition. Returns the retained
+        item (including a prior denial), or None when no ledger is available.
 
         Failures are contained: a bookkeeping write must never fail the proposal
         the caller actually asked for.
         """
         try:
-            from leapflow.domain.capability_requirement import CapabilityRequirement
-
-            requirement = CapabilityRequirement.create(
-                capability or proposal.plugin_id,
-                "explicit_request",
-                evidence=proposal.capability_summary,
-                max_risk_level=proposal.risk_level,
-                requirement_id=f"req-review-{proposal.proposal_id}",
-            )
             item = self._lifecycle_store().enqueue(
-                requirements=[requirement],
+                requirements=[requirement], environment=environment.to_dict(),
                 risk={"risk_level": proposal.risk_level},
                 source="plugin_propose",
                 metadata={
@@ -967,10 +1022,10 @@ class SelfManagementPlugin:
                 },
             )
             self._trace_lifecycle_opened(item, proposal, requirement)
-            return str(item.proposal_id)
+            return item
         except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
             logger.debug("self_management: lifecycle record not opened", exc_info=True)
-            return ""
+            return None
 
     @staticmethod
     def _trace_lifecycle_opened(item: Any, proposal: Any, requirement: Any) -> None:

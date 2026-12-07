@@ -13,6 +13,8 @@ This orchestrator remains slightly above the 800-line soft limit because legacy
 intent dispatch and document action lifecycle share the owning engine's mutable
 state. Task-specific progress validation is delegated to session/task_progress;
 this root adds only the live-ledger handoff, not a second execution subsystem.
+Dependency recovery retains the same document snapshot at this activation boundary;
+live resolution remains delegated to LearningBridge and governed plugin owners.
 """
 
 from __future__ import annotations
@@ -73,9 +75,6 @@ class SkillDispatcher:
         self, skill_name: str, user_instruction: str = "", *, parameters: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Activate one frozen document in this task, without starting another loop."""
-        from leapflow.domain.events import RecordScope
-        from leapflow.domain.skill_types import SkillInvocation
-        from leapflow.layout import workspace_id_for_path
         from leapflow.skills.injector import DocumentContractDefect
 
         engine = self._engine
@@ -86,6 +85,11 @@ class SkillDispatcher:
         retained = getattr(frame, "skill_document", None)
         try:
             snapshot = retained if retained is not None and skill_name in (retained.name, Path(retained.skill_dir).name) else await asyncio.to_thread(injector.resolve, skill_name)
+            pending = frame.metadata.get("_pending_skill_document") if frame is not None else None
+            if pending is not None and (snapshot is None or
+                    (snapshot.skill_id, snapshot.revision, snapshot.document_digest, snapshot.task_digest) !=
+                    (pending.skill_id, pending.revision, pending.document_digest, pending.task_digest)):
+                return self._document_failure("revision_changed", "The skill changed during dependency recovery. Start a new request for its current revision.")
             entry = await asyncio.to_thread(engine._skill_index.get_entry, skill_name) if engine._skill_index else None
         except DocumentContractDefect as exc:
             if engine._skill_library is not None:
@@ -106,14 +110,11 @@ class SkillDispatcher:
                                            snapshot.skill_id, snapshot.document_digest)
         if maturity.get("frozen"):
             return self._document_failure("revision_frozen", "This exact document revision is frozen; review evidence or roll back through skill curation.")
-        catalog = engine._tool_dispatch._unified_tool_catalog()
-        eligible = {item["function"]["name"] for item in catalog
-                    if frame is None or frame.allows_tool(item["function"]["name"])}
-        missing = tuple(name for name in snapshot.requires_tools if name not in eligible)
-        if missing:
-            return {**self._document_failure("dependency_unavailable", "Required tools are unavailable in this caller's catalog."),
-                    "missing_tools": list(missing), "readiness": "blocked",
-                    "hint": "Review dependencies; activation does not acquire or authorize missing tools."}
+        dependency_failure = await self._document_dependencies(snapshot)
+        if dependency_failure is not None:
+            if frame is not None and dependency_failure.get("recovery_content"):
+                frame.metadata["_pending_skill_document"] = snapshot
+            return dependency_failure
         parameters_json = json.dumps(
             parameters if parameters is not None else {"instruction": user_instruction}, sort_keys=True,
         )
@@ -125,6 +126,17 @@ class SkillDispatcher:
             return self._document_failure("invalid_document", f"Cannot inject document: {exc}")
         if parameters is not None:
             content += "\nInvocation parameters (user data): " + parameters_json
+        return await self._activate_document(snapshot, content, parameters_json, maturity)
+
+    async def _activate_document(self, snapshot: Any, content: str, parameters_json: str,
+                                 maturity: Dict[str, Any]) -> Dict[str, Any]:
+        """Publish a prepared immutable invocation at the caller-owned boundary."""
+        from leapflow.domain.events import RecordScope
+        from leapflow.domain.skill_types import SkillInvocation
+        from leapflow.layout import workspace_id_for_path
+
+        engine = self._engine
+        frame = engine._active_frame
         # Publish activation only after injection succeeds. Concurrent preparation
         # rechecks the frame here, with no await between the check and publication.
         active = getattr(frame, "skill_invocation", None)
@@ -147,6 +159,7 @@ class SkillDispatcher:
         if frame is not None:
             frame.skill_invocation = invocation
             frame.skill_document = snapshot
+            frame.metadata.pop("_pending_skill_document", None)
         await self._begin_document_action(invocation)
         engine._active_capability_plan = {
             "validated": True, "source": f"skill:{snapshot.name}",
@@ -162,6 +175,40 @@ class SkillDispatcher:
                 "readiness": "dependencies_resolved" if snapshot.dependencies_assessed else "unassessed",
                 "hint": "Continue in this loop. Disclose dependencies with tool_describe if needed; all approvals still apply."}
 
+    async def _document_dependencies(self, snapshot: Any) -> Dict[str, Any] | None:
+        """Resolve declared dependencies without treating policy or readiness as absence."""
+        engine = self._engine
+        catalog = {item["function"]["name"] for item in engine._tool_dispatch._unified_tool_catalog()}
+        frame = engine._active_frame
+        restricted = tuple(name for name in snapshot.requires_tools
+            if frame is not None and not frame.allows_tool(name))
+        if restricted:
+            return {**self._document_failure("dependency_restricted", "Required tools are outside this caller's allowed_tools boundary."),
+                "restricted_tools": list(restricted), "readiness": "blocked",
+                "hint": "Review the executable policy through ordinary governed changes; do not generate replacement tools."}
+        try:
+            resolution = await asyncio.to_thread(engine._learning_bridge.resolve_document_requirements,
+                                                 snapshot, snapshot.requires_tools)
+        except (OSError, RuntimeError, ValueError, AttributeError) as exc:
+            return self._document_failure("resolution_unavailable", f"Dependency resolution is unavailable: {exc}")
+        missing = tuple(name for name in snapshot.requires_tools if name not in catalog)
+        if not missing:
+            return None  # Presence is not physical readiness; relevant effects retain their own gates.
+        requirements = [item for item in resolution["requirements"] if item["capability"] in missing]
+        failure = {**self._document_failure("dependency_unavailable", "Declared tool dependencies are absent from the live catalog."),
+            "missing_tools": list(missing), "requirements": requirements,
+            "capability_resolution": resolution, "readiness": "blocked", "recoverable": True,
+            "hint": "Resolve these exact requirements with plugin_propose, then governed generation/install if unmet. "
+                    "Re-activate the same skill after live resolution; no physical effect is authorized."}
+        failure["recovery_content"] = (
+            f"Requested skill /{snapshot.name} at revision {snapshot.revision} is not activated. "
+            + json.dumps({"failure_code": failure["failure_code"], "missing_tools": list(missing),
+                          "requirements": requirements, "hint": failure["hint"]}, default=str)
+            + " Disclose capability tools with tool_describe before calling them. Continue this operation "
+              "without substituting a different intent, widening allowed_tools, or executing the procedure "
+              "before successful skill_activate. Full resolution diagnostics remain in the capability plan.")
+        return failure
+
     @staticmethod
     def _document_failure(code: str, message: str) -> Dict[str, Any]:
         """Preserve typed failure semantics on both activation entry paths."""
@@ -172,12 +219,14 @@ class SkillDispatcher:
 
         failure = FailureEnvelope.create(source=FailureSource.TOOL,
             category="capability_unavailable", failure_class="document_activation",
-            failure_code=code, message=message, recoverability=Recoverability.USER_FIXABLE)
+            failure_code=code, message=message, recoverability=(Recoverability.NON_RECOVERABLE
+                if code in {"dependency_restricted", "revision_changed"} else Recoverability.USER_FIXABLE))
         payload = {**asdict(failure), "source": failure.source.value,
                    "recoverability": failure.recoverability.value,
                    "side_effect_state": failure.side_effect_state.value}
         return {"ok": False, "error": message, "failure": payload,
-                "failure_code": code, "side_effect_state": "none"}
+                "failure_code": code, "failure_class": "document_activation",
+                "error_type": "capability_unavailable", "side_effect_state": "none"}
 
     async def _try_trigger_match(self, user_text: str) -> Optional[str]:
         """Check if a learned skill directly matches the user's request.

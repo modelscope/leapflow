@@ -63,3 +63,11 @@ def test_layout_yaml_atomic_write_preserves_existing_manifest(monkeypatch, tmp_p
         raise AssertionError("workspace manifest write should propagate replace failures")
 
     assert manifest.read_text(encoding="utf-8") == original
+
+
+def test_a_published_skill_document_is_classified_for_the_consent_gate(tmp_path) -> None:
+    layout = build_layout(tmp_path / "leap-home")
+    profile_layout = layout.ensure(profile_id="default")
+    descriptor = layout.describe_path(profile_layout.skills_dir / "pick-box" / "SKILL.md")
+    assert descriptor.category == "skill"
+    assert layout.describe_path(profile_layout.cache.root).category != "skill"

@@ -8,6 +8,12 @@ semantic tool-focus recording, and the observe-only capability / co-evolution
 outcome recording. It holds a back-reference to the owning engine so every
 access reads the engine's *live* mutable state (stores injected at runtime via
 ``set_*`` methods), preserving exact runtime semantics.
+
+This delegate remains slightly above the 800-line soft limit because durable
+learning causality and live requirement resolution share the owning engine's
+injected stores and caller scope. Domain comparison, capability planning and
+mutation remain in their existing learning/plugin owners; this bridge only
+composes those owners and records their outcomes, without another state store.
 """
 
 from __future__ import annotations
@@ -570,6 +576,45 @@ class LearningBridge:
             )
         except Exception:  # noqa: BLE001 - observation must never affect execution
             logger.debug("co-evolution outcome not recorded", exc_info=True)
+
+    def resolve_document_requirements(self, snapshot: Any, names: tuple[str, ...]) -> dict[str, Any]:
+        """Resolve exact declared dependencies through the existing durable capability owner."""
+        import hashlib
+        from leapflow.analysis.environment_probe import EnvironmentProbe
+        from leapflow.domain.capability_requirement import CapabilityRequirement
+        from leapflow.plugins import get_registry
+        from leapflow.plugins.adaptive_loop import AdaptiveLoopRequest, AdaptivePluginLoop, live_learning_signals
+        from leapflow.storage.capability_plan_store import JsonCapabilityPlanStore
+
+        engine = self._engine
+        settings = engine._settings
+        if not names:
+            return {"requirements": [], "resolutions": [], "plan": {}}
+        # An OS identity alone does not establish application or physical readiness.
+        environment = EnvironmentProbe().probe(workspace_root=str(settings.workspace_root))
+        scope = f"{settings.profile}:{engine._current_session_id}:{environment.fingerprint_id}"
+        requirements = tuple(CapabilityRequirement.create(name, "task_contract",
+            evidence=f"skill:{snapshot.skill_id}@{snapshot.revision}:{snapshot.document_digest}",
+            metadata={"required_tool": name, "session_id": engine._current_session_id,
+                      "workspace_root": settings.workspace_root, "profile_id": settings.profile},
+            requirement_id="req-task-" + hashlib.sha256(
+                f"{snapshot.document_digest}:{scope}:{name}".encode()).hexdigest()) for name in names)
+        registry = get_registry()
+        trust, usage = live_learning_signals()
+        loop = AdaptivePluginLoop(registry=registry,
+            plan_store=JsonCapabilityPlanStore(settings.profile_layout.capability_plans_path),
+            trust_ledger=trust, usage_tracker=usage, settings=settings)
+        decision = loop.resolve_once(AdaptiveLoopRequest(environment=environment, requirements=requirements,
+            source="document_activation", loop_id="document-" + requirements[0].requirement_id,
+            candidate_filter=lambda candidate: engine._active_frame is None
+                or engine._active_frame.allows_tool(candidate.tool_name)),
+            mutation={"action": "resolve", "skill_id": snapshot.skill_id, "revision": snapshot.revision,
+                      "session_id": engine._current_session_id, "workspace_root": str(settings.workspace_root)})
+        for resolution in decision.resolutions:
+            self._record_coevolution_resolution(resolution)
+        return {"requirements": [item.to_dict() for item in requirements],
+                "resolutions": [item.to_dict() for item in decision.resolutions],
+                "plan": decision.plan.to_dict()}
 
     def _observe_capability_result(self, result: Any) -> None:
         """Persist an observe-only adaptive capability plan from structured gaps.

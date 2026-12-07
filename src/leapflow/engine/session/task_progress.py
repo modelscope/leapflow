@@ -6,7 +6,9 @@ import json
 import time
 from typing import Any, Mapping
 
-from leapflow.domain.skill_types import PostconditionEvidence, SkillInvocation, TaskCheckpoint, task_condition_subject
+from leapflow.domain.skill_types import (
+    PostconditionEvidence, SkillInvocation, TaskCheckpoint, observation_names_task_subject,
+)
 from leapflow.domain.task import TaskSpec, task_dependencies
 
 from typing import TYPE_CHECKING
@@ -21,18 +23,15 @@ def _effect(record: ToolExecutionRecord) -> bool:
     return record.policy != "read_only" and not result_reports_no_effect(record.result) and not result_is_observation(record.result)
 
 
-def _subject(task: TaskSpec, invocation: SkillInvocation, role_id: str) -> str:
-    return task_condition_subject(task, invocation, role_id)
-
-
 def _valid(observation: PostconditionEvidence, record: ToolExecutionRecord,
            invocation: SkillInvocation, task: TaskSpec, condition: Any, boundary: float,
            lower: float) -> bool:
     from leapflow.engine.tools.tool_execution import result_is_observation
 
     return (observation.invocation_id == invocation.invocation_id and observation.scope == invocation.scope
-        and observation.condition == condition.text and observation.subject == _subject(task, invocation, condition.role_id)
-        and bool(observation.subject) and bool(observation.evidence_refs)
+        and observation.condition == condition.text
+        and observation_names_task_subject(task, invocation, condition.role_id, observation.subject)
+        and bool(observation.evidence_refs)
         and not set(observation.evidence_refs).intersection(invocation.evidence_refs)
         and observation.basis in ({"native_measured"} if condition.metric_required else {"native_measured", "user_observed"})
         and max(lower, invocation.started_at, record.created_at) <= observation.observed_at <= record.completed_at <= boundary
@@ -100,13 +99,18 @@ def guard_effect(invocation: SkillInvocation | None, records: tuple[ToolExecutio
     if invocation is None or not invocation.task_contract_json:
         return None
     task = TaskSpec.parse(invocation.task_contract_json)
-    node = next((item for item in task.subtasks if item.subtask_id == subtask_id), None)
+    related = tuple(row for row in records if row.skill_invocation == invocation)
+    # The stage is the task's own state, not a spelling test: a caller that names none is bound to
+    # the stage whose turn it is, and the guard reports that id so the run is attributed to it.
+    resolved = subtask_id or open_stage(task, related)
+    node = next((item for item in task.subtasks if item.subtask_id == resolved), None)
     reasons = []
     review: list[str] = []
     if not plan.get("digest") or not plan.get("skill_id"):
         reasons.append("Obtain an authoritative validated node plan before task adaptation")
     if node is None or node.kind not in {"procedure", "recovery"}:
-        reasons.append("Select an eligible physical leaf using task_subtask_id")
+        eligible = [item.subtask_id for item in task.subtasks if item.kind in {"procedure", "recovery"}]
+        reasons.append("Select an eligible physical leaf using task_subtask_id: " + ", ".join(eligible))
     conditions = {item.condition_id: item for item in task.conditions}
     if task.goal_source.confirmation_required or task.goal_validation.status == "contradicted":
         review.append("Physical intent is not confirmed by evidence: " + task.task_goal)
@@ -141,7 +145,6 @@ def guard_effect(invocation: SkillInvocation | None, records: tuple[ToolExecutio
         if not node.checkpoint_ids:
             review.append(f"Stage {node.subtask_id} declares no verification checkpoint; its outcome stays unverified")
     finished = time.time() if now is None else now
-    related = tuple(row for row in records if row.skill_invocation == invocation)
     if any(_effect(row) and (row.status == "running" or not isinstance(row.result, dict)
            or row.result.get("effect_uncertain") or row.result.get("side_effect_uncertain")
            or row.result.get("side_effect_state") in {"partial", "unknown"}) for row in related):
@@ -158,7 +161,7 @@ def guard_effect(invocation: SkillInvocation | None, records: tuple[ToolExecutio
             reasons.append("Obtain fresh initial-condition proof: " + condition.text)
         else:
             review.append("Initial condition is unverified: " + condition.text)
-    scopes = {task.task_id, subtask_id}
+    scopes = {task.task_id, resolved}
     ancestor = node
     while ancestor is not None and ancestor.parent_id != task.task_id:
         scopes.add(ancestor.parent_id)
@@ -166,10 +169,20 @@ def guard_effect(invocation: SkillInvocation | None, records: tuple[ToolExecutio
     for requirement in task.requirements:
         if requirement.category == "runtime_unknown" and requirement.blocking_scope in scopes:
             review.append("Task-critical requirement, resolved by your approval: " + requirement.text)
+    attribution = {} if resolved == subtask_id else {"task_subtask_id": resolved}
     if reasons:
         return {"ok": False, "failure_code": "task_not_ready", "failure_class": "precondition",
             "side_effect_state": "none", "error": "; ".join(dict.fromkeys(reasons)),
-            "task_digest": invocation.task_digest, "task_subtask_id": subtask_id, "retryable": False}
-    if review:
-        return {"ok": True, "review": list(dict.fromkeys(review))}
+            "task_digest": invocation.task_digest, "retryable": False, **attribution}
+    if review or attribution:
+        return {"ok": True, "review": list(dict.fromkeys(review)), **attribution}
     return None
+
+
+def open_stage(task: TaskSpec, related: tuple[ToolExecutionRecord, ...]) -> str:
+    """The physical leaf whose turn it is: the first uncommitted one whose prerequisites are committed."""
+    physical = [item for item in task.subtasks if item.kind in {"procedure", "recovery"}]
+    committed = {row.task_subtask_id for row in related if _effect(row) and row.status == "completed"
+                 and isinstance(row.result, dict) and row.result.get("side_effect_state") == "committed"}
+    return next((item.subtask_id for item in physical if item.subtask_id not in committed
+                 and set(task_dependencies(task, item.subtask_id)) <= committed), "")

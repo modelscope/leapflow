@@ -78,7 +78,7 @@ def _reset_tool_registry_state() -> None:
 
 
 @pytest.fixture
-def self_mgmt_plugin():
+def self_mgmt_plugin(tmp_path):
     """Get the self_management plugin, resetting state between tests.
     
     This fixture ensures each test starts with a clean slate:
@@ -95,6 +95,8 @@ def self_mgmt_plugin():
     
     # Reset every mutable runtime dependency on the module-level plugin singleton.
     _reset_install_deps(plugin)
+    from leapflow.storage.capability_plan_store import JsonCapabilityPlanStore
+    plugin.bind_runtime(capability_plan_store=JsonCapabilityPlanStore(tmp_path / "capability-plans.json"))
 
     yield plugin
 
@@ -988,7 +990,11 @@ class TestP1Features:
         assert generated["ok"], generated
         assert generated["proposal_id"] == proposal_id
         lifecycle_id = generated["lifecycle_proposal_id"]
-        assert lifecycle.get(lifecycle_id).status == "APPROVED"
+        assert lifecycle.get(lifecycle_id).status == "GENERATED"
+        tampered = await self_mgmt_plugin._plugin_install_handler(
+            proposal_id=proposal_id, code=generated["code"] + "\n# changed artifact\n")
+        assert tampered["failure_code"] == "proposal_artifact_changed"
+        assert lifecycle.get(lifecycle_id).status == "GENERATED"
 
         installed = await self_mgmt_plugin._plugin_install_handler(
             proposal_id=proposal_id,
@@ -1382,6 +1388,7 @@ def _reset_install_deps(plugin: Any) -> None:
     plugin._trusted_pubkeys = set()
     plugin._plugin_version_store = None
     plugin._capability_lifecycle_store = None
+    plugin._capability_plan_store = None
     plugin._proposal_orchestrator = None
     plugin._evolution_outbox = None
     plugin._evolution_profile_id = ""
@@ -1472,12 +1479,14 @@ class TestPluginInstallPath:
             capability_lifecycle_store=lifecycle,
             proposal_orchestrator=orchestrator,
         )
+        requirement, environment, _, _ = self_mgmt_plugin._resolve_proposal_requirement(
+            "Must fail before publication", "read_only", {})
         lifecycle_id = self_mgmt_plugin._open_lifecycle_record(
-            proposal, "Must fail before publication"
-        )
+            proposal, requirement, environment
+        ).proposal_id
         code = _valid_plugin_src(plugin_id, tool_name)
         orchestrator.register_generated(lifecycle_id, code, validation={"ok": True, "compatibility_ok": True})
-        await orchestrator.approve_content(lifecycle_id)
+        await orchestrator.authorize_mutation(lifecycle_id)
         try:
             result = await self_mgmt_plugin._plugin_install_handler(
                 proposal_id=proposal.proposal_id,
@@ -1649,12 +1658,14 @@ class TestPluginInstallPath:
                 f"return {{'ok': True, 'echoed': message, 'version': {label!r}}}",
             )
 
+        requirement, environment, _, _ = self_mgmt_plugin._resolve_proposal_requirement(
+            "Echo a message and preserve the expected behavior marker", "read_only", {})
         lifecycle_id = self_mgmt_plugin._open_lifecycle_record(
-            proposal, "Echo a message and preserve the expected behavior marker"
-        )
+            proposal, requirement, environment
+        ).proposal_id
         good_source = source("good")
         orchestrator.register_generated(lifecycle_id, good_source, validation={"ok": True, "compatibility_ok": True})
-        await orchestrator.approve_content(lifecycle_id)
+        await orchestrator.authorize_mutation(lifecycle_id)
 
         try:
             install = await self_mgmt_plugin._plugin_install_handler(

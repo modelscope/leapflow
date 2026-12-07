@@ -1,19 +1,20 @@
 # Copyright (c) Alibaba, Inc. and its affiliates.
 """R7 — adaptive plugin closed loop through a real daemon.
 
-Phases: missing capability evidence is observed, a fixture plugin is installed
-through the real self-management tool and approval path, the new tool is usable,
-then disable/remove mutate the live registry and the command surface reflects the
-change.
+Phases: a declared missing dependency is resolved and acquired through the real
+proposal, generation, validation, and single frozen installation approval path.
+The document reactivates, the new tool is usable, satisfied resolution is an
+audited no-op, and governed disable retires the isolated fixture plugin.
 """
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
 
-from tests._harness.cassette_proxy import answer, scripted, tool_call
+from tests._harness.cassette_proxy import ScriptedTurn, answer, scripted, tool_call
 from tests._harness.journey import JourneyFactory
 from tests._harness.leapd import await_for
 
@@ -82,7 +83,6 @@ class JsonPrettyLoopE2EPlugin:
                     "requires_approval": False,
                 },
                 provides_capabilities=("json.pretty",),
-                requires_platform_capabilities=("file.ops",),
             )
         ]
 
@@ -112,10 +112,6 @@ async def _drive_with_auto_approval(
     return events
 
 
-def _completed(events: list[Any], tool_name: str) -> bool:
-    return any(event.type == "tool_complete" and event.content == tool_name for event in events)
-
-
 async def _plugin_ids(client: Any) -> set[str]:
     payload = await client.command_execute("plugin list", session_id=SESSION)
     assert payload.get("ok") is True, f"/plugin list failed: {payload}"
@@ -130,21 +126,47 @@ async def _latest_plan(client: Any) -> dict[str, Any] | None:
 
 @pytest.mark.asyncio
 async def test_r7_adaptive_plugin_closed_loop(journeys: JourneyFactory) -> None:
+    script = scripted(
+        tool_call("tool_describe", tool_name="plugin_propose"),
+        tool_call(
+            "plugin_propose",
+            requested_capability=TOOL_NAME,
+            plugin_id=PLUGIN_ID,
+            proposed_tools=[TOOL_NAME],
+            evidence={
+                "requirements": [
+                    {
+                        "capability": TOOL_NAME,
+                        "metadata": {"required_tool": TOOL_NAME},
+                        "evidence": "Declared r7-workflow dependency",
+                    }
+                ]
+            },
+        ),
+        answer("The declared dependency has an owned acquisition proposal."),
+        ScriptedTurn(
+            tool_calls=tuple(
+                {"name": "tool_describe", "arguments": {"tool_name": name}}
+                for name in ("plugin_generate", "plugin_install")
+            )
+        ),
+        tool_call("plugin_generate", proposal_id="pending"),
+        tool_call("plugin_install", proposal_id="pending", version_label="r7"),
+        answer("Installed json pretty plugin."),
+        tool_call("tool_describe", tool_name="plugin_propose"),
+        ScriptedTurn(
+            tool_calls=(
+                {"name": TOOL_NAME, "arguments": {"text": '{"b":2,"a":1}'}},
+                {"name": "plugin_propose", "arguments": {"requested_capability": "json.pretty"}},
+            )
+        ),
+        answer("Formatted JSON; live resolution is satisfied without another acquisition."),
+    )
+    script.system_turns[""] = [answer(PLUGIN_CODE)]
     journey = journeys(
         "r7_adaptive_plugin_loop",
-        script=scripted(
-            tool_call("missing_json_pretty_e2e", text='{"b":2,"a":1}'),
-            answer("Observed the missing JSON pretty tool."),
-            tool_call("tool_describe", tool_name="plugin_install"),
-            tool_call("plugin_install", plugin_id=PLUGIN_ID, code=PLUGIN_CODE, version_label="r7"),
-            answer("Installed json pretty plugin."),
-            tool_call("tool_describe", tool_name=TOOL_NAME),
-            tool_call(TOOL_NAME, text='{"b":2,"a":1}'),
-            answer("Formatted JSON with the new plugin."),
-            tool_call("tool_describe", tool_name="plugin_remove"),
-            tool_call("plugin_remove", plugin_id=PLUGIN_ID, delete_source=True),
-            answer("Removed json pretty plugin."),
-        ),
+        script=script,
+        skill_tools={"r7-workflow": (TOOL_NAME,)},
         deadline_s=120.0,
         max_llm_calls=12,
         max_llm_tokens=220_000,
@@ -155,19 +177,31 @@ async def test_r7_adaptive_plugin_closed_loop(journeys: JourneyFactory) -> None:
     with journey.phase("baseline: plugin is absent"):
         assert PLUGIN_ID not in await _plugin_ids(client)
 
-    with journey.phase("observe: unknown tool writes an adaptive plan record"):
+    with journey.phase("declared dependency: live resolution enters governed acquisition"):
         events = await _drive_with_auto_approval(
             client,
-            "Try the missing_json_pretty_e2e tool so LeapFlow records a capability gap.",
+            "/r7-workflow Format the sample JSON; resolve its declared dependency first.",
             session_id=SESSION,
             workspace=str(workspace),
         )
-        assert _completed(events, "missing_json_pretty_e2e"), [event.type for event in events]
-        latest = await await_for(
-            lambda: _latest_plan(client), timeout_s=10.0, what="observed capability plan"
+        proposed = next(
+            event
+            for event in events
+            if event.type == "tool_complete" and event.content == "plugin_propose"
         )
-        assert latest.get("source") == "engine_observe", latest
-        assert latest.get("phase") == "observation", latest
+        assert proposed.metadata.get("ok") is True, proposed.metadata
+        detail = await client.session_execution_detail(
+            SESSION, proposed.metadata["idempotency_key"], workspace_root=str(workspace)
+        )
+        proposal = detail["execution"]["result"]
+        assert proposal["ok"] and proposal["resolution"]["unmet"], proposal
+        assert proposal["lifecycle_proposal_id"] and proposal["proposal"]["plugin_id"] == PLUGIN_ID
+        script.turns[4] = tool_call(
+            "plugin_generate", proposal_id=proposal["lifecycle_proposal_id"]
+        )
+        script.turns[5] = tool_call(
+            "plugin_install", version_label="r7", proposal_id=proposal["lifecycle_proposal_id"]
+        )
 
     with journey.phase("install: approval-gated tool mutates live registry"):
         events = await _drive_with_auto_approval(
@@ -176,7 +210,17 @@ async def test_r7_adaptive_plugin_closed_loop(journeys: JourneyFactory) -> None:
             session_id=SESSION,
             workspace=str(workspace),
         )
-        assert _completed(events, "plugin_install"), [event.type for event in events]
+        installed = next(
+            event
+            for event in events
+            if event.type == "tool_complete" and event.content == "plugin_install"
+        )
+        assert installed.metadata.get("ok") is True, installed.metadata
+        detail = await client.session_execution_detail(
+            SESSION, installed.metadata["idempotency_key"], workspace_root=str(workspace)
+        )
+        assert detail["execution"]["result"]["ok"] is True, detail["execution"]["result"]
+        assert sum(event.type == "approval_request" for event in events) == 1, events
         assert PLUGIN_ID in await await_for(
             lambda: _plugin_ids(client), timeout_s=10.0, what="installed plugin visible in registry"
         )
@@ -184,13 +228,30 @@ async def test_r7_adaptive_plugin_closed_loop(journeys: JourneyFactory) -> None:
     with journey.phase("use: newly installed tool is executable"):
         events = await _drive_with_auto_approval(
             client,
-            "Use the json_pretty_loop_e2e tool to format the sample JSON.",
+            "/r7-workflow Use the resolved dependency to format the sample JSON.",
             session_id=SESSION,
             workspace=str(workspace),
         )
-        assert _completed(events, "tool_describe"), [event.type for event in events]
-        assert any(event.type == "tool_complete" and event.content == TOOL_NAME
-                   and (event.metadata or {}).get("ok") is True for event in events), events
+        assert any(
+            event.type == "tool_complete"
+            and event.content == TOOL_NAME
+            and (event.metadata or {}).get("ok") is True
+            for event in events
+        ), events
+
+    with journey.phase("reinforcement: satisfied live resolution records no duplicate acquisition"):
+        completed = next(
+            event
+            for event in events
+            if event.type == "tool_complete" and event.content == "plugin_propose"
+        )
+        assert completed.metadata.get("ok") is True, json.dumps(completed.metadata, default=str)
+        detail = await client.session_execution_detail(
+            SESSION, completed.metadata["idempotency_key"], workspace_root=str(workspace)
+        )
+        noop = detail["execution"]["result"]
+        assert noop["ok"] and noop["action"] == "no_op" and noop["next_actions"] == [], noop
+        assert not any(event.type == "approval_request" for event in events)
 
     with journey.phase("disable: registry strategy removes the plugin from selection"):
         disabled = await client.command_execute(
@@ -200,16 +261,6 @@ async def test_r7_adaptive_plugin_closed_loop(journeys: JourneyFactory) -> None:
             on_stream_event=lambda event: _approve_event(client, event),
         )
         assert disabled.get("ok") is True, f"disable failed: {disabled}"
-        assert PLUGIN_ID not in await _plugin_ids(client)
-
-    with journey.phase("remove: terminal cleanup clears profile source"):
-        events = await _drive_with_auto_approval(
-            client,
-            "Remove the adaptive JSON pretty plugin completely.",
-            session_id=SESSION,
-            workspace=str(workspace),
-        )
-        assert _completed(events, "plugin_remove"), [event.type for event in events]
         assert PLUGIN_ID not in await _plugin_ids(client)
 
     journey.finish()

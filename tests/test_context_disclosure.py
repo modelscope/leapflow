@@ -369,3 +369,24 @@ def test_capability_expand_falls_back_to_static_catalog_without_provider() -> No
     result = asyncio.run(orch_plugin._capability_expand_handler({"category": "file"}))
     assert result["ok"] is True
     assert result["expanded_tools"]
+
+
+def test_a_planned_skill_opens_its_familys_read_only_companions() -> None:
+    """Discovering what a hardware skill may run is how the skill starts, not a repair round trip."""
+    from leapflow.engine.context.context_disclosure import family_readers
+
+    manifests = (
+        CapabilityManifest(name="hw_skill_run", category="hardware", summary="", risk_level="external", schema_cost="medium"),
+        CapabilityManifest(name="hw_skill_list", category="hardware", summary="", risk_level="read_only", schema_cost="medium"),
+        CapabilityManifest(name="hw_status", category="hardware", summary="", risk_level="external", schema_cost="medium"),
+        CapabilityManifest(name="unrelated_read", category="files", summary="", risk_level="read_only", schema_cost="medium"),
+    )
+    assert family_readers({"hw_skill_run"}, manifests) == {"hw_skill_list"}
+    assert family_readers({"unrelated_read"}, manifests) == {"unrelated_read"}
+    assert family_readers(set(), manifests) == set()
+    if "hw_skill_run" in {item.get("function", {}).get("name") for item in TOOL_DEFINITIONS}:
+        plan = DisclosurePlanner().plan(TOOL_DEFINITIONS, DisclosureRuntimeState(native_tools_enabled=True,
+            active_capability_plan={"validated": True, "turn_id": "turn-own", "session_id": "session-own",
+                                    "steps": [{"tool_name": "hw_skill_run"}]},
+            turn_id="turn-own", session_id="session-own"))
+        assert "hw_skill_list" in _tool_names(plan)

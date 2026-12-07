@@ -489,6 +489,11 @@ class StreamRenderer:
         self._last_thinking = text
         if len(text) > _MAX_THINKING_DISPLAY:
             text = text[:_MAX_THINKING_DISPLAY] + "\n\u2026[continued]"
+        # A running tool reports its own stages on this channel; they say what the wait
+        # is for, so they are shown at once instead of held until the turn ends.
+        if self._active_tools:
+            self._console.tool_progress(text)
+            return
         if self._thinking_buffer and not self._thinking_buffer.endswith("\n"):
             self._thinking_buffer += "\n"
         self._thinking_buffer += text

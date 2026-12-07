@@ -133,7 +133,7 @@ class ApprovalModal:
         for item in self.request.display.get("task_review") or ():
             if not lines:
                 lines.append(_content_line("", inner, ""))
-                lines.append(_content_line("Your approval is the task review; it confirms:",
+                lines.append(_content_line("Open points for this run (approval does not verify them):",
                                           inner, "class:approval.label"))
             for t in _wrap(str(item), inner - 4):
                 lines.append(_content_line(f"  {t}", inner, "class:approval.dim"))

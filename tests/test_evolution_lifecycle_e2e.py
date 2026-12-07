@@ -329,15 +329,11 @@ async def test_full_evolution_lifecycle(
     assert bad_registered.status == "FAILED", "INCOMPATIBLE code must not reach CAS"
 
     # ── Phase D — Approval and Install ────────────────────────────
-    # Content approval (GENERATED → APPROVED)
-    content_approval = await orchestrator.approve_content(proposal_id)
-    assert content_approval.approved is True
-    stored = proposal_store.get(proposal_id)
-    assert stored is not None and stored.status == "APPROVED"
-
-    # Mutation approval
+    # Frozen artifact and concrete installation approval (GENERATED → APPROVED)
     mutation_approval = await orchestrator.authorize_mutation(proposal_id)
     assert mutation_approval.approved is True
+    stored = proposal_store.get(proposal_id)
+    assert stored is not None and stored.status == "APPROVED"
 
     # Actual install via self_management
     from leapflow.plugins import get_registry
