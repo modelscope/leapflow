@@ -127,6 +127,18 @@ class ApprovalModal:
             lines.append(_content_line(f"  {t}", inner, "class:approval.dim"))
         return lines
 
+    def _task_review_lines(self, inner: int) -> list[_ContentLine]:
+        # Task statements only a human can settle: approving is their structured review.
+        lines: list[_ContentLine] = []
+        for item in self.request.display.get("task_review") or ():
+            if not lines:
+                lines.append(_content_line("", inner, ""))
+                lines.append(_content_line("Your approval is the task review; it confirms:",
+                                          inner, "class:approval.label"))
+            for t in _wrap(str(item), inner - 4):
+                lines.append(_content_line(f"  {t}", inner, "class:approval.dim"))
+        return lines
+
     def _choices_lines(self, inner: int) -> list[_ContentLine]:
         lines: list[_ContentLine] = [
             _content_line("", inner, ""),
@@ -168,6 +180,7 @@ class ApprovalModal:
             self._summary_lines(inner),
             self._detail_lines(inner),
             self._reason_lines(inner),
+            self._task_review_lines(inner),
         ]
 
         budget = (
@@ -209,6 +222,7 @@ class ApprovalModal:
                 self._summary_lines(inner),
                 self._detail_lines(inner),
                 self._reason_lines(inner),
+                self._task_review_lines(inner),
             )
         )
         total = fixed + variable

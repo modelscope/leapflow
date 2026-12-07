@@ -50,11 +50,17 @@ class SkillDocStore:
         import fcntl
 
         folder = self._folder(name)
+        existed = folder.exists()
         folder.mkdir(parents=True, exist_ok=True)
         fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield
+        except BaseException:
+            # A refused first publication leaves no empty skill behind for discovery to trip on.
+            if not existed and folder.is_dir() and not any(folder.iterdir()):
+                folder.rmdir()
+            raise
         finally:
             os.close(fd)
 

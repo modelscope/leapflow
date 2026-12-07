@@ -175,6 +175,20 @@ async def test_orchestrator_reuses_turn_grant(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_task_review_reaches_the_prompt_as_its_own_visible_section() -> None:
+    # What only a human can settle is shown where the human reads, not inside the truncated plan detail.
+    gate = _Gate(ApprovalDecision.ALLOW_ONCE)
+    action = ActionDescriptor.device_skill(node_id="jetson", workcell="cell", skill_id="motion.sequence",
+        version="1.5.0", summary="Run 8 step(s)", plan_digest="abc", consent="each_run",
+        limits={"speed_pct_max": 30}, metadata={"task_review": ["Stage s1 declares no verification checkpoint"]})
+
+    assert (await ApprovalOrchestrator(gate).evaluate(action)).approved
+    display = gate.requests[0].display
+    assert display["task_review"] == ["Stage s1 declares no verification checkpoint"]
+    assert "task_review" not in display["summary"] and "task_review" not in gate.requests[0].detail
+
+
+@pytest.mark.asyncio
 async def test_prompt_approval_waits_without_a_deadline(monkeypatch) -> None:
     """The prompt has no expiry, so a slow user is not auto-denied.
 

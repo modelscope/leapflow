@@ -1,6 +1,7 @@
 # Copyright (c) Alibaba, Inc. and its affiliates.
 """Exact-revision outcome evidence, separate from tool status and structural feedback."""
 from dataclasses import asdict, replace
+import json
 import time
 import pytest
 
@@ -51,6 +52,44 @@ def test_task_milestones_survive_later_effects_but_terminal_proof_must_be_fresh(
     assert not missing.checkpoints_verified and not missing.verified_success
     assert guard_effect(active, (uncertain,), "return", {"digest": "planned", "skill_id": "capability"}, now=116)
     assert checkpoints(active, (replace(records[1], postcondition_evidence=(replace(records[1].postcondition_evidence[0], basis="model_assessed"),)),), now=116) == ()
+
+
+def test_unconfirmed_or_descriptive_task_items_are_disclosed_at_approval_not_dead_ends():
+    from tests.test_task_contract import example_task
+    from leapflow.domain.task import GoalSource, TaskInput
+    from leapflow.engine.session.task_progress import guard_effect
+
+    confirmed = example_task()
+    learned = replace(confirmed, goal_source=GoalSource("cli", "intent-1", "learning_only", True),
+        subtasks=tuple(replace(node, checkpoint_ids=(), required_inputs=("object-pose-estimate",)) for node in confirmed.subtasks),
+        inputs=(TaskInput("object-pose-estimate", "requirement", "Pose from fresh observation", False),))
+    active = invocation(skill_id=learned.skill_id, revision=learned.revision,
+        task_contract_json=learned.canonical_bytes().decode(), task_digest=learned.content_digest(),
+        parameters_json=json.dumps({"instruction": "Execute the learned task"}))
+    plan = {"digest": "planned", "skill_id": "capability"}
+    confirmed_active = invocation(skill_id=confirmed.skill_id, revision=confirmed.revision,
+        task_contract_json=confirmed.canonical_bytes().decode(), task_digest=confirmed.content_digest(),
+        parameters_json=json.dumps({"instruction": "Run the task"}))
+    # No skill measures a learned condition: the open items are one approval disclosure, not a refusal.
+    opened = guard_effect(active, (), "pick", plan, now=103)
+    assert opened["ok"] is True and any("Physical intent is not confirmed" in item for item in opened["review"])
+    assert any("object-pose-estimate" in item for item in opened["review"])
+    assert any("declares no verification checkpoint" in item for item in opened["review"])
+    # A stage whose dependency was measured violated, a missing required invocation input,
+    # or an uncertain in-flight effect still refuses.
+    violated = observation(confirmed_active, condition="pick achieved", subject=confirmed.task_id, status="violated",
+                           basis="native_measured", observed_at=104, expires_at=110)
+    stage = (record(confirmed_active, execution_id="pick-effect", task_subtask_id="pick", policy="mutating_once", created_at=101,
+                    completed_at=102, result={"ok": True, "side_effect_state": "committed"}),
+             record(confirmed_active, (violated,), execution_id="pick-check", task_subtask_id="pick", created_at=103.5, completed_at=104.5))
+    refused = guard_effect(confirmed_active, stage, "display", plan, now=105)
+    assert refused["failure_code"] == "task_not_ready" and "Verify prerequisite subtask: pick" in refused["error"]
+    demanded = replace(learned, inputs=(*learned.inputs, TaskInput("placement-target", "requirement", "Where to put it back")))
+    strict = replace(active, task_contract_json=demanded.canonical_bytes().decode(), task_digest=demanded.content_digest())
+    assert "Resolve invocation inputs: placement-target" in guard_effect(strict, (), "pick", plan, now=103)["error"]
+    uncertain = record(active, execution_id="moving", task_subtask_id="pick", policy="mutating_once",
+                       result={"ok": True, "side_effect_state": "unknown"})
+    assert guard_effect(active, (uncertain,), "display", plan, now=104)["failure_code"] == "task_not_ready"
 
 
 def test_cancelled_task_retains_confirmed_runs_without_promoting_outcome(tmp_path):

@@ -197,17 +197,23 @@ async def test_neutral_task_export_requires_real_orchestrator_scope_and_exact_ru
     refused = await exporter.export_task_sample(active, scope=scope, approval=None)
     assert not refused["ok"] and not exporter.export_dir.exists()
     class Human:
+        asked = 0
+
         async def request_approval(self, request):
+            type(self).asked += 1
             return ApprovalDecision.DENY
-    denied = await exporter.export_task_sample(active, scope=scope, approval=ApprovalOrchestrator(Human()))
-    assert not denied["ok"] and not exporter.export_dir.exists()
-    class ConsentingHuman:
+
+    # Private, unsyncable retention in the caller's own profile is policy-allowed: no prompt is spent on it.
+    retained = await exporter.export_task_sample(active, scope=scope, approval=ApprovalOrchestrator(Human()))
+    assert retained["ok"] and Human.asked == 0
+    class UnaskedHuman:
         async def request_approval(self, request):
-            assert "No private media" in request.action.detail
-            return ApprovalDecision.ALLOW_ONCE
-    gate = ApprovalOrchestrator(ConsentingHuman())
+            raise AssertionError("A private retention write must not spend an approval")
+
+    gate = ApprovalOrchestrator(UnaskedHuman())
+    exported = set(exporter.export_dir.glob("*.json"))
     foreign = await exporter.export_task_sample(active, scope=replace(scope, session_id="foreign"), approval=gate)
-    assert not foreign["ok"] and not exporter.export_dir.exists()
+    assert not foreign["ok"] and set(exporter.export_dir.glob("*.json")) == exported
     saved = await exporter.export_task_sample(active, scope=scope, approval=gate)
     assert saved["ok"] and saved["format"] == "neutral_json"
     payload = json.loads(Path(saved["files_written"][0]).read_text())

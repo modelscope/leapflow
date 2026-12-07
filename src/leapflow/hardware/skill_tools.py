@@ -473,6 +473,19 @@ class SkillService:
             "skill": skill,
             "plan": plan_view(plan, str(planned.get("consent") or "")),
         }
+        # The task guard settles what only a human can: its open items ride into the approval
+        # as disclosure, so one prompt is both the plan consent and the task's structured review.
+        review: tuple[str, ...] = ()
+        context = current_tool_context()
+        if context is not None and context.skill_invocation is not None and context.skill_invocation.task_digest:
+            if context.task_effect_guard is None:
+                return refusal_result(FAILURE_INVALID_REQUEST, "Task-aware physical execution requires the owning host checkpoint guard", skill=skill)
+            guarded = context.task_effect_guard(plan)
+            if guarded is not None and guarded.get("ok") is False:
+                return guarded
+            review = tuple(guarded.get("review") or ()) if guarded else ()
+        if review:
+            base["task_review"] = list(review)
         if request.dry_run:
             return {
                 "ok": True,
@@ -481,13 +494,6 @@ class SkillService:
                 "side_effect_state": SIDE_EFFECT_NONE,
                 "next_step": "Call hw_skill_run again without dry_run to run it (needs approval).",
             }
-        context = current_tool_context()
-        if context is not None and context.skill_invocation is not None and context.skill_invocation.task_digest:
-            if context.task_effect_guard is None:
-                return refusal_result(FAILURE_INVALID_REQUEST, "Task-aware physical execution requires the owning host checkpoint guard", skill=skill)
-            blocked = context.task_effect_guard(plan)
-            if blocked is not None:
-                return blocked
         gated = await self._approve(target, plan, base)
         if isinstance(gated, dict):
             if self._view_priors is not None and skill == 'perceive.survey':
@@ -616,6 +622,8 @@ class SkillService:
                 "permit issuer key",
                 **base,
             )
+        # The task review is what the human is actually confirming; it rides as its own
+        # visible section, never inside the truncated plan detail.
         descriptor = ActionDescriptor.device_skill(
             node_id=target.node_id,
             workcell=target.workcell,
@@ -625,6 +633,7 @@ class SkillService:
             plan_digest=str(plan.get("digest") or ""),
             consent=str(base["plan"]["consent"]),
             limits={str(k): float(v) for k, v in as_mapping(plan.get("limits")).items()},
+            metadata={"task_review": list(base["task_review"])} if base.get("task_review") else None,
         )
         decision = await self._governor.evaluate(
             WriteGovernanceRequest(

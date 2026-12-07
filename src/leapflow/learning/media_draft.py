@@ -551,6 +551,10 @@ class MediaDraftPublisher:
         else:
             await _settle_io(self.documents.save, doc, overwrite=False)
         await _settle_io(self.index.invalidate)
+        note_publication = getattr(self.index, "note_publication", None)
+        if note_publication is not None:
+            # An explicit re-learn supersedes an archive of the earlier content.
+            await _settle_io(note_publication, str(skill["name"]))
         preview.update(status="draft_saved", skill=skill, readiness="requires_fresh_supervised_grounding")
         return preview
 

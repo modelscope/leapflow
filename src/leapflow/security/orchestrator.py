@@ -156,6 +156,8 @@ class ApprovalOrchestrator:
                 "title": self._title(risk),
                 "summary": action.summary,
                 "reason": risk.explanation,
+                # Task statements only a human can settle; approval is their review.
+                "task_review": list(action.metadata.get("task_review") or ()),
             },
         )
         from leapflow.llm.services.protocol import exclude_approval_wait

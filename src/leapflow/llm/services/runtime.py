@@ -447,18 +447,23 @@ class ModelServiceHandle:
     async def invoke(self, request: Mapping[str, Any], schema: Mapping[str, Any], *,
                      validate: Validator | None = None) -> StructuredResult:
         call_id = uuid.uuid4().hex
+        request, feedback, passes = dict(request), "", 0
         with capture_inference(provider_accounting=False) as capture:
-            try:
-                result = await self._invoke_bounded(request, schema, validate=validate, call_id=call_id)
-            except ServiceError as exc:
-                if validate is None or exc.failure.code != "model_invalid_output" or not exc.failure.recoverable:
-                    raise
-                # One repair pass on the same admitted handle: a refused answer is told
-                # why, and the corrected answer is validated again like the first.
-                repaired = dict(request)
-                repaired["_result_feedback"] = str(exc)
-                result = await self._invoke_bounded(repaired, schema, validate=validate, call_id=call_id,
-                                                    attempt_offset=self.spec.limits.attempts)
+            # A refused answer is told why and validated again like the first. A repair that
+            # comes back as broken JSON says nothing about the content, so it earns one more
+            # pass; a second semantic refusal is the model's considered answer and stands.
+            while True:
+                try:
+                    result = await self._invoke_bounded(request, schema, validate=validate, call_id=call_id,
+                                                        attempt_offset=self.spec.limits.attempts * passes)
+                    break
+                except ServiceError as exc:
+                    if (validate is None or exc.failure.code != "model_invalid_output" or not exc.failure.recoverable
+                            or passes >= 2 or passes and "JSONDecodeError" not in str(exc)):
+                        raise
+                    passes += 1
+                    feedback = f"{feedback} | {exc}" if feedback else str(exc)
+                    request = {**request, "_result_feedback": feedback}
         return replace(result, call_id=call_id, attempts=tuple(capture.attempts))
 
     async def _invoke_bounded(self, request: Mapping[str, Any], schema: Mapping[str, Any], *,

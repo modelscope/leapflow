@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import re
 import sys
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
@@ -209,10 +210,35 @@ async def cmd_run_daemon(
             return None
         if step:
             return _document_step_refusal()
-        prompt = document_run_prompt(detail["skill_dir"], prompt)
-    elif step:
+        return await _document_session(client, Path(detail["skill_dir"]).name,
+                                       document_run_prompt(detail["skill_dir"], prompt),
+                                       session_id=session_id, profile_id=profile_id)
+    if step:
         return None
     return await cmd_chat_daemon(client, prompt, False, session_id=session_id, profile_id=profile_id)
+
+
+async def _document_session(client: "DaemonClient", name: str, first: str, *, session_id: str,
+                            profile_id: str) -> int:
+    """One supervised session for a learned document.
+
+    The operator answers the document's questions in the same session instead of
+    having to know the session id and resume by hand.
+    """
+    from leapflow.cli.commands.chat import cmd_chat_daemon
+
+    session_id = session_id or uuid.uuid4().hex
+    code = await cmd_chat_daemon(client, first, False, session_id=session_id, profile_id=profile_id)
+    while code == 0 and sys.stdin.isatty():
+        try:
+            reply = input("Reply to continue this session (Enter to finish): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not reply:
+            break
+        code = await cmd_chat_daemon(client, f"/{name} {reply}", False, session_id=session_id, profile_id=profile_id)
+    print(f"Session {session_id}; continue later with: leap --resume {session_id} run --skill {name} \"<reply>\"")
+    return code
 
 
 async def cmd_run(ctx: "Context", prompt: str, skill_name: Optional[str], step: bool, auto: bool = False) -> int:

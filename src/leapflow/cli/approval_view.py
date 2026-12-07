@@ -138,6 +138,13 @@ def _render(request: ApprovalRequest, choices: list[ApprovalChoice], *, show_det
             for line in textwrap.wrap(reason, width=72) or [reason]:
                 body.append(f"- {line}\n", style="dim")
             body.append("\n")
+        review = [str(item) for item in request.display.get("task_review") or () if item]
+        if review:
+            body.append("Your approval is the task review; it confirms:\n", style="dim")
+            for item in review:
+                for line in textwrap.wrap(item, width=72) or [item]:
+                    body.append(f"- {line}\n", style="dim")
+            body.append("\n")
         advisory = str(request.display.get("advisory") or "")
         if advisory:
             body.append(advisory + "\n", style="bold cyan")
@@ -154,6 +161,8 @@ def _render(request: ApprovalRequest, choices: list[ApprovalChoice], *, show_det
         sys.stderr.write(f"⚠ {title}\n\n{summary}\n\n{detail}\n\n")
         if reason:
             sys.stderr.write(f"Why approval is needed: {reason}\n\n")
+        for item in request.display.get("task_review") or ():
+            sys.stderr.write(f"  Your approval confirms: {item}\n")
         advisory = str(request.display.get("advisory") or "")
         if advisory:
             sys.stderr.write(f"{advisory}\n(This is an AI advisory — the authoritative risk level is above.)\n\n")

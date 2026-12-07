@@ -15,6 +15,7 @@ from leapflow.cache.manager import CacheManager
 from leapflow.config import load_config
 from leapflow.layout import workspace_id_for_path
 from leapflow.llm.provider_registry import LLMProviderRegistry
+from leapflow.llm.services.codec import validate_schema
 from leapflow.llm.services.config import parse_services
 from leapflow.llm.services.http_client import BoundedTransport
 from leapflow.llm.services.runtime import ModelServiceRuntime
@@ -147,7 +148,7 @@ async def test_background_approval_inherited_context_cannot_suspend_parent_work_
         await asyncio.gather(*tasks)
 
 
-def compose(payload, *, task="decision", transport_error=None, **changes):
+def compose(payload, *, task="decision", transport_error=None, contents=None, **changes):
     providers = LLMProviderRegistry()
     providers.discover_builtin()
     requests = []
@@ -156,7 +157,11 @@ def compose(payload, *, task="decision", transport_error=None, **changes):
         requests.append(json.loads(request.content))
         if transport_error is not None:
             raise transport_error
-        return httpx.Response(200, json=recorded_response(payload))
+        answer = payload if contents is None else next(contents)
+        body = recorded_response(answer)
+        if isinstance(answer, str):  # raw model text, e.g. broken JSON
+            body["choices"][0]["message"]["content"] = answer
+        return httpx.Response(200, json=body)
 
     owner = ModelServiceRuntime(providers, parse_services({"specialist": declaration(task=task, **changes)}),
         client_factory=lambda spec: httpx.AsyncClient(transport=BoundedTransport(spec, httpx.MockTransport(respond))))
@@ -360,6 +365,50 @@ async def test_denial_and_unknown_id_never_execute(tmp_path):
         # A refused answer gets exactly one repair pass that is told why.
         assert len(requests) == 2 and "_result_feedback" in json.dumps(requests[1])
         assert not owner._handles
+    finally:
+        reset_tool_context(token)
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_repair_that_returns_broken_json_earns_one_more_pass(tmp_path):
+    # Refused -> broken JSON -> valid: the syntax failure carries no content verdict, so the
+    # model is asked once more and told both earlier reasons.
+    owner, registry, _, _, requests = compose(None, contents=iter([
+        {"selected_id": "unknown", "rationale": "invalid"}, '{"selected_id": "a",',
+        {"selected_id": "a", "rationale": "eligible"}]))
+    gate = ApprovalOrchestrator(Human())
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path), session_id="s", orchestrator=gate))
+    try:
+        result = await registry.tool_handlers["model_query"]("specialist", {
+            "goal": "choose", "candidates": [{"id": "a", "description": "eligible"}]})
+        assert result.get("ok", True) and "failure_code" not in result and len(requests) == 3, result
+        last = json.dumps(requests[2])
+        assert "JSONDecodeError" in last and " | " in last and "_result_feedback" in last, last
+    finally:
+        reset_tool_context(token)
+        await owner.aclose()
+
+
+def test_schema_refusal_names_the_fields_the_model_added():
+    # A repair can only drop what it is told it added.
+    schema = {"type": "object", "properties": {"input_kind": {"type": "string"}}, "additionalProperties": False}
+    with pytest.raises(ValueError, match="task_intent\\[0\\].*unexpected fields: source_end, source_start"):
+        validate_schema({"task_intent": [{"input_kind": "task", "source_start": 1, "source_end": 2}]},
+                      {"type": "object", "properties": {"task_intent": {"type": "array", "items": schema}}})
+    validate_schema({"input_kind": "task", "advised": True}, schema | {"additionalProperties": True})
+
+
+@pytest.mark.asyncio
+async def test_second_semantic_refusal_stands(tmp_path):
+    owner, registry, _, _, requests = compose(None, contents=iter([
+        {"selected_id": "unknown", "rationale": "invalid"}, {"selected_id": "unknown", "rationale": "again"}]))
+    gate = ApprovalOrchestrator(Human())
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path), session_id="s", orchestrator=gate))
+    try:
+        result = await registry.tool_handlers["model_query"]("specialist", {
+            "goal": "choose", "candidates": [{"id": "a", "description": "eligible"}]})
+        assert result["failure_code"] == "model_invalid_output" and len(requests) == 2
     finally:
         reset_tool_context(token)
         await owner.aclose()

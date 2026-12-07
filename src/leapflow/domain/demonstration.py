@@ -225,6 +225,11 @@ def validate_intent(intent: TaskIntent, goal: str, evidence_refs: tuple[str, ...
     if intent.input_kind == "task" and goal and {clause.clause_id for clause in intent.clauses
                                                          if clause.kind == "task"} != covered:
         raise ValueError("Every intended goal clause requires an explicit subtask, including unresolved clauses")
+    # A milestone no stage verifies can never be checked; the repair names the ids to map.
+    unclaimed = sorted(item.condition_id for item in intent.conditions if item.scope == "checkpoint"
+                       and not any(item.condition_id in node.checkpoint_ids for node in intent.subtasks))
+    if unclaimed and any(node.kind != "group" for node in intent.subtasks):
+        raise ValueError("Checkpoint conditions claimed by no stage checkpoint_ids: " + ", ".join(unclaimed))
 
 
 @dataclass(frozen=True)
@@ -466,9 +471,13 @@ def validate_understanding(
         raise ValueError("Invalid advisory score")
     allowed_refs = set(evidence_refs)
 
-    def require_refs(refs: tuple[str, ...]) -> None:
-        if not set(refs).issubset(allowed_refs):
-            raise ValueError("Unknown or unowned historical evidence reference")
+    def require_refs(refs: tuple[str, ...], where: str) -> None:
+        # Name the culprit: the repair pass and the operator can act on a reference, never on
+        # a verdict over a whole understanding.
+        unknown = sorted(set(refs) - allowed_refs)
+        if unknown:
+            raise ValueError(f"{where} cites evidence references that were not inspected: "
+                             + ", ".join(unknown[:8]))
 
     def unique_ids(items: tuple[Any, ...], field: str) -> set[str]:
         identifiers = [getattr(item, field) for item in items]
@@ -502,7 +511,7 @@ def validate_understanding(
             raise ValueError("Invalid transition ordering reference")
         claims.extend((*transition.before, *transition.after, transition.action,
                        transition.effect, *transition.intent))
-        require_refs(transition.evidence_refs)
+        require_refs(transition.evidence_refs, f"transition {transition.transition_id}")
     # A cycle cannot establish a reusable ordering constraint.
     predecessors = {item.transition_id: set(item.ordering_after) for item in understanding.transitions}
     while predecessors:
@@ -522,15 +531,15 @@ def validate_understanding(
             raise ValueError("Novelty judgment lacks a compared skill revision")
         if lesson.evidence_sufficient and (not lesson.evidence_refs or not lesson.transition_ids):
             raise ValueError("Supported lesson lacks evidence")
-        require_refs(lesson.evidence_refs)
+        require_refs(lesson.evidence_refs, f"lesson {lesson.lesson_id}")
     for claim in claims:
-        require_refs(claim.evidence_refs)
-    require_refs(understanding.novelty_evidence_refs)
+        require_refs(claim.evidence_refs, f"claim {claim.text[:48]!r}")
+    require_refs(understanding.novelty_evidence_refs, "novelty_evidence_refs")
     if len(understanding.task_intent) > 1:
         raise ValueError("Understanding may carry one task intent")
     for intent in understanding.task_intent:
         for clause in intent.clauses:
-            require_refs(clause.claim.evidence_refs)
+            require_refs(clause.claim.evidence_refs, f"task clause {clause.clause_id}")
     if understanding.negative_scope_complete:
         coverage = sorted(understanding.inspected_intervals, key=lambda interval: interval.start_s)
         covered_until = source_interval.start_s

@@ -90,38 +90,56 @@ def checkpoints(invocation: SkillInvocation, records: tuple[ToolExecutionRecord,
 
 def guard_effect(invocation: SkillInvocation | None, records: tuple[ToolExecutionRecord, ...],
                  subtask_id: str, plan: Mapping[str, Any], *, now: float | None = None) -> dict[str, Any] | None:
-    """Check the next physical program after authoritative planning, before approval/start."""
+    """Check the next physical program after authoritative planning, before approval/start.
+
+    Returns a refusal, ``None`` when nothing is open, or ``{"ok": True, "review": [...]}``:
+    task statements only a human can settle (unconfirmed intent, descriptive conditions no
+    skill measures). Those are disclosed at the plan approval, which is the structured
+    review; they never become a dead end that no product path can answer.
+    """
     if invocation is None or not invocation.task_contract_json:
         return None
     task = TaskSpec.parse(invocation.task_contract_json)
     node = next((item for item in task.subtasks if item.subtask_id == subtask_id), None)
     reasons = []
+    review: list[str] = []
     if not plan.get("digest") or not plan.get("skill_id"):
         reasons.append("Obtain an authoritative validated node plan before task adaptation")
     if node is None or node.kind not in {"procedure", "recovery"}:
         reasons.append("Select an eligible physical leaf using task_subtask_id")
+    conditions = {item.condition_id: item for item in task.conditions}
     if task.goal_source.confirmation_required or task.goal_validation.status == "contradicted":
-        reasons.append("Physical intent requires explicit structured review/confirmation before execution")
+        review.append("Physical intent is not confirmed by evidence: " + task.task_goal)
     clause_ids = {clause.clause_id for clause in task.goal_validation.clauses}
     if clause_ids != {ref for leaf in task.subtasks for ref in leaf.goal_clause_ids}:
-        reasons.append("Review complete clause-to-subtask correspondence before physical execution")
+        review.append("Clause-to-stage correspondence is unreviewed; confirm the stated stages match the goal")
     params = json.loads(invocation.parameters_json)
-    required = {item.name for item in task.inputs if item.required} | (set(node.required_inputs) if node else set())
-    missing = sorted(name for name in required if params.get(name) in (None, "", {}, []))
+    supplied = {name for name, value in params.items() if value not in (None, "", {}, [])}
+    missing = sorted(item.name for item in task.inputs if item.required and item.name not in supplied)
     if missing:
         reasons.append("Resolve invocation inputs: " + ", ".join(missing))
+    if node:
+        runtime = sorted(name for name in node.required_inputs if name not in supplied | set(missing))
+        if runtime:
+            review.append(f"Stage {node.subtask_id} resolves its runtime inputs from fresh observation before motion: "
+                          + ", ".join(runtime))
     receipts = checkpoints(invocation, records, now=now)
     if node:
         for dependency in task_dependencies(task, node.subtask_id):
             parent = next(item for item in task.subtasks if item.subtask_id == dependency)
-            mandatory = {ref for ref in parent.checkpoint_ids if next(
-                item for item in task.conditions if item.condition_id == ref).mandatory}
+            mandatory = {ref for ref in parent.checkpoint_ids if conditions[ref].mandatory}
             proved = {item.condition_id for item in receipts if item.subtask_id == dependency
                       and item.observation.status == "satisfied"}
-            if not mandatory or not mandatory <= proved:
+            violated = {item.condition_id for item in receipts if item.subtask_id == dependency
+                        and item.observation.status == "violated"}
+            unproved = mandatory - proved
+            if violated or any(conditions[ref].metric_required for ref in unproved):
                 reasons.append("Verify prerequisite subtask: " + dependency)
+            elif unproved or not mandatory:
+                review.append(f"Stage {dependency} has no measured verification"
+                             + (": " + "; ".join(conditions[ref].text for ref in sorted(unproved)) if unproved else ""))
         if not node.checkpoint_ids:
-            reasons.append("This physical stage lacks declared verification checkpoints; review its task contract")
+            review.append(f"Stage {node.subtask_id} declares no verification checkpoint; its outcome stays unverified")
     finished = time.time() if now is None else now
     related = tuple(row for row in records if row.skill_invocation == invocation)
     if any(_effect(row) and (row.status == "running" or not isinstance(row.result, dict)
@@ -134,8 +152,12 @@ def guard_effect(invocation: SkillInvocation | None, records: tuple[ToolExecutio
             continue
         observed = [observation for row in related for observation in row.postcondition_evidence
                     if _valid(observation, row, invocation, task, condition, finished, last_effect)]
-        if not observed or {item.status for item in observed} != {"satisfied"}:
+        if observed and {item.status for item in observed} == {"satisfied"}:
+            continue
+        if condition.metric_required or any(item.status == "violated" for item in observed):
             reasons.append("Obtain fresh initial-condition proof: " + condition.text)
+        else:
+            review.append("Initial condition is unverified: " + condition.text)
     scopes = {task.task_id, subtask_id}
     ancestor = node
     while ancestor is not None and ancestor.parent_id != task.task_id:
@@ -143,9 +165,11 @@ def guard_effect(invocation: SkillInvocation | None, records: tuple[ToolExecutio
         ancestor = next(item for item in task.subtasks if item.subtask_id == ancestor.parent_id)
     for requirement in task.requirements:
         if requirement.category == "runtime_unknown" and requirement.blocking_scope in scopes:
-            reasons.append("Resolve task-critical requirement by structured review: " + requirement.text)
+            review.append("Task-critical requirement, resolved by your approval: " + requirement.text)
     if reasons:
         return {"ok": False, "failure_code": "task_not_ready", "failure_class": "precondition",
             "side_effect_state": "none", "error": "; ".join(dict.fromkeys(reasons)),
             "task_digest": invocation.task_digest, "task_subtask_id": subtask_id, "retryable": False}
+    if review:
+        return {"ok": True, "review": list(dict.fromkeys(review))}
     return None

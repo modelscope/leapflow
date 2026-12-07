@@ -373,6 +373,16 @@ class TestSkillIndexIntegration:
         names = [e.name for e in result]
         assert "archived-skill" in names
 
+    def test_publication_of_an_archived_name_reactivates_it(self, tmp_path) -> None:
+        """A re-learned document is new content: the archive of the earlier one must not hide it."""
+        index = SkillIndex(tmp_path, curator=SkillCurator(InMemoryCurationStore()))
+        index._curator.record_activity("archived-skill")
+        index._curator.archive("archived-skill", "superseded")
+
+        index.note_publication("archived-skill")
+
+        assert index._curator.get_state("archived-skill") == CurationState.ACTIVE
+
     def test_fresh_scan_discovers_all_builtin_skills(self, tmp_path) -> None:
         """A fresh skills_dir must surface every bundled builtin SKILL.md."""
         builtin = sorted(p.parent.name for p in _BUILTIN_SKILLS_DIR.glob("*/SKILL.md"))

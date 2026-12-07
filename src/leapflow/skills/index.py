@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from leapflow.skills.curator import CurationState
+
 logger = logging.getLogger(__name__)
 
 # Package-bundled builtin SKILL.md skills — always scanned in addition to
@@ -121,6 +123,14 @@ class SkillIndex:
         if self._snapshot_path.exists():
             self._snapshot_path.unlink(missing_ok=True)
         logger.debug("skill_index.invalidated")
+
+    def note_publication(self, name: str) -> None:
+        """A newly published document is new content: an archive of the earlier one must not hide it."""
+        if self._curator is None:
+            return
+        entry = self._curator.get_entry(name)
+        if entry is not None and entry.state == CurationState.ARCHIVED:
+            self._curator.reactivate(name)
 
     def compact_index_text(self, entries: Optional[List[SkillEntry]] = None) -> str:
         """Generate compact index for system prompt (~100 bytes/skill)."""

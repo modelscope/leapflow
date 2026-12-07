@@ -167,6 +167,19 @@ def test_primary_clause_projection_rejects_dropped_ordered_input():
         validate_intent(replace(intent, subtasks=intent.subtasks[:1]), original, ("frame",))
 
 
+def test_checkpoint_condition_no_stage_verifies_is_named_for_repair():
+    task = example_task()
+    intent = TaskIntent("task", task.task_type, task.task_goal, task.goal_validation.clauses,
+        subtasks=tuple(replace(IntentSubtask(node.subtask_id, "", node.depends_on, node.kind, node.intent,
+            goal_clause_ids=node.goal_clause_ids), checkpoint_ids=node.checkpoint_ids) for node in task.subtasks),
+        conditions=task.conditions)
+    validate_intent(intent, task.task_goal, ("frame",))
+    # The run-24 shape: every leaf left checkpoint_ids empty, so no milestone could ever be checked.
+    unmapped = replace(intent, subtasks=tuple(replace(node, checkpoint_ids=()) for node in intent.subtasks))
+    with pytest.raises(ValueError, match="display-verified"):
+        validate_intent(unmapped, task.task_goal, ("frame",))
+
+
 def test_clause_projection_keeps_the_goals_own_words_from_a_loose_quote():
     task = example_task()
     # A model's quote may differ in case and punctuation; the goal's words are what persist.

@@ -32,8 +32,10 @@ def validate_schema(value: Any, schema: Mapping[str, Any], path: str = "result",
         properties = schema.get("properties", {})
         if set(schema.get("required", ())) - set(value):
             raise ValueError(f"{path} is missing required fields")
-        if schema.get("additionalProperties") is False and set(value) - set(properties):
-            raise ValueError(f"{path} contains unexpected fields")
+        extra = set(value) - set(properties)
+        if schema.get("additionalProperties") is False and extra:
+            # The repair pass can only drop what it is told it added.
+            raise ValueError(f"{path} contains unexpected fields: {', '.join(sorted(extra)[:8])}")
         for key, item in value.items():
             validate_schema(item, properties.get(key, {}), f"{path}.{key}", depth + 1)
     elif isinstance(value, list):

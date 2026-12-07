@@ -141,6 +141,20 @@ def test_bundle_names_fail_before_any_publication(tmp_path, name):
     assert not folder.exists()
 
 
+def test_refused_first_publication_leaves_no_empty_skill_folder(tmp_path):
+    documents = SkillDocStore(tmp_path / "skills")
+
+    with pytest.raises(ValueError, match="refused pair"), documents.revision_lock("box-task"):
+        raise ValueError("refused pair")
+
+    assert not (tmp_path / "skills" / "box-task").exists()
+    # A skill that already existed keeps its folder through a refused later publication.
+    (tmp_path / "skills" / "box-task").mkdir()
+    with pytest.raises(ValueError, match="refused pair"), documents.revision_lock("box-task"):
+        raise ValueError("refused pair")
+    assert (tmp_path / "skills" / "box-task").is_dir()
+
+
 @pytest.mark.parametrize("symlink", ["root", "directory", "file", "changelog"])
 def test_bundle_does_not_follow_symlinks(tmp_path, symlink):
     from leapflow.storage.bundle_writer import BundleFiles, BundleWriter

@@ -78,12 +78,15 @@ def _info(msg: str) -> None:
 # ── Registry / daemon discovery (module-level so tests can substitute them) ──
 
 
-def _build_local_registry(settings: Any) -> Any:
+def _build_local_registry(settings: Any, *, owner_store: bool = True) -> Any:
     """Return a loaded registry for in-process reads, or None when hardware is off.
 
     Persistence and streaming are forced off: this process is not leapd, so it must
     neither open the single-writer reading store nor start a sampling loop (Phase
-    0.5). On-demand reads and estop do not depend on either.
+    0.5). On-demand reads and estop do not depend on either. A read plane
+    (``owner_store=False``) also leaves the instrument store to leapd: restart
+    reconciliation of persisted physical models reads it, and while the owner holds
+    it that read can only fail against the lock it has no right to lift.
     """
     from leapflow.hardware.registry import HardwareRegistry, HardwareSettings
 
@@ -95,6 +98,8 @@ def _build_local_registry(settings: Any) -> Any:
 
     owner = ModelServiceRuntime.from_settings(settings)
     policy = replace(policy, persist_readings=False, stream_enabled=False)
+    if not owner_store:
+        policy = replace(policy, instrument_db_path="")
     registry = HardwareRegistry(policy, transport_factories=model_transport_factories(
         owner, settings, lambda: registry.evidence_store))
     registry.scope.async_effect(owner.aclose)
@@ -295,7 +300,7 @@ async def _run_local(action: str, args: argparse.Namespace, json_mode: bool) -> 
                 "error": f"leapd (pid={info.pid}) owns the hardware database; local reconciliation is unavailable.",
                 "next_step": "Use hw_list in the TUI or `leap daemon status`; do not restart leapd inside a turn.",
             }, json_mode)
-    registry = _build_local_registry(settings)
+    registry = _build_local_registry(settings, owner_store=False)
     if registry is None:
         return _emit_result(
             action,
@@ -1061,7 +1066,7 @@ def _run_init(args: argparse.Namespace, json_mode: bool) -> int:
 async def _run_probe(args: argparse.Namespace, json_mode: bool) -> int:
     """Read-only connectivity and channel readability check."""
     settings = load_config()
-    registry = _build_local_registry(settings)
+    registry = _build_local_registry(settings, owner_store=False)
     if registry is None:
         return _emit_result("probe", {"ok": False, "error": "hardware is not enabled"}, json_mode)
 

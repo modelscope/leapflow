@@ -94,7 +94,9 @@ def task_from_media(record: Any, request: Any, alignment: Any, *, lesson_ids: tu
     task_id = "task-" + hashlib.sha256(skill_id.encode()).hexdigest()
     # A markdown parameter is one identifier word with a single-line description; the
     # model's prose names stay readable as descriptions, never as identifiers that cannot round-trip.
-    inputs = tuple(TaskInput(f"role_{index}", "selector", " ".join(portable(role.description).split()))
+    # Learned inputs are resolved by the executor from fresh observation (or pinned by the caller);
+    # none is an invocation parameter the caller must supply before anything may start.
+    inputs = tuple(TaskInput(f"role_{index}", "selector", " ".join(portable(role.description).split()), False)
                    for index, role in enumerate(understanding.roles, 1))
     extra = tuple(dict.fromkeys(intent.required_runtime_inputs if intent else ()))
     input_names: dict[str, str] = {}
@@ -107,7 +109,7 @@ def task_from_media(record: Any, request: Any, alignment: Any, *, lesson_ids: tu
             suffix += 1
         input_names[name] = base if suffix == 1 else f"{base}-{suffix}"
     inputs += tuple(TaskInput(input_names[name], "requirement", " ".join(portable(name).split())
-                     or "Resolve from user requirements and current declared capabilities")
+                              or "Resolve from user requirements and current declared capabilities", False)
                     for name in extra if input_names[name] not in {item.name for item in inputs})
     known_inputs = {item.name for item in inputs}
     roles = tuple(TaskRole(role_map[role.role_id], portable(role.description), alias, inputs[index].name)
@@ -125,6 +127,9 @@ def task_from_media(record: Any, request: Any, alignment: Any, *, lesson_ids: tu
     # Only a task intent carries its goal clauses; a learning-only decomposition keeps its steps,
     # never dangling references to clauses the task does not attribute.
     carried_clauses = {clause.clause_id for clause in clauses}
+    # A stage is verified by in-run checkpoints only; an initial or terminal condition the model also
+    # attaches to a stage stays task-level (it is proved before the first effect or at the outcome).
+    stage_checkpoints = {item.condition_id for item in conditions if item.scope == "checkpoint"}
     subtasks = []
     for node in leaves:
         if not set(node.lesson_ids) <= lesson_map.keys():
@@ -133,7 +138,7 @@ def task_from_media(record: Any, request: Any, alignment: Any, *, lesson_ids: tu
         subtasks.append(TaskSubtask(node.subtask_id, node.parent_id or task_id, node.depends_on,
             node.kind, portable(node.intent), tuple(portable(step) for lesson in lessons for step in lesson.procedure),
             tuple(dict.fromkeys(transition_map[ref] for lesson in lessons for ref in lesson.transition_ids)),
-            node.checkpoint_ids, tuple(input_names.get(ref, ref) for ref in node.required_inputs if input_names.get(ref, ref) in known_inputs),
+            tuple(ref for ref in node.checkpoint_ids if ref in stage_checkpoints), tuple(input_names.get(ref, ref) for ref in node.required_inputs if input_names.get(ref, ref) in known_inputs),
             _reference_ids(tuple(ref for lesson in lessons for ref in lesson.evidence_refs), ref_map),
             tuple(ref for ref in node.goal_clause_ids if ref in carried_clauses)))
     if not subtasks:
