@@ -179,7 +179,10 @@ def project_goal_clauses(clauses: tuple[GoalClause, ...], goal: str,
         folded_clause = _fold_with_offsets(clause.text)[0]
         index = folded_goal.find(folded_clause, cursor) if folded_clause else -1
         if index < 0:
-            raise ValueError(f"Goal clause {clause.clause_id!r} does not quote the goal in order")
+            raise ValueError(
+                f"Goal clause {clause.clause_id!r} does not quote the goal in order. "
+                "Copy clauses[].text verbatim from request.goal after the previous clause; "
+                "do not paraphrase from task_goal/video. Attribute clarification wording too.")
         if index > cursor:
             gap = goal[offsets[cursor - 1] + 1:offsets[index]] if cursor else goal[:offsets[index]]
             if cursor and len(gap.split()) > limits.max_clause_connector_words:

@@ -739,6 +739,9 @@ class MediaDraftPublisher:
 
 def render_media_result(result: dict[str, Any], *, nested: bool = False) -> str:
     """Render the same finite operation outcome without an extra grading/model call."""
+    def seconds(value: Any) -> str:
+        return f"{value:.3f}" if isinstance(value, (int, float)) else "?"
+
     lines = []
     if not result.get("ok"):
         lines.append(str(result.get("error") or "Media learning could not finish."))
@@ -747,22 +750,34 @@ def render_media_result(result: dict[str, Any], *, nested: bool = False) -> str:
         if result.get("choices"):
             lines.append("Available source choices: " + "; ".join(result["choices"]))
     for item in result.get("results", ()):
-        lines.append(str(item.get("status", item.get("stage", "unassessed"))).replace("_", " ").capitalize())
+        status = str(item.get("status", item.get("stage", "unassessed"))).replace("_", " ").capitalize()
+        lines.append(f"**{status}**")
         if item.get("summary"):
-            lines.append(str(item["summary"]))
+            lines.append("**Observed summary**\n\n" + str(item["summary"]))
         assessment = item.get("assessment") or {}
         if assessment.get("reason"):
-            lines.append(str(assessment["reason"]))
+            lines.append("**Assessment**\n\n" + str(assessment["reason"]))
+        if item.get("lessons"):
+            lines.append("**Observed stages**")
         for lesson in item.get("lessons", ()):
             interval = lesson.get("interval") or {}
-            lines.append(f"{interval.get('start_s', '?')}–{interval.get('end_s', '?')}s: {lesson.get('description', '')}")
+            lines.append(f"- {seconds(interval.get('start_s'))}–{seconds(interval.get('end_s'))} s: "
+                         f"{lesson.get('description', '')}")
         for index, stage in enumerate(item.get("ordered_stages", ()), 1):
             lines.append(f"{index}. {stage['intent']}")
             lines.extend("   " + step for step in stage.get("steps", ()))
         if item.get("semantic_completeness"):
             lines.append("Understanding: " + item["semantic_completeness"])
         if item.get("status") not in {"draft_saved", "correction_accepted", "reinforcement_noop"}:
-            lines.extend(str(value) for value in item.get("next_questions", ()))
+            if item.get("next_questions"):
+                lines.append("**Please clarify**")
+            for index, value in enumerate(item.get("next_questions", ()), 1):
+                parts = str(value).strip().splitlines()
+                if parts:
+                    question = f"{index}. {parts[0]}"
+                    if len(parts) > 1:
+                        question += "\n\n" + "\n".join("    " + part.strip() for part in parts[1:])
+                    lines.append(question)
         skill = item.get("skill") or {}
         if skill.get("name"):
             lines.append(f"Skill: /{skill['name']} (revision {skill.get('revision', '?')}); task.json and SKILL.md.")
@@ -785,4 +800,4 @@ def render_media_result(result: dict[str, Any], *, nested: bool = False) -> str:
             lines.append(render_media_result({"ok": True, "results": [source]}, nested=True))
     if not nested:
         lines.append("Learning does not actuate hardware or approve execution.")
-    return "\n".join(lines)
+    return "\n\n".join(lines)

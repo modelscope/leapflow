@@ -12,9 +12,9 @@ from leapflow.domain.demonstration import (
 from leapflow.perception.video.prompts import DemonstrationAnalysisPrompts
 
 UNDERSTANDING_TASK = "demonstration_understanding"
-UNDERSTANDING_REVISION = "24"
+UNDERSTANDING_REVISION = "26"
 COMPOSITION_TASK = "demonstration_composition"
-COMPOSITION_REVISION = "2"
+COMPOSITION_REVISION = "3"
 
 
 @dataclass(frozen=True)
@@ -226,7 +226,8 @@ class CompositionRequest:
             "unresolved role correspondence or ordering require ask and the smallest useful question. "
             "Return skip for no new reusable contribution, unassessed for unavailable assessment, "
             "or learn with exact source/lesson references in justified procedure order. Explain ignored lessons. "
-            "All existing uncertainties and postconditions remain binding. This is advisory selection, not an executable specification."))
+            "All existing uncertainties and postconditions remain binding. This is advisory selection, not an executable specification.\n"
+            + DemonstrationAnalysisPrompts._CLARIFICATION_GUIDANCE))
 
 
 @dataclass(frozen=True)

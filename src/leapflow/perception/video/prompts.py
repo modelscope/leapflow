@@ -243,6 +243,16 @@ class DemonstrationAnalysisPrompts(DefaultAnalysisPrompts):
         "establishes learning value, compatibility, safe motion, or trust."
     )
 
+    _CLARIFICATION_GUIDANCE = (
+        "Keep next_questions concise and limited to material ambiguities the user can resolve. "
+        "Prefer multiple choice: each string has the question on its first line, then 2–4 relevant options "
+        "on separate lines as '- A) ...', '- B) ...', etc., including 'Other / not sure'. "
+        "Options are possible user intentions, not observed facts or approved actions; never preselect an answer "
+        "or invent measurements, durations or control settings. Use an open question when meaningful options "
+        "cannot be offered. In user-facing prose, display seconds to three decimal places; never round "
+        "structured time fields, copied goal text or evidence references. Preserve pinned historical prose during novelty refinement.\n"
+    )
+
     def __init__(self, *, message_builder: VLMMessageBuilder,
                  source_digest: str, source_interval: SourceInterval,
                  revision: str, evidence_refs: tuple[str, ...],
@@ -303,9 +313,15 @@ class DemonstrationAnalysisPrompts(DefaultAnalysisPrompts):
             "Include exactly one task_intent. A goal naming a physical task is input_kind=task even in 'Learn the demonstrated "
             "task: <task>'; the instructional lead-in is kind=framing. learning_only has no physical task; unspecified intent "
             "requires confirmation before execution. task_type is extensible lowercase kebab-case or unassessed. "
-            "task_goal repeats the task goal. Quote EVERY object/action/destination clause in original order so clause texts "
-            "cover the entire goal; omit source_start/source_end (projected from text). Each clause carries support status and "
-            "evidence claim. Never drop presentation, change destination or assume original-location equality. Conflicts ask.\n"
+            "task_goal repeats the supplied user goal, including any clarification answers. Each clauses[].text must copy "
+            "one contiguous segment of that goal verbatim, in original order; never substitute an earlier goal, "
+            "a task paraphrase or action wording inferred from the video. Put interpreted meaning in claim.text, "
+            "subtasks and conditions, not in clause.text. Attribute EVERY object/action/destination/constraint clause "
+            "in order and cover the entire goal, including clarification wording. Context-only text is framing; "
+            "task requirements map to their owning leaf and conditions without invented actions. "
+            "User-requested constraints are not observed outcomes. Omit source_start/source_end (projected from text). "
+            "Each clause carries support status and evidence claim. Never drop presentation, change destination or assume "
+            "original-location equality. Conflicts ask.\n"
             "Subtasks have local ids,parent_id (empty=root),depends_on,kind,intent,lesson_ids,checkpoint_ids,goal_clause_ids. "
             "Map EVERY task clause to a leaf, unsupported ones as explicit unresolved stages without invented steps. "
             "Groups cannot claim clauses. Each procedural leaf owns distinct bounded lessons/transitions; no sharing one "
@@ -314,7 +330,8 @@ class DemonstrationAnalysisPrompts(DefaultAnalysisPrompts):
             "initial/terminal conditions belong to none. Declare unresolved runtime inputs without fabricated measurements. "
             "Observed duration/order stays observed; constraints/questions are not actions. "
             "Preserve task_intent during novelty refinement.\n"
-            f"User goal (data): {json.dumps(goal, ensure_ascii=False)}\n"
+            + DemonstrationAnalysisPrompts._CLARIFICATION_GUIDANCE
+            + f"User goal (data): {json.dumps(goal, ensure_ascii=False)}\n"
             f"Admitted source and inspected coverage (data): {context_text}\n"
             f"Synchronized historical timeline only (data): {json.dumps(timeline_text, ensure_ascii=False)}\n"
             "Return one bounded JSON object matching this schema. No hidden reasoning transcript:\n"
