@@ -587,9 +587,12 @@ def _validate_transition_coverage(transition: DemonstrationTransition, source: S
             or len(set(transition.evidence_refs)) < 2 or not evidence_intervals):
         raise ValueError("Transition lies outside inspected source coverage")
     selected = [interval for ref, interval in evidence_intervals if ref in transition.evidence_refs]
-    # The reason names the offending item so the model's repair pass can locate it.
+    # Give the repair pass an exact supplied citation, not a rounded timestamp.
     missing = [time for time in endpoints if not any(item.start_s <= time <= item.end_s for item in selected)]
     if missing:
-        raise ValueError("Sparse transition endpoints lack inspected evidence: " + transition.transition_id
-                         + " must cite an inspected view in its own evidence_refs at "
-                         + ", ".join(f"{time:g} s" for time in missing))
+        time = missing[0]
+        refs = [ref for ref, interval in evidence_intervals if interval.start_s <= time <= interval.end_s]
+        remedy = (f"add {refs[0]} to evidence_refs" if refs else
+                  "use an exact supplied view time and its evidence_ref; no supplied view covers this time")
+        raise ValueError(f"Sparse transition {transition.transition_id}: endpoint {time!r} s: {remedy}. "
+                         "Check both endpoints of every sparse transition; preserve gap uncertainty.")

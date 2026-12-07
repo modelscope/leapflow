@@ -290,6 +290,8 @@ class DemonstrationAnalysisPrompts(DefaultAnalysisPrompts):
             "Cite only provided inspected evidence refs and original-source seconds. Echo declared source/revision/coverage; "
             "never enlarge inspected_intervals or shrink omitted_intervals. Sparse transitions use exact inspected endpoint "
             "times, BOTH endpoint refs in transition.evidence_refs, inferred/unknown unseen action and explicit gap uncertainties. "
+            "Copy each endpoint ref from the supplied view whose interval covers that exact time. Citations in before/after "
+            "claims or lessons do not replace transition.evidence_refs; include both there as well. "
             "Denser interiors support finer steps; coarse bridges do not prove intervening coverage or precise hold durations. "
             "Inspect supplied endpoints before reporting outcomes. Unknown mechanics do not erase visible resulting states. "
             "No negative inference from uninspected gaps; negative_scope_complete requires actual gap-free coverage. "

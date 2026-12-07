@@ -142,7 +142,7 @@ class GovernedDemonstrationAnalyzer:
         """Content-relevant model/prompt identity, never editable confidence/trust."""
         return hashlib.sha256(canonical([UNDERSTANDING_TASK, UNDERSTANDING_REVISION, asdict(handle.spec),
                                          handle.contract.revision, handle.codec_revision,
-                                         "temporal-display-pts.v10", getattr(self.decoder, "preparation_revision", "declared-decoder"), self.limits.max_frames,
+                                         "temporal-display-pts.v11", getattr(self.decoder, "preparation_revision", "declared-decoder"), self.limits.max_frames,
                                          self.limits.max_sources, DENSE_SPACING_S]).encode()).hexdigest()
 
     async def assess(self, record: MediaCheckpoint, *, handle: ServiceHandle, budget: MediaAnalysisBudget,
@@ -156,7 +156,9 @@ class GovernedDemonstrationAnalyzer:
         current = record
         try:
             if not current.manifest.understanding_json:
-                current, _ = await self._materialize(current, handle=handle, budget=budget)
+                # Novelty comparison reuses the exact inspected views retained by its caller.
+                if not prior_understanding:
+                    current, _ = await self._materialize(current, handle=handle, budget=budget)
                 understanding, provenance = await self._understand(current, handle=handle, budget=budget,
                                                                     compared_skills=compared_skills, prior_understanding=prior_understanding)
                 reinspection: tuple[SourceInterval, ...] = ()

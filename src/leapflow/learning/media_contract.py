@@ -12,7 +12,7 @@ from leapflow.domain.demonstration import (
 from leapflow.perception.video.prompts import DemonstrationAnalysisPrompts
 
 UNDERSTANDING_TASK = "demonstration_understanding"
-UNDERSTANDING_REVISION = "23"
+UNDERSTANDING_REVISION = "24"
 COMPOSITION_TASK = "demonstration_composition"
 COMPOSITION_REVISION = "2"
 
