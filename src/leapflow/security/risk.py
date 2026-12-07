@@ -283,6 +283,8 @@ class DefaultRiskClassifier:
                             f"declared processing location: {location}. Only temporary consent is available.",
                 allow_permanent=False,
             )
+        # An undeclared locality keeps the generic assessment: sensitive payloads stay
+        # HIGH and session-only there, and text to a public endpoint stays unprompted.
         if location not in {"local", "remote"}:
             return None
         qualified_local = location == "local" and categories == {"loopback"} and not action.metadata.get("allow_remote")

@@ -259,8 +259,9 @@ def test_raw_tool_arguments_and_images():
     image = {"media_type": "image/png", "data": "eA=="}
     assert image_block(image, "anthropic")["source"]["type"] == "base64"
     assert image_block(image, "openai")["image_url"]["url"].startswith("data:image/png")
-    with pytest.raises(ServiceError):
-        JsonCodec().encode(spec, {"_media": [image]}, SCHEMA)
+    # An undeclared locality is a consent question, never a codec refusal (see test_model_consent).
+    messages, _ = JsonCodec().encode(spec, {"_media": [image]}, SCHEMA)
+    assert messages[-1]["content"][1]["type"] == "image_url"
 
 
 @pytest.mark.asyncio

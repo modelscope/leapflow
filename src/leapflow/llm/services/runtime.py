@@ -551,6 +551,12 @@ class ModelServiceHandle:
                 # The validator's own reason is fixed contract text or a schema path,
                 # never private response text; truncation cannot be repaired by feedback.
                 reason = f"{type(exc).__name__}: {exc}"[:240]
+                if isinstance(exc, json.JSONDecodeError) and exc.msg == "Extra data":
+                    # Classify, never quote: prose after the object is commentary, a second
+                    # value is an ambiguous answer. Either way the log says which occurred.
+                    trailing = response.content[exc.pos:].lstrip()
+                    reason += f"; trailing content: {len(trailing)} chars, " \
+                              f"{'another JSON value' if trailing[:1] in '{[' else 'non-JSON text'}"
                 truncated = response.finish_reason in {"length", "max_tokens"}
                 # Describe bounded transport status, never log private response text.
                 logger.warning("Model result rejected service=%s finish=%s error_type=%s text_chars=%d reasoning_chars=%d reason=%s",

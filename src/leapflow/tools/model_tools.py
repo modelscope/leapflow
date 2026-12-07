@@ -73,14 +73,16 @@ def _asked_digest(service_id: str, asked: Any) -> str:
     return hashlib.sha256(canonical([service_id, asked]).encode()).hexdigest()[:32]
 
 
+def _locality(spec: ServiceSpec) -> str:
+    """An undeclared locality is disclosed in the consent; the user still decides."""
+    return spec.processing_location if spec.processing_location in {"local", "remote"} else "locality undeclared"
+
+
 async def authorize_endpoint(spec: ServiceSpec, gate: Any, *, sensitive: bool,
                              budget: ActiveCallBudget | None = None,
                              check_admission: Callable[[], None] | None = None) -> None:
     if check_admission is not None:
         check_admission()
-    if sensitive and spec.processing_location == "unknown":
-        raise ServiceError("Processing locality is unknown; qualify the deployment first",
-                           code="model_privacy_unknown", category="security")
     try:
         target = await (budget or ActiveCallBudget(spec.limits.deadline_s)).run(classify_url(spec.base_url))
     except asyncio.TimeoutError as exc:
@@ -106,7 +108,7 @@ async def authorize_endpoint(spec: ServiceSpec, gate: Any, *, sensitive: bool,
         await authorize(replace(action, detail="<model-service>",
                                 metadata={key: value for key, value in action.metadata.items() if key != "url"},
                                 summary=f"Query model service {spec.service_id} "
-                                        f"({spec.processing_location}; {scope.replace('_', ' ')})"), gate)
+                                        f"({_locality(spec)}; {scope.replace('_', ' ')}"), gate)
     if check_admission is not None:
         check_admission()
     current = await (budget or ActiveCallBudget(spec.limits.deadline_s)).run(classify_url(spec.base_url))
@@ -412,9 +414,6 @@ class ModelTools:
             request = dict(data)
             handle.check_admission()
             sensitive = bool(artifacts or observed or contract.sensitive_input)
-            if sensitive and handle.spec.processing_location == "unknown":
-                raise ServiceError("Evidence processing locality is unknown; qualify the deployment first",
-                                   code="model_privacy_unknown", category="security")
             # Admit metadata before consent; no evidence bytes are read until it succeeds.
             cache, snapshots = await self._resolve_artifacts(artifacts, observed,
                 handle.spec.limits.max_request_bytes, budget, check_admission=handle.check_admission)

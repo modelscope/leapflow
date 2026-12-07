@@ -498,7 +498,7 @@ _FIELD_DESCRIPTIONS = {
         "Whether the primary model reads images: auto uses endpoint/model verdicts and a bounded synthetic probe, "
         "true or false overrides detection. This setting does not grant private-evidence egress consent."
     ),
-    "llm.processing_location": "Declared primary-model processing locality; unknown refuses sensitive media egress, and loopback alone does not prove local processing.",
+    "llm.processing_location": "Declared primary-model processing locality; an undeclared locality is disclosed in each evidence consent, and loopback alone does not prove local processing.",
     "llm.max_retries": "Retry attempts for transient LLM provider failures.",
     "vlm.api_key": "VLM API key stored in the local secret vault.",
     "runtime.mock_host": "Use the in-process mock host when native OS control is unavailable.",

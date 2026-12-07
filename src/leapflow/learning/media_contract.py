@@ -2,11 +2,11 @@
 """Read-only visual understanding contract for the existing model-service owner."""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal, Mapping
 
 from leapflow.domain.demonstration import (
-    DemonstrationUnderstanding, EvidenceLimits, SourceInterval, evidence_schema,
+    DemonstrationUnderstanding, EvidenceLimits, SourceInterval, evidence_schema, normalized_intent,
     parse_evidence, validate_understanding, validate_intent,
 )
 from leapflow.perception.video.prompts import DemonstrationAnalysisPrompts
@@ -153,7 +153,13 @@ class DemonstrationUnderstandingContract:
         if (understanding.revision != data.revision or understanding.inspected_intervals != data.inspected_intervals
                 or understanding.omitted_intervals != data.omitted_intervals):
             raise ValueError("Model altered the pinned analysis revision or actual inspected coverage")
-        for intent in understanding.task_intent:
+        for intent, mapped in zip(understanding.task_intent, result.get("task_intent", ())):
+            # The intent speaks the goal's own words: clause texts/spans are the contract's
+            # projection, never the model's count.
+            projected = normalized_intent(intent, data.goal)
+            if projected is not intent:
+                mapped["task_goal"] = projected.task_goal
+                mapped["clauses"] = [asdict(clause) for clause in projected.clauses]
             validate_intent(intent, data.goal, tuple(item.evidence_ref for item in data.views))
         if data.prior_understanding:
             prior = data.prior_understanding[0]

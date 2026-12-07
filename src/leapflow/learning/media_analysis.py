@@ -49,12 +49,20 @@ class MediaAnalysisBudget:
         self.remaining_frames = limits.max_frames
         self.remaining_media_bytes = limits.max_bytes
         self.remaining_wire_bytes = limits.max_bytes
-        self.refinement_reserve = min(4, max(0, limits.max_frames - limits.max_sources))
-        self.coarse_frames = max(1, (limits.max_frames - self.refinement_reserve) // limits.max_sources)
+        self.limits = limits
+        self._share_frames(limits.max_sources)
+
+    def _share_frames(self, sources: int) -> None:
+        sources = max(1, sources)
+        self.refinement_reserve = min(4, max(0, self.limits.max_frames - sources))
+        self.coarse_frames = max(1, (self.limits.max_frames - self.refinement_reserve) // sources)
 
     def allocate_coarse(self, records: tuple[MediaCheckpoint, ...], handle: ServiceHandle) -> None:
         if handle.spec.media.max_videos or not handle.spec.media.max_images:
             return
+        # Share the frame budget among the sources actually analysed; one demonstration
+        # must not be starved because the configuration merely permits more sources.
+        self._share_frames(len(records))
         quota = min(self.coarse_frames, handle.spec.media.max_images)
         needed = sum(max(0, quota - sum(item.label.startswith("frame_") for item in record.manifest.artifacts))
                      for record in records if not record.manifest.understanding_json)
@@ -238,7 +246,7 @@ class GovernedDemonstrationAnalyzer:
             handle.check_admission()
             async with temporary_media(self.cache, content, scope=record.manifest.scope, limits=self.limits,
                     suffix=".mp4", metadata={"kind": "source", "historical": True}, budget=budget.work) as source:
-                for label, selected in self._view_plan(interval, handle, record.manifest.metadata.frame_rate):
+                for label, selected in self._view_plan(interval, handle, record.manifest.metadata.frame_rate, budget):
                     if any(item.label == label for item in record.manifest.artifacts):
                         continue
                     handle.check_admission()
@@ -331,8 +339,8 @@ class GovernedDemonstrationAnalyzer:
             await self.evidence.interrupt(current)
             raise
 
-    def _view_plan(self, interval: SourceInterval, handle: ServiceHandle,
-                   frame_rate: float | None) -> tuple[tuple[str, SourceInterval], ...]:
+    def _view_plan(self, interval: SourceInterval, handle: ServiceHandle, frame_rate: float | None,
+                   budget: MediaAnalysisBudget) -> tuple[tuple[str, SourceInterval], ...]:
         duration = interval.end_s - interval.start_s
         if handle.spec.media.max_videos:
             count = min(math.ceil(duration / self.limits.max_clip_s), handle.spec.media.max_videos)
@@ -340,8 +348,7 @@ class GovernedDemonstrationAnalyzer:
             starts = [interval.start_s + (duration - length) * index / max(1, count - 1) for index in range(count)]
             return tuple((f"clip_{index}", SourceInterval(start, start + length)) for index, start in enumerate(starts))
         if handle.spec.media.max_images:
-            policy = MediaAnalysisBudget(self.limits)
-            count = min(policy.coarse_frames, handle.spec.media.max_images)
+            count = min(budget.coarse_frames, handle.spec.media.max_images)
             # Include the latest decodable frame when frame timing is known; the
             # decoder records the actual PTS, never labels a sample as full coverage.
             last = max(interval.start_s, math.nextafter(

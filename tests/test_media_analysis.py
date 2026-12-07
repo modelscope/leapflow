@@ -39,7 +39,7 @@ from leapflow.learning.media_source import AcquiredMedia, MediaImportLimits, Med
 from leapflow.llm.provider_registry import LLMProviderRegistry
 from leapflow.llm.services.composition import compose_task_contracts
 from leapflow.llm.services.config import parse_services
-from leapflow.llm.services.protocol import ActiveCallBudget, canonical
+from leapflow.llm.services.protocol import ActiveCallBudget
 from leapflow.llm.services.runtime import ModelServiceRuntime
 from leapflow.memory import EpisodicMemoryProvider, WorkingMemoryProvider
 from leapflow.perception.video.media import MaterializedClip, MediaMetadata, SampledFrame
@@ -306,25 +306,19 @@ async def test_primary_collection_reserves_frames_without_source_starvation(comp
     assert result["ok"], result
     meanings = [data for data, blocks in requests if "source_digest" in data]
     assert len(meanings) == count and len({data["source_digest"] for data in meanings}) == count
-    assert all(len(data["views"]) == 3 and data["omitted_intervals"] for data in meanings)
-    assert len(analyzer.decoder.calls) == count * 3 <= 12
+    # The frame budget is shared among the analysed sources: 12 frames plus a 4-frame refinement reserve.
+    per_source = 12 // count
+    assert all(len(data["views"]) == per_source and data["omitted_intervals"] for data in meanings)
+    assert len(analyzer.decoder.calls) == count * per_source <= 12
     assert all(block["type"] != "video_url" for data, blocks in requests for block in blocks)
     assert len(requests) == count * 2 + 1 <= operation.limits.max_model_calls
     assert not any(name == "hw_skill_run" for name, args in port.calls)
     if count == 4:
+        # Four supported sources compose into one draft; the task aggregate holds every reference.
         preview, = result["results"]
-        assert preview["status"] == "evidence_retained_unassessed" and preview["readiness"] == "review_required"
-        assert "aggregate" in preview["contract_error"] and "without dropping" in preview["next_step"]
-        from leapflow.learning.media_draft import render_media_result
-
-        assert "Task contract needs review: " + preview["contract_error"] in render_media_result(result)
-        assert not documents.list_names()
-        anchor = await repo.load(preview["trajectory_id"], scope=scope)
-        entry = json.loads(anchor.manifest.collections_json)[preview["collection_id"]]
-        assert canonical(entry["result"]) == canonical(preview) and "publication" not in entry
-        for source_preview in preview["sources"]:
-            retained = await repo.load(source_preview["trajectory_id"], scope=scope)
-            assert retained.manifest.understanding_json and retained.manifest.alignment_json
+        assert preview["status"] == "draft_saved", preview
+        assert [doc.name for doc in documents.load_all()] == [preview["skill"]["name"]]
+        assert CacheManager(settings.profile_layout.cache, profile_id=settings.profile).list_entries(category="media_learning") == []
 
 
 @pytest.mark.asyncio
@@ -345,15 +339,18 @@ async def test_identical_sample_bytes_keep_distinct_pts_and_owned_task_reference
     assert saved["status"] == "draft_saved", saved
     markdown, companion = documents.read_pair(saved["skill"]["name"])
     task = validate_pair(SkillDocParser().parse(markdown), companion)
-    assert len(task.references) == len({ref.ref_id for ref in task.references}) == 3
+    assert len(task.references) == len({ref.ref_id for ref in task.references}) == 12
     repeated = [ref for ref in task.references if ref.sha256 == task.references[0].sha256]
-    assert len(repeated) == 2 and repeated[0].interval != repeated[1].interval
+    # Identical bytes before t=5 s stay distinct references through their source intervals.
+    assert len(repeated) == 7 and len({ref.interval for ref in repeated}) == 7
     transition, = task.reference_trajectory.transitions
     assert transition.transition.before[0].evidence_refs == tuple(ref.ref_id for ref in repeated)
+    # A caller materializes at most four bounded references per owned read.
+    selected = repeated[:4]
     materialized = await repo.read_task_references(task, scope=scope,
         trajectory_refs=(saved["trajectory_id"],), subtask_id=task.subtasks[0].subtask_id,
-        reference_ids=tuple(ref.ref_id for ref in repeated), max_bytes=1024)
-    assert [ref["source_pts"] for ref in materialized] == [asdict(ref.interval) for ref in repeated]
+        reference_ids=tuple(ref.ref_id for ref in selected), max_bytes=1024)
+    assert [ref["source_pts"] for ref in materialized] == [asdict(ref.interval) for ref in selected]
     assert all(ref["historical"] and not ref["egress_authorized"] for ref in materialized)
     for entry in analyzer.cache.list_entries(category="media_learning"):
         analyzer.cache.discard_session_content(entry)
@@ -377,7 +374,7 @@ async def test_primary_coarse_policy_is_stable_and_refuses_infeasible_collection
             source = AcquiredMedia(scope, "local", hashlib.sha256(content).hexdigest(), "video/mp4", content)
             records.append(await repo.retain(source, METADATA, goal="", analysis_revision=analyzer.revision(handle)))
         assert budget.refinement_reserve == reserve
-        assert len(analyzer._view_plan(SourceInterval(0, 8), handle, 10)) == quota
+        assert len(analyzer._view_plan(SourceInterval(0, 8), handle, 10, budget)) == quota
         if quota * sources > frames - reserve:
             with pytest.raises(MediaSourceError, match="cannot share"):
                 budget.allocate_coarse(tuple(records), handle)
@@ -573,9 +570,9 @@ async def test_private_structured_meaning_requires_evidence_consent_without_medi
         # Editing a plugin object cannot loosen its already admitted privacy declaration.
         handle.contract.contract.sensitive_input = False
         result = await analyzer.consultation.query_owned(handle, data, {}, budget=ActiveCallBudget(5))
-        if locality == "unknown" or denied:
+        if denied:
             assert not result["ok"] and result["failure_class"] == "authorization", result
-            assert result["failure_code"] == ("model_privacy_unknown" if locality == "unknown" else "permission_denied")
+            assert result["failure_code"] == "permission_denied"
             assert len(requests) == before
         else:
             assert result["ok"], result
@@ -590,10 +587,10 @@ async def test_private_structured_meaning_requires_evidence_consent_without_medi
             human.deny_model = True
             refused = await analyzer.consultation.query_owned(handle, data, {}, budget=ActiveCallBudget(5))
             assert refused["failure_code"] == "permission_denied" and len(requests) == before + 2
-        if locality != "unknown":
-            action = human.requests[-1].action
-            assert action.metadata["sensitive_payload"] is True
-            assert action.metadata["approval_binding"]["evidence_scope"] == "evidence"
+        action = human.requests[-1].action
+        assert action.metadata["sensitive_payload"] is True
+        assert action.metadata["approval_binding"]["evidence_scope"] == "evidence"
+        assert ("locality undeclared" in human.requests[-1].display["summary"]) is (locality == "unknown")
         assert (await repo.load(record.trajectory_id, scope=scope)) == record
         if second is not None:
             assert (await repo.load(second.trajectory_id, scope=scope)) == second
@@ -1315,7 +1312,7 @@ async def test_primary_real_video_live_pair_preserves_correspondence_rubric(comp
         assert provenance["physical_authority"] is False and provenance["advisory"] is True
         assert result.live_evidence_refs == (ref["artifact_id"],) and ref["artifact_id"] in match.evidence_refs
         data, blocks = requests[-1]
-        assert len(blocks) == 5 and data["artifact_order"][-1] == "live_scene"
+        assert len(blocks) == 12 and data["artifact_order"][-1] == "live_scene"  # Text, referenced history, one live image.
         assert all(view["label"].startswith("historical_") for view in data["views"])
         assert all(view["source_time_origin_s"] < facts.duration_s for view in data["views"])
         assert data["live_views"][0]["observed_at"] == ref["observed_at"] > facts.duration_s
@@ -1330,7 +1327,9 @@ async def test_primary_real_video_live_pair_preserves_correspondence_rubric(comp
         assert document is not None and document.postconditions == ["Readiness was observed"]
         assert "fresh-scene-frame" not in str(document) and "fresh-scene-capture" not in str(document)
         assert aligned.manifest.understanding_json == historical and not aligned.manifest.result_json
-        assert len(requests) == len(store) == 2 and budget.remaining_frames == analyzer.limits.max_frames - 3
+        # Coarse sampling fills the service's image capacity; alignment reuses that history.
+        assert len(requests) == len(store) == 2
+        assert len(requests[0][0]["views"]) == 10 and budget.remaining_frames == analyzer.limits.max_frames - 10
         assert all("primary_binding" in item.spec.declaration() for item in operation.handles.values())
     finally:
         await sink.aclose()
@@ -2271,8 +2270,8 @@ async def test_real_context_primary_import_composition(context_import, tmp_path,
         assert len(requests) == 5  # Two understandings, joint composition, two alignments.
         meanings = [data for data, _ in requests if "source_digest" in data]
         assert len(meanings) == 2 and len({data["source_digest"] for data in meanings}) == 2
-        assert all(len(data["views"]) == 3 and data["omitted_intervals"] for data in meanings)
-        assert len(decoder.calls) == 6 and all(kind == "image" for kind, _ in decoder.calls)
+        assert all(len(data["views"]) == 6 and data["omitted_intervals"] for data in meanings)  # Two sources share twelve frames.
+        assert len(decoder.calls) == 12 and all(kind == "image" for kind, _ in decoder.calls)
         assert all(block["type"] != "video_url" for _, blocks in requests for block in blocks)
         assert human.requests and all(item.action.metadata.get("platform") != "hardware_snapshot" for item in human.requests)
         assert context.doc_store.load(result["skill"]["name"]) is not None
@@ -2292,7 +2291,7 @@ async def test_real_context_primary_import_composition(context_import, tmp_path,
     pytest.param({"llm_api_key": "", "llm_base_url": "", "llm_model": ""}, "absent", id="absent-primary"),
     pytest.param({"llm_api_key": ""}, "credentials", id="credentialless-primary"),
     pytest.param({"llm_supports_vision": "false"}, "images", id="images-disabled"),
-    pytest.param({"llm_processing_location": "unknown"}, "model_privacy_unknown", id="unknown-locality"),
+    pytest.param({"llm_processing_location": "unknown"}, "permission_denied", id="denied-undeclared-locality"),
     pytest.param({"llm_processing_location": "remote"}, "permission_denied", id="denied-egress"),
 ], indirect=["context_import"])
 async def test_real_context_primary_refusal_retains_unassessed_evidence(
@@ -2328,7 +2327,7 @@ async def test_real_context_primary_refusal_retains_unassessed_evidence(
         else:
             assert not result["ok"] and result["failure_code"] == failure, result
         assert not requests and not generations
-        assert len(decoder.calls) == (0 if failure in {"absent", "credentials", "images"} else 3)
+        assert len(decoder.calls) == (0 if failure in {"absent", "credentials", "images"} else 12)
         repo = OwnedMediaEvidence(context._evolution_artifact_store, context.imitation.store,
                                   context.event_bus, context.settings)
         token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path),
@@ -2428,7 +2427,7 @@ async def test_real_context_primary_consent_reuse_stops_at_scope_boundary(
             refused_engine = session_engine("unconsented-media-session")
         refused, result = await import_new_sources(refused_engine, "third")
         assert not result["ok"] and result["failure_code"] == "permission_denied", result
-        assert len(result["results"]) == 2 and len(decoder.calls) == 15
+        assert len(result["results"]) == 2 and len(decoder.calls) == 30
         assert len(requests) == 10 and len(model_prompts()) == 4
         assert model_prompts()[-1].action.session_id == refused.scope.session_id
         assert (refused.scope.session_id == first.scope.session_id) is (boundary == "expiry")
@@ -3728,7 +3727,7 @@ async def test_importer_optional_scene_refinement_uses_real_owned_export(composi
         view = data["live_views"][0]
         assert view["workcell"] == "node/cell" and view["observed_at"] > 1000
         assert json.loads(view["context_json"])["sync"] == {"synchronized": False}
-        assert len(blocks) == 5  # Text, three historical keyframes, one current image.
+        assert len(blocks) == 14  # Text, twelve historical keyframes, one current image.
         assert all(block["type"] == "image_url" for block in blocks[1:])
         assert all(item["kind"] == "image" for item in data["views"])
         assert view["evidence_ref"] not in {item["evidence_ref"] for item in data["views"]}
@@ -3762,7 +3761,7 @@ async def test_importer_decisive_interval_refinement_is_bounded_owned_and_restar
         context = DemonstrationAlignmentContract.parse_request(json.loads(record.manifest.alignment_context_json))
         assert context.understanding == parse_evidence(DemonstrationUnderstanding, record.manifest.understanding_json)
         assert context.refinement_questions == ("What is visible in the decisive middle interval?",), record.manifest.limitations
-        assert len(requests[-1][1]) == 6  # Text, three coarse keyframes, two refinement keyframes.
+        assert len(requests[-1][1]) == 15  # Text, twelve coarse keyframes, two refinement keyframes.
         if branch == "historical":
             calls, decoding = len(requests), len(analyzer.decoder.calls)
             repeated = await operation.learn_from_media([{"trajectory_id": record.trajectory_id}], workcell="node/cell")
@@ -4397,3 +4396,24 @@ async def test_temporary_media_settles_repeated_cancellation_before_discard(comp
     finally:
         release.set()
         await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_frame_budget_is_shared_among_the_sources_actually_analysed(composition):
+    analyzer, owner, repo, scope, human, requests, mode, settings = composition
+    limits = replace(analyzer.limits, max_frames=16, max_sources=4)
+    budget = MediaAnalysisBudget(limits)
+    operation = await owner.acquire_primary_operation(primary_tasks_for_media(), limits=limits,
+                                                      charge_request=budget.charge_request)
+    try:
+        handle = operation.handle("demonstration_understanding")
+        content = b"single-demonstration-frame-budget"
+        record = await repo.retain(AcquiredMedia(scope, "local", hashlib.sha256(content).hexdigest(),
+                                                "video/mp4", content), METADATA, goal="", analysis_revision=analyzer.revision(handle))
+        # Four sources are merely permitted; the one demonstration that is analysed gets their share.
+        assert MediaAnalysisBudget(limits).coarse_frames == 3
+        budget.allocate_coarse((record,), handle)
+        assert budget.coarse_frames == 12 and budget.refinement_reserve == 4
+        assert len(analyzer._view_plan(SourceInterval(0, 8), handle, 10, budget)) == 12
+    finally:
+        await operation.aclose()

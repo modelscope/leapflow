@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from dataclasses import MISSING, asdict, dataclass, fields, is_dataclass
+from dataclasses import MISSING, asdict, dataclass, fields, is_dataclass, replace
 from types import UnionType
 from typing import Any, Literal, Mapping, Union, get_args, get_origin, get_type_hints
 
@@ -20,6 +20,11 @@ class EvidenceLimits:
 
     max_bytes: int = 131072
     max_items: int = 128
+    # A persisted aggregate (e.g. a task with one reference per sampled frame) holds
+    # nested records; each costs several nodes, so its bound is not one array's.
+    max_nodes: int = 512
+    # Words a model may leave between two quoted goal clauses (", and", "; then").
+    max_clause_connector_words: int = 3
     max_text_chars: int = 4096
 
 
@@ -101,10 +106,13 @@ class DemonstrationLesson:
 class GoalClause:
     clause_id: str
     text: str
-    source_start: int
-    source_end: int
     support: Literal["supported", "partial", "contradicted", "unassessed"]
     claim: EvidenceClaim
+    # Framing (learning instructions, politeness, context) is attributed but decomposes into nothing.
+    kind: Literal["task", "framing"] = "task"
+    # Source spans are projected from the clause texts; a model never counts offsets.
+    source_start: int = 0
+    source_end: int = 0
 
 
 @dataclass(frozen=True)
@@ -144,25 +152,69 @@ class TaskIntent:
     required_runtime_inputs: tuple[str, ...] = ()
 
 
+def _fold_with_offsets(text: str) -> tuple[str, list[int]]:
+    """Lowercase letters/digits only, with each folded character's source offset."""
+    folded, offsets = [], []
+    for index, char in enumerate(text):
+        if char.isalnum():
+            folded.append(char.lower())
+            offsets.append(index)
+    return "".join(folded), offsets
+
+
+def project_goal_clauses(clauses: tuple[GoalClause, ...], goal: str,
+                         *, limits: EvidenceLimits = EvidenceLimits()) -> tuple[GoalClause, ...]:
+    """Project each clause onto the goal, ignoring case, punctuation and spacing.
+
+    A clause is the goal's own words: the returned text is the exact source slice and
+    the spans are located here, never counted by a model. Clauses follow each other over
+    at most a few connector words, so they still attribute the complete goal. A lead-in
+    no clause attributes ("Learn the demonstrated task: ...") is kept as framing rather
+    than demanded of the model.
+    """
+    folded_goal, offsets = _fold_with_offsets(goal)
+    projected, cursor = [], 0
+    for clause in clauses:
+        folded_clause = _fold_with_offsets(clause.text)[0]
+        index = folded_goal.find(folded_clause, cursor) if folded_clause else -1
+        if index < 0:
+            raise ValueError(f"Goal clause {clause.clause_id!r} does not quote the goal in order")
+        if index > cursor:
+            gap = goal[offsets[cursor - 1] + 1:offsets[index]] if cursor else goal[:offsets[index]]
+            if cursor and len(gap.split()) > limits.max_clause_connector_words:
+                raise ValueError(f"Goal clause {clause.clause_id!r} is not a verbatim segment of the goal after the previous clause")
+            if not cursor:
+                projected.append(GoalClause("lead-in", goal[offsets[0]:offsets[index - 1] + 1], kind="framing",
+                    support="unassessed", claim=EvidenceClaim("Goal lead-in no clause attributes", "unknown"),
+                    source_start=offsets[0], source_end=offsets[index - 1] + 1))
+        start, end = offsets[index], offsets[index + len(folded_clause) - 1] + 1
+        cursor = index + len(folded_clause)
+        projected.append(replace(clause, text=goal[start:end], source_start=start, source_end=end))
+    remaining = goal[offsets[cursor]:] if cursor < len(offsets) else ""
+    if folded_goal[cursor:]:
+        raise ValueError(f"Goal clauses must cover the complete goal; {len(remaining.strip())} characters follow the last clause")
+    return tuple(projected)
+
+
+def normalized_intent(intent: TaskIntent, goal: str) -> TaskIntent:
+    """A task intent over a goal speaks the goal's own words with projected clause spans."""
+    if not goal or intent.input_kind != "task":
+        return intent
+    return replace(intent, task_goal=goal, clauses=project_goal_clauses(intent.clauses, goal))
+
+
 def validate_intent(intent: TaskIntent, goal: str, evidence_refs: tuple[str, ...]) -> None:
     if not intent.task_goal or not intent.task_type:
         raise ValueError("Task intent requires a goal and classification (unassessed is valid)")
+    intent = normalized_intent(intent, goal)
     ids = [clause.clause_id for clause in intent.clauses]
     if len(ids) != len(set(ids)) or any(not item for item in ids):
         raise ValueError("Goal clause identifiers must be distinct")
-    cursor = 0
     for clause in intent.clauses:
         if not set(clause.claim.evidence_refs) <= set(evidence_refs):
             raise ValueError("Goal clause references uninspected evidence")
         if not clause.text or not 0 <= clause.source_start <= clause.source_end <= len(goal):
             raise ValueError("Invalid goal clause source span")
-        if goal and intent.input_kind == "task":
-            if clause.source_start != cursor or clause.source_end <= cursor:
-                raise ValueError("Goal clauses must preserve every ordered input clause without gaps")
-            cursor = clause.source_end
-    if intent.input_kind == "task" and goal:
-        if cursor != len(goal) or intent.task_goal != " ".join(clause.text for clause in intent.clauses):
-            raise ValueError("Task goal must preserve the complete ordered clause projection")
     if any(clause.support == "contradicted" for clause in intent.clauses) and not intent.questions:
         raise ValueError("Conflicting goal evidence requires clarification")
     covered = set()
@@ -170,7 +222,8 @@ def validate_intent(intent: TaskIntent, goal: str, evidence_refs: tuple[str, ...
         if not set(node.goal_clause_ids) <= set(ids) or node.kind == "group" and node.goal_clause_ids:
             raise ValueError("Goal clauses must reference descriptive leaves, not groups or unknown clauses")
         covered.update(node.goal_clause_ids)
-    if intent.input_kind == "task" and set(ids) != covered:
+    if intent.input_kind == "task" and goal and {clause.clause_id for clause in intent.clauses
+                                                         if clause.kind == "task"} != covered:
         raise ValueError("Every intended goal clause requires an explicit subtask, including unresolved clauses")
 
 
@@ -252,7 +305,8 @@ class FlowAlignment:
     selected_workcell: str
     compared_workcells: tuple[str, ...]
     matches: tuple[FlowMatch, ...]
-    coverage: tuple[str, ...]
+    # The matched transition ids; derived from matches, never echoed separately by a model.
+    coverage: tuple[str, ...] = ()
     remaining_questions: tuple[str, ...] = ()
     model_revision: str = ""
     policy_revision: str = ""
@@ -310,9 +364,13 @@ def decode_evidence(expected: Any, value: Any, *, limits: EvidenceLimits) -> Any
                 continue
         raise ValueError("Invalid optional evidence value")
     if origin is Literal:
-        if value not in args or not isinstance(value, str):
-            raise ValueError(f"Expected one of {args}")
-        return value
+        if isinstance(value, str):
+            # Spelling variants of a declared value (case, hyphens, spaces) name the same value.
+            folded = value.strip().lower().replace("-", "_").replace(" ", "_")
+            matches = [arg for arg in args if str(arg).lower() == folded]
+            if len(matches) == 1:
+                return matches[0]
+        raise ValueError(f"Expected one of {args}; got {str(value)[:48]!r}")
     if origin is tuple:
         if not isinstance(value, (list, tuple)) or len(value) > limits.max_items:
             raise ValueError("Invalid or oversized evidence collection")
@@ -328,7 +386,13 @@ def decode_evidence(expected: Any, value: Any, *, limits: EvidenceLimits) -> Any
         if set(value).difference(declarations):
             raise ValueError("Unknown evidence fields")
         hints = get_type_hints(expected)
-        decoded = {key: decode_evidence(hints[key], item, limits=limits) for key, item in value.items()}
+        decoded = {}
+        for key, item in value.items():
+            try:
+                decoded[key] = decode_evidence(hints[key], item, limits=limits)
+            except ValueError as exc:
+                # Name the failing field: a repair pass is told where, never the private text.
+                raise ValueError(f"{key}: {exc}") from exc
         try:
             return expected(**decoded)
         except TypeError as exc:

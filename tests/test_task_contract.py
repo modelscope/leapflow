@@ -8,7 +8,7 @@ import pytest
 
 from leapflow.domain.demonstration import (
     EvidenceClaim, EvidenceLimits, GoalClause, IntentCondition, IntentSubtask, SourceInterval,
-    TaskIntent, validate_intent,
+    TaskIntent, parse_evidence, project_goal_clauses, validate_intent,
 )
 from leapflow.domain.task import (
     TASK_SCHEMA, GoalSource, GoalValidation, TaskReference, TaskSource, TaskSpec,
@@ -21,12 +21,16 @@ pytestmark = pytest.mark.component
 
 
 def example_task() -> TaskSpec:
-    clauses = (
-        GoalClause("pick", "Pick up the box,", 0, 16, "supported", EvidenceClaim("Held box", "observed", ("frame",))),
-        GoalClause("display", "display it in the air,", 16, 38, "unassessed", EvidenceClaim("Presentation unobserved", "unknown")),
-        GoalClause("return", "and return it to its initial location.", 38, 75, "unassessed", EvidenceClaim("Initial-location equality unknown", "unknown")),
+    texts = (
+        GoalClause("pick", "Pick up the box,", support="supported", claim=EvidenceClaim("Held box", "observed", ("frame",))),
+        GoalClause("display", "display it in the air,", support="unassessed", claim=EvidenceClaim("Presentation unobserved", "unknown")),
+        GoalClause("return", "and return it to its initial location.", support="unassessed", claim=EvidenceClaim("Initial-location equality unknown", "unknown")),
     )
-    goal = " ".join(clause.text for clause in clauses)
+    goal = " ".join(clause.text for clause in texts)
+    # Clause texts/spans are projected onto the goal's own words; nobody counts offsets.
+    clauses = project_goal_clauses(texts, goal)
+    assert [(clause.source_start, clause.source_end) for clause in clauses] == [(0, 15), (17, 38), (40, 77)]
+    assert [clause.text for clause in clauses] == ["Pick up the box", "display it in the air", "and return it to its initial location"]
     return TaskSpec(TASK_SCHEMA, "task-example", "skill-example", 1, "pick-and-place", goal,
         GoalSource("cli", "intent-1", "task", False), GoalValidation("partial", clauses),
         tuple(TaskSubtask(stage, "task-example", () if index == 0 else (("pick", "display")[index - 1],),
@@ -78,12 +82,12 @@ def test_constructed_contracts_cannot_retain_mutable_nested_collections(change):
         change(example_task()).canonical_bytes()
 
 
-def test_aggregate_budget_is_not_a_per_collection_escape():
-    with pytest.raises(ValueError, match="aggregate"):
-        example_task().canonical_bytes(limits=EvidenceLimits(max_items=8))
+def test_aggregate_budget_counts_nested_records_not_only_collections():
+    task = example_task()
     # Nested goal clauses/claims count too, not just top-level collections.
     with pytest.raises(ValueError, match="aggregate"):
-        example_task().canonical_bytes(limits=EvidenceLimits(max_items=20))
+        task.canonical_bytes(limits=replace(EvidenceLimits(), max_nodes=21))
+    assert task.canonical_bytes(limits=replace(EvidenceLimits(), max_nodes=22)) == task.canonical_bytes()
 
 
 @pytest.mark.parametrize("change", [
@@ -91,7 +95,7 @@ def test_aggregate_budget_is_not_a_per_collection_escape():
     lambda task: replace(task, goal_validation=replace(task.goal_validation,
         clauses=(task.goal_validation.clauses[1], task.goal_validation.clauses[0], task.goal_validation.clauses[2]))),
     lambda task: replace(task, goal_validation=replace(task.goal_validation,
-        clauses=(replace(task.goal_validation.clauses[0], source_end=15), *task.goal_validation.clauses[1:]))),
+        clauses=(replace(task.goal_validation.clauses[0], source_end=14), *task.goal_validation.clauses[1:]))),
     lambda task: replace(task, conditions=(replace(task.conditions[0], text=""), *task.conditions[1:])),
     lambda task: replace(task, conditions=(replace(task.conditions[0], text=task.conditions[1].text), *task.conditions[1:])),
 ])
@@ -145,18 +149,108 @@ def test_missing_or_tampered_companion_never_falls_back_to_markdown():
 
 def test_primary_clause_projection_rejects_dropped_ordered_input():
     task = example_task()
-    original = "x" * 75
+    original = task.task_goal
     intent = TaskIntent("task", task.task_type, task.task_goal, task.goal_validation.clauses,
         subtasks=tuple(IntentSubtask(node.subtask_id, "", node.depends_on, node.kind, node.intent,
             goal_clause_ids=node.goal_clause_ids) for node in task.subtasks))
     validate_intent(intent, original, ("frame",))
     narrowed = replace(intent, clauses=intent.clauses[:1], task_goal=intent.clauses[0].text)
-    with pytest.raises(ValueError, match="complete"):
+    with pytest.raises(ValueError, match="complete goal"):
         validate_intent(narrowed, original, ("frame",))
+    # A clause that does not quote the goal in order is named, never silently re-offset.
+    with pytest.raises(ValueError, match="'display' does not quote the goal"):
+        validate_intent(replace(intent, clauses=(intent.clauses[0], replace(intent.clauses[1], text="show it"),
+            intent.clauses[2])), original, ("frame",))
     learning = replace(intent, input_kind="learning_only", clauses=(), subtasks=())
     validate_intent(learning, "Learn only. Do not execute actions.", ())
     with pytest.raises(ValueError, match="explicit subtask"):
         validate_intent(replace(intent, subtasks=intent.subtasks[:1]), original, ("frame",))
+
+
+def test_clause_projection_keeps_the_goals_own_words_from_a_loose_quote():
+    task = example_task()
+    # A model's quote may differ in case and punctuation; the goal's words are what persist.
+    quoted = tuple(replace(clause, text=clause.text.upper().replace(",", "")) for clause in task.goal_validation.clauses)
+    assert project_goal_clauses(quoted, task.task_goal) == task.goal_validation.clauses
+    with pytest.raises(ValueError, match="does not quote the goal"):
+        project_goal_clauses((replace(quoted[0], text="Pick the box up"), *quoted[1:]), task.task_goal)
+    # Connector words between clauses (", and") are not goal text a clause must quote ...
+    connected = (quoted[0], quoted[1], replace(quoted[2], text="return it to its initial location"))
+    assert [clause.text for clause in project_goal_clauses(connected, task.task_goal)[2:]] == ["return it to its initial location"]
+    # ... but a clause dropped from the middle leaves goal text no clause attributes.
+    with pytest.raises(ValueError, match="not a verbatim segment"):
+        project_goal_clauses((quoted[0], quoted[2]), task.task_goal)
+
+
+def test_unattributed_goal_lead_in_is_kept_as_framing():
+    task = example_task()
+    goal = "Learn the demonstrated task: " + task.task_goal
+    # A model that attributes only the task steps is not asked to also quote the learning instruction.
+    clauses = project_goal_clauses(task.goal_validation.clauses, goal)
+    assert [(clause.clause_id, clause.kind, clause.text) for clause in clauses[:1]] == [
+        ("lead-in", "framing", "Learn the demonstrated task")]
+    assert [clause.text for clause in clauses[1:]] == [clause.text for clause in task.goal_validation.clauses]
+    assert all(goal[clause.source_start:clause.source_end] == clause.text for clause in clauses)
+    intent = TaskIntent("task", task.task_type, goal, clauses,
+        subtasks=tuple(IntentSubtask(node.subtask_id, "", node.depends_on, node.kind, node.intent,
+            goal_clause_ids=node.goal_clause_ids) for node in task.subtasks))
+    validate_intent(intent, goal, ("frame",))
+    framed = replace(task, task_goal=goal, goal_validation=replace(task.goal_validation, clauses=clauses))
+    assert TaskSpec.parse(framed.canonical_bytes()) == framed
+
+
+def test_literal_spelling_variants_name_the_declared_value():
+    clause = {"clause_id": "c", "text": "t", "support": "Supported", "kind": "FRAMING",
+              "claim": {"text": "x", "basis": "unknown"}}
+    assert parse_evidence(GoalClause, clause).support == "supported"
+    assert parse_evidence(GoalClause, clause).kind == "framing"
+    with pytest.raises(ValueError, match="got 'unsupported'"):
+        parse_evidence(GoalClause, {**clause, "support": "unsupported"})
+
+
+def test_learning_only_task_keeps_its_steps_without_dangling_clause_references():
+    from types import SimpleNamespace
+    from leapflow.domain.demonstration import DemonstrationLesson, DemonstrationUnderstanding, evidence_json
+    from leapflow.learning.task_artifact import task_from_media
+
+    interval = SourceInterval(0, 4)
+    lesson = DemonstrationLesson("L1", "Grasp, lift and return the box", SourceInterval(1, 1), (), ("Close the gripper",), ("frame",))
+    # A learning goal ("Learn the demonstrated task: ...") decomposes into steps that still
+    # name the model's clause ids, although a learning intent carries no goal clauses.
+    intent = TaskIntent("learning_only", "unassessed", "Learn the demonstrated task: return the box",
+        subtasks=(IntentSubtask("s1", "", (), "procedure", "Grasp the box", ("L1",), goal_clause_ids=("c1",)),))
+    understanding = DemonstrationUnderstanding("a" * 64, interval, "r1", "A box is returned", (interval,), (), (), (), (lesson,),
+        "learn", "Clear", ("L1",), task_candidates=(EvidenceClaim("Return the box", "observed", ("frame",)),), task_intent=(intent,))
+    frame = SimpleNamespace(evidence_ref="frame", interval=SourceInterval(1, 1), kind="image")
+    retained = SimpleNamespace(artifact=SimpleNamespace(artifact_id="frame", digest="b" * 64), transformations=(),
+                               source_interval=frame.interval, kind="image")
+    record = SimpleNamespace(trajectory_id="media-1", manifest=SimpleNamespace(
+        understanding_json=evidence_json(understanding), goal="", artifacts=(retained,), limitations=(), source_digest="a" * 64))
+    request = SimpleNamespace(views=(frame,), topology=SimpleNamespace(capabilities=()))
+    task = task_from_media(record, request, SimpleNamespace(matches=(), remaining_questions=()),
+                           lesson_ids=("L1",), portable=lambda text: text, skill_id="skill" * 8)
+    assert task.goal_source.input_kind == "learning_only" and task.task_goal == "Return the box"
+    assert [node.goal_clause_ids for node in task.subtasks] == [()]
+    assert any(item.requirement_id == "confirm-intent" for item in task.requirements)
+    assert TaskSpec.parse(task.canonical_bytes()) == task
+
+
+def test_framing_clause_is_attributed_without_an_artificial_subtask():
+    task = example_task()
+    goal = "Learn the demonstrated task: " + task.task_goal
+    framing = GoalClause("framing", "Learn the demonstrated task:", kind="framing", support="unassessed",
+        claim=EvidenceClaim("Learning instruction, not a physical step", "unknown"))
+    clauses = project_goal_clauses((framing, *task.goal_validation.clauses), goal)
+    intent = TaskIntent("task", task.task_type, " ".join(clause.text for clause in clauses), clauses,
+        subtasks=tuple(IntentSubtask(node.subtask_id, "", node.depends_on, node.kind, node.intent,
+            goal_clause_ids=node.goal_clause_ids) for node in task.subtasks))
+    validate_intent(intent, goal, ("frame",))
+    # The same text claimed as a task clause is an intended step and needs its subtask.
+    with pytest.raises(ValueError, match="explicit subtask"):
+        validate_intent(replace(intent, clauses=(replace(framing, kind="task"), *clauses[1:])), goal, ("frame",))
+    framed = replace(task, task_goal=goal,
+        goal_validation=replace(task.goal_validation, clauses=clauses))
+    assert TaskSpec.parse(framed.canonical_bytes()) == framed
 
 
 @pytest.mark.parametrize("invalid", ["observed_bridge", "missing_endpoint", "overlap"])

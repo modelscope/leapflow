@@ -423,18 +423,23 @@ async def test_fixture_invalid_assertions_never_reach_endpoint(tmp_path, expecte
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope,allow,code", [
-    ("recorded", True, "model_privacy_unknown"), ("synthetic", False, "permission_denied"),
+    # An undeclared locality is disclosed in the consent; the user's answer decides.
+    ("recorded", True, None), ("recorded", False, "permission_denied"), ("synthetic", False, "permission_denied"),
 ])
 async def test_fixture_privacy_and_denial_are_terminal(tmp_path, scope, allow, code):
     owner, _, _, _, requests = compose({"selected_id": "a", "rationale": "eligible"})
-    gate = ApprovalOrchestrator(Human(allow=allow))
+    human = Human(allow=allow)
+    gate = ApprovalOrchestrator(human)
     token = set_tool_context(ToolExecutionContext.from_strings(
         workspace_root=str(tmp_path), session_id="s", orchestrator=gate))
     try:
         result = await check_fixture(owner, "specialist", fixture(tmp_path / "case.json", scope=scope))
-        assert result["failure_code"] == code, result
-        assert not requests and not owner._handles
-        if not allow:
+        assert result["ok"] is (code is None), result
+        assert bool(requests) is (code is None) and not owner._handles
+        if code is None:
+            assert "locality undeclared" in human.requests[-1].display["summary"]
+        else:
+            assert result["failure_code"] == code
             assert "User denied" in result["error"]
     finally:
         reset_tool_context(token)

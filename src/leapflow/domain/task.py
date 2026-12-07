@@ -10,6 +10,7 @@ from typing import Any, Literal
 from leapflow.domain.demonstration import (
     DemonstrationTransition, EvidenceClaim, EvidenceLimits, GoalClause,
     IntentCondition, SourceInterval, _validate_transition_coverage, evidence_json, parse_evidence,
+    project_goal_clauses,
 )
 
 TASK_SCHEMA = "leapflow.task.v1"
@@ -180,7 +181,7 @@ def validate_task(task: TaskSpec, *, limits: EvidenceLimits = EvidenceLimits()) 
     # Round-trip strict decoding also bounds every string/collection, including constructed values.
     if parse_evidence(TaskSpec, evidence_json(task), limits=limits) != task:
         raise ValueError("Task requires immutable typed collections")
-    if _node_count(task) - 1 > limits.max_items:
+    if _node_count(task) - 1 > limits.max_nodes:
         raise ValueError("Task aggregate node budget exceeded; retain evidence and simplify through review")
     nodes = _identifiers(task.subtasks, "subtask_id")
     if task.task_id in nodes or not nodes:
@@ -190,20 +191,17 @@ def validate_task(task: TaskSpec, *, limits: EvidenceLimits = EvidenceLimits()) 
     inputs = _identifiers(task.inputs, "name")
     _identifiers(task.requirements, "requirement_id")
     _identifiers(task.goal_validation.clauses, "clause_id")
-    statuses = {item.support for item in task.goal_validation.clauses}
+    statuses = {item.support for item in task.goal_validation.clauses if item.kind == "task"}
     expected = ("contradicted" if "contradicted" in statuses else "supported" if statuses == {"supported"}
                 else "partial" if statuses - {"unassessed"} else "unassessed")
     if task.goal_validation.status != expected:
         raise ValueError("Goal validation status differs from clause evidence")
     if expected == "contradicted" and not task.goal_validation.questions:
         raise ValueError("Conflicting goal requires clarification")
+    # A task goal is attributed only by its own exact words: re-projecting the stored
+    # clauses must reproduce them, which pins texts, spans and coverage together.
     if task.goal_source.input_kind == "task" and task.goal_validation.clauses:
-        cursor = 0
-        for clause in task.goal_validation.clauses:
-            if clause.source_start != cursor:
-                raise ValueError("Goal clauses must preserve contiguous ordered input spans")
-            cursor = clause.source_end
-        if task.task_goal != " ".join(clause.text for clause in task.goal_validation.clauses):
+        if project_goal_clauses(task.goal_validation.clauses, task.task_goal, limits=limits) != task.goal_validation.clauses:
             raise ValueError("Task goal differs from the complete ordered clause projection")
     for clause in task.goal_validation.clauses:
         if not clause.text or clause.source_start < 0 or clause.source_end <= clause.source_start:
@@ -242,7 +240,7 @@ def validate_task(task: TaskSpec, *, limits: EvidenceLimits = EvidenceLimits()) 
         if not condition.text or condition.role_id and condition.role_id not in roles:
             raise ValueError("Missing task condition or unknown subject role")
     _validate_hierarchy(task, nodes, conditions, inputs, transitions, refs)
-    clause_ids = {item.clause_id for item in task.goal_validation.clauses}
+    clause_ids = {item.clause_id for item in task.goal_validation.clauses if item.kind == "task"}
     covered = {ref for node in task.subtasks for ref in node.goal_clause_ids}
     if covered and covered != clause_ids:
         raise ValueError("Task decomposition must preserve every intended clause")

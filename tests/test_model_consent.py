@@ -300,8 +300,8 @@ async def test_revoke_via_cli_and_slash_refreshes_running_gate_and_preserves_oth
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("location,choice", [
-    ("unknown", ApprovalDecision.ALLOW_ALWAYS), ("local", ApprovalDecision.DENY),
-    ("local", ApprovalDecision.CANCEL_WORKFLOW),
+    ("local", ApprovalDecision.DENY), ("local", ApprovalDecision.CANCEL_WORKFLOW),
+    ("unknown", ApprovalDecision.DENY),
 ])
 async def test_unknown_or_denied_owned_evidence_never_reads_or_sends(settings, tmp_path, monkeypatch, location, choice):
     owner, registry, _, _, sent = compose(RESULT, processing_location=location)
@@ -314,8 +314,25 @@ async def test_unknown_or_denied_owned_evidence_never_reads_or_sends(settings, t
     try:
         result = await query(registry, persistent_gate(settings, human), tmp_path, "a", {"image": image.entry_id})
         assert not result["ok"] and not read and not sent
-        if location == "unknown":
-            assert result["failure_code"] == "model_privacy_unknown" and not human.requests
+        assert result["failure_code"] == "permission_denied" and len(human.requests) == 1
+    finally:
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_undeclared_locality_is_disclosed_in_the_consent_and_the_user_decides(settings, tmp_path):
+    owner, registry, _, _, sent = compose(RESULT, processing_location="unknown")
+    registry.bind_runtime(settings=settings)
+    cache = CacheManager(settings.profile_layout.cache, profile_id=settings.profile)
+    image = session_artifact(cache, tmp_path, "a", "image.jpg", IMAGE)
+    human = ChoosingHuman(ApprovalDecision.ALLOW_ONCE)
+    try:
+        result = await query(registry, persistent_gate(settings, human), tmp_path, "a", {"image": image.entry_id})
+        assert result["ok"] and len(sent) == 1 and len(human.requests) == 1
+        request = human.requests[0]
+        assert "locality undeclared" in request.display["summary"]
+        assert request.risk.level == RiskLevel.HIGH and "allow_always" not in request.choices
+        assert request.risk.reasons == ("sensitive_network_disclosure",)
     finally:
         await owner.aclose()
 

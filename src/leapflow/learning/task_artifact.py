@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import fields, is_dataclass, replace
 from typing import Any, Callable, Literal, Protocol, get_origin, get_type_hints, runtime_checkable
 
@@ -20,6 +21,7 @@ from leapflow.domain.task import (
 from leapflow.learning.document import (
     ParameterDoc, SkillDocument, canonical_metadata, leapflow_metadata,
 )
+from leapflow.llm.services.protocol import canonical
 
 
 @runtime_checkable
@@ -90,11 +92,24 @@ def task_from_media(record: Any, request: Any, alignment: Any, *, lesson_ids: tu
     statuses = {item.support for item in clauses}
     status = "contradicted" if "contradicted" in statuses else "supported" if statuses == {"supported"} else "partial" if statuses - {"unassessed"} else "unassessed"
     task_id = "task-" + hashlib.sha256(skill_id.encode()).hexdigest()
-    inputs = tuple(TaskInput(f"role_{index}", "selector", portable(role.description))
+    # A markdown parameter is one identifier word with a single-line description; the
+    # model's prose names stay readable as descriptions, never as identifiers that cannot round-trip.
+    inputs = tuple(TaskInput(f"role_{index}", "selector", " ".join(portable(role.description).split()))
                    for index, role in enumerate(understanding.roles, 1))
     extra = tuple(dict.fromkeys(intent.required_runtime_inputs if intent else ()))
-    inputs += tuple(TaskInput(name, "requirement", "Resolve from user requirements and current declared capabilities")
-                    for name in extra if name not in {item.name for item in inputs})
+    input_names: dict[str, str] = {}
+    for name in extra:
+        if name in {item.name for item in inputs}:
+            input_names[name] = name
+            continue
+        base, suffix = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "input", 1
+        while (base if suffix == 1 else f"{base}-{suffix}") in {*input_names.values(), *(item.name for item in inputs)}:
+            suffix += 1
+        input_names[name] = base if suffix == 1 else f"{base}-{suffix}"
+    inputs += tuple(TaskInput(input_names[name], "requirement", " ".join(portable(name).split())
+                     or "Resolve from user requirements and current declared capabilities")
+                    for name in extra if input_names[name] not in {item.name for item in inputs})
+    known_inputs = {item.name for item in inputs}
     roles = tuple(TaskRole(role_map[role.role_id], portable(role.description), alias, inputs[index].name)
                   for index, role in enumerate(understanding.roles))
     conditions = tuple(replace(item, role_id=role_map.get(item.role_id, item.role_id), text=portable(item.text))
@@ -107,6 +122,9 @@ def task_from_media(record: Any, request: Any, alignment: Any, *, lesson_ids: tu
         f"lesson-{index}", "", (), lesson.kind, portable(lesson.description), (lesson.lesson_id,))
         for index, lesson in enumerate(selected, 1) if lesson.kind != "constraint")
     lesson_map = {item.lesson_id: item for item in selected}
+    # Only a task intent carries its goal clauses; a learning-only decomposition keeps its steps,
+    # never dangling references to clauses the task does not attribute.
+    carried_clauses = {clause.clause_id for clause in clauses}
     subtasks = []
     for node in leaves:
         if not set(node.lesson_ids) <= lesson_map.keys():
@@ -115,9 +133,9 @@ def task_from_media(record: Any, request: Any, alignment: Any, *, lesson_ids: tu
         subtasks.append(TaskSubtask(node.subtask_id, node.parent_id or task_id, node.depends_on,
             node.kind, portable(node.intent), tuple(portable(step) for lesson in lessons for step in lesson.procedure),
             tuple(dict.fromkeys(transition_map[ref] for lesson in lessons for ref in lesson.transition_ids)),
-            node.checkpoint_ids, node.required_inputs,
+            node.checkpoint_ids, tuple(input_names.get(ref, ref) for ref in node.required_inputs if input_names.get(ref, ref) in known_inputs),
             _reference_ids(tuple(ref for lesson in lessons for ref in lesson.evidence_refs), ref_map),
-            node.goal_clause_ids))
+            tuple(ref for ref in node.goal_clause_ids if ref in carried_clauses)))
     if not subtasks:
         subtasks.append(TaskSubtask("observe", task_id, (), "observation", portable(goal)))
     requirements = [TaskRequirement(f"constraint-{index}", portable(lesson.description), "constraint", "none",
@@ -148,6 +166,18 @@ def task_from_media(record: Any, request: Any, alignment: Any, *, lesson_ids: tu
     return task
 
 
+# The fields of a capability declaration that a published task quotes; the full argument schema and
+# dispatch policy stay in the live catalog, which execution must re-resolve anyway.
+_DECLARED_CONTRACT_KEYS = ("card", "requires", "effect", "leased", "motion_allowed", "consent", "region", "provides", "provides_when")
+
+
+def _declared_contract(declaration_json: str, portable: Callable[[str], str]) -> str:
+    """Persist only the contract the projection consumes, within the task's text bound."""
+    declared = json.loads(declaration_json)
+    return canonical({key: portable(declared[key]) if isinstance(declared[key], str) else declared[key]
+                      for key in _DECLARED_CONTRACT_KEYS if declared.get(key) is not None})
+
+
 def _capability_advice(request: Any, alignment: Any, selected_transitions: set[str],
                        transition_map: dict[str, str], portable: Callable[[str], str]) -> tuple[CapabilityAdvice, ...]:
     capabilities = {item.reference: item for item in request.topology.capabilities}
@@ -155,7 +185,7 @@ def _capability_advice(request: Any, alignment: Any, selected_transitions: set[s
         tuple(portable(capabilities[ref].tool_id + (" / " + capabilities[ref].skill_id + "@" +
               str(json.loads(capabilities[ref].declaration_json).get("version", "unknown"))
               if capabilities[ref].skill_id else "")) for ref in match.capability_chain),
-        tuple(portable(capabilities[ref].declaration_json)
+        tuple(_declared_contract(capabilities[ref].declaration_json, portable)
               for ref in dict.fromkeys((*match.capability_chain, *match.required_observations))),
         tuple(portable(value) for value in match.expected_conditions),
         tuple(portable(value) for value in (*match.adaptations, *match.unresolved_requirements)),
@@ -284,9 +314,7 @@ def project_task(doc: SkillDocument, task: TaskSpec) -> SkillDocument:
         guidance.extend(f"Unresolved runtime requirement for {label}: " + text for text in advice.gaps)
         for declaration in advice.declarations:
             declared = json.loads(declaration)
-            restrictions = {key: declared[key] for key in (
-                "requires", "effect", "leased", "motion_allowed", "consent", "region", "provides", "provides_when")
-                if declared.get(key) is not None}
+            restrictions = {key: declared[key] for key in _DECLARED_CONTRACT_KEYS[1:] if declared.get(key) is not None}
             guidance.append(f"Declared contract for {label}: " + json.dumps(restrictions, ensure_ascii=False, sort_keys=True)
                             + ". Advisory only; recheck current applicability and governance.")
     return replace(doc, description=task.task_goal, goal=task.task_goal, metadata=metadata,

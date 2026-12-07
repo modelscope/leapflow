@@ -235,9 +235,6 @@ class JsonCodec:
         media = body.pop("_media", [])
         if not isinstance(media, list):
             raise ValueError("media must be an ordered list")
-        if media and spec.processing_location == "unknown":
-            raise ServiceError("Declare and authorize the actual media processing location first",
-                               service_id=spec.service_id, code="model_privacy_unknown", category="security")
         kinds = [media_kind(item.get("media_type")) if isinstance(item, Mapping) else "" for item in media]
         for kind in ("image", "video"):
             refusal = media_capacity_error(spec, kind, kinds.count(kind))
