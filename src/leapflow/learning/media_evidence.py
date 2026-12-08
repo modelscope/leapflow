@@ -290,7 +290,7 @@ class OwnedMediaEvidence:
             if not isinstance(old_provenance, dict) or not isinstance(provenance, dict):
                 raise ValueError("Model provenance must be a bounded object")
             if any(key in old_provenance and old_provenance[key] != provenance.get(key)
-                   for key in ("novelty_basis", "prior_understanding_digest")):
+                   for key in ("novelty_basis", "prior_understanding_digest", "clarification_basis")):
                 raise ValueError("Novelty refinement cannot replace its retained historical lineage")
         except (TypeError, ValueError) as exc:
             raise MediaSourceError("evidence_changed", "Model provenance/novelty lineage is invalid or changed") from exc
@@ -555,7 +555,10 @@ class OwnedMediaEvidence:
         views = tuple(item for item in previous.manifest.artifacts if item.kind == kind)
         byte_cap = self.limits.max_frame_bytes if kind == "image" else self.limits.max_clip_bytes
         count_cap = self.limits.max_frames if kind == "image" else 4
-        if (len(content) > byte_cap or len(views) >= count_cap
+        # A display derivative of a retained instant is not another decoded frame.
+        # All derivative bytes still share the unchanged retained byte envelope.
+        count = len({item.source_interval for item in views} | {interval}) if kind == "image" else len(views) + 1
+        if (len(content) > byte_cap or count > count_cap
                 or sum(item.artifact.size_bytes for item in views) + len(content) > byte_cap * count_cap
                 or (kind == "video" and interval.end_s - interval.start_s > self.limits.max_clip_s)
                 or any(item.label == label for item in previous.manifest.artifacts)):

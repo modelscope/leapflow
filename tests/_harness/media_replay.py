@@ -124,6 +124,20 @@ def bind_media_response(proxy: CassetteProxy, raw_requests: list[dict]) -> None:
         for choice in decoded.get("choices", []):
             for call in choice.get("message", {}).get("tool_calls", []):
                 function = call.get("function", {})
+                if function.get("name") in ("plugin_generate", "plugin_install"):
+                    args = json.loads(function["arguments"])
+                    if args.get("proposal_id") == "CURRENT_PROPOSAL":
+                        proposals = {result["lifecycle_proposal_id"]
+                            for message in payload.get("messages", [])
+                            for result in _message_results(message)
+                            if isinstance(result, dict) and result.get("ok")
+                            and result.get("action") == "propose" and result.get("lifecycle_proposal_id")}
+                        if len(proposals) != 1:
+                            raise ValueError("current prompt contains no unique owned acquisition proposal")
+                        args["proposal_id"] = proposals.pop()
+                        function["arguments"] = json.dumps(args)
+                        changed = True
+                    continue
                 if function.get("name") not in ("model_query", "learn_from_media"):
                     continue
                 args = json.loads(function["arguments"])
@@ -151,6 +165,36 @@ def bind_media_response(proxy: CassetteProxy, raw_requests: list[dict]) -> None:
         return replace(response, body=json.dumps(decoded).encode()) if changed else response
 
     proxy.handle_chat = respond
+
+
+def structured_input(blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Read the structured input and its separately rendered instruction from actual wire blocks."""
+    if not blocks or blocks[0].get("type") != "text":
+        raise ValueError("request symbols require exactly one structured task text block")
+    request = json.loads(blocks[0]["text"])
+    if not isinstance(request, dict):
+        raise ValueError("request symbols require exactly one structured task text block")
+    instructions = []
+    for item in blocks[1:]:
+        if item.get("type") != "text":
+            continue
+        text = item["text"]
+        if text.startswith("Task instruction:\n"):
+            instructions.append(text.removeprefix("Task instruction:\n"))
+            continue
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            continue  # Captions and repair feedback are not structured task input.
+        if isinstance(parsed, dict):
+            raise ValueError("request symbols require exactly one structured task text block")
+    if len(instructions) > 1:
+        raise ValueError("request symbols require exactly one structured task text block and at most one instruction")
+    if instructions:
+        if "instruction" in request:
+            raise ValueError("task instruction must be rendered exactly once")
+        request = {**request, "instruction": instructions[0]}
+    return request
 
 
 def bind_request_symbols(payload: dict[str, Any], response: CassetteResponse) -> CassetteResponse:
@@ -197,10 +241,7 @@ def bind_request_symbols(payload: dict[str, Any], response: CassetteResponse) ->
     else:
         if not isinstance(blocks, list):
             raise ValueError("request symbols require the current structured multimodal user input")
-        texts = [item["text"] for item in blocks if item.get("type") == "text"]
-        if len(texts) != 1:
-            raise ValueError("request symbols require exactly one structured task text block")
-        request = json.loads(texts[0])
+        request = structured_input(blocks)
 
     def resolve(value: Any) -> Any:
         if isinstance(value, dict):
@@ -214,8 +255,17 @@ def bind_request_symbols(payload: dict[str, Any], response: CassetteResponse) ->
             raise ValueError("request symbols require an absolute JSON pointer")
         current: Any = request
         try:
-            for part in pointer[1:].split("/"):
+            parts = pointer[1:].split("/")
+            for index, part in enumerate(parts):
                 part = part.replace("~1", "/").replace("~0", "~")
+                if isinstance(current, list) and ":" in part:
+                    # Offline metadata echoes may select a request-local view slice;
+                    # semantic judgments stay fixed as request capacity changes.
+                    start, stop = part.split(":")
+                    selected = current[slice(int(start) if start else None, int(stop) if stop else None)]
+                    for key in parts[index + 1:]:
+                        selected = [item[key.replace("~1", "/").replace("~0", "~")] for item in selected]
+                    return deepcopy(selected)
                 if part == "instruction_json":
                     current = json.loads(current["instruction"].rsplit("\n", 1)[-1])
                 else:

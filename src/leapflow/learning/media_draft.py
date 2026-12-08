@@ -17,6 +17,7 @@ from typing import Any, Awaitable, Callable, Mapping, Protocol, runtime_checkabl
 from leapflow.domain.demonstration import (
     DemonstrationTransition, DemonstrationUnderstanding, FlowAlignment, FlowMatch, parse_evidence,
 )
+from leapflow.domain.events import RecordScope
 from leapflow.domain.skill_types import DistillationCandidate
 from leapflow.domain.task import TaskSpec
 from leapflow.learning.doc_generator import DocGenContext, SkillDocGenerator
@@ -334,6 +335,27 @@ class MediaDraftPublisher:
         if self._consent is not None:
             await self._consent()
 
+    async def owns_publication(self, doc: SkillDocument, *, scope: RecordScope) -> bool:
+        """Only an exact durable publication receipt can establish an unchanged repeat."""
+        provenance = leapflow_metadata(doc.metadata).get("provenance", {})
+        identities = {doc.source_trajectory_id, provenance.get("trajectory_id", "")}
+        identities.update(item.get("trajectory_id", "") for item in provenance.get("sources", ()))
+        for identity in sorted(identities - {""}):
+            try:
+                record = await self.evidence.load(identity, scope=scope)
+            except MediaSourceError as exc:
+                if exc.failure.failure_code != "evidence_unavailable":
+                    raise
+                continue
+            result = json.loads(record.manifest.result_json or "{}")
+            receipts = [result.get("skill"), result.get("publication", {}).get("skill")]
+            collection = json.loads(record.manifest.collections_json or "{}").get(provenance.get("collection_id"), {})
+            receipts.extend((collection.get("result", {}).get("skill"), collection.get("publication", {}).get("skill")))
+            for skill in receipts:
+                if skill and skill["name"] == doc.name and await self._retained_valid(skill):
+                    return True
+        return False
+
     async def _propose_contribution(self, record: MediaCheckpoint, *, skill_name: str) -> tuple[MediaCheckpoint, dict[str, Any]]:
         """Checkpoint an owned, exact-base proposal before publishing to the review queue."""
         from leapflow.storage.skill_library import SkillUpdateSuggestion
@@ -496,7 +518,7 @@ class MediaDraftPublisher:
             portable=_portable_text(record, request, alignment), skill_id=skill_id)
         # A procedural correction does not redefine the reviewed skill's intent.
         # Changed goal attribution remains unassessed unless it maps to that intent.
-        if task.task_goal != current.goal:
+        if current.goal and task.task_goal != current.goal:
             raise MediaSourceError("intent_unassessed", "The correction does not establish the reviewed skill intent")
         task = replace(task, revision=revision,
             task_type=base_task.task_type if base_task else task.task_type,
@@ -554,7 +576,7 @@ class MediaDraftPublisher:
             preview.update(status="draft_saved" if valid else "artifact_changed_or_unavailable", skill=previous["skill"],
                 semantic_completeness=previous.get("semantic_completeness", "partial") if valid else "partial",
                 ordered_stages=previous.get("ordered_stages", []) if valid else [],
-                readiness="requires_fresh_supervised_grounding" if valid else "review_required")
+                readiness=preview.get("readiness", "requires_fresh_supervised_grounding") if valid else "review_required")
         elif branch != "draft_ready":
             preview["status"] = branch if branch != "unassessed" else "evidence_retained_unassessed"
         elif not single_source:
@@ -614,7 +636,8 @@ class MediaDraftPublisher:
             # An explicit re-learn supersedes an archive of the earlier content.
             await _settle_io(note_publication, str(skill["name"]))
         task = validate_pair(doc, task_text.encode())
-        preview.update(status="draft_saved", skill=skill, readiness="requires_fresh_supervised_grounding",
+        preview.update(status="draft_saved", skill=skill,
+            readiness=preview.get("readiness", "requires_fresh_supervised_grounding"),
             semantic_completeness=self._completeness(task),
             ordered_stages=self._stages(task),
             next_step=f"Learned /{doc.name}. Execution requires current grounding and a concrete approved plan.")
@@ -622,9 +645,21 @@ class MediaDraftPublisher:
 
     @staticmethod
     def _completeness(task: TaskSpec | None) -> str:
-        return "complete" if task and task.goal_validation.status == "supported" and all(
+        # An absent execution goal cannot grade the historical procedure. Its
+        # confirmation requirement and questions remain intact for execution.
+        goal_complete = task and (
+            task.goal_source.input_kind != "task" and not task.goal_validation.clauses
+            or task.goal_validation.status == "supported" and not task.goal_validation.questions)
+        return "complete" if goal_complete and all(
             node.procedure for node in task.subtasks if node.kind in {"procedure", "recovery"}) and not any(
-            "Temporal reinspection incomplete" in limitation for source in task.sources for limitation in source.limitations) else "partial"
+            limitation.startswith(("Temporal reinspection incomplete", "Temporal state comparison incomplete"))
+            for source in task.sources for limitation in source.limitations
+        ) and not any(
+            item.requirement_id in {"gap-shared-stages", "gap-unassigned-transitions"} for item in task.requirements
+        ) and not any(item.transition.action.basis == "unknown" and any(
+            item.transition.transition_id in node.transition_ids for node in task.subtasks
+            if node.kind in {"procedure", "recovery"}) for item in task.reference_trajectory.transitions
+        ) and all(node.procedure or node.evidence_refs for node in task.subtasks if node.kind != "group") else "partial"
 
     @staticmethod
     def _stages(task: TaskSpec | None) -> list[dict[str, Any]]:
@@ -683,11 +718,15 @@ class MediaDraftPublisher:
         preview = {"trajectory_id": anchor.trajectory_id, "collection_id": key,
             "sources": [assessment_preview(record) for record in records], "assessment": asdict(composition),
             "unknowns": list(composition.unknowns), "next_questions": list(composition.next_questions)}
+        if any(source.get("readiness") == "alignment_unassessed" for source in preview["sources"]):
+            preview["readiness"] = "alignment_unassessed"
         previous = entry.get("result", {})
         if previous.get("skill"):
             valid = await self._retained_valid(previous["skill"])
             preview.update(status="draft_saved" if valid else "artifact_changed_or_unavailable", skill=previous["skill"],
-                readiness="requires_fresh_supervised_grounding" if valid else "review_required")
+                semantic_completeness=previous.get("semantic_completeness", "partial") if valid else "partial",
+                ordered_stages=previous.get("ordered_stages", []) if valid else [],
+                readiness=preview.get("readiness", "requires_fresh_supervised_grounding") if valid else "review_required")
         elif entry.get("publication"):
             publication = entry["publication"]
             preview = await self._publish(SkillDocParser().parse(publication["document"]), publication["skill"], preview, publication.get("task"))
@@ -768,10 +807,15 @@ def render_media_result(result: dict[str, Any], *, nested: bool = False) -> str:
             lines.extend("   " + step for step in stage.get("steps", ()))
         if item.get("semantic_completeness"):
             lines.append("Understanding: " + item["semantic_completeness"])
-        if item.get("status") not in {"draft_saved", "correction_accepted", "reinforcement_noop"}:
-            if item.get("next_questions"):
-                lines.append("**Please clarify**")
-            for index, value in enumerate(item.get("next_questions", ()), 1):
+        warnings = tuple(dict.fromkeys((*item.get("limitations", ()), *item.get("unknowns", ()),
+            *assessment.get("details", {}).get("unknowns", ()))))
+        if warnings:
+            lines.append("**Limitations**\n\n" + "\n".join("- " + str(value) for value in warnings[:8]))
+            if len(warnings) > 8:
+                lines.append(f"{len(warnings) - 8} additional limitations are retained with the evidence.")
+        if item.get("status") != "reinforcement_noop" and item.get("next_questions"):
+            lines.append("**Open questions (draft retained)**" if item.get("skill") else "**Please clarify**")
+            for index, value in enumerate(item["next_questions"], 1):
                 parts = str(value).strip().splitlines()
                 if parts:
                     question = f"{index}. {parts[0]}"

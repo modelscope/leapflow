@@ -26,7 +26,7 @@ from leapflow.learning.doc_generator import SkillDocGenerator
 from leapflow.learning.document import SkillDocument, SkillDocParser, leapflow_metadata
 from leapflow.learning.flow_alignment import ALIGNMENT_TASK, AlignmentTopology, DemonstrationAlignmentContract, FlowAligner
 from leapflow.learning.learnability import LearnabilityDecision
-from leapflow.learning.media_analysis import GovernedDemonstrationAnalyzer, MediaAnalysisBudget, temporary_media
+from leapflow.learning.media_analysis import GovernedDemonstrationAnalyzer, MediaAnalysisBudget, advisory_analysis_failure, temporary_media
 from leapflow.learning.media_contract import COMPOSITION_TASK, UNDERSTANDING_TASK, ComparedSkillEvidence
 from leapflow.learning.media_draft import MediaDocumentStore, MediaDraftPublisher, assessment_preview
 from leapflow.learning.media_evidence import MediaCheckpoint, MediaEvidenceRepository, _settle_task, invalidate_alignment
@@ -98,6 +98,8 @@ class FiniteMediaImporter:
             self._primary_operation = operation
             return {task: operation.handle(task) for task in (UNDERSTANDING_TASK, COMPOSITION_TASK, ALIGNMENT_TASK)}, ""
         except ServiceError as exc:
+            if not advisory_analysis_failure(exc):
+                raise
             return {}, str(exc)
 
     async def _check_consent(self) -> None:
@@ -134,7 +136,9 @@ class FiniteMediaImporter:
                          if "media_goal_digest" in owned else owned.get("media_goal") == goal)
                     and all(item.get("analysis_revision") == revision for item in sources)
                     and self._source_basis(sources) == source_basis)
-        target = selected if selected is not None and (skill_name or not own_import(selected)) else None
+        owned_names = {doc.name for doc in documents if own_import(doc)
+                       and await self._publisher.owns_publication(doc, scope=scope)}
+        target = selected if selected is not None and selected.name not in owned_names else None
         # Before visual understanding, only an explicit goal can guide recall.
         # Afterwards include actual task/lesson meaning, not source names or actors.
         query = goal
@@ -143,7 +147,7 @@ class FiniteMediaImporter:
                 *(text for lesson in understanding.lessons for text in (
                     lesson.description, *lesson.procedure, *lesson.preconditions, *lesson.postconditions))))
         ordered = ([target] if target else []) + rank_skill_documents(query,
-            [doc for doc in documents if doc is not target and not own_import(doc)])
+            [doc for doc in documents if doc is not target and doc.name not in owned_names])
         compared = []
         for doc in ordered:
             if len(compared) >= self.limits.max_compared_skills:
@@ -192,6 +196,12 @@ class FiniteMediaImporter:
             except TimeoutError:
                 raise MediaSourceError("source_timeout", "Source acquisition exceeded its active-work deadline", category="retrieval") from None
         self._validate_acquired(media, source=source, scope=scope, remaining_bytes=remaining_bytes)
+        if source.kind == "retained":
+            # The owned CAS read rechecks the exact bytes. Probe/decode validation already
+            # belongs to this immutable source; a new goal is not a new video.
+            metadata = previous.manifest.metadata
+            interval = metadata.interval(media.interval, replace(self.limits, max_duration_s=remaining_duration))
+            return replace(media, interval=interval), metadata
         async with temporary_media(self.cache, media.content, scope=scope, limits=self.limits,
                 suffix=".mp4", metadata={"kind": "source", "historical": True}, budget=acquisition) as temporary:
             metadata = await self.decoder.probe(Path(temporary.path), limits=self.limits, budget=acquisition)
@@ -275,8 +285,8 @@ class FiniteMediaImporter:
                                     for media, _ in resolved])
         acquired = []
         for source, (media, metadata) in zip(parsed, resolved):
-            previous = await self.evidence.load(source.locator, scope=scope) if source.kind == "retained" and handle is None else None
-            if (previous is not None and previous.manifest.goal == goal
+            previous = await self.evidence.load(source.locator, scope=scope) if source.kind == "retained" else None
+            if (previous is not None and handle is None and previous.manifest.goal == goal
                     and previous.manifest.source_interval == media.interval):
                 # Unavailable current models do not erase the caller-selected historical
                 # checkpoint or silently create a replacement analysis of the same input.
@@ -293,6 +303,30 @@ class FiniteMediaImporter:
             else:
                 record, compared = await self._admit(media, metadata, source_basis=basis, goal=goal, skill_name=skill_name,
                                                      handle=handle, records=records, claims=claims)
+                provenance = json.loads(record.manifest.model_provenance_json or "{}")
+                if (previous is not None
+                        and previous.manifest.source_interval == record.manifest.source_interval
+                        and previous.manifest.analysis_revision == record.manifest.analysis_revision
+                        and previous.manifest.understanding_json and not record.manifest.understanding_json
+                        and not (provenance.get("clarification_basis") or provenance.get("novelty_basis"))):
+                    inspected = json.loads(previous.manifest.model_provenance_json or "{}").get("inspected_views", ())
+                    labels = {view["label"] for view in inspected}
+                    if labels:
+                        baseline = parse_evidence(DemonstrationUnderstanding, previous.manifest.understanding_json)
+                        lineage = {"trajectory_id": previous.trajectory_id,
+                            "understanding_digest": baseline.content_digest()}
+                        basis_kind = "clarification_basis" if previous.manifest.goal != goal else "novelty_basis"
+                        if basis_kind == "novelty_basis":
+                            lineage.update(manifest_digest=previous.manifest_ref.artifact_id,
+                                compared_skill_refs=list(previous.manifest.compared_skill_refs))
+                        provenance = {**provenance, basis_kind: lineage, "inspected_views": inspected}
+                        record = await self.evidence.checkpoint(record, replace(record.manifest,
+                            artifacts=tuple(item for item in previous.manifest.artifacts
+                                            if item.kind == "source" or item.label in labels),
+                            model_provenance_json=canonical(provenance),
+                            limitations=previous.manifest.limitations), stage="materialized")
+                        records[next(index for index, item in enumerate(records)
+                                     if item.trajectory_id == record.trajectory_id)] = record
             if all(item.trajectory_id != record.trajectory_id for item, _ in acquired):
                 acquired.append((record, compared))
         if failure:
@@ -354,8 +388,17 @@ class FiniteMediaImporter:
             current = await self.evidence.checkpoint(current, replace(current.manifest, artifacts=macro,
                 model_provenance_json=canonical(provenance)), stage="materialized")
             records[index] = current
-        current, _ = await self.analyzer.assess(current, handle=handle, budget=budget, compared_skills=compared,
-                                               prior_understanding=(understanding,))
+        try:
+            current, _ = await self.analyzer.assess(current, handle=handle, budget=budget, compared_skills=compared,
+                                                   prior_understanding=(understanding,))
+        except (MediaSourceError, ServiceError, TimeoutError, OSError, ValueError) as exc:
+            if not advisory_analysis_failure(exc):
+                raise
+            logger.warning("Novelty comparison remains unassessed; historical basis retained", exc_info=True)
+            current = await self.evidence.load(current.trajectory_id, scope=manifest.scope)
+            current = await self.evidence.checkpoint(current, replace(current.manifest,
+                limitations=tuple(dict.fromkeys((*current.manifest.limitations,
+                    "Novelty comparison unavailable; retry the retained evidence before publishing a duplicate")))), stage="comparison_unassessed")
         records[index] = current
         return current
 
@@ -366,10 +409,9 @@ class FiniteMediaImporter:
         except (MediaSourceError, ServiceError, TimeoutError, OSError, ValueError) as exc:
             current = await self.evidence.load(record.trajectory_id, scope=record.manifest.scope)
             # Consent denial is not optional advice failure and may never be retried by another route.
-            if isinstance(exc, ServiceError) and exc.failure.category == "security":
+            if not advisory_analysis_failure(exc):
                 raise
-            if isinstance(exc, MediaSourceError) and (exc.failure.failure_code == "permission_denied" or exc.failure.category in {"security", "authorization"}):
-                raise
+            logger.warning("Optional correspondence remains unassessed", exc_info=True)
             return await invalidate_alignment(self.evidence, current,
                 reason="Optional correspondence is unassessed; canonical learning remains available", stage="alignment_unassessed")
 
@@ -424,8 +466,10 @@ class FiniteMediaImporter:
                     limitations=tuple(dict.fromkeys((*record.manifest.limitations, reason)))), stage="aligned")
             await self._stage("Refining decisive historical evidence and permitted live observations")
             context = DemonstrationAlignmentContract.parse_request(json.loads(record.manifest.alignment_context_json))
-            image_slots = handle.spec.media.max_images - sum(item.kind == "image" for item in context.views) - len(live)
-            video_slots = handle.spec.media.max_videos - sum(item.kind == "video" for item in context.views)
+            image_slots = handle.spec.media.max_images - sum(item.kind == "image" and item.label in context.reinspected_labels
+                for item in context.views) - len(live)
+            video_slots = handle.spec.media.max_videos - sum(item.kind == "video" and item.label in context.reinspected_labels
+                for item in context.views)
             baseline = record
             try:
                 # One question per pass: the result decides whether another read
@@ -444,9 +488,9 @@ class FiniteMediaImporter:
                 record = await self.aligner.align(record, topology=topology, handle=handle, budget=budget,
                     lesson_ids=lesson_ids, live_views=live, refinement_labels=labels, refinement_questions=questions)
             except (MediaSourceError, ServiceError, TimeoutError, OSError) as exc:
-                if (isinstance(exc, MediaSourceError) and exc.failure.failure_code == "permission_denied" or
-                        isinstance(exc, ServiceError) and exc.failure.category == "security"):
+                if not advisory_analysis_failure(exc):
                     raise
+                logger.warning("Optional correspondence refinement unavailable", exc_info=True)
                 # No provider/tool fallback on refusal. A failed optional read
                 # does not erase supported portable meaning or a saved artifact.
                 record = await self.evidence.load(record.trajectory_id, scope=record.manifest.scope)
@@ -471,8 +515,20 @@ class FiniteMediaImporter:
         for index, (record, compared) in enumerate(acquired):
             if handle is not None:
                 await self._stage("Understanding task meaning and assessing learning value")
-                record, _ = await self.analyzer.assess(record, handle=handle, budget=budget, compared_skills=compared)
+                try:
+                    record, _ = await self.analyzer.assess(record, handle=handle, budget=budget,
+                        compared_skills=compared)
+                except (MediaSourceError, ServiceError, TimeoutError, OSError, ValueError) as exc:
+                    if not advisory_analysis_failure(exc):
+                        raise
+                    logger.warning("Visual understanding unavailable; admitted evidence retained", exc_info=True)
+                    record = await self.evidence.load(record.trajectory_id, scope=record.manifest.scope)
+                    record = await self.evidence.checkpoint(record, replace(record.manifest,
+                        limitations=tuple(dict.fromkeys((*record.manifest.limitations,
+                            "Visual understanding unavailable; retry the retained source: " + str(exc))))), stage="understanding_unassessed")
                 records[index] = record
+                if not record.manifest.understanding_json:
+                    continue
                 record = await self._recompare(records, index, source_basis=basis, skill_name=skill_name,
                                                handle=handle, budget=budget, claims=claims)
                 records[index] = record
@@ -497,7 +553,14 @@ class FiniteMediaImporter:
             composition_handle = handles.get(COMPOSITION_TASK)
             if composition_handle:
                 await self._stage("Assessing joint contribution and selecting source lessons")
-                anchor, key, joint = await self.analyzer.compose(tuple(records), handle=composition_handle, budget=budget)
+                try:
+                    anchor, key, joint = await self.analyzer.compose(tuple(records), handle=composition_handle, budget=budget)
+                except (MediaSourceError, ServiceError, TimeoutError, OSError, ValueError) as exc:
+                    if not advisory_analysis_failure(exc):
+                        raise
+                    logger.warning("Joint selection remains unassessed; individual source meaning retained", exc_info=True)
+                    return [{"status": "evidence_retained_unassessed", "sources": [assessment_preview(record) for record in records],
+                        "next_step": "Retry the retained source collection to resolve joint ordering and contribution; no duplicate drafts were published"}]
                 records[next(index for index, record in enumerate(records) if record.trajectory_id == anchor.trajectory_id)] = anchor
             else:
                 return [{"status": "evidence_retained_unassessed", "sources": [assessment_preview(record) for record in records],
@@ -518,9 +581,9 @@ class FiniteMediaImporter:
                 if alignment_handle is not None:
                     alignment_handle.check_admission()
             except (MediaSourceError, ServiceError, TimeoutError, OSError) as exc:
-                if (isinstance(exc, ServiceError) and exc.failure.category == "security" or
-                        isinstance(exc, MediaSourceError) and (exc.failure.failure_code == "permission_denied" or exc.failure.category in {"security", "authorization"})):
+                if not advisory_analysis_failure(exc):
                     raise
+                logger.warning("Optional alignment admission unavailable", exc_info=True)
                 alignment_handle = None
                 for index, record in enumerate(records):
                     if record.trajectory_id in selected:
@@ -564,7 +627,10 @@ class FiniteMediaImporter:
                 targets = [doc for doc in await asyncio.to_thread(self.documents.load_all) if skill_name in {
                     doc.name, str(leapflow_metadata(doc.metadata).get("skill_id", ""))}]
                 if len(targets) == 1:
-                    goal = targets[0].goal
+                    metadata = leapflow_metadata(targets[0].metadata)
+                    # A generated title/goal is not a new caller instruction on repeat.
+                    if metadata.get("media_goal_digest") != hashlib.sha256(b"").hexdigest():
+                        goal = targets[0].goal
             parsed = tuple(dict.fromkeys(MediaSource.parse(item) for item in sources))
             context = current_tool_context()
             scope = RecordScope(self.settings.profile, workspace_id_for_path(context.workspace_root) if context else "",
@@ -589,9 +655,16 @@ class FiniteMediaImporter:
                             "bounds": {**asdict(self.limits), "max_frames_per_request": min(16, handle.spec.media.max_images),
                                 "max_output_tokens": min(self.limits.max_output_tokens, handle.spec.limits.max_output_tokens)}}
                     await self._check_consent()
-                    if not await consultation.qualify_primary(self._primary_operation, budget):
+                    try:
+                        qualified = await consultation.qualify_primary(self._primary_operation, budget)
+                    except ServiceError as exc:
+                        if not advisory_analysis_failure(exc):
+                            raise
+                        qualified = False
+                        model_problem = str(exc)
+                    if not qualified:
                         handle, handles = None, {}
-                        model_problem = "Primary image capability is unassessed or unsupported; qualify llm.supports_vision"
+                        model_problem = model_problem or "Primary image capability is unassessed or unsupported; qualify llm.supports_vision"
                 results = await self._process(acquired, records, handle=handle, handles=handles, budget=budget,
                                               workcell=workcell, skill_name=skill_name, claims=claims)
                 if model_problem:

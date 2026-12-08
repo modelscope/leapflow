@@ -93,8 +93,10 @@ def task_from_media(record: Any, request: Any, alignment: Any, *, lesson_ids: tu
         if understanding.task_candidates else understanding.summary)
     kind = intent.input_kind if intent else "unspecified"
     origin = "cli" if original else "video_inferred"
-    if kind == "learning_only":
-        goal = understanding.task_candidates[0].text if understanding.task_candidates else selected[0].description
+    if kind == "learning_only" or kind == "unspecified" and not goal.strip():
+        # A missing inferred purpose is not permission to label the whole task
+        # with its first lesson. Keep the historical account, with intent unconfirmed.
+        goal = understanding.task_candidates[0].text if understanding.task_candidates else understanding.summary
     clauses = tuple(_map_strings(item, transform, ref_map) for item in intent.clauses) if intent and kind == "task" else ()
     statuses = {item.support for item in clauses}
     status = "contradicted" if "contradicted" in statuses else "supported" if statuses == {"supported"} else "partial" if statuses - {"unassessed"} else "unassessed"
@@ -128,9 +130,11 @@ def task_from_media(record: Any, request: Any, alignment: Any, *, lesson_ids: tu
                               ("terminal", tuple(dict.fromkeys(value for lesson in selected for value in lesson.postconditions))))
         for index, text in enumerate(values, 1))
     leaves = intent.subtasks if intent and intent.subtasks else tuple(IntentSubtask(
-        f"lesson-{index}", "", (), lesson.kind, portable(lesson.description), (lesson.lesson_id,))
-        for index, lesson in enumerate(selected, 1) if lesson.kind != "constraint")
+        f"lesson-{index}", "", (), "observation" if lesson.kind == "constraint" else lesson.kind,
+        portable(lesson.description), (lesson.lesson_id,))
+        for index, lesson in enumerate(selected, 1))
     lesson_map = {item.lesson_id: item for item in selected}
+    transitions_by_id = {item.transition_id: item for item in understanding.transitions}
     # Only a task intent carries its goal clauses; a learning-only decomposition keeps its steps,
     # never dangling references to clauses the task does not attribute.
     carried_clauses = {clause.clause_id for clause in clauses}
@@ -138,15 +142,28 @@ def task_from_media(record: Any, request: Any, alignment: Any, *, lesson_ids: tu
     # attaches to a stage stays task-level (it is proved before the first effect or at the outcome).
     stage_checkpoints = {item.condition_id for item in conditions if item.scope == "checkpoint"}
     subtasks = []
+    assigned_lessons: set[str] = set()
     for node in leaves:
-        if not set(node.lesson_ids) <= lesson_map.keys():
-            raise ValueError("Task subtask exceeds selected supported lessons")
-        lessons = [lesson_map[ref] for ref in node.lesson_ids]
+        # Unselected lessons remain visible as unresolved descriptive stages, not invented procedures.
+        lessons = [lesson_map[ref] for ref in node.lesson_ids if ref in lesson_map]
+        refs = tuple(dict.fromkeys(ref for lesson in lessons for ref in lesson.transition_ids))
+        procedures = tuple(portable(step) for lesson in lessons if lesson.lesson_id not in assigned_lessons
+                           and node.kind in {"procedure", "recovery"} for step in lesson.procedure)
+        evidence = tuple(ref for lesson in lessons for ref in lesson.evidence_refs)
+        if node.transition_ids:
+            # The model owns stage attribution; never slice a whole lesson by prose similarity.
+            refs = tuple(ref for ref in node.transition_ids if ref in refs)
+            actions = tuple(transitions_by_id[ref] for ref in refs)
+            procedures = tuple(portable(item.action.text) + f" [historical {item.action.basis}; "
+                f"{item.interval.start_s:.3f} s–{item.interval.end_s:.3f} s]" for item in actions
+                if node.kind in {"procedure", "recovery"})
+            evidence = tuple(ref for item in actions for ref in item.evidence_refs)
+        if node.kind in {"procedure", "recovery"}:
+            assigned_lessons.update(lesson.lesson_id for lesson in lessons)
         subtasks.append(TaskSubtask(node.subtask_id, node.parent_id or task_id, node.depends_on,
-            node.kind, portable(node.intent), tuple(portable(step) for lesson in lessons for step in lesson.procedure),
-            tuple(dict.fromkeys(transition_map[ref] for lesson in lessons for ref in lesson.transition_ids)),
+            node.kind, portable(node.intent), procedures, tuple(transition_map[ref] for ref in refs),
             tuple(ref for ref in node.checkpoint_ids if ref in stage_checkpoints), tuple(input_names.get(ref, ref) for ref in node.required_inputs if input_names.get(ref, ref) in known_inputs),
-            _reference_ids(tuple(ref for lesson in lessons for ref in lesson.evidence_refs), ref_map),
+            _reference_ids(evidence, ref_map),
             tuple(ref for ref in node.goal_clause_ids if ref in carried_clauses)))
     if not subtasks:
         subtasks.append(TaskSubtask("observe", task_id, (), "observation", portable(goal)))
@@ -155,7 +172,9 @@ def task_from_media(record: Any, request: Any, alignment: Any, *, lesson_ids: tu
                     for index, lesson in enumerate(selected, 1) if lesson.kind == "constraint"]
     # Historical uncertainty is informative, not a root-scoped execution veto.
     # Current workcell adaptations remain exclusively in capability advice.
+    assessment = json.loads(getattr(record.manifest, "assessment_json", "") or "{}")
     unknowns = tuple(dict.fromkeys((*understanding.unknowns,
+                                   *assessment.get("details", {}).get("unknowns", ()),
                                    *(value for lesson in selected for value in lesson.uncertainties),
                                    *(value for transition in understanding.transitions
                                      if transition.transition_id in selected_transitions for value in transition.uncertainties))))
@@ -171,6 +190,12 @@ def task_from_media(record: Any, request: Any, alignment: Any, *, lesson_ids: tu
     if shared:
         text = "Stages " + ", ".join(shared) + " share one demonstrated lesson; their procedures and timing are not separated"
         requirements.append(TaskRequirement("gap-shared-stages", portable(text), "historical_gap", "none",
+                                            EvidenceClaim(portable(text), "unknown")))
+    unattributed = {transition_map[ref] for lesson in selected if lesson.kind in {"procedure", "recovery"}
+                    for ref in lesson.transition_ids} - owners.keys()
+    if unattributed:
+        text = "Selected historical actions lack procedural stage attribution: " + ", ".join(sorted(unattributed))
+        requirements.append(TaskRequirement("gap-unassigned-transitions", portable(text), "historical_gap", "none",
                                             EvidenceClaim(portable(text), "unknown")))
     if not intent or kind != "task":
         requirements.append(TaskRequirement("confirm-intent", "Confirm physical task intent before execution",
@@ -315,26 +340,39 @@ def _compose_goal_validation(tasks: tuple[TaskSpec, ...]) -> GoalValidation:
         for question in task.goal_validation.questions)))
 
 
-def project_task(doc: SkillDocument, task: TaskSpec) -> SkillDocument:
-    """Both published files are projections of the same validated contract."""
+def project_task(doc: SkillDocument, task: TaskSpec, *, projection_revision: Literal[2, 3] = 3) -> SkillDocument:
+    """Project the validated contract; revision 2 reads historical reviewed pairs."""
+    if type(projection_revision) is not int or projection_revision not in (2, 3):
+        raise ValueError("Unsupported task projection revision")
     content = task.canonical_bytes()
     metadata = canonical_metadata(doc.metadata, task_schema=TASK_SCHEMA, task_type=task.task_type,
         task_goal=task.task_goal, skill_id=task.skill_id, revision=task.revision,
+        task_projection_revision=projection_revision,
         task_contract={"path": TASK_FILENAME, "sha256": hashlib.sha256(content).hexdigest()})
-    guidance = ["Resolve current capabilities and scene bindings before execution; historical learning grants no motion permission."]
+    guidance = ["Resolve current capabilities and scene bindings before execution; historical learning grants no motion permission. "
+                "Source evidence windows are not measured action or hold durations; preserve supported ordering and holds."]
     windows = {item.transition.transition_id: item.transition.interval for item in task.reference_trajectory.transitions}
+    shared = {ref for node in task.subtasks for ref in node.transition_ids
+              if sum(ref in other.transition_ids for other in task.subtasks) > 1}
     return replace(doc, description=task.task_goal, goal=task.task_goal, metadata=metadata,
         capability_guidance=list(dict.fromkeys(guidance)),
-        instructions=[f"[{node.subtask_id}] {node.intent}\nParent: {node.parent_id}; after: {', '.join(node.depends_on) or 'none'}; kind: {node.kind}."
-                      + _stage_timing(node, windows)
-                      + ("\n" + "\n".join(node.procedure) if node.procedure else "\nProcedure unresolved; do not invent historical mechanics.")
+        instructions=[f"[{node.subtask_id}] {node.intent}\nAfter: {', '.join(node.depends_on) or 'none'}; kind: {node.kind}."
+                      + (f" Parent: {node.parent_id}." if node.parent_id != task.task_id else "")
+                      + ("\nShared historical evidence; this stage's boundary and duration remain unresolved."
+                         if set(node.transition_ids) & shared else _stage_timing(node, windows))
+                      + ("\n" + "\n".join(node.procedure) if node.procedure else
+                         "\nProcedure unresolved; do not invent historical mechanics."
+                         if projection_revision == 2 or node.kind in {"procedure", "recovery"} else "")
                       for node in task.subtasks],
         parameters=[ParameterDoc(item.name, item.type, item.required, description=item.description) for item in task.inputs],
         preconditions=[item.text for item in task.conditions if item.scope == "initial"],
         postconditions=[item.text for item in task.conditions if item.scope == "terminal"]
                        or ["Task postconditions are unknown; obtain the smallest useful observation or user confirmation"],
         constraints=[item.text for item in task.requirements if item.category == "constraint"],
-        unresolved_requirements=[item.text for item in task.requirements if item.category != "constraint"],
+        unresolved_requirements=[item.text for item in task.requirements if item.category not in {"constraint", "historical_gap"}]
+            + ([f"Historical uncertainty ({task.goal_validation.status} goal evidence): see {TASK_FILENAME} for the "
+                "source-qualified requirements and stage observations."]
+               if any(item.category == "historical_gap" for item in task.requirements) else []),
         checkpoints=[f"{item.condition_id}: {item.text}; subject={item.role_id or 'task'}; mandatory={item.mandatory}; metric={item.metric_required}"
                      for item in task.conditions if item.scope == "checkpoint"],
         references=[f"Canonical procedure and source-qualified evidence: {TASK_FILENAME}"])
@@ -346,8 +384,33 @@ def _stage_timing(node: TaskSubtask, windows: dict[str, SourceInterval]) -> str:
     if not spans:
         return ""
     start, end = min(item.start_s for item in spans), max(item.end_s for item in spans)
-    return (f"\nDemonstrated: {start:.1f} s–{end:.1f} s ({end - start:.1f} s) in the demonstration; "
-            "keep this stage's duration, any hold or presentation included.")
+    return f"\nSource evidence window: {start:.3f} s–{end:.3f} s."
+
+
+def _legacy_task_projection(doc: SkillDocument, task: TaskSpec) -> SkillDocument:
+    """Validate the original published projection without rewriting reviewed bytes.
+
+    This is a reader for the historical format, never the default publisher. Its
+    duration wording is not a measured control setpoint; task.json owns semantics.
+    """
+    projected = project_task(doc, task)
+    windows = {item.transition.transition_id: item.transition.interval for item in task.reference_trajectory.transitions}
+
+    def timing(node: TaskSubtask) -> str:
+        spans = [windows[ref] for ref in node.transition_ids if ref in windows]
+        if not spans:
+            return ""
+        start, end = min(item.start_s for item in spans), max(item.end_s for item in spans)
+        return (f"\nDemonstrated: {start:.1f} s–{end:.1f} s ({end - start:.1f} s) in the demonstration; "
+                "keep this stage's duration, any hold or presentation included.")
+
+    return replace(projected,
+        capability_guidance=["Resolve current capabilities and scene bindings before execution; historical learning grants no motion permission."],
+        instructions=[f"[{node.subtask_id}] {node.intent}\nParent: {node.parent_id}; after: {', '.join(node.depends_on) or 'none'}; kind: {node.kind}."
+                      + timing(node)
+                      + ("\n" + "\n".join(node.procedure) if node.procedure else "\nProcedure unresolved; do not invent historical mechanics.")
+                      for node in task.subtasks],
+        unresolved_requirements=[item.text for item in task.requirements if item.category != "constraint"])
 
 
 def validate_pair(doc: SkillDocument, companion: bytes | None) -> TaskSpec | None:
@@ -366,13 +429,22 @@ def validate_pair(doc: SkillDocument, companion: bytes | None) -> TaskSpec | Non
         raise ValueError("Task companion must use canonical bytes; regenerate the reviewed pair")
     if task.skill_id != owned.get("skill_id") or task.revision != owned.get("revision"):
         raise ValueError("Task companion identity/revision mismatch")
+    revision = owned.get("task_projection_revision")
+    if revision is not None and (type(revision) is not int or revision not in (1, 2, 3)):
+        raise ValueError("Unsupported task projection revision; retain the exact pair for a supported reader")
     projected = project_task(doc, task)
-    for field in ("goal", "description", "instructions", "parameters", "preconditions", "postconditions",
-                  "constraints", "unresolved_requirements", "checkpoints", "references", "capability_guidance"):
-        if getattr(doc, field) != getattr(projected, field):
-            raise ValueError(f"Markdown {field} differs from validated task projection")
     if any(owned.get(key) != projected.metadata["leapflow"][key] for key in ("task_schema", "task_type", "task_goal")):
         raise ValueError("Markdown task metadata differs from companion")
+    # Unversioned pairs were published by both known renderers. Match one entire
+    # projection, never a field-wise mixture, and never mutate on read.
+    candidates = ([projected] if revision == 3 else [project_task(doc, task, projection_revision=2)] if revision == 2
+                  else [_legacy_task_projection(doc, task)] if revision == 1
+                  else [projected, project_task(doc, task, projection_revision=2), _legacy_task_projection(doc, task)])
+    projection_fields = ("goal", "description", "instructions", "parameters", "preconditions", "postconditions",
+                         "constraints", "unresolved_requirements", "checkpoints", "references", "capability_guidance")
+    if not any(all(getattr(doc, field) == getattr(candidate, field) for field in projection_fields)
+               for candidate in candidates):
+        raise ValueError("Markdown differs from validated task projection; restore or review the exact pair")
     return task
 
 

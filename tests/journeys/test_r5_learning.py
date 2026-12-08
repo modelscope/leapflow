@@ -14,15 +14,17 @@ import asyncio
 import json
 import shlex
 import shutil
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tests._harness.cassette_proxy import Script, answer, scripted
+from tests._harness.cassette import CassetteResponse
+from tests._harness.cassette_proxy import Script, ScriptedTurn, answer, scripted
 from tests._harness.journey import Journey, JourneyFactory
 from tests._harness.leapd import start_leapd
-from tests._harness.media_replay import bind_media_response
+from tests._harness.media_replay import bind_media_response, structured_input
 
 # Journey metadata read by tools/impact.py (see test_r1_conversation.py).
 SUBJECT_PATHS = (
@@ -160,32 +162,34 @@ async def test_r5_learning_loop(journeys: JourneyFactory) -> None:
 # Source-specific acceptance observations from the full original and its interiors.
 # These are qualitative image observations, not metric poses or grasp qualifications.
 _ORIGINAL_STAGES = (
-    ("lift", 0, 5, ("Grip the carton and lift it clear of the table",)),
-    ("upright", 5, 12, ("Hold the carton airborne in the upright display pose",)),
+    ("lift", 0, 6, ("Grip the carton and lift it clear of the table",)),
+    ("upright", 6, 12, ("Hold the airborne carton level with its top face upward",)),
     (
         "turn",
         12,
-        23,
+        19,
         (
-            "Turn and tilt the airborne carton to expose another face",
+            "Tilt the airborne carton into the first diagonal display pose",
             "Hold the tilted display pose",
-            "Turn and tilt the airborne carton again",
+            "Turn the airborne carton toward the opposite diagonal display pose",
         ),
     ),
-    ("restore", 23, 30, ("Restore the upright presentation pose", "Hold the upright display pose")),
+    ("restore", 19, 21, ("Restore the first diagonal display pose",)),
     (
         "redisplay",
-        30,
-        36,
-        ("Tilt the carton again while it remains airborne", "Hold the final display pose"),
+        21,
+        32,
+        ("Repeat the turn toward the opposite diagonal display pose",
+         "Return the wrist upright and turn the airborne carton to show its broad face",
+         "Hold the final display pose"),
     ),
-    ("return", 36, 43, ("Lower the carton back onto the table", "Release the supported carton")),
-    ("withdraw", 43, 45.57, ("Withdraw the open gripper from the carton",)),
+    ("return", 32, 40, ("Lower the carton back onto the table", "Release the supported carton")),
+    ("withdraw", 40, 45.57, ("Withdraw the open gripper from the carton",)),
 )
 _ORIGINAL_GOAL = "Grip the carton, present it airborne, and return it to the table"
 
 
-def _original_response(*, refined: bool, novelty: str = "new", compared: bool = False) -> dict:
+def _original_response(views: list[dict], *, refined: bool, novelty: str = "new", compared: bool = False) -> dict:
     """Replay fixed qualitative judgments; only request identity and refs are echoed."""
     base = {
         "source_digest": "$request:/source_digest",
@@ -198,7 +202,11 @@ def _original_response(*, refined: bool, novelty: str = "new", compared: bool = 
         "summary": "Lift, present airborne, return and release the carton",
         "value": 0.8,
         "evidence_confidence": 0.8,
-        "roles": [{"role_id": "carton", "description": "Small blue and white carton"}],
+        "roles": [{"role_id": "carton", "description": "Small blue and white carton",
+            # Fixed external judgments over the locally inspected original, not production localization.
+            "image_regions": [] if refined else [
+                {"evidence_refs": ["$request:/views/0/evidence_ref"], "window": [.70, .76, .90, .86]},
+                {"evidence_refs": ["$request:/views/4/evidence_ref"], "window": [.65, .50, .92, .74]}]}],
         "transitions": [],
         "lessons": [],
     }
@@ -218,7 +226,13 @@ def _original_response(*, refined: bool, novelty: str = "new", compared: bool = 
             ),
         )
     )
-    boundaries = (0, 1, 3, 5, 7, 9, -2, -1) if refined else (0, -1)
+    boundaries = [0]
+    if refined:
+        assert len(views) > len(stages), "The replay needs an endpoint pair for every source stage"
+        for index, stage in enumerate(stages[:-1], 1):
+            nearest = min(range(len(views)), key=lambda item: abs(views[item]["interval"]["start_s"] - stage[2]))
+            boundaries.append(max(boundaries[-1] + 1, min(nearest, len(views) - len(stages) + index - 1)))
+    boundaries.append(len(views) - 1)
     nodes, conditions = [], []
     previous = ()
     for index, (identity, _start, _end, procedure) in enumerate(stages):
@@ -229,29 +243,46 @@ def _original_response(*, refined: bool, novelty: str = "new", compared: bool = 
             "end_s": f"$request:/views/{last}/interval/end_s",
         }
         claim = {"text": procedure[-1], "basis": "inferred", "evidence_refs": refs}
-        base["transitions"].append(
-            {
-                "transition_id": identity,
-                "interval": interval,
+        # External replay compares exact endpoints, never cites an interior as if
+        # it were the state at a stage boundary. These judgments prove integration,
+        # not fresh provider fidelity or continuous coverage between samples.
+        stage_transitions = []
+        count = max(len(procedure), last - first) if refined else 1
+        for offset in range(count):
+            action = procedure[min(len(procedure) - 1, offset * len(procedure) // count)]
+            pair = (first + min(last - first - 1, offset * (last - first) // count),) if refined else ()
+            endpoints = (pair[0], pair[0] + 1) if refined else (first, last)
+            transition_refs = [f"$request:/views/{item}/evidence_ref" for item in endpoints]
+            transition_interval = {
+                "start_s": f"$request:/views/{endpoints[0]}/interval/start_s",
+                "end_s": f"$request:/views/{endpoints[1]}/interval/end_s",
+            }
+            states = [{"text": f"Sampled carton state during {identity}", "basis": "observed",
+                       "evidence_refs": [ref]} for ref in transition_refs]
+            transition_claim = {**claim, "evidence_refs": transition_refs}
+            transition_id = f"{identity}-{offset + 1}"
+            stage_transitions.append(transition_id)
+            base["transitions"].append({
+                "transition_id": transition_id,
+                "interval": transition_interval,
                 "roles": ["carton"],
-                "before": [],
-                "after": [claim],
-                "action": {**claim, "text": procedure[0]},
-                "effect": claim,
-                "ordering_after": list(previous),
-                "evidence_refs": refs,
+                "before": [states[0]] if refined else [],
+                "after": [states[1]] if refined else [claim],
+                "action": {**transition_claim, "text": action},
+                "effect": transition_claim,
+                "ordering_after": [base["transitions"][-1]["transition_id"]] if base["transitions"] else [],
+                "evidence_refs": transition_refs,
                 "uncertainties": [
                     "Sampled states support the qualitative sequence; exact intervening motion and hold duration remain unmeasured"
                 ],
-            }
-        )
+            })
         base["lessons"].append(
             {
                 "lesson_id": identity,
                 "description": procedure[0],
                 "kind": "procedure",
                 "interval": interval,
-                "transition_ids": [identity],
+                "transition_ids": stage_transitions,
                 "procedure": list(procedure),
                 "evidence_refs": refs,
                 "evidence_sufficient": True,
@@ -279,12 +310,26 @@ def _original_response(*, refined: bool, novelty: str = "new", compared: bool = 
                 "kind": "procedure",
                 "intent": procedure[0],
                 "lesson_ids": [identity],
+                "transition_ids": stage_transitions if refined else [],
                 "checkpoint_ids": [checkpoint],
                 "goal_clause_ids": ["goal"],
             }
         )
         previous = (identity,)
-    base["selected_lesson_ids"] = [stage[0] for stage in stages]
+    if refined:
+        # A reusable whole-timeline lesson is legitimate. Its generic summary must
+        # not replace the explicitly attributed actions in the canonical stages.
+        shared = dict(base["lessons"][0])
+        shared.update(lesson_id="demonstration", interval={
+            "start_s": "$request:/views/0/interval/start_s",
+            "end_s": "$request:/views/-1/interval/end_s"},
+            transition_ids=[item["transition_id"] for item in base["transitions"]],
+            evidence_refs=list(dict.fromkeys(ref for item in base["lessons"] for ref in item["evidence_refs"])),
+            procedure=["Grip, present through successive orientations, return and release"])
+        base["lessons"] = [shared]
+        for node in nodes:
+            node["lesson_ids"] = ["demonstration"]
+    base["selected_lesson_ids"] = [lesson["lesson_id"] for lesson in base["lessons"]]
     base["task_intent"] = [
         {
             "input_kind": "task",
@@ -311,17 +356,49 @@ def _original_response(*, refined: bool, novelty: str = "new", compared: bool = 
     return base
 
 
-def _original_lane(script: Script, *, novelty: str = "new", compared: bool = False) -> None:
+@dataclass(frozen=True)
+class _OriginalAnswer(ScriptedTurn):
+    """Bind fixed source judgments to actual request endpoints at the test provider."""
+
+    requests: list[dict] = field(default_factory=list)
+    refined: bool = False
+    novelty: str = "new"
+    compared: bool = False
+    advisory: bool = False
+
+    def render(self, *, stream: bool, model: str) -> CassetteResponse:
+        request = _alignment_input(self.requests[-1])
+        result = _original_response(request["views"], refined=self.refined,
+                                    novelty=self.novelty, compared=self.compared)
+        if self.advisory:
+            result.update(decision="ask", next_questions=["Which current checkpoint establishes the desired display outcome?"])
+            for lesson in result["lessons"]:
+                lesson["goal_relevance"] = "uncertain"
+            intent = result["task_intent"][0]
+            intent["clauses"][0]["text"] = "A paraphrase that does not quote the caller goal"
+            intent["questions"] = result["next_questions"]
+            intent["conditions"].append({
+                "condition_id": "display-outcome-unresolved",
+                "text": "Resolve the caller's current display outcome checkpoint",
+                "role_id": "carton",
+                "scope": "checkpoint",
+            })
+            for node in intent["subtasks"]:
+                node["checkpoint_ids"] = []
+        return answer(json.dumps(result)).render(stream=stream, model=model)
+
+
+def _original_lane(script: Script, requests: list[dict], *, novelty: str = "new", compared: bool = False,
+                   advisory: bool = False, retained: bool = False) -> None:
     from leapflow.learning.media_contract import DemonstrationUnderstandingContract
-    from leapflow.llm.services.protocol import canonical
 
     lane = (
         "Return only the declared JSON result, not executable instructions.\nResult schema: "
-        + canonical(DemonstrationUnderstandingContract().schemas()[1])
+        + json.dumps(DemonstrationUnderstandingContract().schemas()[1], separators=(",", ":"), allow_nan=False)
     )
     script.system_turns[lane] = [
-        answer(json.dumps(_original_response(refined=False, novelty=novelty, compared=compared))),
-        answer(json.dumps(_original_response(refined=True, novelty=novelty, compared=compared))),
+        _OriginalAnswer(requests=requests, refined=value, novelty=novelty, compared=compared, advisory=advisory)
+        for value in ((True,) if retained or advisory else (False, True))
     ]
     script._system_indices.pop(lane, None)
     script.system_turns[""] = [answer("$probe_colors")]
@@ -367,7 +444,7 @@ async def _finite_media_phases(
     shutil.copyfile(source, local)
     raw, approvals = [], []
     bind_media_response(journey.proxy, raw)
-    _original_lane(script)
+    _original_lane(script, raw)
 
     async def human(event: Any) -> None:
         if event.type == "approval_request":
@@ -401,9 +478,14 @@ async def _finite_media_phases(
         assert [node.subtask_id for node in task.subtasks] == [
             stage[0] for stage in _ORIGINAL_STAGES
         ]
-        assert [step for node in task.subtasks for step in node.procedure] == [
-            step for stage in _ORIGINAL_STAGES for step in stage[3]
-        ]
+        expected = [step for stage in _ORIGINAL_STAGES for step in stage[3]]
+        actions = [step.split(" [historical", 1)[0] for node in task.subtasks for step in node.procedure]
+        # Consecutive sampled holds retain every transition; separate repeated
+        # excursions must remain present in their original chronological positions.
+        assert [action for index, action in enumerate(actions) if index == 0 or action != actions[index - 1]] == expected
+        assert all("[historical inferred;" in step for node in task.subtasks for step in node.procedure)
+        assert not any(item.requirement_id in {"gap-shared-stages", "gap-unassigned-transitions"}
+                       for item in task.requirements)
         assert all(step in markdown for stage in _ORIGINAL_STAGES for step in stage[3])
         calls = _media_requests(raw, "understanding")
         assert len(calls) == 2 and _alignment_input(calls[1])["overview"]
@@ -411,9 +493,38 @@ async def _finite_media_phases(
             request = _alignment_input(call)
             times = [view["interval"]["start_s"] for view in request["views"]]
             assert times == sorted(times) and len(times) <= 16
-            assert len(call["messages"][-1]["content"]) == len(times) + 1
+            blocks = call["messages"][-1]["content"]
+            assert len(blocks) == 2 * len(times) + 2
+            assert "instruction" not in json.loads(blocks[0]["text"])
+            assert blocks[1] == {"type": "text", "text": "Task instruction:\n" + request["instruction"]}
+            for view, caption, image in zip(request["views"], blocks[2::2], blocks[3::2]):
+                assert caption["type"] == "text" and image["type"] == "image_url"
+                described = json.loads(caption["text"].removeprefix("Next media artifact (data): "))
+                assert described == {key: view[key] for key in (
+                    "label", "interval", "source_time_origin_s", "display_window")}
             assert call["model"] == journey.daemon.env["LEAPFLOW_LLM_MODEL"]
+        refined_views = _alignment_input(calls[1])["views"]
+        states = {(ref, stamp) for item in task.reference_trajectory.transitions
+                  for transition in (item.transition,)
+                  for claims, stamp in ((transition.before, transition.interval.start_s),
+                                        (transition.after, transition.interval.end_s))
+                  for claim in claims for ref in claim.evidence_refs}
+        assert all((task.references[index].ref_id, view["source_time_origin_s"]) in states
+                   for index, view in enumerate(refined_views))
+        details = [view for view in refined_views if view["display_window"]]
+        overview_views = _alignment_input(calls[0])["views"]
+        declared = {overview_views[0]["source_time_origin_s"]: [.70, .76, .90, .86],
+                    overview_views[4]["source_time_origin_s"]: [.65, .50, .92, .74]}
+        assert details and len({tuple(view["display_window"]) for view in details}) == 1
+        left, top, right, bottom = details[0]["display_window"]
+        assert 0 <= left < right <= 1 and 0 <= top < bottom <= 1
+        assert all(left <= box[0] < box[2] <= right and top <= box[1] < box[3] <= bottom
+                   for box in declared.values())
+        assert all(any(view["source_time_origin_s"] == stamp for view in details) for stamp in declared)
+        assert all(not view["display_window"] for view in _alignment_input(calls[0])["views"])
+        assert len({view["source_time_origin_s"] for view in refined_views}) == len(refined_views)
         assert all(reference.transformations for reference in task.references)
+        assert any("same source PTS" in fact for reference in task.references for fact in reference.transformations)
         model_grants = [
             item
             for item in approvals
@@ -451,15 +562,15 @@ async def _finite_media_phases(
         base = await client.command_execute("skill show", "renamed-carton", session_id=SESSION)
         assert base.get("ok"), base
         before = len(approvals)
-        _original_lane(script, compared=True)
-        correction_args = f"import {shlex.quote(str(local))} --skill legacy-existing"
+        _original_lane(script, raw, compared=True, retained=True)
+        correction_args = f"import --trajectory {saved['trajectory_id']} --skill legacy-existing"
         call_start = len(raw)
         corrected = await _media_command(client, workspace, SESSION, correction_args, human)
         correction_calls = [
             _alignment_input(call) for call in _media_requests(raw[call_start:], "understanding")
         ]
-        assert len(correction_calls) >= 2 and any(
-            call.get("overview") for call in correction_calls
+        assert len(correction_calls) == 1 and correction_calls[0].get("prior_understanding") and not (
+            correction_calls[0].get("overview")
         ), {
             "result": corrected,
             "calls": [
@@ -471,6 +582,8 @@ async def _finite_media_phases(
                 for call in correction_calls
             ],
         }
+        correction_wire, = _media_requests(raw[call_start:], "understanding")
+        assert len(correction_wire["messages"][-1]["content"]) == 2
         assert corrected.get("ok") and corrected["results"][0]["status"] == "correction_accepted", (
             json.dumps(corrected, indent=2)
         )
@@ -498,12 +611,20 @@ async def _finite_media_phases(
         assert not (await client.command_execute("skill review", "", session_id=SESSION))[
             "suggestion_ids"
         ]
-        _original_lane(script, novelty="covered", compared=True)
+        _original_lane(script, raw, novelty="covered", compared=True, retained=True)
         before = len(approvals)
-        reinforced = await _media_command(client, workspace, SESSION, correction_args, human)
+        call_start = len(raw)
+        reinforcement_args = (f"import --trajectory {corrected['results'][0]['trajectory_id']} "
+                              "--skill legacy-existing")
+        reinforced = await _media_command(client, workspace, SESSION, reinforcement_args, human)
         assert (
             reinforced.get("ok") and reinforced["results"][0]["status"] == "reinforcement_noop"
         ), reinforced
+        comparison, = _media_requests(raw[call_start:], "understanding")
+        request = _alignment_input(comparison)
+        assert request["prior_understanding"] and not request["overview"]
+        assert len(comparison["messages"][-1]["content"]) == 2
+        assert not _media_requests(raw[call_start:], "alignment")
         assert not [
             item
             for item in approvals[before:]
@@ -512,6 +633,42 @@ async def _finite_media_phases(
         unchanged = await client.command_execute("skill show", "renamed-carton", session_id=SESSION)
         assert unchanged["version"] == after["version"] and unchanged["content"] == after["content"]
         assert unchanged["maturity"] == after["maturity"]
+
+    with journey.phase("retained clarification → advisory canonical draft without repeated decoding or inference"):
+        from leapflow.learning.media_draft import render_media_result
+
+        _original_lane(script, raw, advisory=True)
+        clarified_goal = "Learn the airborne presentation and repetitions, with current outcome checkpoints"
+        clarified_args = (f"import --trajectory {saved['trajectory_id']} --goal {shlex.quote(clarified_goal)} "
+                          "--skill advisory-presentation")
+        call_start = len(raw)
+        clarified = await _media_command(client, workspace, SESSION, clarified_args, human)
+        assert clarified.get("ok") and clarified["operation_complete"] and not clarified["hardware_actuated"], clarified
+        partial, = clarified["results"]
+        assert partial["status"] == "draft_saved" and partial["semantic_completeness"] == "partial", partial
+        partial_markdown, partial_companion = await asyncio.to_thread(documents.read_pair, partial["skill"]["name"])
+        partial_task = validate_pair(SkillDocParser().parse(partial_markdown), partial_companion)
+        assert partial_task.task_goal == clarified_goal and partial_task.goal_validation.status == "unassessed"
+        assert [node.procedure for node in partial_task.subtasks[:len(task.subtasks)]] == [
+            node.procedure for node in task.subtasks]
+        assert [node.transition_ids for node in partial_task.subtasks[:len(task.subtasks)]] == [
+            node.transition_ids for node in task.subtasks]
+        assert all(stage[0] + "-checked" in node.checkpoint_ids
+                   for stage, node in zip(_ORIGINAL_STAGES, partial_task.subtasks))
+        assert any(node.kind == "observation" and not node.procedure
+                   and "display-outcome-unresolved" in node.checkpoint_ids for node in partial_task.subtasks)
+        assert "Open questions (draft retained)" in render_media_result(clarified)
+        clarified_calls = [_alignment_input(call) for call in _media_requests(raw[call_start:], "understanding")]
+        assert len(clarified_calls) == 1 and clarified_calls[0]["goal_clarification"], clarified_calls
+        assert clarified_calls[0]["views"] == _alignment_input(calls[-1])["views"]
+        assert clarified_calls[0]["prior_understanding"] and not clarified_calls[0]["overview"]
+        wire, = _media_requests(raw[call_start:], "understanding")
+        assert len(wire["messages"][-1]["content"]) == 2  # Structured data and instruction; no images.
+        repeat_start = len(raw)
+        repeated = await _media_command(client, workspace, SESSION, clarified_args, human)
+        assert repeated.get("ok") and repeated["results"][0]["skill"] == partial["skill"], repeated
+        assert not _media_requests(raw[repeat_start:], "understanding")
+        assert await asyncio.to_thread(documents.read_pair, partial["skill"]["name"]) == (partial_markdown, partial_companion)
 
     with journey.phase(
         "shared daemon → interrupted consent, restart, isolation and denied publication"
@@ -608,7 +765,7 @@ def _media_requests(requests: list[dict], task: str) -> list[dict]:
 def _alignment_input(request: dict) -> dict:
     """Inspect actual model input; no domain result or node state is manufactured."""
     blocks = request["messages"][-1]["content"]
-    return json.loads(next(item["text"] for item in blocks if item["type"] == "text"))
+    return structured_input(blocks)
 
 
 async def _restart_media_daemon(

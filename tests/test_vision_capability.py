@@ -162,6 +162,34 @@ async def test_an_inconclusive_probe_keeps_the_hint_and_backs_off(
     assert not (tmp_path / "vision_verdicts.json").exists()
 
 
+@pytest.mark.parametrize("error", [AttributeError("local bookkeeping defect"), TypeError("invalid adapter")])
+async def test_local_probe_defects_do_not_become_vision_verdicts(tmp_path: Path, error: Exception) -> None:
+    resolver = _resolver(tmp_path, _Clock())
+    llm = _Seer(error=error)
+    with pytest.raises(type(error)) as refused:
+        await resolver.sees_images(llm, "m", hint=True)
+    assert refused.value is error and resolver.remembered(llm, "m") is None
+    assert not resolver._retry_at and not (tmp_path / "vision_verdicts.json").exists()
+
+
+async def test_governed_probe_refusal_preserves_identity_without_backoff(tmp_path: Path) -> None:
+    from leapflow.llm.services.protocol import ServiceError
+
+    resolver = _resolver(tmp_path, _Clock())
+    llm = _Seer()
+    refusal = ServiceError("Consent denied", code="permission_denied", category="authorization")
+
+    async def governed_probe(*args: Any, **kwargs: Any) -> Any:
+        raise refusal
+
+    with pytest.raises(ServiceError) as stopped:
+        await resolver.sees_images(llm, "m", hint=True, call_provider=governed_probe)
+    assert stopped.value is refusal and not llm.calls
+    assert resolver.remembered(llm, "m") is None and not resolver._retry_at
+    assert await resolver.sees_images(llm, "m", hint=False)
+    assert llm.calls == 1
+
+
 async def test_the_operator_setting_wins_without_a_probe(tmp_path: Path) -> None:
     llm = _Seer(blind=True)
     resolver = _resolver(tmp_path, _Clock(), mode="true")

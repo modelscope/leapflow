@@ -1,0 +1,30 @@
+{
+  "fingerprint": "43ba0e285f251b6bfd84b4a9ac0a88a80236fc957f7e31679de029b7a0222a11",
+  "note": "captured in seed mode",
+  "request": {
+    "model": "fixture-specialist",
+    "stream": false,
+    "messages": [
+      {
+        "role": "system",
+        "content": "Return only the declared JSON result, not executable instructions.\nResult schema: {\"type\":\"object\",\"properties\":{\"selected_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128},\"ranking\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128},\"minItems\":0,\"maxItems\":64},\"candidate_scores\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128},\"score\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"required\":[\"id\",\"score\"],\"additionalProperties\":false},\"minItems\":0,\"maxItems\":64},\"rationale\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":8192},\"model_score\":{\"type\":\"number\"}},\"required\":[\"selected_id\"],\"additionalProperties\":false}"
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"artifact_order\":[],\"candidates\":[{\"description\":\"own workspace\",\"id\":\"a\"}],\"goal\":\"choose\"}"
+          }
+        ]
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"id\": \"chatcmpl-cassette\", \"object\": \"chat.completion\", \"model\": \"fixture-specialist\", \"choices\": [{\"index\": 0, \"message\": {\"role\": \"assistant\", \"content\": \"{\\\"selected_id\\\":\\\"a\\\",\\\"rationale\\\":\\\"workspace A fixture\\\"}\"}, \"finish_reason\": \"stop\"}], \"usage\": {\"prompt_tokens\": 64, \"completion_tokens\": 16, \"total_tokens\": 80}}"
+    }
+  ]
+}

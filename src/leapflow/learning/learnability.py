@@ -308,8 +308,8 @@ class DefaultLearnabilityAssessor:
             "execution_feasibility": "unassessed", "trust": "unverified",
             "generation_eligible": False,
         }
-        if understanding.decision in ("ask", "unassessed"):
-            return ask(understanding.reason, assessed=details["assessed"], details=details)
+        if understanding.decision == "unassessed":
+            return ask(understanding.reason, assessed=False, details=details)
         selected = understanding.selected_lessons()
         if understanding.decision == "skip":
             if not understanding.negative_scope_complete and not selected:
@@ -324,19 +324,20 @@ class DefaultLearnabilityAssessor:
         if not selected:
             return ask("No supported lesson was selected; clarify the lesson or inspect additional evidence.",
                        assessed=True, details=details)
-        # Documented limits do not negate a supported lesson. Material ambiguity
-        # stays gated by the model's ASK decision and evidence sufficiency;
-        # unresolved comparison matters only when a comparison was supplied.
+        # Evidence integrity and duplicate avoidance remain gates. Goal attribution
+        # and user questions do not negate an otherwise supported advisory draft.
         comparison_required = bool(input.compared_skill_refs or input.target_skill_ref)
-        if any(not lesson.evidence_sufficient
-               or lesson.goal_relevance in ("uncertain", "irrelevant")
-               or lesson.novelty == "contradicts"
+        if any(not lesson.evidence_sufficient or lesson.goal_relevance == "irrelevant"
+               or (lesson.novelty == "contradicts" and not input.target_skill_ref)
                or (comparison_required and lesson.novelty == "unassessed") for lesson in selected):
-            return ask("Selected lessons have material evidence, relevance, or novelty uncertainty; clarify before generation.",
+            return ask("Retained lessons need evidence or exact-skill comparison before publication; no duplicate or correction was created.",
                        assessed=True, details=details)
-        if input.goal and any(lesson.goal_relevance == "unspecified" for lesson in selected):
-            return ask("The supplied goal has not been assessed against the selected visual lessons.",
-                       assessed=True, details=details)
+        warnings = list(details["unknowns"])
+        if understanding.decision == "ask":
+            warnings.append("Clarification remains open: " + understanding.reason)
+        if input.goal and any(lesson.goal_relevance in ("unspecified", "uncertain") for lesson in selected):
+            warnings.append("Goal relevance remains advisory; resolve it against current intent before execution")
+        details["unknowns"] = list(dict.fromkeys(warnings))
         if all(lesson.novelty in ("covered", "reinforces") for lesson in selected):
             if not input.target_skill_ref:
                 return LearnabilityReport(LearnabilityDecision.SKIP, understanding.value,
@@ -353,8 +354,8 @@ class DefaultLearnabilityAssessor:
                 return ask("The selected existing skill revision is unavailable for comparison.", assessed=True, details=details)
             return LearnabilityReport(LearnabilityDecision.LEARN, understanding.value,
                 understanding.reason, details={**details, "result_branch": "evidence_for_existing_skill",
-                    # A re-taught skill regenerates its procedure whatever the novelty verdict against it.
-                    "procedural_contribution": input.relearn or any(lesson.novelty == "new" for lesson in procedural)})
+                    # Exact-target reinforcement is still a no-op, not a reason to refresh workcell advice.
+                    "procedural_contribution": any(lesson.novelty in ("new", "contradicts") for lesson in procedural)})
         return LearnabilityReport(LearnabilityDecision.LEARN, understanding.value,
             understanding.reason, details={**details, "generation_eligible": bool(procedural),
                 "result_branch": "draft_ready" if procedural else "evidence_retained"})

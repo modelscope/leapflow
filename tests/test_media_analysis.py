@@ -17,7 +17,7 @@ from leapflow.config import load_config
 from leapflow.config_service import ConfigService
 from leapflow.domain.demonstration import (
     DemonstrationLesson, DemonstrationRole, DemonstrationTransition, DemonstrationUnderstanding,
-    EvidenceClaim, FlowAlignment, FlowMatch, HistoricalRefinement, ObservationRefinement, SourceInterval, evidence_json, parse_evidence,
+    EvidenceClaim, EvidenceRegion, FlowAlignment, FlowMatch, HistoricalRefinement, ObservationRefinement, SourceInterval, evidence_json, parse_evidence,
 )
 from leapflow.domain.effect_scope import EffectScope
 from leapflow.domain.events import RecordScope
@@ -52,6 +52,7 @@ from leapflow.storage.trajectory_store import TrajectoryStore
 from leapflow.evolution.artifact_store import ContentAddressedArtifactStore
 from leapflow.tools.execution_context import ToolExecutionContext, reset_tool_context, set_tool_context
 from leapflow.tools.model_tools import ModelTools
+from tests._harness.media_replay import structured_input
 
 pytestmark = pytest.mark.component
 METADATA = MediaMetadata(8, 320, 200, "h264", "mov", "video/mp4", 10)
@@ -68,7 +69,8 @@ class Human:
         if ((self.deny_model and request.action.metadata.get("platform") == "model_services")
                 or (self.deny_snapshot and request.action.metadata.get("platform") == "hardware_snapshot")):
             return ApprovalDecision.DENY
-        return ApprovalDecision.ALLOW_SESSION
+        return (ApprovalDecision.ALLOW_SESSION if "allow_session" in request.choices
+                else ApprovalDecision.ALLOW_ONCE)
 
 
 class DecoderBoundary:
@@ -104,12 +106,23 @@ def recorded_response(payload):
     return body
 
 
+def primary_probe_response(payload):
+    """Echo the actual synthetic image through the existing hermetic provider boundary."""
+    from tests._harness.cassette import CassetteResponse
+    from tests._harness.media_replay import bind_request_symbols
+
+    body = recorded_response("$probe_colors")
+    body["choices"][0]["message"]["content"] = "$probe_colors"
+    response = bind_request_symbols(payload, CassetteResponse(body=json.dumps(body).encode()))
+    return httpx.Response(200, content=response.body)
+
+
 def visual_result(request, branch):
     data = DemonstrationUnderstandingContract.parse_request(
         {key: request[key] for key in UnderstandingRequest.__dataclass_fields__})
     if data.prior_understanding:
         prior = data.prior_understanding[0]
-        lessons = tuple(replace(lesson, novelty="covered" if branch == "covered" else "new",
+        lessons = tuple(replace(lesson, novelty="covered" if branch in {"covered", "history-change"} else "new",
             existing_skill_refs=(data.compared_skills[0].reference,)) for lesson in prior.lessons)
         result = replace(prior, lessons=lessons, reason="Compared exact procedure ordering and outcome conditions")
         if branch == "history-change":
@@ -139,7 +152,8 @@ def visual_result(request, branch):
         preconditions=("An observable readiness indication exists",), postconditions=("Readiness was observed",),
         evidence_sufficient=True, goal_relevance="relevant" if data.goal else "unspecified",
         novelty=branch if branch in {"reinforces", "covered", "contradicts"} else "new",
-        existing_skill_refs=(data.compared_skills[0].reference,) if data.compared_skills else ())
+        existing_skill_refs=(data.compared_skills[0].reference,)
+            if data.compared_skills and branch in {"reinforces", "covered", "contradicts"} else ())
     if branch == "constraint":
         lesson = replace(lesson, kind="constraint", procedure=(), preconditions=("The readiness indication must remain visible",))
     if branch == "contracts":
@@ -169,6 +183,43 @@ def composition_result(request, branch):
         selected_lessons=selected, ignored_lessons=ignored))
 
 
+@pytest.mark.asyncio
+async def test_primary_refusal_preserves_governance_before_retaining_sources(finite_import, composition):
+    from leapflow.llm.services.protocol import ServiceError
+
+    operation, documents, index, source, port = finite_import
+    analyzer, owner, repo, scope, human, requests, mode, settings = composition
+
+    class RefusingPrimary:
+        async def acquire_primary_operation(self, tasks, *, limits, charge_request):
+            raise ServiceError("Pinned operation refused", code=code, category=category)
+
+    original_primary = operation.primary_models
+    operation.primary_models = RefusingPrimary()
+    for code, category in (("permission_denied", "authorization"), ("model_changed", "capability_unavailable"),
+                           ("evidence_changed", "capability_unavailable"), ("policy_refused", "security"),
+                           ("private_source", "privacy"), ("broken_contract", "internal_defect")):
+        outcome = await operation.learn_from_media([str(source)])
+        assert outcome["ok"] is False and outcome["failure_code"] == code
+        assert outcome["failure"]["category"] == category and outcome["results"] == []
+    code, category = "model_unavailable", "capability_unavailable"
+    outcome = await operation.learn_from_media([str(source)])
+    assert outcome["ok"] and not outcome["operation_complete"]
+    assert outcome["results"][0]["status"] == "evidence_retained_unassessed"
+    assert outcome["results"][0]["next_step"] == "Pinned operation refused"
+    assert not documents.load_all() and not requests and not port.calls
+    operation.primary_models = original_primary
+    mode["http_response"] = lambda payload, data: httpx.Response(503, json={"error": {"message": "Provider temporarily unavailable"}})
+    outcome = await operation.learn_from_media([str(source)])
+    assert outcome["ok"] and not outcome["operation_complete"]
+    retained = outcome["results"][0]
+    assert retained["status"] == "evidence_retained_unassessed"
+    checkpoint = await repo.load(retained["trajectory_id"], scope=scope)
+    assert not checkpoint.manifest.understanding_json and any(
+        "Visual understanding unavailable" in text for text in checkpoint.manifest.limitations)
+    assert requests and not documents.load_all() and not port.calls
+
+
 def test_understanding_wire_requires_explicit_lesson_classification():
     _, schema = DemonstrationUnderstandingContract().schemas()
     assert "kind" in schema["properties"]["lessons"]["items"]["required"]
@@ -195,14 +246,8 @@ async def composition(tmp_path, monkeypatch):
         payload = json.loads(request.content)
         message = next(item for item in payload["messages"] if item["role"] == "user")
         if message["content"][0]["text"].startswith("The image has a left half"):
-            from tests._harness.cassette import CassetteResponse
-            from tests._harness.media_replay import bind_request_symbols
-
-            body = recorded_response("$probe_colors")
-            body["choices"][0]["message"]["content"] = "$probe_colors"
-            response = bind_request_symbols(payload, CassetteResponse(body=json.dumps(body).encode()))
-            return httpx.Response(200, content=response.body)
-        data = json.loads(message["content"][0]["text"])
+            return primary_probe_response(payload)
+        data = structured_input(message["content"])
         requests.append((data, message["content"]))
         if mode.get("http_response") is not None:
             return mode["http_response"](payload, data)
@@ -222,6 +267,9 @@ async def composition(tmp_path, monkeypatch):
                 mode["entered"].set()
                 await asyncio.Event().wait()
             result = visual_result(data, branch)
+        if mode.get("compact") and "source_digest" in data:
+            for key in ("source_digest", "source_interval", "revision", "inspected_intervals", "omitted_intervals"):
+                result.pop(key, None)
         return httpx.Response(200, json=recorded_response(result))
 
     specs = parse_services({"vision": {"schema_version": 1, "provider": "openai",
@@ -274,6 +322,7 @@ async def retain(analyzer, owner, repo, scope, service="vision", *, content=b"hi
 @pytest.mark.asyncio
 async def test_sparse_images_real_consultation_episodes_restart_and_no_second_grading(composition):
     analyzer, owner, repo, scope, human, requests, mode, settings = composition
+    mode["compact"] = True
     record, handle = await retain(analyzer, owner, repo, scope)
     try:
         result, report = await analyzer.assess(record, handle=handle, budget=MediaAnalysisBudget(analyzer.limits))
@@ -282,7 +331,22 @@ async def test_sparse_images_real_consultation_episodes_restart_and_no_second_gr
         understanding = parse_evidence(DemonstrationUnderstanding, result.manifest.understanding_json)
         assert understanding.omitted_intervals and not understanding.negative_scope_complete
         assert understanding.transitions[0].action.basis == "inferred"
-        assert len(requests) == 2 and len(requests[0][1]) == 3
+        assert understanding.source_digest == record.manifest.source_digest
+        assert understanding.source_interval == record.manifest.source_interval
+        contract = DemonstrationUnderstandingContract()
+        data = {key: requests[-1][0][key] for key in UnderstandingRequest.__dataclass_fields__}
+        answer = asdict(understanding)
+        for key, wrong in (("source_digest", "0" * 64), ("revision", "wrong"),
+                           ("inspected_intervals", []), ("omitted_intervals", [])):
+            with pytest.raises(ValueError, match="pinned"):
+                contract.validate_result(data, {**answer, key: wrong})
+        assert len(requests) == 2
+        blocks = requests[0][1]
+        assert len(blocks) == 6 and [part["type"] for part in blocks] == [
+            "text", "text", "text", "image_url", "text", "image_url"]
+        assert blocks[1] == {"type": "text", "text": "Task instruction:\n" + requests[0][0]["instruction"]}
+        assert all(view["label"] in blocks[2 + 2 * index]["text"]
+                   for index, view in enumerate(requests[0][0]["views"]))
         assert requests[1][0]["overview"] and len(requests[1][0]["views"]) <= handle.spec.media.max_images
         assert requests[0][0]["artifact_order"] == ["frame_0", "frame_1"]
         provenance = json.loads(result.manifest.model_provenance_json)
@@ -465,7 +529,10 @@ async def test_no_lesson_conclusion_respects_actual_provider_coverage(compositio
         assert understanding.negative_scope_complete is complete
         assert bool(understanding.omitted_intervals) is not complete
         assert len(requests) == (2 if service == "vision" else 1)
-        assert requests[0][1][1]["type"] == ("image_url" if service == "vision" else "video_url")
+        assert requests[0][1][1]["text"].startswith("Task instruction:\n")
+        assert requests[0][1][2]["type"] == "text"
+        assert requests[0][1][2]["text"].startswith("Next media artifact (data): ")
+        assert requests[0][1][3]["type"] == ("image_url" if service == "vision" else "video_url")
         if coverage == "partial_video":
             assert understanding.inspected_intervals == (SourceInterval(0, 2),)
             assert understanding.omitted_intervals == (SourceInterval(2, METADATA.duration_s),)
@@ -744,7 +811,8 @@ async def test_primary_alignment_progressive_catalog_preserves_contracts_and_con
         assert len(complete) == 1
         assert json.loads(complete[0].declaration_json)["args_schema"] == Snapshot().spec.args_schema
         assert all(not item.contract_complete for item in request.topology.capabilities if item not in complete)
-        assert len(request.views) <= 16 and len(requests[-1][1]) == len(request.views) + 1
+        assert len(request.views) <= 16 and len(requests[-1][1]) == 2
+        assert request.reinspected_labels == () and requests[-1][0]["artifact_order"] == []
         assert request.with_instruction() == request
         assert json.loads(request.instruction.rsplit("\n", 1)[-1])["structural_digest"] == topology.content_digest()
         assert aligned.manifest.understanding_json == record.manifest.understanding_json
@@ -752,11 +820,18 @@ async def test_primary_alignment_progressive_catalog_preserves_contracts_and_con
         changed = {**data, "instruction": data["instruction"] + " omitted obligations"}
         with pytest.raises(ValueError, match="canonical pinned prompt"):
             DemonstrationAlignmentContract().validate_input(changed)
+        full = await GovernedFlowAligner(repo, analyzer.consultation, analyzer.cache, analyzer.limits).align(
+            aligned, topology=full_topology, handle=operation.handle("demonstration_alignment"), budget=budget)
+        assert requests[-1][0]["artifact_order"] == []  # Retained semantics need no repeated pixels.
+        await operation.aclose()
+        owner.publish_primary(owner.prepare_primary(replace(settings, llm_context_length=8192)))
+        operation = await owner.acquire_primary_operation(
+            ("demonstration_alignment",), limits=analyzer.limits, charge_request=budget.charge_request)
         count = len(requests)
         with pytest.raises(MediaSourceError, match="context budget"):
             await GovernedFlowAligner(repo, analyzer.consultation, analyzer.cache, analyzer.limits).align(
-                aligned, topology=full_topology, handle=operation.handle("demonstration_alignment"), budget=budget)
-        assert len(requests) == count  # Unrepresentable full disclosure never reaches the provider.
+                full, topology=full_topology, handle=operation.handle("demonstration_alignment"), budget=budget)
+        assert len(requests) == count  # A genuinely smaller admitted context rejects full disclosure before egress.
     finally:
         await operation.aclose()
 
@@ -851,6 +926,7 @@ async def test_transition_starts_never_become_final_document_outcomes(compositio
     from leapflow.learning.doc_generator import EvidenceSkillDocGenerator
     from leapflow.learning.document import SkillDocument, SkillDocParser, SkillDocRenderer
     from leapflow.learning.media_draft import composed_candidate, contribution_document, draft_candidate
+    from leapflow.learning.task_artifact import validate_pair
 
     analyzer, owner, repo, scope, _, _, _, _ = composition
     topology, _ = topology_fixture()
@@ -890,16 +966,18 @@ async def test_transition_starts_never_become_final_document_outcomes(compositio
     generator = EvidenceSkillDocGenerator()
     candidate, context = draft_candidate(records[0])
     docs = [await generator.generate(candidate, context)]
+    tasks = [context.task]
     instructions = "\n".join(docs[0].capability_guidance)
     for capability in request.topology.capabilities:
         card = json.loads(capability.declaration_json).get("card")
         if card:
-            assert instructions.count(card) == 1  # Shared across both transitions, never repeated in conditions.
+            assert card not in instructions  # Detailed catalog advice stays out of the portable projection.
             assert all(card not in value for value in docs[0].preconditions)
     joint = DemonstrationComposition("joint", "learn", "Source-qualified lessons share a reversible observation strategy",
         selected_lessons=tuple(SourceLessonRef(record.trajectory_id, "readiness-lesson") for record in records))
     candidate, context = composed_candidate(tuple(records), joint)
     docs.append(await generator.generate(candidate, context))
+    tasks.append(context.task)
     base = SkillDocument(name="existing", description="Existing procedure", instructions=["Keep the original procedure"],
         postconditions=["Existing outcome"])
     report = json.loads(records[0].manifest.assessment_json)
@@ -907,18 +985,29 @@ async def test_transition_starts_never_become_final_document_outcomes(compositio
     contribution = replace(records[0], manifest=replace(records[0].manifest, target_skill_ref="skill:existing:1:digest",
         assessment_json=json.dumps(report)))
     docs.append(contribution_document(base, contribution))
-    for doc in docs:
+    for index, doc in enumerate(docs):
         assert doc is not None
         reloaded = SkillDocParser().parse(SkillDocRenderer().render(doc))
         assert reloaded is not None
-        historical = reloaded.references if reloaded.references else reloaded.preconditions
-        assert any("readiness" in value and "Indicator not lit" in value for value in historical)
-        assert any("return" in value and "Indicator lit" in value for value in historical)
         assert not any("Indicator not lit" in value or "Indicator lit" in value for value in reloaded.postconditions)
-        guidance = reloaded.capability_guidance or reloaded.instructions
-        assert any("Verification obligation for transition" in value and "readiness" in value for value in guidance)
-        assert any("Verification obligation for transition" in value and "return" in value for value in guidance)
         assert any("Initial readiness state restored" in value for value in reloaded.postconditions) is known_outcome
+        if index < len(tasks):
+            task = validate_pair(reloaded, tasks[index].canonical_bytes())
+            transitions = task.reference_trajectory.transitions
+            assert any(item.transition.transition_id.endswith("readiness")
+                and item.transition.before[0].text == "Indicator not lit" for item in transitions)
+            assert any(item.transition.transition_id.endswith("return")
+                and item.transition.before[0].text == "Indicator lit" for item in transitions)
+            advice = task.capability_snapshot.references
+            assert any(item.transition_id.endswith("readiness") and item.verification == ("Indicator lit",)
+                       for item in advice)
+            assert any(item.transition_id.endswith("return") and item.verification == ("Indicator not lit",)
+                       for item in advice)
+        else:
+            assert any("readiness" in value and "Indicator not lit" in value for value in reloaded.preconditions)
+            assert any("return" in value and "Indicator lit" in value for value in reloaded.preconditions)
+            assert any("Verification obligation for transition" in value and "readiness" in value for value in reloaded.instructions)
+            assert any("Verification obligation for transition" in value and "return" in value for value in reloaded.instructions)
     if not known_outcome:
         assert all(any("Task postconditions are unknown" in value for value in doc.postconditions) for doc in docs[:2])
     assert base.instructions == ["Keep the original procedure"] and base.postconditions == ["Existing outcome"]
@@ -933,7 +1022,12 @@ async def test_alignment_media_infeasibility_precedes_consent_and_byte_reads(com
     analyzer, owner, repo, scope, human, requests, mode, settings = composition
     record, understanding_handle = await retain(analyzer, owner, repo, scope)
     try:
-        record, _ = await analyzer.assess(record, handle=understanding_handle, budget=MediaAnalysisBudget(analyzer.limits))
+        budget = MediaAnalysisBudget(analyzer.limits)
+        record, _ = await analyzer.assess(record, handle=understanding_handle, budget=budget)
+        record, refinement_labels = await analyzer.refine(record,
+            HistoricalRefinement("readiness", "Inspect the unresolved middle", SourceInterval(2, 3)),
+            handle=understanding_handle, budget=budget, image_slots=2, video_slots=0)
+        assert len(refinement_labels) == 2
     finally:
         await understanding_handle.aclose()
     specs = await current_model_specs(owner)
@@ -954,7 +1048,8 @@ async def test_alignment_media_infeasibility_precedes_consent_and_byte_reads(com
         aligner = GovernedFlowAligner(repo, analyzer.consultation, analyzer.cache, analyzer.limits)
         with pytest.raises(MediaSourceError) as error:
             await aligner.align(record, topology=topology, handle=align_handle,
-                                budget=MediaAnalysisBudget(analyzer.limits))
+                                budget=MediaAnalysisBudget(analyzer.limits),
+                                refinement_labels=refinement_labels)
         assert error.value.failure.failure_code == "media_unsupported"
         assert len(human.requests) == prompts
         assert reads == [] and len(requests) == 2
@@ -1210,8 +1305,10 @@ async def test_alignment_accepts_real_admitted_live_export_but_never_reuses_expi
         assert parse_evidence(FlowAlignment, aligned.manifest.alignment_json).live_evidence_refs == (reference["artifact_id"],)
         request, blocks = requests[-1]
         assert request["live_views"][0]["observed_at"] == reference["observed_at"]
-        assert request["artifact_order"] == ["historical_frame_0", "historical_frame_1", "live_scene"]
-        assert len(blocks) == 4
+        assert request["artifact_order"] == ["live_scene"]
+        assert request["reinspected_labels"] == [] and request["views"]
+        assert [block["type"] for block in blocks] == ["text", "text", "text", "image_url"]
+        assert "live_scene" in blocks[2]["text"]
         # A cached match cannot renew a production observation's freshness lease.
         entry = analyzer.cache.resolve_session_entry(reference["artifact_id"], workspace_id=scope.workspace_id,
             session_id=scope.session_id, max_bytes=analyzer.limits.max_frame_bytes)
@@ -1333,13 +1430,20 @@ async def test_primary_real_video_live_pair_preserves_correspondence_rubric(comp
         assert provenance["physical_authority"] is False and provenance["advisory"] is True
         assert result.live_evidence_refs == (ref["artifact_id"],) and ref["artifact_id"] in match.evidence_refs
         data, blocks = requests[-1]
-        assert len(blocks) == 12 and data["artifact_order"][-1] == "live_scene"  # Text, referenced history, one live image.
+        assert len(blocks) == 2 + 2 * len(data["artifact_order"])
+        assert data["artifact_order"][-1] == "live_scene"
+        assert all(label in blocks[2 + 2 * index]["text"]
+                   for index, label in enumerate(data["artifact_order"]))
         assert all(view["label"].startswith("historical_") for view in data["views"])
         assert all(view["source_time_origin_s"] < facts.duration_s for view in data["views"])
         assert data["live_views"][0]["observed_at"] == ref["observed_at"] > facts.duration_s
         pixels = [Image.open(io.BytesIO(base64.b64decode(block["image_url"]["url"].split(",", 1)[1]))).convert("RGB")
-            for block in blocks[1:]]
-        red, green = pixels[0].getpixel((32, 32)), pixels[-2].getpixel((32, 32))
+            for block in blocks if block["type"] == "image_url"]
+        assert len(pixels) == 1  # Historical meaning is reused without disclosing its pixels again.
+        historical_pixels = [Image.open(io.BytesIO(base64.b64decode(block["image_url"]["url"].split(",", 1)[1]))).convert("RGB")
+                             for data, blocks in requests if "source_digest" in data
+                             for block in blocks if block["type"] == "image_url"]
+        red, green = historical_pixels[0].getpixel((32, 32)), historical_pixels[9].getpixel((32, 32))
         assert red[0] > red[1] + 80 and green[1] > green[0] + 80
         assert pixels[-1].getpixel((84, 54)) == ((0, 220, 0) if visible else (0, 0, 0))
         assert pixels[-1].getpixel((32, 32)) == (10, 20, 50)  # Historical position is not a live selector.
@@ -1348,9 +1452,13 @@ async def test_primary_real_video_live_pair_preserves_correspondence_rubric(comp
         assert document is not None and document.postconditions == ["Readiness was observed"]
         assert "fresh-scene-frame" not in str(document) and "fresh-scene-capture" not in str(document)
         assert aligned.manifest.understanding_json == historical and not aligned.manifest.result_json
-        # Coarse sampling fills the service's image capacity; alignment reuses that history.
+        # All ten decodable PTS are already sampled in this two-second source.
+        # Reinspection must not duplicate instants; alignment sends only live pixels.
         assert len(requests) == len(store) == 2
-        assert len(requests[0][0]["views"]) == 10 and budget.remaining_frames == analyzer.limits.max_frames - 10
+        retained_images = sum(item.kind == "image" for item in aligned.manifest.artifacts)
+        assert len(requests[0][0]["views"]) == retained_images == 10
+        assert not requests[-1][0]["reinspected_labels"]
+        assert budget.remaining_frames == analyzer.limits.max_frames - retained_images
         assert all("primary_binding" in item.spec.declaration() for item in operation.handles.values())
     finally:
         await sink.aclose()
@@ -1607,7 +1715,8 @@ plugin = Plugin()
         record = await repo.load(first["results"][0]["trajectory_id"], scope=scope)
         assert record.manifest.source_digest == hashlib.sha256(content).hexdigest()
         assert len(record.manifest.acquisition) == 2 and "token=private" not in json.dumps(asdict(record.manifest))
-        assert downloads == ["/page", "/clip.mp4"] and len(requests) == 1
+        assert downloads == ["/page", "/clip.mp4"] and len(requests) == 2
+        assert requests[1][0]["overview"]
         scoped.reload(installed.plugin_id)
         assert adapters.snapshot({})["http"] is not pinned
         with pytest.raises(MediaSourceError) as error:
@@ -1617,13 +1726,13 @@ plugin = Plugin()
         await engine.run('/teach "https://93.184.216.34/page"')
         second = engine._last_turn_outcome.executions[-1].result
         assert second["ok"] and second["results"][0]["trajectory_id"] != first["results"][0]["trajectory_id"], second
-        assert len(requests) == 2 and downloads == ["/page", "/clip.mp4"] * 2
+        assert len(requests) == 4 and downloads == ["/page", "/clip.mp4"] * 2
         scoped.dispose_plugin(installed.plugin_id, prune_metadata=True)
         assert adapters.snapshot({}) == {}
         await engine.run('/teach "https://93.184.216.34/page"')
         refused = engine._last_turn_outcome.executions[-1].result
         assert not refused["ok"] and refused["failure_code"] == "unsupported_source"
-        assert len(requests) == 2 and downloads == ["/page", "/clip.mp4"] * 2 + ["/page"]
+        assert len(requests) == 4 and downloads == ["/page", "/clip.mp4"] * 2 + ["/page"]
         assert not documents.load_all() and pipeline.recorder.current_trajectory is None
         assert analyzer.cache.list_entries(category="media_learning") == []
     finally:
@@ -1818,9 +1927,12 @@ async def context_import(tmp_path, monkeypatch, daemon_mode, specialists, reques
         if not handles:
             assert context_text_boundary["respond"] is not None, "Unexpected non-import provider request"
             return await context_text_boundary["respond"](payload)
-        assert payload["max_tokens"] == 16384 and not payload.get("stream", False)
         message = next(item for item in payload["messages"] if item["role"] == "user")
-        data = json.loads(message["content"][0]["text"])
+        if message["content"][0]["text"].startswith("The image has a left half"):
+            assert payload["max_tokens"] == 400 and not payload.get("stream", False)
+            return primary_probe_response(payload)
+        assert 0 < payload["max_tokens"] <= 16384 and not payload.get("stream", False)
+        data = structured_input(message["content"])
         assert len(handles) == 3
         assert {item.spec.task for item in handles} == {
             "demonstration_understanding", "demonstration_composition", "demonstration_alignment"}
@@ -2232,7 +2344,7 @@ async def test_real_context_primary_import_composition(context_import, tmp_path,
             for source in result["sources"]:
                 record = await repo.load(source["trajectory_id"], scope=outcome.scope)
                 assert record.manifest.admission.scope == outcome.scope
-                assert record.manifest.understanding_json and record.manifest.alignment_json
+                assert record.manifest.understanding_json and not record.manifest.alignment_json
                 if record.trajectory_id == result["trajectory_id"]:
                     assert record.stage == "collection_completed"
                     receipt = json.loads(record.manifest.collections_json)[result["collection_id"]]["result"]
@@ -2287,11 +2399,13 @@ async def test_real_context_primary_import_composition(context_import, tmp_path,
             assert reopened.teacher_job(sealed.job_id)["status"] == "PENDING"
         finally:
             reopened.close()
-        assert len(requests) == 5  # Two understandings, joint composition, two alignments.
+        assert len(requests) == 5  # Two overviews, two reinspections, portable composition.
         meanings = [data for data, _ in requests if "source_digest" in data]
-        assert len(meanings) == 2 and len({data["source_digest"] for data in meanings}) == 2
-        assert all(len(data["views"]) == 6 and data["omitted_intervals"] for data in meanings)  # Two sources share twelve frames.
-        assert len(decoder.calls) == 12 and all(kind == "image" for kind, _ in decoder.calls)
+        assert len(meanings) == 4 and len({data["source_digest"] for data in meanings}) == 2
+        overviews = [data for data in meanings if not data["overview"]]
+        assert len(overviews) == 2 and all(len(data["views"]) == 6 and data["omitted_intervals"] for data in overviews)
+        assert len(decoder.calls) == 8 and all(kind == "image" for kind, _ in decoder.calls)
+        assert sum(len(times) for _, times in decoder.calls) == 24
         assert all(block["type"] != "video_url" for _, blocks in requests for block in blocks)
         assert human.requests and all(item.action.metadata.get("platform") != "hardware_snapshot" for item in human.requests)
         assert context.doc_store.load(result["skill"]["name"]) is not None
@@ -2347,7 +2461,7 @@ async def test_real_context_primary_refusal_retains_unassessed_evidence(
         else:
             assert not result["ok"] and result["failure_code"] == failure, result
         assert not requests and not generations
-        assert len(decoder.calls) == (0 if failure in {"absent", "credentials", "images"} else 12)
+        assert not decoder.calls  # Consent is checked by the synthetic probe before private sampling.
         repo = OwnedMediaEvidence(context._evolution_artifact_store, context.imitation.store,
                                   context.event_bus, context.settings)
         token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path),
@@ -2379,11 +2493,12 @@ async def test_real_context_primary_refusal_retains_unassessed_evidence(
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("specialists", [True])
 @pytest.mark.parametrize("context_import", [{"llm_processing_location": "remote"}], indirect=True)
-@pytest.mark.parametrize("boundary", ["expiry", "session"])
+@pytest.mark.parametrize("boundary", ["expiry", "session", "source"])
 async def test_real_context_primary_consent_reuse_stops_at_scope_boundary(
-    context_import, tmp_path, daemon_mode, streaming, specialists, boundary,
+    context_import, tmp_path, monkeypatch, daemon_mode, streaming, specialists, boundary,
 ):
     import shlex
+    import time
     from leapflow.engine.session.session_factory import build_session_engine
 
     context, decoder, human, requests, generations = context_import
@@ -2422,35 +2537,41 @@ async def test_real_context_primary_consent_reuse_stops_at_scope_boundary(
     try:
         first, result = await import_new_sources(engine, "first")
         assert result["ok"] and result["results"][0]["status"] == "draft_saved", result
-        assert len(requests) == 5 and len(model_prompts()) == 3
+        assert len(requests) == 5 and len(model_prompts()) == 1
         grants = [item for item in gate.grants.list() if item.binding.get("platform") == "model_services"]
-        assert len(grants) == 3 and all(item.scope == "session" for item in grants)
-        assert {item.binding["service_id"] for item in grants} == {
-            "@primary:demonstration_understanding", "@primary:demonstration_composition",
-            "@primary:demonstration_alignment"}
-        assert all(item.binding["processing_location"] == "remote"
-                   and item.binding["evidence_scope"] == "evidence" for item in grants)
+        assert len(grants) == 1 and grants[0].scope == "session"
+        assert grants[0].binding["purpose"] == "finite_demonstration_learning"
+        assert grants[0].binding["processing_location"] == "remote"
+        assert grants[0].binding["evidence_scope"] == "text_and_evidence"
+        assert len(grants[0].binding["sources"]) == 2
         assert all(item.action.session_id == first.scope.session_id for item in model_prompts())
-        # Reuse must reach all three real task contracts despite a now-denying human.
+        # Reuse the same immutable sources; a new digest is never covered by this consent.
         human.deny_model = True
-        repeated, result = await import_new_sources(engine, "second")
+        decodes = len(decoder.calls)
+        repeated, result = await import_new_sources(engine, "first")
         assert result["ok"] and result["results"][0]["status"] == "draft_saved", result
-        assert repeated.scope == first.scope and len(requests) == 10 and len(model_prompts()) == 3
+        assert repeated.scope == first.scope and len(requests) == 5 and len(model_prompts()) == 1
+        assert len(decoder.calls) == decodes
         documents = {doc.name: context.doc_store.read_content(doc.name) for doc in context.doc_store.load_all()}
         assert documents
         if boundary == "expiry":
             for grant in grants:
                 gate.grants.put(replace(grant, expires_at=0))
             assert not any(item.binding.get("platform") == "model_services" for item in gate.grants.list())
+            # Expire the real qualification clock so the exact same scope needs egress again.
+            vision = context.model_services._primary.vision
+            monkeypatch.setattr(vision, "_clock", lambda: time.time() + vision._positive_ttl_s + 1)
             refused_engine = engine
-        else:
+        elif boundary == "session":
             refused_engine = session_engine("unconsented-media-session")
-        refused, result = await import_new_sources(refused_engine, "third")
+        else:
+            refused_engine = engine
+        refused, result = await import_new_sources(refused_engine, "third" if boundary == "source" else "first")
         assert not result["ok"] and result["failure_code"] == "permission_denied", result
-        assert len(result["results"]) == 2 and len(decoder.calls) == 30
-        assert len(requests) == 10 and len(model_prompts()) == 4
+        assert len(result["results"]) == 2
+        assert len(requests) == 5 and len(model_prompts()) == 2
         assert model_prompts()[-1].action.session_id == refused.scope.session_id
-        assert (refused.scope.session_id == first.scope.session_id) is (boundary == "expiry")
+        assert (refused.scope.session_id == first.scope.session_id) is (boundary != "session")
         repo = OwnedMediaEvidence(context._evolution_artifact_store, context.imitation.store,
                                   context.event_bus, context.settings)
         token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path),
@@ -2458,7 +2579,9 @@ async def test_real_context_primary_consent_reuse_stops_at_scope_boundary(
         try:
             for retained in result["results"]:
                 record = await repo.load(retained["trajectory_id"], scope=refused.scope)
-                assert record.manifest.understanding_json == record.manifest.assessment_json == record.manifest.alignment_json == ""
+                assert bool(record.manifest.understanding_json) is (boundary == "expiry")
+                assert bool(record.manifest.assessment_json) is (boundary == "expiry")
+                assert not record.manifest.alignment_json
                 assert repo.trajectories.load_trajectory(record.trajectory_id).steps == []
         finally:
             reset_tool_context(token)
@@ -2496,11 +2619,12 @@ async def test_visual_task_recall_refines_novelty_without_redecoding_or_rewritin
     before = {doc.name: documents.read_content(doc.name) for doc in documents.load_all()}
     result = await operation.learn_from_media([str(source)])
     assert result["ok"] and result["results"][0]["status"] == "no_skill", result
-    assert len(requests) == 2 and not port.calls
-    initial, refined = (data for data, _ in requests)
+    assert len(requests) == 3 and not port.calls
+    initial, temporal, refined = (data for data, _ in requests)
     assert json.loads(initial["compared_skills"][0]["summary"])["name"] == "a-unrelated"
     assert json.loads(refined["compared_skills"][0]["summary"])["name"] == "z-relevant"
-    assert refined["views"] == initial["views"] and refined["prior_understanding"]
+    assert temporal["overview"] and refined["views"] == temporal["views"] and refined["prior_understanding"]
+    assert not any(part["type"] == "image_url" for part in requests[-1][1])
     record = await repo.load(result["results"][0]["trajectory_id"], scope=scope)
     provenance = json.loads(record.manifest.model_provenance_json)
     prior = await repo.load(provenance["novelty_basis"]["trajectory_id"], scope=scope)
@@ -2528,16 +2652,20 @@ async def test_visual_task_recall_refines_novelty_without_redecoding_or_rewritin
 
 
 @pytest.mark.asyncio
-async def test_explicit_goal_ranks_relevant_full_procedure_without_second_assessment(composition, finite_import):
+async def test_explicit_goal_ranks_relevant_full_procedure_without_redecoding_comparison(composition, finite_import):
     operation, documents, index, source, port = finite_import
     analyzer, owner, repo, scope, human, requests, mode, settings = composition
     comparison_documents(operation, documents)
     mode["branch"] = "covered"
     result = await operation.learn_from_media([str(source)], goal="Observe readiness before continuing")
-    assert result["ok"] and result["results"][0]["status"] == "no_skill", result
-    assert len(requests) == 1 and not requests[0][0]["prior_understanding"] and not port.calls
+    assert result["ok"] and result["results"][0]["status"] == "evidence_for_existing_skill", result
+    assert "review store" in result["results"][0]["next_step"]  # This fixture has no revision owner.
+    assert len(requests) == 3 and not requests[0][0]["prior_understanding"] and not port.calls
+    assert requests[-1][0]["prior_understanding"] and not any(
+        part["type"] == "image_url" for part in requests[-1][1])
     summary = json.loads(requests[0][0]["compared_skills"][0]["summary"])
     assert summary["name"] == "z-relevant" and summary["postconditions"] == ["Readiness was observed"]
+    assert len(documents.load_all()) == 2
 
 
 @pytest.mark.asyncio
@@ -2548,7 +2676,7 @@ async def test_novelty_refinement_failure_preserves_latest_owned_retry(compositi
     comparison_documents(operation, documents)
     mode["novelty"] = failure if failure == "history-change" else "cancel"
     if failure == "budget":
-        operation.limits = replace(operation.limits, max_model_calls=1)
+        operation.limits = replace(operation.limits, max_model_calls=2)
     if failure in {"cancel", "concurrent"}:
         mode["entered"] = asyncio.Event()
         task = asyncio.create_task(operation.learn_from_media([str(source)]))
@@ -2571,14 +2699,23 @@ async def test_novelty_refinement_failure_preserves_latest_owned_retry(compositi
         assert current.stage == "interrupted"
     else:
         result = await operation.learn_from_media([str(source)])
-        assert not result["ok"] and result["results"], result
+        assert result["ok"] and result["results"], result
         current = await repo.load(result["results"][0]["trajectory_id"], scope=scope)
-        assert not current.manifest.understanding_json and not current.manifest.result_json
+        if failure == "budget":
+            assert not result["operation_complete"] and not current.manifest.understanding_json
+            assert result["results"][0]["status"] == "evidence_retained_unassessed"
+        else:
+            assert result["results"][0]["status"] == "no_skill"
     assert not port.calls and len(documents.load_all()) == 2 and not operation._claims
     basis = json.loads(current.manifest.model_provenance_json)["novelty_basis"]
     old = await repo.load(basis["trajectory_id"], scope=scope)
     assert old.manifest.understanding_json and old.manifest.assessment_json
     assert old.manifest.compared_skill_refs != current.manifest.compared_skill_refs
+    if failure == "history-change":
+        pinned = parse_evidence(DemonstrationUnderstanding, old.manifest.understanding_json)
+        normalized = parse_evidence(DemonstrationUnderstanding, current.manifest.understanding_json)
+        assert normalized.summary == pinned.summary and normalized.transitions == pinned.transitions
+        assert normalized.task_intent == pinned.task_intent
     mode["novelty"] = "covered"
     operation.limits = replace(operation.limits, max_model_calls=analyzer.limits.max_model_calls)
     decodes = len(analyzer.decoder.calls)
@@ -2633,35 +2770,43 @@ async def test_finite_import_draft_repeat_retained_followup_and_changed_document
     assert result["ok"], result
     saved = result["results"][0]
     assert saved["status"] == "draft_saved" and len(result["results"]) == 1
-    assert len(requests) == 2 and len(documents.load_all()) == 1
+    assert len(requests) == 3 and len(documents.load_all()) == 1
+    assert requests[1][0]["overview"] and "topology" in requests[2][0]
     doc = documents.load(saved["skill"]["name"])
     assert doc.postconditions == ["Readiness was observed"]
-    assert any("readiness" in value and "Readiness is visible" in value for value in doc.capability_guidance)
-    assert any("Verification obligation for transition source-1-readiness: Check readiness before continuing" in step
-               for step in doc.capability_guidance)
+    from leapflow.learning.task_artifact import validate_pair
+    task = validate_pair(doc, documents.read_pair(doc.name)[1])
+    advice = task.capability_snapshot.references[0]
+    assert advice.prerequisites == ("Readiness is visible",)
+    assert advice.verification == ("Check readiness before continuing",)
+    assert "Verification obligation for transition" not in "\n".join(doc.capability_guidance)
     assert index.get_entry(doc.name).source == "learned"
     assert port.calls and all(name == "hw_skill_list" for name, _ in port.calls)
     assert repo.trajectories.load_trajectory(saved["trajectory_id"]).steps == []
     again = await operation.learn_from_media([str(source)], workcell="node/cell")
-    assert again["ok"] and again["results"][0]["skill"] == saved["skill"] and len(requests) == 2
+    assert again["ok"] and again["results"][0]["skill"] == saved["skill"] and len(requests) == 3
     # Retained caller-owned evidence remains usable when the original file disappears.
     relocated = source.with_name("temporarily unavailable.mp4")
     source.rename(relocated)
     try:
         followup = await operation.learn_from_media([{"trajectory_id": saved["trajectory_id"]}], workcell="node/cell")
-        assert followup["ok"] and len(requests) == 2, followup
+        assert followup["ok"] and len(requests) == 3, followup
     finally:
         relocated.rename(source)
     doc.instructions.append("An unreviewed correction.")
     with pytest.raises(ValueError, match="companion"):
         documents.save(doc)
-    # An external unreviewed edit of the Markdown is not a contract: the digest-verified companion is
-    # re-rendered over it, so the pair never becomes a mixed pair that no path can activate again.
+    # Reads refuse an unreviewed mixed pair without silently changing reviewed bytes.
+    tampered = SkillDocRenderer().render(doc)
+    companion = documents.read_pair(doc.name)[1]
     with documents.revision_lock(doc.name):
-        documents._publish_content(doc.name, SkillDocRenderer().render(doc))
+        documents._publish_content(doc.name, tampered)
     changed = await operation.learn_from_media([{"trajectory_id": saved["trajectory_id"]}], workcell="node/cell")
-    assert changed["ok"] and changed["results"][0]["status"] != "artifact_changed_or_unavailable", changed
-    assert "An unreviewed correction." not in documents.load(doc.name).instructions
+    assert changed["ok"] and changed["results"][0]["status"] == "artifact_changed_or_unavailable", changed
+    assert documents.read_content(doc.name) == tampered
+    with pytest.raises(ValueError, match="validated task projection"):
+        documents.read_pair(doc.name)
+    assert (documents.skills_dir / doc.name / "task.json").read_bytes() == companion
     assert analyzer.cache.list_entries(category="media_learning") == []
 
 
@@ -2692,25 +2837,26 @@ async def test_same_owned_media_two_workcells_refresh_bindings_not_portable_revi
         return result["results"][0], parse_evidence(FlowAlignment, current.manifest.alignment_json)
 
     preview, alternative = await refresh("other/cell")
-    assert alternative.selected_workcell == "other/cell" and len(requests) == 3
+    assert alternative.selected_workcell == "other/cell" and len(requests) == 4
     assert alternative.demonstration_revision == first.demonstration_revision
     assert alternative.structural_digest != first.structural_digest
     assert alternative.matches[0].capability_chain != first.matches[0].capability_chain
     assert preview["alignment"]["matches"][0]["status"] == "matched"
     second.update(joint_positions=[42], observed_at=200, scene={"object_id": "expiring"})
     _, transient = await refresh("other/cell")
-    assert transient == alternative and len(requests) == 3
+    assert transient == alternative and len(requests) == 4
     second["calibration"] = {"camera": 8}
     _, calibrated = await refresh("other/cell")
-    assert calibrated.structural_digest != alternative.structural_digest and len(requests) == 4
+    assert calibrated.structural_digest != alternative.structural_digest and len(requests) == 5
     second["roles"] = {}
     second["skills"][0]["available"] = False
     mode["branch"] = "observation-gap"
     preview, removed = await refresh("other/cell")
-    assert removed.structural_digest != calibrated.structural_digest and len(requests) == 5
+    assert removed.structural_digest != calibrated.structural_digest and len(requests) == 6
     assert removed.matches[0].status == "blocked" and preview["alignment"]["matches"][0]["unresolved"]
     assert preview["readiness"] == "requires_fresh_supervised_grounding"
-    assert all("topology" in data for data, _ in requests[1:])
+    assert requests[1][0]["overview"]
+    assert all("topology" in data for data, _ in requests[2:])
     assert all(name == "hw_skill_list" for name, _ in port.calls)
     assert analyzer.cache.list_entries(category="media_learning") == []
 
@@ -2749,10 +2895,11 @@ async def test_failed_binding_refresh_invalidates_preview_and_preserves_retry_li
         port.cell["skills"][0].pop("provides_when")
     failed = await operation.learn_from_media([{"trajectory_id": saved["trajectory_id"]}],
         skill_name="portable-readiness", workcell="node/cell")
-    assert not failed["ok"], failed
+    assert failed["ok"] and failed["hardware_actuated"] is False, failed
     preview = failed["results"][0]
-    assert preview["status"] == "alignment_unassessed" and "alignment" not in preview
-    assert preview["retained_skill"] == saved["skill"]
+    assert preview["status"] == "draft_saved" and "alignment" not in preview
+    assert preview["readiness"] == "alignment_unassessed"
+    assert preview["skill"] == preview["retained_skill"] == saved["skill"]
     assert "(matched)" not in render_media_result(failed)
     current = await repo.load(saved["trajectory_id"], scope=scope)
     assert current.manifest.alignment_json == current.manifest.alignment_context_json == ""
@@ -2877,6 +3024,7 @@ async def test_portable_draft_preserves_transition_chains_and_declared_observati
     composition, finite_import, contribution_store, contribution,
 ):
     from leapflow.learning.document import SkillDocParser, SkillDocRenderer
+    from leapflow.learning.task_artifact import validate_pair
 
     operation, documents, index, source, port = finite_import
     analyzer, owner, repo, scope, human, requests, mode, settings = composition
@@ -2892,25 +3040,27 @@ async def test_portable_draft_preserves_transition_chains_and_declared_observati
         skill_name="existing-readiness" if contribution else "")
     assert result["ok"], result
     item = result["results"][0]
-    assert item["status"] == ("evidence_for_existing_skill" if contribution else "draft_saved"), result
+    assert item["status"] == ("correction_accepted" if contribution else "draft_saved"), result
+    doc = documents.load(item["skill"]["name"])
+    task = validate_pair(doc, documents.read_pair(doc.name)[1])
     if contribution:
         proposal = contribution_store.load_suggestion(item["suggestion"]["id"])
-        doc = SkillDocParser().parse(proposal.proposed_changes["proposed_document"])
-        assert documents.read_content("existing-readiness") == original
+        assert proposal.status == "approved"
+        assert documents.read_content("existing-readiness") != original
+        assert documents.read_content(doc.name) == proposal.proposed_changes["proposed_document"]
         assert doc.allowed_tools == "hw_skill_run"
-    else:
-        doc = documents.load(item["skill"]["name"])
-    instructions = "\n".join((*doc.instructions, *doc.capability_guidance, *doc.unresolved_requirements)).replace("source-1-", "")
-    assert "Advisory chain for transition readiness" in instructions
-    assert instructions.index("Inspect the readiness indication") < instructions.index("Advance within the declared operating limits")
-    assert "Required runtime observation for transition readiness" in instructions
-    assert instructions.count("Inspect the readiness indication") == 1
-    assert instructions.count("Advance within the declared operating limits") == 1
-    assert "hw_skill_run / observe@1" in instructions and "hw_skill_run / advance@1" in instructions
-    assert "Verification obligation for transition readiness: Check readiness before continuing" in instructions
-    assert "historical" in instructions.lower() and "approval" in instructions.lower()
-    assert "The middle interval does not prove the causal mechanism" in instructions
-    assert "Execution mechanics still require fresh grounding" in instructions
+    instructions = "\n".join((*doc.instructions, *doc.capability_guidance, *doc.unresolved_requirements))
+    advice = task.capability_snapshot.references[0]
+    assert advice.chain == ("hw_skill_run / observe@1", "hw_skill_run / advance@1")
+    assert advice.observations == ("hw_skill_run",)
+    assert advice.verification == ("Check readiness before continuing",)
+    assert "Advisory chain for transition" not in instructions
+    assert "Inspect the readiness indication on" not in instructions
+    assert "Advance within the declared operating limits" not in instructions
+    gaps = {item.text for item in task.requirements if item.category == "historical_gap"}
+    assert "The middle interval does not prove the causal mechanism" in gaps
+    assert "Execution mechanics still require fresh grounding" in gaps
+    assert all(item.blocking_scope == "none" for item in task.requirements if item.category == "historical_gap")
     record = await repo.load(item["trajectory_id"], scope=scope)
     meaning = parse_evidence(DemonstrationUnderstanding, record.manifest.understanding_json)
     assert meaning.lessons[0].uncertainties == ("Execution mechanics still require fresh grounding",)
@@ -2918,12 +3068,12 @@ async def test_portable_draft_preserves_transition_chains_and_declared_observati
     assessment = json.loads(record.manifest.assessment_json)
     assert assessment["decision"] == "learn" and assessment["details"]["trust"] == "unverified"
     assert assessment["details"]["execution_feasibility"] == "unassessed"
-    assert "Obtain current causal evidence before proceeding" in instructions
-    prerequisites = doc.capability_guidance or doc.preconditions
-    assert any("role:camera" in value and "model:vision" in value for value in prerequisites)
-    assert any("record:readiness" in value for value in prerequisites)
-    assert '"provides_when": ["valid"]' in instructions
-    assert any("readiness" in value and "Readiness is visible" in value for value in prerequisites)
+    assert "Obtain current causal evidence before proceeding" in advice.gaps
+    declared = [json.loads(value) for value in advice.declarations]
+    assert declared[0]["requires"] == ["role:camera", "model:vision"]
+    assert declared[1]["requires"] == ["role:camera", "record:readiness"]
+    assert declared[0]["provides_when"] == ["valid"]
+    assert advice.prerequisites == ("Readiness is visible",)
     assert any("Readiness was observed" in value for value in doc.postconditions)
     assert all("Readiness is visible" not in value and "Check readiness before continuing" not in value
                for value in doc.postconditions)
@@ -2934,7 +3084,7 @@ async def test_portable_draft_preserves_transition_chains_and_declared_observati
     assert item["trajectory_id"] not in instructions
     roundtrip = SkillDocParser().parse(rendered)
     assert roundtrip.instructions == doc.instructions and roundtrip.preconditions == doc.preconditions
-    assert all(name == "hw_skill_list" for name, _ in port.calls) and len(requests) == 2
+    assert all(name == "hw_skill_list" for name, _ in port.calls) and len(requests) == 3
 
 
 @pytest.mark.asyncio
@@ -2948,11 +3098,14 @@ async def test_supported_limited_procedure_without_compared_skills_reaches_align
     record = await repo.load(item["trajectory_id"], scope=scope)
     meaning = parse_evidence(DemonstrationUnderstanding, record.manifest.understanding_json)
     assert record.manifest.compared_skill_refs == () and meaning.lessons[0].novelty == "unassessed"
-    assert "Execution mechanics still require fresh grounding" in documents.read_content(item["skill"]["name"])
+    from leapflow.learning.task_artifact import validate_pair
+    task = validate_pair(documents.load(item["skill"]["name"]), documents.read_pair(item["skill"]["name"])[1])
+    assert any(requirement.text == "Execution mechanics still require fresh grounding"
+               and requirement.blocking_scope == "none" for requirement in task.requirements)
     assessment = json.loads(record.manifest.assessment_json)
     assert assessment["decision"] == "learn" and assessment["details"]["trust"] == "unverified"
     assert assessment["details"]["execution_feasibility"] == "unassessed"
-    assert len(requests) == 2 and "topology" in requests[-1][0]
+    assert len(requests) == 3 and requests[1][0]["overview"] and "topology" in requests[-1][0]
     assert all(name == "hw_skill_list" for name, args in port.calls)
 
 
@@ -2966,8 +3119,10 @@ async def test_joint_import_selects_before_alignment_and_reuses_owned_assessment
     assert result["ok"], result
     joint = result["results"][0]
     assert len(result["results"]) == 1 and joint["status"] == "draft_saved"
-    assert len(requests) == 5 and ["topology" in data for data, _ in requests] == [False, False, False, True, True]
-    data, media = requests[2]
+    assert len(requests) == 7
+    assert ["topology" in data for data, _ in requests] == [False, False, False, False, False, True, True]
+    assert requests[1][0]["overview"] and requests[3][0]["overview"]
+    data, media = requests[4]
     assert "sources" in data and all(item["type"] == "text" for item in media)
     assert len(documents.load_all()) == 1
     doc = documents.load(joint["skill"]["name"])
@@ -2985,13 +3140,13 @@ async def test_joint_import_selects_before_alignment_and_reuses_owned_assessment
     with pytest.raises(MediaSourceError, match="Collection"):
         await repo.checkpoint(anchor, replace(anchor.manifest, collections_json=""), stage="completed")
     followup = await operation.learn_from_media([{"trajectory_id": item["trajectory_id"]} for item in reversed(joint["sources"])], workcell="node/cell")
-    assert followup["ok"] and followup["results"][0]["skill"] == joint["skill"] and len(requests) == 5, followup
+    assert followup["ok"] and followup["results"][0]["skill"] == joint["skill"] and len(requests) == 7, followup
     assert all(repo.trajectories.load_trajectory(item["trajectory_id"]).steps == [] for item in joint["sources"])
     assert all(name == "hw_skill_list" for name, _ in port.calls)
     assert analyzer.cache.list_entries(category="media_learning") == []
     port.cell["calibration"] = {"camera": 2}
     refreshed = await operation.learn_from_media([str(source), str(other)], workcell="node/cell")
-    assert refreshed["ok"] and refreshed["results"][0]["skill"] == joint["skill"] and len(requests) == 7, refreshed
+    assert refreshed["ok"] and refreshed["results"][0]["skill"] == joint["skill"] and len(requests) == 9, refreshed
     assert all("topology" in data for data, _ in requests[-2:])
     assert documents.load(doc.name) == doc  # binding-only refresh never revises portable content
     # Overlap with one source is not the same complete import. The existing joint
@@ -3012,9 +3167,10 @@ async def test_joint_nonprocedural_decision_never_inspects_catalog(composition, 
     mode["joint"] = branch
     result = await operation.learn_from_media([str(source), str(other)])
     assert result["ok"] and result["results"][0]["status"] == expected, result
-    assert len(requests) == 3 and not port.calls and not documents.load_all()
+    assert len(requests) == 5 and not port.calls and not documents.load_all()
+    assert requests[1][0]["overview"] and requests[3][0]["overview"]
     again = await operation.learn_from_media([str(other), str(source)])
-    assert again["ok"] and again["results"][0]["status"] == expected and len(requests) == 3
+    assert again["ok"] and again["results"][0]["status"] == expected and len(requests) == 5
 
 
 @pytest.mark.asyncio
@@ -3025,7 +3181,10 @@ async def test_joint_ignored_source_is_not_aligned_and_foreign_selection_is_refu
     other.write_bytes(b"different-historical-source")
     mode["joint"] = "invented"
     result = await operation.learn_from_media([str(source), str(other)], workcell="node/cell")
-    assert not result["ok"] and not documents.load_all() and not port.calls, result
+    assert result["ok"] and not result["operation_complete"] and result["semantic_completeness"] == "partial", result
+    assert result["results"][0]["status"] == "evidence_retained_unassessed"
+    assert not documents.load_all() and not port.calls
+    assert not result["results"][0].get("assessment", {}).get("selected_lessons")
     mode["joint"] = "select_one"
     result = await operation.learn_from_media([str(source), str(other)], workcell="node/cell")
     assert result["ok"] and result["results"][0]["status"] == "draft_saved", result
@@ -3037,7 +3196,9 @@ async def test_joint_ignored_source_is_not_aligned_and_foreign_selection_is_refu
     from leapflow.learning.media_draft import render_media_result
     rendered = render_media_result(result)
     assert "selected lesson evidence" in rendered and "ignored lesson evidence" in rendered
-    assert "Readiness is visible" in rendered and "node/cell::observe" in rendered
+    assert "Readiness is visible" not in rendered and "node/cell::observe" not in rendered
+    assert aligned[0]["alignment"]["matches"][0]["expected"] == ["Readiness is visible"]
+    assert aligned[0]["alignment"]["matches"][0]["chain"] == ["node/cell::observe"]
     assert rendered.count("Learning does not actuate hardware or approve execution.") == 1
 
 
@@ -3081,9 +3242,11 @@ async def test_joint_cancel_and_shared_budget_keep_owned_checkpoints(composition
     analyzer, owner, repo, scope, human, requests, mode, settings = composition
     other = tmp_path / "other.mp4"
     other.write_bytes(b"second-owned-source")
-    operation.limits = replace(operation.limits, max_model_calls=2)
+    # Qualification plus two overview/reinspection pairs; composition has no call left.
+    operation.limits = replace(operation.limits, max_model_calls=5)
     refused = await operation.learn_from_media([str(source), str(other)], workcell="node/cell")
-    assert not refused["ok"] and refused["failure_code"] == "analysis_budget" and len(requests) == 2, refused
+    assert refused["ok"] and refused["results"][0]["status"] == "evidence_retained_unassessed", refused
+    assert len(requests) == 4 and len(refused["results"][0]["sources"]) == 2
     assert not port.calls and not documents.load_all()
     operation.limits = replace(operation.limits, max_model_calls=9)
     mode.update(joint="cancel", entered=asyncio.Event())
@@ -3116,13 +3279,13 @@ async def test_joint_cancel_and_shared_budget_keep_owned_checkpoints(composition
         await asyncio.gather(running, return_exceptions=True)
     assert not documents.load_all() and not port.calls and not operation._claims and not operation._tasks
     assert analyzer.cache.list_entries(category="media_learning") == []
-    for item in refused["results"]:
+    for item in refused["results"][0]["sources"]:
         record = await repo.load(item["trajectory_id"], scope=scope)
         assert record.stage == "interrupted" and record.manifest.assessment_json and not record.manifest.collections_json
     mode["joint"] = "learn"
     retried = await operation.learn_from_media([str(source), str(other)], workcell="node/cell")
     assert retried["ok"] and retried["results"][0]["status"] == "draft_saved", retried
-    assert sum("source_digest" in data and "sources" not in data and "topology" not in data for data, _ in requests) == 2
+    assert sum("source_digest" in data and "sources" not in data and "topology" not in data for data, _ in requests) == 4
 
 
 @pytest.mark.asyncio
@@ -3147,7 +3310,9 @@ async def test_importer_shutdown_settles_owned_checkpoints_despite_repeated_canc
     running = asyncio.create_task(operation.learn_from_media([str(source), str(other)]))
     closing = None
     try:
-        await asyncio.wait_for(mode["entered"].wait(), 2)
+        # Enter composition only after both sources finish bounded analysis. The
+        # two-second assertions below measure shutdown, not source preparation.
+        await asyncio.wait_for(mode["entered"].wait(), operation.limits.analysis_timeout_s)
         closing = asyncio.create_task(operation.aclose())
         assert await asyncio.to_thread(entered.wait, 2)
         closing.cancel()
@@ -3184,9 +3349,9 @@ async def test_finite_import_skip_uses_no_catalog_and_retains_successful_assessm
     result = await operation.learn_from_media([str(source)])
     assert result["ok"], result
     assert result["results"][0]["status"] == "clarification_needed" and not documents.load_all() and not port.calls
-    assert len(requests) == 1
+    assert len(requests) == 2 and requests[1][0]["overview"]
     again = await operation.learn_from_media([str(source)])
-    assert again["ok"] and len(requests) == 1 and again["results"][0]["status"] == "clarification_needed"
+    assert again["ok"] and len(requests) == 2 and again["results"][0]["status"] == "clarification_needed"
 
 
 @pytest.mark.asyncio
@@ -3198,9 +3363,10 @@ async def test_finite_clarification_is_not_failed_understanding(composition, fin
     result = await operation.learn_from_media([str(source)])
     assert result["ok"] and result["results"][0]["status"] == expected, result
     assert result["results"][0]["assessment"]["details"]["assessed"] is (branch == "ask")
-    assert not documents.load_all() and not port.calls and len(requests) == 1
+    assert not documents.load_all() and not port.calls and len(requests) == 2
+    assert requests[1][0]["overview"]
     again = await operation.learn_from_media([str(source)])
-    assert again["ok"] and again["results"][0]["status"] == expected and len(requests) == 1
+    assert again["ok"] and again["results"][0]["status"] == expected and len(requests) == 2
 
 
 @pytest.mark.asyncio
@@ -3280,7 +3446,7 @@ async def contribution_store(finite_import, tmp_path):
 
 @pytest.mark.asyncio
 async def test_task_aware_contribution_freezes_pairs_preserves_intent_and_resolves_both_sources(
-    composition, finite_import, tmp_path,
+    composition, finite_import, tmp_path, monkeypatch,
 ):
     from leapflow.learning.active_learning import SkillMerger
     from leapflow.learning.task_artifact import validate_pair
@@ -3299,12 +3465,24 @@ async def test_task_aware_contribution_freezes_pairs_preserves_intent_and_resolv
     repo.revisions = documents.revisions
     supplement = tmp_path / "supplement.mp4"
     supplement.write_bytes(b"independent historical supplemental source")
+    mode["branch"] = "constraint"  # Supplemental knowledge, not a replacement procedure.
+    approve = human.request_approval
+    frozen_reviews = []
+
+    async def inspect_frozen_change(request):
+        if request.action.metadata.get("frozen_change_review"):
+            assert documents.read_pair("task-aware") == (before_md, before_json)
+            frozen_reviews.append(request)
+        return await approve(request)
+
+    monkeypatch.setattr(human, "request_approval", inspect_frozen_change)
     try:
         result = await operation.learn_from_media([str(supplement)], skill_name="task-aware", workcell="node/cell")
         preview = result["results"][0]
         assert result["ok"] and "suggestion" in preview, result
         item = library.load_suggestion(preview["suggestion"]["id"])
-        assert documents.read_pair("task-aware") == (before_md, before_json)
+        assert preview["status"] == "correction_accepted" and len(frozen_reviews) == 1
+        assert item.proposed_changes["contribution_kind"] == "supplemental_lesson"
         proposed_md = item.proposed_changes["proposed_document"]
         proposed_json = item.proposed_changes["proposed_task"].encode()
         proposed = validate_pair(SkillDocParser().parse(proposed_md), proposed_json)
@@ -3617,7 +3795,7 @@ async def test_historical_retention_revoked_during_model_consent_never_reads_or_
 
 
 @pytest.mark.asyncio
-async def test_existing_skill_contribution_is_pending_owned_reversible_and_not_lcs_merged(composition, finite_import, contribution_store):
+async def test_existing_skill_correction_is_reviewed_once_owned_and_reversible(composition, finite_import, contribution_store):
     from leapflow.learning.active_learning import SkillMerger
     from leapflow.learning.document import SkillDocParser, leapflow_metadata
     from leapflow.learning.media_draft import render_media_result
@@ -3626,22 +3804,33 @@ async def test_existing_skill_contribution_is_pending_owned_reversible_and_not_l
     analyzer, owner, repo, scope, human, requests, mode, settings = composition
     original = documents.read_content("existing-readiness")
     result = await operation.learn_from_media([str(source)], skill_name="existing-readiness", workcell="node/cell")
-    assert result["ok"] and result["results"][0]["status"] == "evidence_for_existing_skill", result
+    assert result["ok"] and result["results"][0]["status"] == "correction_accepted", result
     preview = result["results"][0]
-    assert "contribution" not in preview and "Contribution review:" in render_media_result(result)
+    assert "Procedure corrected." in render_media_result(result)
     item = contribution_store.load_suggestion(preview["suggestion"]["id"])
-    assert item.status == "pending" and item.existing_skill_id == "existing-1"
+    assert item.status == "approved" and item.existing_skill_id == "existing-1"
+    assert item.proposed_changes["contribution_kind"] == "relearned_revision"
     assert item.proposed_changes["media_evidence"]["scope"] == asdict(scope)
-    assert documents.read_content("existing-readiness") == original and len(documents.load_all()) == 1
-    assert len(requests) == 2 and port.calls and all(name == "hw_skill_list" for name, _ in port.calls)
+    assert documents.read_content("existing-readiness") != original and len(documents.load_all()) == 1
+    assert len(requests) == 3 and port.calls and all(name == "hw_skill_list" for name, _ in port.calls)
+    assert len([request for request in human.requests if request.action.metadata.get("frozen_change_review")]) == 1
     proposal = SkillDocParser().parse(item.proposed_changes["proposed_document"])
-    assert proposal.instructions[:2] == documents.load("existing-readiness").instructions
-    assert proposal.postconditions[0] == "The initial state is known"
+    assert proposal.instructions == documents.load("existing-readiness").instructions
+    assert "Observe the readiness signal before proceeding" in "\n".join(proposal.instructions)
+    assert proposal.postconditions == ["Readiness was observed"]
     assert proposal.allowed_tools == "hw_skill_run" and leapflow_metadata(proposal.metadata)["requires_tools"] == ["hw_skill_run"]
-    assert "node/cell" not in item.proposed_changes["proposed_document"] and preview["trajectory_id"] not in item.proposed_changes["proposed_document"]
+    assert "node/cell" not in item.proposed_changes["proposed_document"]
+    assert preview["trajectory_id"] not in "\n".join(proposal.instructions)
+    assert proposal.source_trajectory_id == preview["trajectory_id"]
+    published = documents.read_pair("existing-readiness")
+    catalog_calls = list(port.calls)
     repeated = await operation.learn_from_media([{"trajectory_id": preview["trajectory_id"]}], skill_name="existing-readiness", workcell="node/cell")
-    assert repeated["results"][0]["suggestion"] == preview["suggestion"] and len(requests) == 2
-    assert len(contribution_store.load_pending_suggestions()) == 1
+    assert repeated["results"][0]["status"] == "reinforcement_noop" and len(requests) == 4, repeated
+    assert requests[-1][0]["prior_understanding"] and requests[-1][0]["artifact_order"] == []
+    assert port.calls == catalog_calls
+    assert documents.read_pair("existing-readiness") == published
+    assert contribution_store.load_pending_suggestions() == []
+    assert len([request for request in human.requests if request.action.metadata.get("frozen_change_review")]) == 1
     anchor = await repo.load(preview["trajectory_id"], scope=scope)
     with pytest.raises(MediaSourceError, match="Contribution"):
         await repo.checkpoint(anchor, replace(anchor.manifest, result_json="{}"), stage="completed")
@@ -3662,7 +3851,7 @@ async def test_existing_skill_reinforcement_has_no_alignment_revision_or_runtime
     analyzer, owner, repo, scope, human, requests, mode, settings = composition
     mode["branch"] = branch
     original = documents.read_content("existing-readiness")
-    result = await operation.learn_from_media([str(source)], skill_name="existing-readiness")
+    result = await operation.learn_from_media([str(source)], skill_name="existing-readiness", workcell="node/cell")
     assert result["ok"] and result["results"][0]["suggestion"]["kind"] == "reinforcement", result
     item = contribution_store.load_suggestion(result["results"][0]["suggestion"]["id"])
     assert result["results"][0]["status"] == "reinforcement_noop"
@@ -3686,8 +3875,10 @@ async def test_contribution_queue_interruption_and_stale_parallel_base(compositi
     operation, documents, index, source, port = finite_import
     analyzer, owner, repo, scope, human, requests, mode, settings = composition
     original = documents.read_content("existing-readiness")
+
     def unavailable(*args, **kwargs):
         raise OSError("Local queue interrupted")
+
     with monkeypatch.context() as patch:
         patch.setattr(contribution_store, "save_suggestion", unavailable)
         failed = await operation.learn_from_media([str(source)], skill_name="existing-readiness", workcell="node/cell")
@@ -3695,37 +3886,71 @@ async def test_contribution_queue_interruption_and_stale_parallel_base(compositi
     record = await repo.load(failed["results"][0]["trajectory_id"], scope=scope)
     assert record.stage == "contribution_pending" and json.loads(record.manifest.result_json)["contribution"]
     calls = len(requests)
-    recovered = await operation.learn_from_media([{"trajectory_id": record.trajectory_id}], skill_name="existing-readiness", workcell="node/cell")
-    assert recovered["ok"] and len(requests) == calls, recovered
-    first = contribution_store.load_suggestion(recovered["results"][0]["suggestion"]["id"])
-    other = tmp_path / "more-evidence.mp4"
-    other.write_bytes(b"independent-supplemental-evidence")
-    second = await operation.learn_from_media([str(other)], skill_name="existing-readiness", workcell="node/cell")
-    second_item = contribution_store.load_suggestion(second["results"][0]["suggestion"]["id"])
-    merger = SkillMerger(doc_store=documents)
-    assert merger.apply(first, contribution_store).version == 2
+    approve = human.request_approval
+    entered = asyncio.Event()
+
+    async def wait_for_review(request):
+        if request.action.metadata.get("frozen_change_review"):
+            entered.set()
+            await asyncio.Event().wait()
+        return await approve(request)
+
+    async def interrupt_review(selected):
+        entered.clear()
+        running = asyncio.create_task(operation.learn_from_media(selected,
+            skill_name="existing-readiness", workcell="node/cell"))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            running.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await running
+        finally:
+            if not running.done():
+                running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+
+    # Source/model admission stays governed; cancel only the actual frozen review.
+    with monkeypatch.context() as patch:
+        patch.setattr(human, "request_approval", wait_for_review)
+        await interrupt_review([{"trajectory_id": record.trajectory_id}])
+        assert len(requests) == calls
+        first, = contribution_store.load_pending_suggestions()
+        assert documents.read_content("existing-readiness") == original
+        other = tmp_path / "more-evidence.mp4"
+        other.write_bytes(b"independent-supplemental-evidence")
+        await interrupt_review([str(other)])
+    pending = contribution_store.load_pending_suggestions()
+    assert len(pending) == 2
+    second_item = next(item for item in pending if item.suggestion_id != first.suggestion_id)
+    recovered = await operation.learn_from_media([{"trajectory_id": record.trajectory_id}],
+        skill_name="existing-readiness", workcell="node/cell")
+    assert recovered["ok"] and recovered["results"][0]["skill"]["revision"] == 2, recovered
+    assert SkillMerger(doc_store=documents).apply(first, contribution_store).version == 2
     with pytest.raises(ValueError, match="changed since"):
-        merger.apply(second_item, contribution_store)
+        SkillMerger(doc_store=documents).apply(second_item, contribution_store)
     assert contribution_store.load_suggestion(second_item.suggestion_id).status == "pending"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("branch, expected", [("contradicts", "clarification_needed"), ("constraint", "evidence_for_existing_skill")])
-async def test_existing_skill_constraint_or_conflict_does_not_invent_a_successful_procedure(composition, finite_import, contribution_store, branch, expected):
+@pytest.mark.parametrize("branch", ["contradicts", "constraint"])
+async def test_existing_skill_constraint_or_correction_preserves_supported_kind(composition, finite_import, contribution_store, branch):
     operation, documents, index, source, port = finite_import
     analyzer, owner, repo, scope, human, requests, mode, settings = composition
     mode["branch"] = branch
     result = await operation.learn_from_media([str(source)], skill_name="existing-readiness")
-    assert result["ok"] and result["results"][0]["status"] == expected, result
-    # A constraint alone selects no procedure, so the unseen mechanics get one dense look
-    # before the constraint stands; a conflict asks the user straight away.
-    assert len(requests) == (2 if branch == "constraint" else 1) and not port.calls
+    assert result["ok"] and result["results"][0]["status"] == "correction_accepted", result
+    # Every recording gets one bounded temporal look before a supported change is reviewed.
+    assert len(requests) == 2 and not port.calls
+    item = contribution_store.load_suggestion(result["results"][0]["suggestion"]["id"])
     if branch == "constraint":
-        item = contribution_store.load_suggestion(result["results"][0]["suggestion"]["id"])
+        assert item.proposed_changes["contribution_kind"] == "supplemental_lesson"
         assert "The readiness indication must remain visible" in item.proposed_changes["proposed_document"]
         assert "Observe the readiness signal before proceeding" not in item.proposed_changes["proposed_document"]
     else:
-        assert not contribution_store.load_pending_suggestions()
+        assert item.proposed_changes["contribution_kind"] == "relearned_revision"
+        assert "Observe the readiness signal before proceeding" in item.proposed_changes["proposed_document"]
+    assert len([request for request in human.requests if request.action.metadata.get("frozen_change_review")]) == 1
+    assert not contribution_store.load_pending_suggestions()
 
 
 @pytest.mark.asyncio
@@ -3763,13 +3988,17 @@ async def test_importer_optional_scene_refinement_uses_real_owned_export(composi
         assert "live-frame" not in str(doc) and "capture" not in str(doc)
         alignment = parse_evidence(FlowAlignment, record.manifest.alignment_json)
         # Session-local retention is policy-allowed, so the live view reaches alignment.
-        assert len(requests) == 3 and alignment.live_evidence_refs, record.manifest.limitations
+        assert len(requests) == 4  # Overview, temporal reinspection, catalog alignment, live refinement.
+        assert alignment.live_evidence_refs, record.manifest.limitations
         data, blocks = requests[-1]
         view = data["live_views"][0]
         assert view["workcell"] == "node/cell" and view["observed_at"] > 1000
         assert json.loads(view["context_json"])["sync"] == {"synchronized": False}
-        assert len(blocks) == 14  # Text, twelve historical keyframes, one current image.
-        assert all(block["type"] == "image_url" for block in blocks[1:])
+        assert len(blocks) == 4  # Request, instruction, adjacent caption, and only the fresh current image.
+        assert blocks[1]["text"] == "Task instruction:\n" + data["instruction"]
+        assert blocks[2]["type"] == "text" and view["label"] in blocks[2]["text"]
+        assert blocks[3]["type"] == "image_url"
+        assert data["artifact_order"] == [view["label"]]
         assert all(item["kind"] == "image" for item in data["views"])
         assert view["evidence_ref"] not in {item["evidence_ref"] for item in data["views"]}
         assert view["evidence_ref"] not in str(doc)
@@ -3787,22 +4016,29 @@ async def test_importer_decisive_interval_refinement_is_bounded_owned_and_restar
     analyzer, owner, repo, scope, human, requests, mode, settings = composition
     mode["branch"] = "historical-repeat" if branch == "historical-repeat" else "historical"
     if branch == "budget":
-        operation.limits = replace(operation.limits, max_model_calls=2)
+        # Qualification, overview, reinspection, baseline alignment; no refinement call.
+        operation.limits = replace(operation.limits, max_model_calls=4)
     result = await operation.learn_from_media([str(source)], workcell="node/cell")
     assert result["ok"] and result["results"][0]["status"] == "draft_saved", result
     record = await repo.load(result["results"][0]["trajectory_id"], scope=scope)
     refined = [item for item in record.manifest.artifacts if item.label.startswith("refinement_")]
     if branch == "budget":
-        assert not refined and len(requests) == 2
+        assert not refined and len(requests) == 3
         assert "budget exhausted" in " ".join(record.manifest.limitations)
     else:
-        assert len(refined) == 2 and len(requests) == 3
+        assert len(refined) == 2 and len(requests) == 4
         assert [item.source_time_origin_s for item in refined] == pytest.approx([2, 2.9])
         assert all(SourceInterval(2, 3).contains(item.source_interval) for item in refined)
         context = DemonstrationAlignmentContract.parse_request(json.loads(record.manifest.alignment_context_json))
         assert context.understanding == parse_evidence(DemonstrationUnderstanding, record.manifest.understanding_json)
         assert context.refinement_questions == ("What is visible in the decisive middle interval?",), record.manifest.limitations
-        assert len(requests[-1][1]) == 15  # Text, twelve coarse keyframes, two refinement keyframes.
+        blocks = requests[-1][1]
+        assert len(blocks) == 6  # Request, instruction, adjacent captions, and only the two requested refinement images.
+        assert [part["type"] for part in blocks] == ["text", "text", "text", "image_url", "text", "image_url"]
+        assert blocks[1]["text"] == "Task instruction:\n" + requests[-1][0]["instruction"]
+        assert requests[-1][0]["artifact_order"] == ["historical_" + item.label for item in refined]
+        assert all(label in blocks[2 + 2 * index]["text"]
+                   for index, label in enumerate(requests[-1][0]["artifact_order"]))
         if branch == "historical":
             calls, decoding = len(requests), len(analyzer.decoder.calls)
             repeated = await operation.learn_from_media([{"trajectory_id": record.trajectory_id}], workcell="node/cell")
@@ -3846,22 +4082,38 @@ def test_refinement_contract_rejects_motion_leases_foreign_roles_and_intervals()
 
 
 @pytest.mark.asyncio
-async def test_historical_refinement_cancel_retries_owned_evidence_without_partial_skill(composition, finite_import):
+async def test_historical_refinement_cancel_retries_owned_evidence_without_partial_skill(composition, finite_import, monkeypatch):
     operation, documents, index, source, port = finite_import
     analyzer, owner, repo, scope, human, requests, mode, settings = composition
     mode["branch"] = "historical"
-    analyzer.decoder.pause_second = True
-    task = asyncio.create_task(operation.learn_from_media([str(source)], workcell="node/cell"))
-    await asyncio.wait_for(analyzer.decoder.entered.wait(), 2)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    entered = asyncio.Event()
+    sample = analyzer.decoder.sample
+
+    async def pause_decisive_interval(*args, **kwargs):
+        if kwargs["interval"] == SourceInterval(2, 3):
+            entered.set()
+            await asyncio.Event().wait()
+        return await sample(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(analyzer.decoder, "sample", pause_decisive_interval)
+        task = asyncio.create_task(operation.learn_from_media([str(source)], workcell="node/cell"))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            assert len(requests) == 3 and requests[1][0]["overview"] and "topology" in requests[2][0]
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
     assert not documents.load_all() and not operation._claims
     assert analyzer.cache.list_entries(category="media_learning") == []
-    analyzer.decoder.pause_second = False
     resumed = await operation.learn_from_media([str(source)], workcell="node/cell")
     assert resumed["ok"] and resumed["results"][0]["status"] == "draft_saved", resumed
-    assert len(requests) == 3  # the completed macro and coarse match were retained
+    assert len(requests) == 4  # Committed overview/reinspection and baseline match were retained.
+    assert sum("source_digest" in data for data, _ in requests) == 2
     record = await repo.load(resumed["results"][0]["trajectory_id"], scope=scope)
     assert record.stage == "completed" and len([item for item in record.manifest.artifacts if item.label.startswith("refinement_")]) == 2
     assert not any(name == "hw_skill_run" for name, _ in port.calls)
@@ -3897,7 +4149,7 @@ async def test_catalog_and_materialized_media_budgets_are_shared_across_instance
 
 
 @pytest.mark.asyncio
-async def test_refinement_provider_refusal_preserves_portable_meaning_without_another_route(composition, finite_import):
+async def test_refinement_consent_revocation_retains_meaning_without_publication_or_another_route(composition, finite_import):
     operation, documents, index, source, port = finite_import
     analyzer, owner, repo, scope, human, requests, mode, settings = composition
     mode["branch"] = "historical"
@@ -3916,10 +4168,12 @@ async def test_refinement_provider_refusal_preserves_portable_meaning_without_an
 
     analyzer.decoder.sample = deny_derived_egress
     result = await operation.learn_from_media([str(source)], workcell="node/cell")
-    assert result["ok"] and result["results"][0]["status"] == "draft_saved", result
+    assert not result["ok"] and result["failure"]["category"] == "authorization" and "revoked" in result["error"], result
+    assert result["failure_code"] == "permission_denied"
     record = await repo.load(result["results"][0]["trajectory_id"], scope=scope)
-    assert "denied" in " ".join(record.manifest.limitations).lower()
-    assert len(requests) == 2 and parse_evidence(FlowAlignment, record.manifest.alignment_json).matches[0].status == "unresolved"
+    assert record.manifest.understanding_json and not documents.load_all()
+    assert len(requests) == 3  # No further egress after overview, reinspection, and baseline alignment.
+    assert not record.manifest.alignment_json  # New evidence invalidates the old correspondence; revocation cannot restore authority.
     assert not any(name == "hw_skill_run" for name, _ in port.calls)
     assert analyzer.cache.list_entries(category="media_learning") == []
 
@@ -4080,7 +4334,8 @@ async def test_multisource_acquisition_failure_retains_completed_source_for_expl
                 [{"trajectory_id": retained_id}, str(second)], goal="Observe readiness")
             assert resumed["ok"] and resumed["hardware_actuated"] is False, resumed
             assert calls == [str(source), str(second), str(second)]
-            assert len(requests) == 3 and not documents.load_all() and not port.calls
+            assert len(requests) == 5 and not documents.load_all() and not port.calls
+            assert requests[1][0]["overview"] and requests[3][0]["overview"]
             assert len(repo.trajectories.list_trajectories(limit=20)) == 2
             assert (await repo.load(retained_id, scope=scope)).manifest.understanding_json
             assert not operation._claims and analyzer.cache.list_entries(category="media_learning") == []
@@ -4263,7 +4518,9 @@ def _configure_cli_media_boundaries(monkeypatch, tmp_path, branch, decoder, requ
             body = recorded_response({})
             body["choices"][0]["message"]["content"] = "0.5"
             return httpx.Response(200, json=body)
-        data = json.loads(message["content"][0]["text"])
+        if message["content"][0]["text"].startswith("The image has a left half"):
+            return primary_probe_response(payload)
+        data = structured_input(message["content"])
         requests.append(("model", data))
         result = alignment_result(data) if "topology" in data else visual_result(data, branch)
         return httpx.Response(200, json=recorded_response(result))
@@ -4336,17 +4593,24 @@ def test_cli_media_full_bootstrap_uses_real_context_and_owned_persistence(
             assert manifest.source_digest == hashlib.sha256(b"cli-video").hexdigest()
             assert json.loads(manifest.result_json)["status"] == expected
             assert "private-bootstrap" not in json.dumps(asdict(manifest))
-            assert len([item for kind, item in requests if kind == "model"]) == (2 if branch == "learn" else 0 if branch == "no_model" else 1)
+            model_requests = [item for kind, item in requests if kind == "model"]
+            assert len(model_requests) == (0 if branch == "no_model" else 2)
+            if model_requests:
+                assert not model_requests[0]["overview"] and model_requests[1]["overview"]
+                assert all("topology" not in item for item in model_requests)
             assert bool(trajectories.load_episodes(trajectory.trajectory_id)) == (branch == "learn")
             documents = list(settings.skills_dir.glob("*/SKILL.md"))
             assert bool(documents) == (branch == "learn")
             if branch == "learn":
-                alignment = parse_evidence(FlowAlignment, manifest.alignment_json)
-                assert not alignment.selected_workcell and alignment.matches[0].status == "unresolved"
-                assert not alignment.matches[0].capability_chain and not alignment.matches[0].required_observations
-                assert alignment.matches[0].unresolved_requirements
+                from leapflow.learning.document import SkillDocParser
+                from leapflow.learning.task_artifact import validate_pair
+
+                assert not manifest.alignment_json  # No workcell was requested; learning needs no alignment.
                 content = documents[0].read_text(encoding="utf-8")
-                assert "Declare an eligible current readiness observation before execution" in content
+                companion = documents[0].with_name("task.json").read_bytes()
+                task = validate_pair(SkillDocParser().parse(content), companion)
+                assert task and task.subtasks[0].procedure == ("Observe the readiness signal before proceeding",)
+                assert "Resolve current capabilities and scene bindings before execution" in content
                 assert "Observe the readiness signal before proceeding" in content
             assert CacheManager(settings.profile_layout.cache, profile_id=settings.profile).list_entries(category="media_learning") == []
             # Retaining the requested evidence and saving the draft are policy decisions, not human choices;
@@ -4460,12 +4724,12 @@ async def test_frame_budget_is_shared_among_the_sources_actually_analysed(compos
         await operation.aclose()
 
 
-def grasp_account(data: UnderstandingRequest, *, dense: bool) -> dict:
+def grasp_account(data: UnderstandingRequest, *, dense: bool, restated: bool = False) -> dict:
     """The coarse overview cannot see the grasp; the dense views show it step by step."""
     refs = tuple(item.evidence_ref for item in data.views)
     shown = tuple(item.evidence_ref for item in data.views if item.label.startswith("dense_"))
     # The grasp lies between the first two overview frames in either pass.
-    grasp_end = next(view for view in data.views if view.label == "frame_1")
+    grasp_end = next(view for view in data.views if view.label == "frame_1" or view.label.startswith("detail_frame_1_"))
     interval = SourceInterval(data.views[0].interval.start_s, grasp_end.interval.start_s)
     endpoints = (refs[0], grasp_end.evidence_ref)
     before = EvidenceClaim("Box rests on the table", "observed", (refs[0],))
@@ -4479,27 +4743,83 @@ def grasp_account(data: UnderstandingRequest, *, dense: bool) -> dict:
         ("Close the gripper on the box", "Lift the box until it clears the table") if dense else (),
         (*endpoints, *shown) if dense else endpoints, kind="procedure" if dense else "observation",
         evidence_sufficient=True, goal_relevance="relevant" if data.goal else "unspecified")
-    return asdict(DemonstrationUnderstanding(data.source_digest, data.source_interval, data.revision,
+    account = asdict(DemonstrationUnderstanding(data.source_digest, data.source_interval, data.revision,
         "Box is grasped and lifted" if dense else "The box leaves the table by an unseen action",
         data.inspected_intervals, data.omitted_intervals, (DemonstrationRole("gripper", "Gripper"),),
         (transition,), (lesson,), "learn", "A supported grasp is reusable", selected_lesson_ids=("grasp-lesson",),
         value=.8, evidence_confidence=.7))
+    if restated:
+        # A real answer may carry the per-image state table and simultaneously restate
+        # the same instants differently. The table owns the observation, so the run must
+        # still complete instead of discarding eight minutes of analysis.
+        first = data.views[0]
+        account["view_states"] = [
+            {"label": view.label, "claims": [
+                {"text": claim.text, "basis": claim.basis, "evidence_refs": [view.label]}]}
+            for view, claim in ((first, before), (grasp_end, after))]
+        account["transitions"][0]["before"] = [asdict(EvidenceClaim("Box is already lifted", "observed", (first.label,)))]
+        account["transitions"][0]["after"] = [asdict(EvidenceClaim("Box is still on the table", "observed", (grasp_end.label,)))]
+    return account
 
 
 @pytest.mark.asyncio
-async def test_unseen_transition_mechanics_are_reinspected_densely_before_assessment(composition):
+@pytest.mark.parametrize("pixels", ["plain", "detail", "repeated", "restated"])
+async def test_unseen_transition_mechanics_are_reinspected_densely_before_assessment(composition, monkeypatch, pixels):
     analyzer, owner, repo, scope, human, requests, mode, settings = composition
     analyzer.limits = replace(analyzer.limits, max_frames=12)
+    detail = pixels == "detail"
+    restated = pixels == "restated"
+    if pixels == "repeated":
+        sample = analyzer.decoder.sample
+
+        async def repeated_images(*args, **kwargs):
+            frames = await sample(*args, **kwargs)
+            content = b"\xff\xd8\xffdecoded-stationary-frame"
+            return tuple(replace(frame, content=content, content_digest=hashlib.sha256(content).hexdigest())
+                         for frame in frames)
+
+        monkeypatch.setattr(analyzer.decoder, "sample", repeated_images)
+    if detail:
+        from io import BytesIO
+        from PIL import Image
+
+        sample = analyzer.decoder.sample
+
+        async def actual_images(*args, **kwargs):
+            frames = await sample(*args, **kwargs)
+            image = Image.new("RGB", (320, 200), "white")
+            image.paste("blue", (64, 40, 96, 80))
+            result = []
+            for frame in frames:
+                image.paste((int(frame.source_time_s * 20), 0, 0), (0, 0, 16, 16))
+                output = BytesIO()
+                image.save(output, format="JPEG")
+                content = output.getvalue()
+                result.append(replace(frame, content=content, content_digest=hashlib.sha256(content).hexdigest()))
+            return tuple(result)
+
+        monkeypatch.setattr(analyzer.decoder, "sample", actual_images)
     budget = MediaAnalysisBudget(analyzer.limits)
     operation = await owner.acquire_primary_operation(primary_tasks_for_media(), limits=analyzer.limits,
                                                       charge_request=budget.charge_request)
     try:
         await analyzer.consultation.qualify_primary(operation, budget)
         handle = operation.handle("demonstration_understanding")
-        mode["http_response"] = lambda payload, data: httpx.Response(200, json=recorded_response(
-            grasp_account(DemonstrationUnderstandingContract.parse_request(
-                {key: data[key] for key in UnderstandingRequest.__dataclass_fields__}),
-                dense=any(item["label"].startswith("dense_") for item in data["views"]))))
+        def response(payload, data):
+            request = DemonstrationUnderstandingContract.parse_request(
+                {key: data[key] for key in UnderstandingRequest.__dataclass_fields__})
+            dense = any(item.label.startswith("dense_") for item in request.views)
+            result = grasp_account(request, dense=dense, restated=restated)
+            if detail and not dense:
+                result["roles"][0]["image_regions"] = [
+                    asdict(EvidenceRegion((request.views[0].label,), (.2, .2, .3, .4))),
+                    asdict(EvidenceRegion((request.views[1].label,), (.3, .3, .4, .5))),
+                    asdict(EvidenceRegion((request.views[-1].label,), (.7, .6, .8, .8)))]
+                result["roles"] = (*result["roles"], asdict(DemonstrationRole("other-subject", "Another localized subject", (
+                    EvidenceRegion((request.views[1].label,), (.1, .1, .15, .15)),))))
+            return httpx.Response(200, json=recorded_response(result))
+
+        mode["http_response"] = response
         content = b"grasp-between-coarse-frames"
         record = await repo.retain(AcquiredMedia(scope, "local", hashlib.sha256(content).hexdigest(),
             "video/mp4", content), METADATA, goal="Pick the box", analysis_revision=analyzer.revision(handle))
@@ -4511,17 +4831,73 @@ async def test_unseen_transition_mechanics_are_reinspected_densely_before_assess
         # The gap between frame_0 and frame_1 is re-inspected inside itself, beside the overview that remains.
         gap = SourceInterval(0, overview["views"][1]["interval"]["start_s"])
         labels = [view["label"] for view in dense["views"]]
-        assert labels[:1] == ["frame_0"] and labels[-3:] == ["frame_1", "frame_2", "frame_3"]
+        assert {view["interval"]["start_s"] for view in overview["views"]} <= {
+            view["interval"]["start_s"] for view in dense["views"]}
+        assert len(labels) == 8 and len(set(view["interval"]["start_s"] for view in dense["views"])) == 8
+        assert any(label.startswith("detail_") for label in labels) is detail
         stamps = [view["interval"]["start_s"] for view in dense["views"] if view["label"].startswith("dense_")]
-        assert len(stamps) == 4 and all(gap.start_s < stamp < gap.end_s for stamp in stamps)
+        assert len(stamps) == 4 and any(gap.start_s < stamp < gap.end_s for stamp in stamps)
+        assert any(gap.end_s < stamp < METADATA.duration_s for stamp in stamps)  # Unrepresented time is inspected too.
         assert stamps == sorted(stamps) and len(set(stamps)) == 4
         assert sum(len(times) for _, times in analyzer.decoder.calls) == 8 and budget.remaining_frames == 4
+        if detail:
+            from leapflow.perception.video.media import DETAIL_WINDOW_PREFIX
+
+            last = overview["views"][-1]["interval"]["start_s"]
+            window = (.1, .1, .8, .8)  # Both roles' complete declared extents remain in every comparison.
+            assert all(tuple(view["display_window"]) == window for view in dense["views"])
+            assert len({tuple(view["display_window"]) for view in dense["views"]}) == 1
+            assert {view["interval"]["start_s"] for view in dense["views"] if view["label"].startswith("detail_")} == {
+                view["interval"]["start_s"] for view in overview["views"]}
+            for artifact in result.manifest.artifacts:
+                pixels = Image.open(BytesIO(await repo.read(result, artifact.label, max_bytes=analyzer.limits.max_bytes))) if artifact.kind == "image" else None
+                if artifact.label.startswith(("dense_", "detail_")):
+                    retained_window, = [tuple(json.loads(fact.removeprefix(DETAIL_WINDOW_PREFIX)))
+                                        for fact in artifact.transformations if fact.startswith(DETAIL_WINDOW_PREFIX)]
+                    assert retained_window == window
+                    assert pixels.size == (320, 100)
+                    assert pixels.width * pixels.height <= 320 * 200
+                    assert max(pixels.size) <= 320  # The admitted source's longest side never grows.
+                    assert "source sha256=" in artifact.transformations[-1] and "same source PTS" in artifact.transformations[-1]
+                elif artifact.kind == "image":
+                    assert pixels.size == (320, 200)
+            assert len(json.loads(result.manifest.model_provenance_json)["detail_selection"]) == 4
+            from leapflow.learning.media_analysis import _detail_window
+
+            originals = [item for item in result.manifest.artifacts if item.label.startswith("frame_")]
+            role = DemonstrationRole("sparse", "Partially localized", (
+                EvidenceRegion((originals[1].artifact.artifact_id,), (.2, .2, .3, .4)),
+                EvidenceRegion((originals[2].artifact.artifact_id,), (.3, .3, .4, .5))))
+            assert _detail_window(result, (role,)) == (.2, .2, .4, .5)
+            assert _detail_window(result, ()) == ()
+            foreign = replace(role, image_regions=(EvidenceRegion(("foreign-image",), (.1, .1, .9, .9)),))
+            assert _detail_window(result, (foreign,)) == ()
+            repeated = replace(originals[1], label="repeated-pixels", source_interval=SourceInterval(last, last),
+                               source_time_origin_s=last)
+            duplicate = replace(result, manifest=replace(result.manifest,
+                artifacts=(*result.manifest.artifacts, repeated)))
+            assert _detail_window(duplicate, (role,)) == (.2, .2, .4, .5)
+            reversed_manifest = replace(duplicate, manifest=replace(duplicate.manifest,
+                artifacts=tuple(reversed(duplicate.manifest.artifacts))))
+            assert _detail_window(reversed_manifest, (role,)) == (.2, .2, .4, .5)
         understanding = parse_evidence(DemonstrationUnderstanding, result.manifest.understanding_json)
         assert understanding.transitions[0].action.basis == "inferred"
+        if restated:
+            # The exact-image state observation won, and the conflict was disclosed.
+            assert understanding.transitions[0].before[0].text == "Box rests on the table"
+            assert understanding.transitions[0].after[0].text == "Box is held above the table"
+            assert any("restated inconsistently" in item for item in understanding.unknowns)
         assert {view["evidence_ref"] for view in dense["views"] if view["label"].startswith("dense_")} <= set(
             understanding.transitions[0].action.evidence_refs)
         assert understanding.selected_lessons()[0].procedure == ("Close the gripper on the box", "Lift the box until it clears the table")
-        assert json.loads(result.manifest.model_provenance_json)["reinspected_intervals"] == [asdict(gap)]
+        # This intentionally sparse external answer cites interiors only in its action.
+        # Attaching/citing pixels without comparing their states is not full meaning.
+        limitation, = result.manifest.limitations
+        assert limitation.startswith("Temporal state comparison incomplete:")
+        assert all(f"{stamp:.3f} s" in limitation for stamp in stamps)
+        inspected_gaps = json.loads(result.manifest.model_provenance_json)["reinspected_intervals"]
+        assert asdict(gap) in inspected_gaps
+        assert asdict(SourceInterval(gap.end_s, dense["views"][-1]["interval"]["end_s"])) in inspected_gaps
         again, _ = await analyzer.assess(await repo.load(record.trajectory_id, scope=scope), handle=handle,
                                           budget=MediaAnalysisBudget(analyzer.limits))
         assert again == result and len(requests) == 2
@@ -4538,43 +4914,104 @@ def test_dense_plan_follows_unseen_transitions_and_the_remaining_frame_capacity(
     coarse = {f"frame_{index}": 45.5 * index / 11 for index in range(12)}
     budget = MediaAnalysisBudget(MediaImportLimits(max_frames=28))
     budget.remaining_frames = 16
-    # Sampled views never show an action, so every bridged transition is re-inspected;
-    # touching ones stay separate and overlapping ones merge. Seen transitions need nothing.
+    # Every bridged transition and uncovered interval is a candidate, including
+    # already-procedural overviews; touching windows stay separate and overlaps merge.
     gaps = _mechanics_gaps(account(((0, coarse["frame_1"]), "unknown"), ((coarse["frame_1"], coarse["frame_10"]), "inferred"),
                                    ((coarse["frame_10"], 45.5), "unknown")))
-    assert gaps == (SourceInterval(0, coarse["frame_1"]), SourceInterval(coarse["frame_1"], coarse["frame_10"]),
-                    SourceInterval(coarse["frame_10"], 45.5))
-    assert _mechanics_gaps(account(((0, 3), "unknown"), ((3, 6), "inferred"), ((6, 9), "observed"))) == (
-        SourceInterval(0, 3), SourceInterval(3, 6))
-    assert _mechanics_gaps(account(((0, 6), "unknown"), ((3, 9), "inferred"))) == (SourceInterval(0, 9),)
-    assert _mechanics_gaps(account(((0, 9), "observed"))) == ()
-    # Twelve unreserved frames are shared equally: the short grasp and release are sampled
-    # as closely as the long hold, and the overview keeps the leftover slots.
+    assert gaps[0] == SourceInterval(coarse["frame_1"], coarse["frame_10"])
+    assert set(gaps) == {SourceInterval(0, coarse["frame_1"]), gaps[0], SourceInterval(coarse["frame_10"], 45.5)}
+    assert set(_mechanics_gaps(account(((0, 3), "unknown"), ((3, 6), "inferred"), ((6, 9), "observed")))) == {
+        SourceInterval(0, 3), SourceInterval(3, 6), SourceInterval(6, 9), SourceInterval(9, 45.5)}
+    assert set(_mechanics_gaps(account(((0, 6), "unknown"), ((3, 9), "inferred")))) == {
+        SourceInterval(0, 9), SourceInterval(9, 45.5)}
+    assert set(_mechanics_gaps(account(((0, 9), "observed")))) == {SourceInterval(0, 9), SourceInterval(9, 45.5)}
+    # Keep the whole overview and refine equal actual spacings by gap priority.
     times, context = _dense_plan(gaps, coarse, 16, budget)
-    assert len(times) == 12 and len(set(times)) == 12
-    inside = [sum(gap.start_s < stamp < gap.end_s for stamp in times) for gap in gaps]
-    assert inside == [4, 4, 4] and sorted(context) == ["frame_0", "frame_1", "frame_10", "frame_11"]
-    assert len(_dense_plan(gaps[:1], coarse, 16, budget)[0]) == 8
-    # A gap that is already dense keeps only what it can use; the rest goes to the others.
+    assert len(times) == 4 and len(set(times)) == 4
+    assert all(gaps[0].start_s < stamp < gaps[0].end_s for stamp in times)
+    assert set(context) == set(coarse)
+    assert {"frame_0", "frame_1", "frame_10", "frame_11"} <= set(context)
+    assert len(_dense_plan(gaps[1:2], coarse, 16, budget)[0]) == 4
+    # Already-short partitions need no new image before larger actual spacings.
     short, long = SourceInterval(0, 0.5), SourceInterval(0.5, 45.5)
     times = _dense_plan((short, long), coarse, 16, budget)[0]
-    assert [sum(gap.start_s < stamp < gap.end_s for stamp in times) for gap in (short, long)] == [1, 11]
+    assert len(times) == 4 and all(long.start_s < stamp < long.end_s for stamp in times)
     budget.remaining_frames = 10
     times, context = _dense_plan(gaps, coarse, 16, budget)
-    assert len(times) == 6 and len(context) == 10
+    assert len(times) == 4 and len(context) == 12
+    assert len(times) <= budget.remaining_frames - budget.refinement_reserve
     # The refinement reserve and the request capacity are both hard limits.
     budget.remaining_frames = 4
-    assert _dense_plan(gaps, coarse, 16, budget) == ((), ())
+    assert _dense_plan(gaps, coarse, 16, budget)[0] == ()
     budget.remaining_frames = 16
-    assert _dense_plan(gaps, coarse, 4, budget) == ((), ())
+    times, context = _dense_plan(gaps, coarse, 4, budget)
+    assert len(times) == 2 and set(context) == {"frame_0", "frame_11"}
+
+    # A partial leaf with several provisional transitions is sampled as one stage,
+    # not starved by assigning one frame to each tiny transition in that stage.
+    from leapflow.domain.demonstration import GoalClause, IntentSubtask, TaskIntent
+    stage = account(*(((start, start + 3), "inferred") for start in range(0, 45, 3)))
+    stage = replace(stage, lessons=(DemonstrationLesson("stage", "Long action", SourceInterval(6, 36),
+        tuple(f"t{index}" for index in range(2, 12)), ("Generic action",), ("ref",)),),
+        task_intent=(TaskIntent("task", "unassessed", "Show the object", clauses=(GoalClause("goal", "Show the object",
+            "partial", EvidenceClaim("Unresolved sequence", "inferred", ("ref",))),),
+            subtasks=(IntentSubtask("stage", "", (), "procedure", "Show it", ("stage",), goal_clause_ids=("goal",)),)),))
+    gaps = _mechanics_gaps(stage)
+    assert gaps[0] == SourceInterval(6, 36)
+    assert not any(gap != gaps[0] and gaps[0].contains(gap) for gap in gaps)
+    times, context = _dense_plan(gaps, coarse, 16, budget)
+    # Coverage uses the actual union of retained overview states and new interiors,
+    # not just the number of newly decoded images.
+    assert sum(6 < stamp < 36 for stamp in (*times, *(coarse[label] for label in context))) >= 6
+    assert sum(6 < stamp < 36 for stamp in times) >= 1
+    assert {label for label, stamp in coarse.items() if 6 <= stamp <= 36} <= set(context)
+    assert {"frame_0", "frame_11"} <= set(context)
+    assert len(times) + len(context) <= 16
+    # An overview may attach its whole finishing sequence to the presentation
+    # lesson. Preserve the overlapping return stage instead of merging all time.
+    overlapping = replace(stage, lessons=(
+        replace(stage.lessons[0], interval=SourceInterval(4, 41)),
+        DemonstrationLesson("return", "Return", SourceInterval(37, 45), (), (), ("ref",))),
+        task_intent=(replace(stage.task_intent[0], subtasks=(
+            stage.task_intent[0].subtasks[0],
+            IntentSubtask("return", "", (), "observation", "Return", ("return",), goal_clause_ids=("goal",)))),))
+    gaps = _mechanics_gaps(overlapping)
+    assert {SourceInterval(4, 37), SourceInterval(37, 41), SourceInterval(41, 45)} <= set(gaps)
+    assert not any(gap.start_s <= 4 and gap.end_s >= 45 for gap in gaps)
+    times, context = _dense_plan(gaps, coarse, 16, budget)
+    assert {label for label, stamp in coarse.items() if 37 < stamp < 45} <= set(context)
+    assert len(times) + len(context) <= 16
+    # Comparable new interiors can surround a distinct overview state. Keep
+    # that middle state visible so an excursion is not silently turned into a hold.
+    coarse = {f"frame_{index}": index * 4.0 for index in range(12)}
+    gaps = (SourceInterval(4, 28), SourceInterval(28, 40), SourceInterval(0, 4), SourceInterval(40, 44))
+    times, context = _dense_plan(gaps, coarse, 16, budget)
+    assert "frame_5" in context
+    visible = sorted((*times, *(coarse[label] for label in context)))
+    assert any(16 < stamp < 20 for stamp in visible) and any(20 < stamp <= 24 for stamp in visible)
+    assert len(times) + len(context) == 16 and not set(times) & set(coarse.values())
+    # A narrower priority stage retains all its coarse states and inspects both
+    # its early and late partitions; later-stage density cannot erase an excursion.
+    gaps = (SourceInterval(4, 20), SourceInterval(28, 40), SourceInterval(20, 28),
+            SourceInterval(0, 4), SourceInterval(40, 44))
+    times, context = _dense_plan(gaps, coarse, 16, budget)
+    assert {f"frame_{index}" for index in range(1, 6)} <= set(context)
+    assert any(8 < stamp < 12 for stamp in times) and any(16 < stamp < 20 for stamp in times)
+    assert len(times) + len(context) == 16 and not set(times) & set(coarse.values())
+    # A priority stage needing more than half the image slots must retain its
+    # central restoration too, while inspecting both adjacent interior changes.
+    gaps = (SourceInterval(8, 32), SourceInterval(32, 40), SourceInterval(0, 4),
+            SourceInterval(4, 8), SourceInterval(40, 44))
+    times, context = _dense_plan(gaps, coarse, 16, budget)
+    assert set(context) == set(coarse)  # Early level presentation cannot vanish behind stage priority.
+    assert any(16 < stamp < 20 for stamp in times) and any(20 < stamp < 24 for stamp in times)
+    assert len(times) + len(context) == 16 and not set(times) & set(coarse.values())
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("novelty", ["new", "reinforces"])
-async def test_the_same_goal_taught_again_is_proposed_as_the_skills_next_revision(composition, finite_import, tmp_path, novelty):
-    """A goal that already names a skill re-teaches it: never a duplicate that cannot publish, never an addendum.
-
-    The model may judge every lesson as reinforcing the existing skill; the procedure is still regenerated."""
+async def test_exact_skill_correction_and_equivalent_reinforcement_use_the_existing_owner(composition, finite_import, tmp_path, novelty):
+    """An exact identity permits frozen correction, while equivalent evidence is an audited no-op."""
     from leapflow.learning.active_learning import SkillMerger
     from leapflow.learning.document import SkillDocParser
     from leapflow.learning.task_artifact import validate_pair
@@ -4592,14 +5029,23 @@ async def test_the_same_goal_taught_again_is_proposed_as_the_skills_next_revisio
     repo.revisions = documents.revisions
     again = tmp_path / "again.mp4"
     again.write_bytes(b"a second demonstration of the same goal")
-    mode["branch"] = novelty
+    mode["branch"] = mode["novelty"] = novelty
     try:
-        result = await operation.learn_from_media([str(again)], goal="Observe readiness", workcell="node/cell")
+        result = await operation.learn_from_media([str(again)], goal="Observe readiness",
+            skill_name=base.skill_id, workcell="node/cell")
         preview = result["results"][0]
-        assert result["ok"] and preview["status"] == "evidence_for_existing_skill" and preview.get("suggestion"), preview
+        assert result["ok"] and preview.get("suggestion"), preview
         item = library.load_suggestion(preview["suggestion"]["id"])
+        reviews = [request for request in human.requests if request.action.metadata.get("frozen_change_review")]
+        if novelty == "reinforces":
+            assert preview["status"] == "reinforcement_noop" and not reviews
+            assert item.proposed_changes["contribution_kind"] == "reinforcement"
+            assert documents.read_pair(name) == before and not library.load_pending_suggestions()
+            assert library.load_executions(base.skill_id) == [] and not documents.revisions.history(base.skill_id)
+            assert json.loads((await repo.load(preview["trajectory_id"], scope=scope)).manifest.result_json)["contribution"]
+            return
+        assert preview["status"] == "correction_accepted" and len(reviews) == 1
         assert item.proposed_changes["contribution_kind"] == "relearned_revision"
-        assert documents.read_pair(name) == before  # import never rewrites the skill
         proposed = validate_pair(SkillDocParser().parse(item.proposed_changes["proposed_document"]),
                                  item.proposed_changes["proposed_task"].encode())
         assert proposed.revision == 2 and proposed.skill_id == base.skill_id and proposed.task_goal == base.task_goal

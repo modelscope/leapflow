@@ -1005,6 +1005,29 @@ class TestP1Features:
         assert installed["behavior_tests"][0]["result"] == {"ok": True, "echoed": "hi"}
         assert lifecycle.get(lifecycle_id).status == "INSTALLED"
         assert "proposal_echo_tool" in get_registry().tool_handlers
+        from copy import deepcopy
+        import json
+        from leapflow.engine.context.result_budget import fit_result_to_budget
+
+        for result, fields in (
+            (proposed, ("lifecycle_proposal_id", "proposal")),
+            (generated, ("proposal_id", "lifecycle_proposal_id", "generated_code_ref", "exposed_tools")),
+            (installed, ("proposal_id", "lifecycle_proposal_id", "installed_tools", "shadow_validated")),
+        ):
+            original = deepcopy(result)
+            encoded = fit_result_to_budget(result, 819)
+            compact = json.loads(encoded)
+            full = {key: value for key, value in result.items() if key != "_context_fields"}
+            over_budget = len(json.dumps(full, default=str, ensure_ascii=False)) > 819
+            assert compact["ok"] and len(encoded) <= 819
+            assert compact.get("context_compacted", False) is over_budget
+            assert compact["lifecycle_proposal_id"] == lifecycle_id
+            for field in fields:
+                if field == "proposal":
+                    assert compact[field]["plugin_id"] == result[field]["plugin_id"]
+                else:
+                    assert compact[field] == result[field]
+            assert result == original
         try:
             result = await get_registry().tool_handlers["proposal_echo_tool"](message="hi")
             assert result == {"ok": True, "echoed": "hi"}

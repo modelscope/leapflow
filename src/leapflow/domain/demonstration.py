@@ -63,9 +63,25 @@ class EvidenceClaim:
 
 
 @dataclass(frozen=True)
+class EvidenceRegion:
+    """A source-image-relative detail hypothesis, never a metric or live target."""
+
+    evidence_refs: tuple[str, ...]
+    window: tuple[float, float, float, float]
+
+    def __post_init__(self) -> None:
+        left, top, right, bottom = self.window
+        if (len(self.evidence_refs) != 1 or not self.evidence_refs[0]
+                or any(isinstance(value, bool) or not math.isfinite(value) for value in self.window)
+                or not 0 <= left < right <= 1 or not 0 <= top < bottom <= 1):
+            raise ValueError("A detail region requires one inspected image and a nonempty unit left/top/right/bottom window")
+
+
+@dataclass(frozen=True)
 class DemonstrationRole:
     role_id: str
     description: str
+    image_regions: tuple[EvidenceRegion, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -137,6 +153,8 @@ class IntentSubtask:
     checkpoint_ids: tuple[str, ...] = ()
     required_inputs: tuple[str, ...] = ()
     goal_clause_ids: tuple[str, ...] = ()
+    # Explicit historical attribution, independent of a reusable lesson's scope.
+    transition_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -208,9 +226,12 @@ def normalized_intent(intent: TaskIntent, goal: str) -> TaskIntent:
 
 
 def validate_intent(intent: TaskIntent, goal: str, evidence_refs: tuple[str, ...]) -> None:
-    if not intent.task_goal or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", intent.task_type):
-        raise ValueError("Task intent requires a goal and lowercase kebab-case classification (unassessed is valid)")
+    if intent.input_kind == "task" and not intent.task_goal.strip():
+        raise ValueError("Task intent requires a goal; learning-only or unspecified intent may omit it")
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", intent.task_type):
+        raise ValueError("Task intent requires lowercase kebab-case classification (unassessed is valid)")
     intent = normalized_intent(intent, goal)
+    _validate_intent_hierarchy(intent.subtasks)
     ids = [clause.clause_id for clause in intent.clauses]
     if len(ids) != len(set(ids)) or any(not item for item in ids):
         raise ValueError("Goal clause identifiers must be distinct")
@@ -234,6 +255,31 @@ def validate_intent(intent: TaskIntent, goal: str, evidence_refs: tuple[str, ...
                        and not any(item.condition_id in node.checkpoint_ids for node in intent.subtasks))
     if unclaimed and any(node.kind != "group" for node in intent.subtasks):
         raise ValueError("Checkpoint conditions claimed by no stage checkpoint_ids: " + ", ".join(unclaimed))
+
+
+def _validate_intent_hierarchy(subtasks: tuple[IntentSubtask, ...]) -> None:
+    """Validate descriptive stage structure before it leaves the model repair boundary."""
+    nodes = {node.subtask_id: node for node in subtasks}
+    if len(nodes) != len(subtasks) or any(not identity for identity in nodes):
+        raise ValueError("Subtask identifiers must be distinct and nonempty")
+    for node in subtasks:
+        if (node.parent_id and node.parent_id not in nodes or node.parent_id == node.subtask_id
+                or not set(node.depends_on) <= nodes.keys() or node.subtask_id in node.depends_on):
+            raise ValueError(f"Subtask {node.subtask_id} has an unresolved parent or dependency")
+        parent = nodes.get(node.parent_id)
+        if parent is not None and parent.kind != "group":
+            raise ValueError(f"Subtask {node.subtask_id}: parent_id must name a group, not {parent.subtask_id}; "
+                             "use parent_id='' for root stages and depends_on for preceding stages")
+        if node.kind == "group" and (node.checkpoint_ids or not any(
+                child.parent_id == node.subtask_id for child in subtasks)):
+            raise ValueError(f"Subtask group {node.subtask_id} must have children and no checkpoints")
+    for edges in ({node.subtask_id: {node.parent_id} - {""} for node in subtasks},
+                  {node.subtask_id: set(node.depends_on) for node in subtasks}):
+        while edges:
+            ready = {identity for identity, prior in edges.items() if not prior}
+            if not ready:
+                raise ValueError("Cyclic task intent hierarchy or dependencies")
+            edges = {identity: prior - ready for identity, prior in edges.items() if identity not in ready}
 
 
 @dataclass(frozen=True)
@@ -490,6 +536,9 @@ def validate_understanding(
         return set(identifiers)
 
     role_ids = unique_ids(understanding.roles, "role_id")
+    for role in understanding.roles:
+        for region in role.image_regions:
+            require_refs(region.evidence_refs, "Role image region")
     transition_ids = unique_ids(understanding.transitions, "transition_id")
     lesson_ids = unique_ids(understanding.lessons, "lesson_id")
     if not set(understanding.selected_lesson_ids).issubset(lesson_ids):
@@ -546,24 +595,18 @@ def validate_understanding(
     for intent in understanding.task_intent:
         for clause in intent.clauses:
             require_refs(clause.claim.evidence_refs, f"task clause {clause.clause_id}")
-        # A stage is a time slice: a transition demonstrated once belongs to one procedure leaf,
-        # so no stage renders the whole timeline as if it were that stage's own procedure.
-        owners: dict[str, set[str]] = {}
+        # Shared lessons are valid; explicit transition attribution can separate their stages.
+        lessons_by_id = {lesson.lesson_id: lesson for lesson in understanding.lessons}
+        transitions_by_id = {item.transition_id: item for item in understanding.transitions}
         for node in intent.subtasks:
-            if node.kind in ("procedure", "recovery"):
-                for ref in {ref for lesson in understanding.lessons if lesson.lesson_id in node.lesson_ids
-                            for ref in lesson.transition_ids}:
-                    owners.setdefault(ref, set()).add(node.subtask_id)
-        shared = sorted(ref for ref, names in owners.items() if len(names) > 1)
-        if shared:
-            # The remedy is in the lessons a leaf cites, so name the lesson that carries the
-            # shared transition, not only the transition and the leaves that disagree.
-            ref = shared[0]
-            carriers = sorted(lesson.lesson_id for lesson in understanding.lessons if ref in lesson.transition_ids)
-            raise ValueError("Stages must partition the timeline: each procedure leaf cites only its own lessons, "
-                             "covering only that stage. Shared: "
-                             f"{ref} (lessons {', '.join(carriers)} cited by {', '.join(sorted(owners[ref]))})"
-                             + (f" and {len(shared) - 1} more transitions" if len(shared) > 1 else ""))
+            if not set(node.lesson_ids) <= lesson_ids:
+                raise ValueError("Subtask references an unknown historical lesson")
+            supported = {ref for name in node.lesson_ids for ref in lessons_by_id[name].transition_ids}
+            if len(set(node.transition_ids)) != len(node.transition_ids) or not set(node.transition_ids) <= supported:
+                raise ValueError(f"Subtask {node.subtask_id} must cite distinct transitions from its historical lessons")
+            spans = [transitions_by_id[ref].interval.start_s for ref in node.transition_ids]
+            if spans != sorted(spans):
+                raise ValueError(f"Subtask {node.subtask_id} transition attribution reverses source order")
     if understanding.negative_scope_complete:
         coverage = sorted(understanding.inspected_intervals, key=lambda interval: interval.start_s)
         covered_until = source_interval.start_s
@@ -587,8 +630,10 @@ def _validate_transition_coverage(transition: DemonstrationTransition, source: S
     endpoints = (transition.interval.start_s, transition.interval.end_s)
     if (not all(any(item.start_s <= time <= item.end_s for item in inspected) for time in endpoints)
             or transition.action.basis == "observed" or not transition.uncertainties
-            or len(set(transition.evidence_refs)) < 2 or not evidence_intervals):
+            or not transition.evidence_refs or not evidence_intervals):
         raise ValueError("Transition lies outside inspected source coverage")
+    # Distinct inspected times can share identical bytes. Endpoint coverage below,
+    # not content-hash cardinality, establishes both temporal observations.
     selected = [interval for ref, interval in evidence_intervals if ref in transition.evidence_refs]
     # Give the repair pass an exact supplied citation, not a rounded timestamp.
     missing = [time for time in endpoints if not any(item.start_s <= time <= item.end_s for item in selected)]

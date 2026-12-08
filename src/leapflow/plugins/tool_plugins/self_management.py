@@ -441,6 +441,8 @@ class SelfManagementPlugin:
             "proposal": retained,
             "resolution": resolution,
             "lifecycle_proposal_id": lifecycle.proposal_id,
+            "_context_fields": {"ok": True, "action": True, "lifecycle_proposal_id": True,
+                "proposal": {"plugin_id": True, "risk_level": True, "status": True}},
             "next_actions": [
                 "Review proposal fields and risk level.",
                 "If acceptable, call plugin_generate with proposal_id to preserve review metadata.",
@@ -486,7 +488,8 @@ class SelfManagementPlugin:
         result = decision.resolutions[0].to_dict()
         if not result["unmet"]:
             return requirement, environment, result, {"ok": True, "action": "no_op",
-                "reason": "capability_satisfied", "resolution": result, "next_actions": []}
+                "reason": "capability_satisfied", "resolution": result, "next_actions": [],
+                "_context_fields": {"ok": True, "action": True, "reason": True, "next_actions": True}}
         from leapflow.plugins.capability_resolver import candidates_from_registry
         present = [candidate for candidate in candidates_from_registry(registry)
             if (candidate.tool_name == required_tool if required_tool else capability in candidate.provides_capabilities)]
@@ -574,6 +577,9 @@ class SelfManagementPlugin:
                     result.update({
                         "generated_code_ref": item.generated_code_ref,
                         "status": "generated",
+                        "_context_fields": {"ok": True, "plugin_id": True, "status": True,
+                            "proposal_id": True, "lifecycle_proposal_id": True,
+                            "generated_code_ref": True, "exposed_tools": True},
                         "next_actions": ["Install this frozen artifact with plugin_install(proposal_id=...); "
                                          "the concrete change receives one centralized approval."],
                     })
@@ -936,6 +942,11 @@ class SelfManagementPlugin:
                 )
                 if not persisted:
                     result["audit_incomplete"] = True
+            if result.get("ok"):
+                result["_context_fields"] = {"ok": True, "action": True, "plugin_id": True,
+                    "installed_tools": True, "state": True, "version": True,
+                    "shadow_validated": True, "audit_incomplete": True,
+                    "proposal_id": True, "lifecycle_proposal_id": True}
             return result
         except (ImportError, AttributeError, OSError, RuntimeError, ValueError) as exc:
             logger.warning("plugin_install failed for %s: %s", plugin_id, exc, exc_info=True)

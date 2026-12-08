@@ -219,12 +219,7 @@ class Session:
 
     async def _open(self) -> None:
         s = self.settings
-        try:
-            token = s.token_file.read_text().strip()
-        except OSError as exc:
-            raise Refusal("existing node token is unavailable; supply --token-file") from exc
-        if not token:
-            raise Refusal("token file is empty")
+        token = s.resolve_token()
         self.client = SocketLhpClient(s.endpoint, token=token, timeout_s=s.request_timeout_s)
         hello = await self.client.connect()
         if hello.get("node_id") != s.node_id or hello.get("write_mode") != "permit_required":

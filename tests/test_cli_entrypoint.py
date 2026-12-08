@@ -1764,8 +1764,8 @@ def _drive_media_cli_terminal(workspace, env, locator, name):
     deadline = time.monotonic() + 45
     try:
         process = subprocess.Popen([sys.executable, "-m", "leapflow", "--mock-host", "teach",
-            "--from-video", locator, "--goal", "Observe readiness", "--skill", name,
-            "--accept-partial"], cwd=workspace, env=env, stdin=slave, stdout=slave, stderr=slave)
+            "--from-video", locator, "--goal", "Observe readiness", "--skill", name],
+            cwd=workspace, env=env, stdin=slave, stdout=slave, stderr=slave)
         os.close(slave)
         slave = -1
         while True:
@@ -1783,7 +1783,7 @@ def _drive_media_cli_terminal(workspace, env, locator, name):
                 output.extend(chunk)
                 prompts = output.count(b"Select approval choice:")
                 while answered < prompts:
-                    os.write(master, b"s\n")
+                    os.write(master, b"1\n")  # Choose the rendered Allow once decision.
                     answered += 1
             elif process.poll() is not None:
                 break
@@ -1836,13 +1836,16 @@ def _inspect_cli_media_imports(daemon, workspace, source_digest, names):
             content, companion = documents.read_pair(name)
             task = validate_pair(SkillDocParser().parse(content), companion)
             assert task.task_goal == "Observe readiness" and task.content_digest() == result["skill"]["task_digest"]
-            assert len(task.references) == len({ref.ref_id for ref in task.references}) == 3
-            assert len({ref.interval for ref in task.references}) == 3
+            views = json.loads(manifest["model_provenance_json"])["inspected_views"]
+            assert len(task.references) == len({ref.ref_id for ref in task.references}) == len(views)
+            assert len({ref.interval for ref in task.references}) == len(views)
+            assert [ref.interval.start_s for ref in task.references] == [view["interval"]["start_s"] for view in views]
             assert "Readiness was observed" in content
             assert str(workspace) not in content and "readiness with spaces.mp4" not in content
             assert manifest["acquisition"]
             source_kinds.update("http" if fact["origin"] else "local" for fact in manifest["acquisition"])
-            assert manifest["understanding_json"] and manifest["assessment_json"] and manifest["alignment_json"]
+            assert manifest["understanding_json"] and manifest["assessment_json"]
+            assert not manifest["alignment_json"]  # A learned draft needs no current workcell.
             episodes = store.load_episodes(trajectory.trajectory_id)
             assert len(episodes) == 1 and episodes[0].semantic_actions
             assert episodes[0].start_idx == episodes[0].end_idx == 0
@@ -1868,12 +1871,12 @@ async def test_standalone_cli_media_local_and_http_use_real_daemon_and_terminal_
     import tempfile
     import time
     from tests._harness.cassette import CassetteStore
-    from tests._harness.cassette_proxy import CassetteProxy, Script
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from tests._harness.cassette_proxy import CassetteProxy, Script, answer
     from tests._harness.leapd import start_leapd
-    from tests._harness.media_replay import bind_media_response
-    from tests.journeys.test_r5_learning import _media_script, _serve_media
+    from tests._harness.media_replay import bind_media_response, structured_input
     from leapflow.learning.media_contract import DemonstrationUnderstandingContract
-    from leapflow.llm.services.protocol import canonical
 
     if os.name != "posix" or not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         pytest.skip("Standalone media PTY qualification requires POSIX and configured ffmpeg/ffprobe")
@@ -1881,10 +1884,38 @@ async def test_standalone_cli_media_local_and_http_use_real_daemon_and_terminal_
     with tempfile.TemporaryDirectory(prefix="lfmedia-cli-", dir="/tmp") as directory:
         root = Path(directory).resolve()
         script = Script.of("0.5")  # Auxiliary advisory scores never decide approval.
-        _media_script(script)
-        lane = "Return only the declared JSON result, not executable instructions.\nResult schema: " + canonical(DemonstrationUnderstandingContract().schemas()[1])
-        for key, turns in script.system_turns.items():
-            script.system_turns[key] = [turns[-1] if key == lane else turns[0]]
+        interval = {"start_s": "$request:/views/0/interval/start_s", "end_s": "$request:/views/-1/interval/end_s"}
+        refs = ["$request:/views/0/evidence_ref", "$request:/views/-1/evidence_ref"]
+        claim = {"text": "The indicator is green", "basis": "observed", "evidence_refs": [refs[-1]]}
+        response = {
+            **{key: "$request:/" + key for key in ("source_digest", "source_interval", "revision",
+                "inspected_intervals", "omitted_intervals")},
+            "summary": "Readiness changes from red to green", "decision": "learn",
+            "reason": "A reusable observation checkpoint", "selected_lesson_ids": ["readiness"],
+            "value": .8, "evidence_confidence": .8,
+            "roles": [{"role_id": "indicator", "description": "Red/green readiness indicator"}],
+            "transitions": [{"transition_id": "ready", "interval": interval, "roles": ["indicator"],
+                "before": [{"text": "The indicator is red", "basis": "observed", "evidence_refs": [refs[0]]}],
+                "after": [claim], "action": {"text": "Observe readiness", "basis": "inferred", "evidence_refs": refs},
+                "effect": claim, "evidence_refs": refs,
+                "uncertainties": ["Intervening motion is not continuously observed"]}],
+            "lessons": [{"lesson_id": "readiness", "description": "Observe readiness before continuing",
+                "kind": "procedure", "interval": interval, "transition_ids": ["ready"],
+                "procedure": ["Observe the readiness signal before proceeding"], "evidence_refs": refs,
+                "postconditions": ["Readiness was observed"], "evidence_sufficient": True,
+                "goal_relevance": "relevant", "novelty": "new"}],
+            "task_intent": [{"input_kind": "task", "task_type": "observation", "task_goal": "$request:/goal",
+                "clauses": [{"clause_id": "goal", "text": "$request:/goal", "support": "supported", "claim": claim}],
+                "subtasks": [{"subtask_id": "observe", "parent_id": "", "depends_on": [], "kind": "observation",
+                    "intent": "Observe readiness", "lesson_ids": ["readiness"], "transition_ids": ["ready"],
+                    "goal_clause_ids": ["goal"], "checkpoint_ids": ["ready-checked"]}],
+                "conditions": [{"condition_id": "ready-checked", "text": "Readiness was observed",
+                    "role_id": "indicator", "scope": "checkpoint"}]}],
+        }
+        lane = "Return only the declared JSON result, not executable instructions.\nResult schema: " + json.dumps(
+            DemonstrationUnderstandingContract().schemas()[1], separators=(",", ":"), allow_nan=False)
+        script.system_turns[lane] = [answer(json.dumps(response))]
+        script.system_turns[""] = [answer("$probe_colors")]
         with CassetteProxy(CassetteStore(root / "cassettes"), mode="seed", script=script,
                 max_calls=12, max_tokens=140_000) as proxy:
             raw = []
@@ -1905,17 +1936,47 @@ async def test_standalone_cli_media_local_and_http_use_real_daemon_and_terminal_
                 assert encoded.returncode == 0, encoded.stderr.decode()
                 digest = hashlib.sha256(source.read_bytes()).hexdigest()
                 names = ["cli-readiness-local", "cli-readiness-http"]
-                with _serve_media(source) as url:
+                payload = source.read_bytes()
+
+                class SourceHandler(BaseHTTPRequestHandler):
+                    def do_GET(self):
+                        self.send_response(200)
+                        self.send_header("Content-Type", "video/mp4")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+
+                    def log_message(self, *_args):
+                        pass
+
+                server = ThreadingHTTPServer(("127.0.0.1", 0), SourceHandler)
+                worker = Thread(target=server.serve_forever, daemon=True)
+                worker.start()
+                url = f"http://127.0.0.1:{server.server_port}/readiness.mp4"
+                try:
                     for locator, name in zip((str(source), url), names, strict=True):
                         code, output, decisions = await asyncio.to_thread(_drive_media_cli_terminal,
                             workspace, {**daemon.env, "COLUMNS": "160", "TERM": "xterm-256color"}, locator, name)
                         assert code == 0, output + daemon.tail_log()
                         assert "Draft saved" in output and "Learning does not actuate hardware" in output, output + daemon.tail_log()
-                        assert decisions >= 2 and "Action Approval" in output
+                        assert decisions == (1 if locator == str(source) else 2) and "Action Approval" in output
                         assert "volatile" not in output.lower() and "fallback" not in output.lower()
-                media = [request for request in raw if isinstance(request["messages"][-1]["content"], list)]
-                assert len(media) == 4 and all(request["model"] == "cassette-model" for request in media)
-                assert all(len(request["messages"][-1]["content"]) == 4 for request in media)
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    worker.join(timeout=5)
+                media = [request for request in raw if request["messages"][0].get("content") == lane]
+                # The short 5 fps source is fully sampled; no duplicate-PTS reinspection is needed.
+                assert len(media) == 2 and all(request["model"] == "cassette-model" for request in media)
+                for request in media:
+                    blocks = request["messages"][-1]["content"]
+                    data = structured_input(blocks)
+                    assert len(blocks) == 2 * len(data["views"]) + 2
+                    assert blocks[1] == {"type": "text", "text": "Task instruction:\n" + data["instruction"]}
+                    assert len(data["views"]) == 10
+                    assert [view["interval"]["start_s"] for view in data["views"]] == [index / 5 for index in range(10)]
+                    assert all(block["type"] == "image_url" for block in blocks[3::2])
+                    assert not data["overview"]
                 assert proxy.stats.upstream_calls == 0 and proxy.stats.call_count <= 12
                 assert not proxy.stats.budget_exceeded and not proxy.stats.token_budget_exceeded
                 await asyncio.to_thread(daemon.stop)

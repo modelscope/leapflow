@@ -133,6 +133,27 @@ def test_parent_groups_expand_dependencies_without_execution_graph():
         replace(task.subtasks[1], parent_id="group"), replace(task.subtasks[2], depends_on=("group",))))
     assert TaskSpec.parse(task.canonical_bytes()) == task
     assert task_dependencies(task, "return") == ("display", "pick")
+    doc = project_task(SkillDocument("grouped-task", "Task"), task)
+    assert "Procedure unresolved" not in doc.instructions[0]
+    assert "Procedure unresolved" in doc.instructions[1]
+    assert validate_pair(doc, task.canonical_bytes()) == task
+    historical = project_task(doc, task, projection_revision=2)
+    assert "Procedure unresolved" in historical.instructions[0]
+    assert validate_pair(historical, task.canonical_bytes()) == task
+    historical.metadata["leapflow"].pop("task_projection_revision")
+    assert validate_pair(historical, task.canonical_bytes()) == task
+    intent = TaskIntent("task", task.task_type, task.task_goal, task.goal_validation.clauses,
+        subtasks=tuple(IntentSubtask(node.subtask_id, "" if node.parent_id == task.task_id else node.parent_id,
+            node.depends_on, node.kind, node.intent, goal_clause_ids=node.goal_clause_ids) for node in task.subtasks))
+    validate_intent(intent, task.task_goal, ("frame",))
+    # The model repair boundary must catch a temporal predecessor used as a parent,
+    # before a valid visual account reaches canonical publication.
+    with pytest.raises(ValueError, match="parent_id must name a group, not pick"):
+        validate_intent(replace(intent, subtasks=(intent.subtasks[0], intent.subtasks[1],
+            replace(intent.subtasks[2], parent_id="pick"), intent.subtasks[3])), task.task_goal, ("frame",))
+    with pytest.raises(ValueError, match="Cyclic"):
+        validate_intent(replace(intent, subtasks=(intent.subtasks[0],
+            replace(intent.subtasks[1], depends_on=("display",)), *intent.subtasks[2:])), task.task_goal, ("frame",))
     invalid = replace(task, subtasks=(replace(group, depends_on=("return",)), *task.subtasks[1:]))
     with pytest.raises(ValueError, match="Cyclic"):
         invalid.canonical_bytes()
@@ -248,6 +269,14 @@ def test_learning_only_task_keeps_its_steps_without_dangling_clause_references()
     assert [node.goal_clause_ids for node in task.subtasks] == [()]
     assert any(item.requirement_id == "confirm-intent" for item in task.requirements)
     assert TaskSpec.parse(task.canonical_bytes()) == task
+    # Empty purpose/candidates must not turn the first lesson into the whole-task goal.
+    record.manifest.understanding_json = evidence_json(replace(understanding, task_candidates=(),
+        task_intent=(replace(intent, task_goal=""),)))
+    historical = task_from_media(record, request, SimpleNamespace(matches=(), remaining_questions=()),
+        lesson_ids=("L1",), portable=lambda text: text, skill_id="skill" * 8)
+    assert historical.task_goal == understanding.summary and historical.task_goal != lesson.description
+    assert historical.goal_source.confirmation_required and historical.goal_validation.status == "unassessed"
+    assert historical.subtasks == task.subtasks and historical.requirements == task.requirements
 
 
 def test_framing_clause_is_attributed_without_an_artificial_subtask():
@@ -324,7 +353,8 @@ def test_composition_retains_each_source_clause_support_without_inventing_joint_
         compose_tasks((first, narrowed), skill_id="joint-skill")
 
 
-def _media_task(lessons_by_stage):
+def _media_task(lessons_by_stage, *, stage_transitions=None, input_kind="learning_only",
+                intent_goal="Learn the demonstrated task: show the box"):
     """A learning-only task whose stages cite the given lessons, over one demonstrated timeline."""
     from types import SimpleNamespace
     from leapflow.domain.demonstration import DemonstrationLesson, DemonstrationTransition, DemonstrationUnderstanding, evidence_json
@@ -332,18 +362,26 @@ def _media_task(lessons_by_stage):
 
     whole = SourceInterval(0, 40)
     claim = EvidenceClaim("Box moves", "observed", ("frame",))
-    transitions = tuple(DemonstrationTransition(name, span, (), (claim,), (claim,), claim, claim)
-                        for name, span in (("t1", SourceInterval(8.3, 12.4)), ("t2", SourceInterval(12.4, 20.7)),
-                                           ("t3", SourceInterval(20.7, 33.1))))
-    lessons = {name: DemonstrationLesson(name, description, whole, refs, ("Close the gripper",), ("frame",))
+    transitions = tuple(DemonstrationTransition(name, span, (), (claim,), (claim,),
+                        replace(claim, text=action), claim, evidence_refs=("frame",))
+                        for name, span, action in (("t1", SourceInterval(8.3, 12.4), "Turn"),
+                            ("t2", SourceInterval(12.4, 20.7), "Restore"), ("t3", SourceInterval(20.7, 33.1), "Turn")))
+    lessons = {name: DemonstrationLesson(name, description, whole, refs,
+                                       ("Close the gripper", "Hold", "Hold"), ("frame",))
                for name, description, refs in (("L1", "Grasp and raise the box", ("t1", "t2")),
                                                ("L2", "Hold the box in the air", ("t3",)))}
-    intent = TaskIntent("learning_only", "unassessed", "Learn the demonstrated task: show the box",
-        subtasks=tuple(IntentSubtask(f"s{index}", "", (), "procedure", f"Stage {index}", (lesson,))
-                       for index, lesson in enumerate(lessons_by_stage, 1)))
+    if stage_transitions is not None:
+        lessons["L1"] = replace(lessons["L1"], transition_ids=("t1", "t2", "t3"))
+    intent = TaskIntent(input_kind, "unassessed", intent_goal,
+        subtasks=tuple(IntentSubtask(f"s{index}", "", (), "procedure", f"Stage {index}", (lesson,),
+            transition_ids=stage_transitions[index - 1] if stage_transitions is not None else ())
+            for index, lesson in enumerate(lessons_by_stage, 1)))
     understanding = DemonstrationUnderstanding("a" * 64, whole, "r1", "A box is shown", (whole,), (), (), transitions,
-        tuple(lessons[name] for name in dict.fromkeys(lessons_by_stage)), "learn", "Clear", tuple(lessons),
+        tuple(lessons[name] for name in dict.fromkeys(lessons_by_stage)), "learn", "Clear", tuple(dict.fromkeys(lessons_by_stage)),
         task_candidates=(EvidenceClaim("Show the box", "observed", ("frame",)),), task_intent=(intent,))
+    if stage_transitions is not None:
+        from leapflow.domain.demonstration import validate_understanding
+        validate_understanding(understanding, source_digest="a" * 64, source_interval=whole, evidence_refs=("frame",))
     frame = HistoricalMediaView("frame_0", "frame", "image", SourceInterval(1, 1), 1)
     retained = SimpleNamespace(artifact=SimpleNamespace(artifact_id="frame", digest="b" * 64), transformations=(),
                                source_interval=frame.interval, kind="image")
@@ -355,16 +393,45 @@ def _media_task(lessons_by_stage):
                            lesson_ids=tuple(lessons), portable=lambda text: text, skill_id="skill" * 8)
 
 
+@pytest.mark.parametrize("kind", ["learning_only", "unspecified"])
+def test_blank_advisory_intent_projects_nonempty_task_without_execution_authority(kind):
+    from leapflow.learning.media_draft import MediaDraftPublisher
+
+    task = _media_task(("L1", "L2"), input_kind=kind, intent_goal="")
+    task = replace(task, goal_validation=replace(task.goal_validation,
+        questions=("What physical task do you intend to execute?",)))
+    assert task.goal_validation.status == "unassessed" and not task.goal_validation.clauses
+    assert MediaDraftPublisher._completeness(task) == "complete"
+    assert MediaDraftPublisher._completeness(replace(task, goal_source=replace(
+        task.goal_source, input_kind="task"))) == "partial"
+    assert MediaDraftPublisher._completeness(replace(task, sources=(replace(task.sources[0],
+        limitations=("Temporal state comparison incomplete: action unresolved",)),))) == "partial"
+    unknown = replace(task.reference_trajectory.transitions[0], transition=replace(
+        task.reference_trajectory.transitions[0].transition,
+        action=EvidenceClaim("Unresolved movement", "unknown")))
+    assert MediaDraftPublisher._completeness(replace(task, reference_trajectory=replace(
+        task.reference_trajectory, transitions=(unknown, *task.reference_trajectory.transitions[1:])))) == "partial"
+    assert task.task_goal == "Show the box"
+    assert task.goal_source.input_kind == kind and task.goal_source.confirmation_required
+    assert any(item.requirement_id == "confirm-intent" and item.blocking_scope == task.task_id
+               for item in task.requirements)
+    document = project_task(SkillDocument("box-task", "Not a user goal"), task)
+    parsed = SkillDocParser().parse(SkillDocRenderer().render(document))
+    assert validate_pair(parsed, task.canonical_bytes()) == task
+
+
 def test_each_stage_renders_its_demonstrated_window_and_the_timing_guidance():
     task = _media_task(("L1", "L2"))
     doc = project_task(SkillDocument("box-task", "Wrong title-derived goal"), task)
-    assert doc.instructions[0].startswith("[s1] Stage 1") and "Demonstrated: 8.3 s–20.7 s (12.4 s)" in doc.instructions[0]
-    assert doc.instructions[1].startswith("[s2] Stage 2") and "Demonstrated: 20.7 s–33.1 s (12.4 s)" in doc.instructions[1]
-    assert all("keep this stage's duration, any hold or presentation included" in item for item in doc.instructions)
+    assert doc.instructions[0].startswith("[s1] Stage 1") and "Source evidence window: 8.300 s–20.700 s" in doc.instructions[0]
+    assert doc.instructions[1].startswith("[s2] Stage 2") and "Source evidence window: 20.700 s–33.100 s" in doc.instructions[1]
+    assert all("measured action or hold duration" not in item for item in doc.instructions)
     assert len(doc.capability_guidance) == 1
+    assert "not measured action or hold durations" in doc.capability_guidance[0]
+    assert all(task.task_id not in item for item in doc.instructions)
     assert validate_pair(SkillDocParser().parse(SkillDocRenderer().render(doc)), task.canonical_bytes()) == task
     # A stage built without a source timeline renders no window rather than an invented one.
-    assert "Demonstrated:" not in "\n".join(project_task(SkillDocument("box-task", "goal"), example_task()).instructions)
+    assert "Source evidence window:" not in "\n".join(project_task(SkillDocument("box-task", "goal"), example_task()).instructions)
 
 
 def test_one_lesson_reused_by_stages_is_disclosed_as_a_gap_not_three_complete_procedures():
@@ -372,23 +439,88 @@ def test_one_lesson_reused_by_stages_is_disclosed_as_a_gap_not_three_complete_pr
     gap = next(item for item in task.requirements if item.requirement_id == "gap-shared-stages")
     assert gap.category == "historical_gap" and gap.blocking_scope == "none"
     assert "s1, s2 share one demonstrated lesson" in gap.text
+    assert task.subtasks[0].procedure == ("Close the gripper", "Hold", "Hold")
+    assert task.subtasks[1].procedure == ()
+    assert task.subtasks[1].transition_ids == task.subtasks[0].transition_ids
+    from leapflow.learning.media_draft import MediaDraftPublisher
+
+    assert MediaDraftPublisher._completeness(task) == "partial"
+    distinct = _media_task(("L1", "L2"))
+    assert [step for node in distinct.subtasks for step in node.procedure] == ["Close the gripper", "Hold", "Hold"] * 2
+    doc = project_task(SkillDocument("box-task", "goal"), task)
+    assert all("Shared historical evidence" in item and "duration remain unresolved" in item for item in doc.instructions)
+    assert validate_pair(SkillDocParser().parse(SkillDocRenderer().render(doc)), task.canonical_bytes()) == task
     assert "gap-shared-stages" not in {item.requirement_id for item in _media_task(("L1", "L2")).requirements}
+    attributed = _media_task(("L1", "L1"), stage_transitions=(("t1",), ("t2", "t3")))
+    assert [step.split(" [historical", 1)[0] for node in attributed.subtasks for step in node.procedure] == ["Turn", "Restore", "Turn"]
+    assert not any(item.requirement_id in {"gap-shared-stages", "gap-unassigned-transitions"} for item in attributed.requirements)
+    projected = project_task(SkillDocument("box-task", "goal"), attributed)
+    assert "8.300 s–12.400 s" in projected.instructions[0] and "12.400 s–33.100 s" in projected.instructions[1]
+    assert "Restore [historical observed; 12.400 s–20.700 s]" in projected.instructions[1]
+    assert "Shared historical evidence" not in "\n".join(projected.instructions)
+    assert validate_pair(SkillDocParser().parse(SkillDocRenderer().render(projected)), attributed.canonical_bytes()) == attributed
+    incomplete = _media_task(("L1", "L1"), stage_transitions=(("t1",), ("t3",)))
+    assert any(item.requirement_id == "gap-unassigned-transitions" and item.blocking_scope == "none" for item in incomplete.requirements)
+    assert MediaDraftPublisher._completeness(incomplete) == "partial"
+    assert MediaDraftPublisher._completeness(attributed) == "complete"
+    for bad in (("missing",), ("t2", "t2"), ("t3", "t2")):
+        with pytest.raises(ValueError, match="historical lessons|source order"):
+            _media_task(("L1", "L1"), stage_transitions=(("t1",), bad))
 
 
-def test_a_markdown_that_lags_its_companion_is_rerendered_from_the_reviewed_contract(tmp_path):
+def test_unreviewed_markdown_is_refused_without_rewriting_either_artifact(tmp_path):
     from leapflow.learning.document import SkillDocRenderer
     from leapflow.storage.skill_docs import SkillDocStore
 
     documents = SkillDocStore(tmp_path / "tasks")
+    from leapflow.domain.task import TaskRequirement
+
     task = example_task()
+    gap = TaskRequirement("gap-sampled", "Intervening motion was not inspected", "historical_gap", "none",
+                          EvidenceClaim("Intervening motion was not inspected", "unknown"))
+    task = replace(task, requirements=(*task.requirements, gap))
+    canonical = task.canonical_bytes()
     doc = project_task(SkillDocument("box-task", "Box task"), task)
-    documents.save(doc, task_content=task.canonical_bytes(), overwrite=False)
+    assert gap.text not in doc.unresolved_requirements
+    assert any("see task.json" in item for item in doc.unresolved_requirements)
+    assert TaskSpec.parse(canonical).requirements == task.requirements
+    documents.save(doc, task_content=canonical, overwrite=False)
     exact = documents.read_pair(doc.name)
-    # An older renderer, or an edit no review accepted: the digest-verified companion decides what loads.
     folder = documents.skills_dir / doc.name
-    (folder / "SKILL.md").write_text(SkillDocRenderer().render(replace(doc, instructions=["Do anything"])))
-    assert documents.read_pair(doc.name) == exact and documents.read_content(doc.name) == exact[0]
+    tampered = SkillDocRenderer().render(replace(doc, instructions=["Do anything"],
+        unresolved_requirements=[item.text for item in task.requirements]))
+    (folder / "SKILL.md").write_text(tampered)
+    with pytest.raises(ValueError, match="validated task projection"):
+        documents.read_pair(doc.name)
+    assert documents.read_content(doc.name) == tampered and (folder / "task.json").read_bytes() == exact[1]
     # A companion that no longer matches its declared digest is still refused.
     (folder / "task.json").write_bytes(task.canonical_bytes() + b" ")
     with pytest.raises(ValueError, match="digest"):
         documents.read_pair(doc.name)
+
+
+@pytest.mark.parametrize("revision", [None, 1, 2, 3, True, "2", 99])
+def test_projection_revision_accepts_only_complete_known_formats(revision):
+    from leapflow.learning.task_artifact import _legacy_task_projection
+
+    task = _media_task(("L1", "L2"))
+    doc = project_task(SkillDocument("box-task", "goal"), task)
+    if revision == 1 and type(revision) is int:
+        doc = _legacy_task_projection(doc, task)
+    elif revision == 2 and type(revision) is int:
+        doc = project_task(doc, task, projection_revision=2)
+    if revision is None:
+        doc.metadata["leapflow"].pop("task_projection_revision")
+    else:
+        doc.metadata["leapflow"]["task_projection_revision"] = revision
+    parsed = SkillDocParser().parse(SkillDocRenderer().render(doc))
+    if revision is not None and (type(revision) is not int or revision not in (1, 2, 3)):
+        with pytest.raises(ValueError, match="Unsupported task projection"):
+            validate_pair(parsed, task.canonical_bytes())
+    else:
+        assert validate_pair(parsed, task.canonical_bytes()) == task
+        # Even an unversioned pair cannot mix old instructions with new guidance.
+        other = _legacy_task_projection(doc, task) if revision != 1 else project_task(doc, task)
+        mixed = replace(parsed, instructions=other.instructions)
+        with pytest.raises(ValueError, match="validated task projection"):
+            validate_pair(mixed, task.canonical_bytes())

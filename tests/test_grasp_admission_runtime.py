@@ -329,16 +329,39 @@ async def test_native_condition_producer_runs_through_node_host_and_durable_ledg
 async def test_native_contact_cannot_verify_hold_or_placement(admission_rig: Any, tmp_path: Path) -> None:
     from leapflow.domain.events import RecordScope
     from leapflow.domain.skill_types import SkillInvocation
+    from leapflow.engine.tools.tool_execution import ToolExecutionLedger
+    from leapflow.learning.skill_outcome import assemble_skill_outcome
     from leapflow.layout import workspace_id_for_path
+    from leapflow.storage.conversation_store import DuckDBConversationStore
     from leapflow.tools.execution_context import ToolExecutionContext, reset_tool_context, set_tool_context
 
     setup = admission_rig
-    await install(setup)
     active = SkillInvocation("contact", "task", RecordScope("p", workspace_id_for_path(tmp_path), "s"),
-        "skill", "observe", 3, "digest", postconditions=(GraspVerify.conditions[1], "Object is placed"))
+        "skill", "observe", 3, "digest", postconditions=(GraspVerify.conditions[1], "Object is placed"),
+        started_at=time.time())
     token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path),
         session_id="s", task_id="task", skill_invocation=active))
+    store = DuckDBConversationStore(tmp_path / "advisory-outcomes.duckdb")
     try:
+        ledger = ToolExecutionLedger(store=store)
+        pending, _ = ledger.reserve(session_id="s", turn_id="task", command_id="cmd",
+            tool_call_id="advisory", tool_name="hw_skill_run", arguments={},
+            policy="read_only", skill_invocation=active)
+        advisory = await setup.rig.service.hw_skill_run(workcell=QUALIFIED, skill="grasp.verify",
+            args={"stage": "hold", "samples": 3})
+        assert advisory["ok"] and advisory["result"]["state"] == "unknown", advisory
+        assert advisory["result"]["metadata_only"] and not advisory["result"]["passed"]
+        assert not advisory.get("skill_postconditions")
+        assert not advisory.get("operation_verification", {}).get("records")
+        completed = ledger.complete(pending, advisory)
+        outcome = assemble_skill_outcome(active, (completed,), "completed", now=completed.completed_at)
+        assert outcome.task_status == "unknown" and not outcome.verified_success
+        assert all(item.status == "unknown" and item.basis == "unverified" for item in outcome.postconditions)
+        restored = store.get_tool_execution_by_key("s", completed.idempotency_key)
+        assert assemble_skill_outcome(active, (restored,), "completed", now=completed.completed_at) == outcome
+        assert setup.camera.frame == 0 and not setup.rig.sim.batches and not setup.rig.gate.seen
+
+        await install(setup)
         result = await setup.rig.service.hw_skill_run(workcell=QUALIFIED, skill="grasp.verify",
             args={"stage": "hold", "samples": 3})
         assert result["ok"] and result["result"]["state"] == "contact_candidate"
@@ -346,6 +369,7 @@ async def test_native_contact_cannot_verify_hold_or_placement(admission_rig: Any
         assert check.condition == GraspVerify.conditions[1] and check.status == "unknown"
     finally:
         reset_tool_context(token)
+        store.close()
 
 
 @pytest.mark.parametrize("change", ["frame", "qualification", "session"])
@@ -1016,9 +1040,14 @@ async def test_real_inspection_requires_current_overview_holdout(admission_rig: 
     await install(setup)
     request = {"workcell": QUALIFIED, "skill": "grasp.inspect", "args": {}}
     missing = await setup.rig.service.hw_skill_run(**request)
-    assert not missing["ok"] and missing["side_effect_state"] == "none"
-    assert missing["failure_code"] == "skill_unavailable", missing
-    assert "camera.verify" in missing["error"], missing
+    assert missing["ok"] and missing["side_effect_state"] == "none", missing
+    assert missing["result"]["metadata_only"] and not missing["result"]["verification_available"]
+    assert "held-out" in missing["result"]["warning"], missing
+    assert setup.camera.frame == 0
+    strict = await setup.rig.service.hw_skill_run(
+        **{**request, "args": {"require_qualified": True}}
+    )
+    assert not strict["ok"] and strict["failure_code"] == "skill_unavailable", strict
     setup.registry.calibrate(
         "camera.verify",
         parameters={
@@ -1035,19 +1064,16 @@ async def test_real_inspection_requires_current_overview_holdout(admission_rig: 
     assert inspected["result"]["measured_geometry"]["independent_jaws"] is True
     setup.registry.calibrate("camera.handeye", pose=Pose(0, 0, 0).to_dict())
     stale = await setup.rig.service.hw_skill_run(**request)
-    assert not stale["ok"] and stale["side_effect_state"] == "none", stale
-    assert stale["failure_code"] != "internal_defect", stale
+    assert stale["ok"] and stale["side_effect_state"] == "none", stale
+    assert stale["result"]["metadata_only"] and not stale["result"]["verification_available"]
+    assert "measured_geometry" not in stale["result"]
     assert not setup.rig.sim.batches and setup.rig.sim.halts == 0
 
 
 async def test_the_listing_reports_skills_that_need_an_uninstalled_record(
     admission_rig: Any,
 ) -> None:
-    """Verification skills are unavailable, with the reason, until their records exist.
-
-    The listing used to call them available, so a planner picked grasp.inspect
-    and every run refused it as skill_unavailable.
-    """
+    """Read-only advisory skills stay available without qualification records."""
     setup = admission_rig
 
     async def availability() -> dict[str, Any]:
@@ -1059,18 +1085,45 @@ async def test_the_listing_reports_skills_that_need_an_uninstalled_record(
     assert before["calib.grasp_evidence"][0] is True
     for skill in ("grasp.verify", "grasp.inspect"):
         available, reason = before[skill]
-        assert available is False and "grasp.qualification record" in reason, before[skill]
+        assert available is True and not reason, before[skill]
+        args = {"stage": "hold"} if skill == "grasp.verify" else {}
+        inspected = await setup.rig.service.hw_skill_run(workcell=QUALIFIED, skill=skill, args=args)
+        assert inspected["ok"] and inspected["side_effect_state"] == "none", inspected
+        report = inspected["result"]
+        assert report["metadata_only"] and report["measured_task_outcome"] == "unverified"
+        assert not report["verification_available"] and not report["execution_ready"]
+        assert "qualification" in report["warning"]
+        assert not inspected.get("skill_postconditions")
+        assert not inspected.get("operation_verification", {}).get("records")
+        strict = await setup.rig.service.hw_skill_run(
+            workcell=QUALIFIED, skill=skill, args={**args, "require_qualified": True}
+        )
+        assert not strict["ok"] and strict["failure_code"] == "skill_unavailable", strict
+    assert setup.camera.frame == 0 and not setup.rig.sim.batches
+    assert not setup.rig.gate.seen and setup.rig.sim.halts == 0
+    with pytest.raises(SkillError, match="qualification"):
+        await real_context(setup).grasp_verification.verify("hold", samples=3)
 
     await install(setup)
     after = await availability()
     assert after["grasp.verify"] == (True, "")
-    assert after["grasp.inspect"][0] is False and "camera.verify" in after["grasp.inspect"][1]
+    assert after["grasp.inspect"] == (True, "")
+    setup.registry.calibrate("wrist.handeye", pose=Pose(0, 0, 120).to_dict(), parameters={})
+    advisory = await setup.rig.service.hw_skill_run(
+        workcell=QUALIFIED, skill="grasp.verify", args={"stage": "hold"}
+    )
+    assert advisory["ok"] and advisory["result"]["state"] == "unknown", advisory
+    assert advisory["result"]["passed"] is False and not advisory.get("skill_postconditions")
+    assert setup.camera.frame == 0 and not setup.rig.sim.batches
 
 
 def test_record_tokens_name_the_procedures_the_verifier_reads() -> None:
     """Skill modules spell the token literally; this keeps it on the real procedure."""
     token = f"record:{PROCEDURE}"
-    assert token in GraspVerify.spec.requires and token in GraspInspect.spec.requires
+    from leapflow.hardware.skills.builtin.grasp_cycle import GraspCycle
+
+    assert token not in GraspVerify.spec.requires and token not in GraspInspect.spec.requires
+    assert token in GraspCycle.spec.requires, "payload cycles still require measured authority"
     assert token not in InstallGraspEvidence.spec.requires, "installing must not need itself"
 
 

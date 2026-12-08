@@ -484,11 +484,16 @@ class GraspVerificationPort(Protocol):
 
     def qualification(self) -> Mapping[str, Any]: ...
 
-    async def inspect(self) -> Mapping[str, Any]: ...
+    async def inspect(self, *, require_qualified: bool = False) -> Mapping[str, Any]:
+        """Report metadata if qualification is unavailable; capture failures still refuse."""
+        ...
 
     async def verify(
-        self, stage: str, *, samples: int, grasp: Mapping[str, Any] | None = None
-    ) -> Mapping[str, Any]: ...
+        self, stage: str, *, samples: int, grasp: Mapping[str, Any] | None = None,
+        require_qualified: bool = True,
+    ) -> Mapping[str, Any]:
+        """Physical callers require proof; advisory callers can receive an unverified report."""
+        ...
 
 
 @runtime_checkable

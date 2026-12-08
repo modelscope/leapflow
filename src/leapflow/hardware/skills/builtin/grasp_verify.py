@@ -31,16 +31,11 @@ _REQUIRES = (
     "calib:tcp",
     "calib:workspace",
 )
-# Reading evidence needs the installed qualification it is judged against, and a
-# report also scopes it by the overview camera's held-out verification. Declaring
-# both lets a listing say so, instead of each run failing on its first read.
-_VERIFY_REQUIRES = (*_REQUIRES, "record:grasp.qualification")
-_INSPECT_REQUIRES = (
-    *_VERIFY_REQUIRES,
-    "role:camera",
-    "calib:camera",
-    "record:camera.verify",
-)
+_QUALIFIED_REPORT = {
+    "type": "boolean",
+    "default": False,
+    "description": "Require qualified measurements instead of an unverified advisory report.",
+}
 
 
 class GraspVerify:
@@ -49,13 +44,14 @@ class GraspVerify:
     conditions = ("Gripper is empty", "Object is held with qualified lift evidence")
     spec = SkillSpec(
         skill_id="grasp.verify",
-        version="1.0.0",
+        version="1.1.0",
         card="Read stationary wrist RGB-D, qualified pad geometry, jaw stroke and force evidence. "
         "Stages pre_grasp, hold and empty never command motion. A standalone hold cannot "
-        "prove a lift without a continuous on-support baseline in the same run.",
+        "prove a lift without a continuous on-support baseline in the same run. Missing or stale "
+        "qualification returns unverified metadata by default; require_qualified refuses it.",
         effect=EFFECT_READ,
         motion_allowed=False,
-        requires=_VERIFY_REQUIRES,
+        requires=(),
         args_schema={
             "type": "object",
             "x-native-conditions": list(conditions),
@@ -63,6 +59,7 @@ class GraspVerify:
                 "stage": {"type": "string", "enum": ["pre_grasp", "hold", "empty"]},
                 "samples": {"type": "integer", "minimum": 3, "maximum": 10, "default": 3},
                 "grasp": {"type": "object", "additionalProperties": True},
+                "require_qualified": _QUALIFIED_REPORT,
             },
             "required": ["stage"],
         },
@@ -73,7 +70,13 @@ class GraspVerify:
             args["stage"],
             samples=args.get("samples", 3),
             grasp=args.get("grasp"),
+            require_qualified=args.get("require_qualified", False),
         )
+        if result.get("metadata_only"):
+            return SkillOutcome.succeeded(
+                result, side_effect_state=SIDE_EFFECT_NONE,
+                message="Grasp verification unavailable; advisory metadata only, no measured outcome",
+            )
         if not result["passed"]:
             outcome = SkillOutcome.failed(
                 FAILURE_GUARD_FAILED, "grasp evidence did not pass", result=result
@@ -216,17 +219,20 @@ class GraspEvidence:
 class GraspInspect:
     spec = SkillSpec(
         skill_id="grasp.inspect",
-        version="1.0.0",
+        version="1.1.0",
         effect=EFFECT_READ,
-        requires=_INSPECT_REQUIRES,
-        card="Read installed physical grasp qualification, calibration dependencies and fresh "
-        "wrist depth measurements for reporting. No motion or certificate installation.",
-        args_schema={"type": "object", "properties": {}},
+        motion_allowed=False,
+        card="Report stored grasp evidence and, when qualified, fresh wrist depth measurements. "
+        "Missing or stale qualification/calibration returns unverified metadata by default; "
+        "require_qualified refuses it. No motion or certificate installation.",
+        args_schema={"type": "object", "properties": {"require_qualified": _QUALIFIED_REPORT}},
     )
 
     async def plan(self, ctx: SkillContext, args: Mapping[str, Any]) -> SkillOutcome:
         try:
-            result = await ctx.grasp_verification.inspect()
+            result = await ctx.grasp_verification.inspect(
+                require_qualified=args.get("require_qualified", False)
+            )
         except (KeyError, TypeError, ValueError) as error:
             raise SkillError(FAILURE_GUARD_FAILED, f"grasp inspection refused: {error}") from error
         return SkillOutcome.succeeded(result, side_effect_state=SIDE_EFFECT_NONE)

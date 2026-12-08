@@ -102,7 +102,7 @@ async def test_supported_lesson_preserves_limits_without_requiring_absent_compar
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("barrier", ["insufficient", "ask", "comparison", "target", "goal"])
-async def test_documented_limits_never_override_material_learning_gates(admitted_input, barrier):
+async def test_advisory_questions_do_not_override_evidence_or_duplicate_gates(admitted_input, barrier):
     current = understanding()
     lesson = replace(current.lessons[0], uncertainties=("Unseen mechanics",), novelty="unassessed")
     inp = admitted_input
@@ -118,9 +118,12 @@ async def test_documented_limits_never_override_material_learning_gates(admitted
         inp = replace(inp, goal="Observe readiness")
         lesson = replace(lesson, goal_relevance="uncertain")
     report = await DefaultLearnabilityAssessor().assess(replace(inp, understanding=replace(current, lessons=(lesson,))))
-    assert report.decision is LearnabilityDecision.ASK
-    assert report.details["generation_eligible"] is False
+    advisory = barrier in {"ask", "goal"}
+    assert report.decision is (LearnabilityDecision.LEARN if advisory else LearnabilityDecision.ASK)
+    assert report.details["generation_eligible"] is advisory
     assert report.details["trust"] == "unverified"
+    if advisory:
+        assert report.details["unknowns"]
     if barrier == "ask":
         assert report.reason == "Show the decisive interval"
 
@@ -210,8 +213,10 @@ async def test_unassessed_and_ambiguous_are_not_synthetic_learning(admitted_inpu
         inp = replace(inp, compared_skill_refs=("prior",), understanding=replace(current,
             lessons=(replace(current.lessons[0], novelty="contradicts", existing_skill_refs=("prior",)),)))
     report = await DefaultLearnabilityAssessor().assess(inp)
-    assert report.decision is LearnabilityDecision.ASK
-    assert not report.details["generation_eligible"]
+    assert report.decision is (LearnabilityDecision.LEARN if change == "ambiguous" else LearnabilityDecision.ASK)
+    assert report.details["generation_eligible"] is (change == "ambiguous")
+    if change == "ambiguous":
+        assert report.details["next_questions"] == ["Show the ending"]
 
 
 def test_bounded_roundtrip_schema_and_ordering():
@@ -303,6 +308,393 @@ def test_novelty_refinement_retains_meaning_and_validates_strict_request_schema(
     assert prior.lessons[0].existing_skill_refs == ()
 
 
+@pytest.mark.parametrize("retained", [False, True])
+def test_request_local_citations_expand_before_validation_and_persistence(retained):
+    from leapflow.learning.media_contract import DemonstrationUnderstandingContract
+
+    contract = DemonstrationUnderstandingContract()
+    request = novelty_request()
+    if not retained:
+        request = replace(request, prior_understanding=()).with_instruction()
+    contract.validate_input(asdict(request))
+    assert "exact view.label" in request.instruction
+    expected = asdict(replace(understanding(), summary="clip and end remain prose",
+        novelty_evidence_refs=REFS))
+    contract.validate_result(asdict(request), expected)
+    payload = asdict(replace(understanding(), summary="clip and end remain prose",
+        novelty_evidence_refs=("clip", "end")))
+    payload["transitions"][0]["evidence_refs"] = ["clip", "end"]
+    for field in ("before", "after", "intent"):
+        for claim in payload["transitions"][0][field]:
+            claim["evidence_refs"] = ["clip" if ref == REFS[0] else "end" for ref in claim["evidence_refs"]]
+    for field in ("action", "effect"):
+        claim = payload["transitions"][0][field]
+        claim["evidence_refs"] = ["clip" if ref == REFS[0] else "end" for ref in claim["evidence_refs"]]
+    payload["lessons"][0]["evidence_refs"] = ["clip", "end"]
+    contract.validate_result(asdict(request), payload)
+    assert payload == expected
+    assert payload["novelty_evidence_refs"] == list(REFS)
+    assert payload["transitions"][0]["transition_id"] == "t1"
+    assert payload["summary"] == (understanding().summary if retained else "clip and end remain prose")
+    frozen = evidence_json(parse_evidence(DemonstrationUnderstanding, payload))
+    contract.validate_result(asdict(request), payload)
+    assert evidence_json(parse_evidence(DemonstrationUnderstanding, payload)) == frozen
+
+
+def test_detail_regions_bind_only_inspected_full_images_and_valid_unit_windows():
+    from copy import deepcopy
+    from leapflow.domain.demonstration import EvidenceRegion
+    from leapflow.learning.media_contract import DemonstrationUnderstandingContract
+
+    contract = DemonstrationUnderstandingContract()
+    request = replace(novelty_request(), prior_understanding=()).with_instruction()
+    region = EvidenceRegion(("end",), (.2, .3, .4, .5))
+    payload = asdict(replace(understanding(), roles=(replace(understanding().roles[0],
+        image_regions=(region,)),)))
+    contract.validate_result(asdict(request), payload)
+    assert payload["roles"][0]["image_regions"][0]["evidence_refs"] == [REFS[1]]
+    frozen = parse_evidence(DemonstrationUnderstanding, payload)
+    assert parse_evidence(DemonstrationUnderstanding, evidence_json(frozen)) == frozen
+    for citation in ("clip", "foreign"):
+        invalid = deepcopy(payload)
+        invalid["roles"][0]["image_regions"][0]["evidence_refs"] = [citation]
+        with pytest.raises(ValueError):
+            contract.validate_result(asdict(request), invalid)
+    composite = replace(request, views=(request.views[0], replace(request.views[1],
+        display_window=region.window))).with_instruction()
+    contract.validate_input(asdict(composite))
+    with pytest.raises(ValueError, match="full source image"):
+        contract.validate_result(asdict(composite), payload)
+    for window in ((-.1, .3, .4, .5), (.4, .3, .2, .5), (.2, .3, float("nan"), .5),
+                   (True, .3, .4, .5), (.2, .3, .4)):
+        with pytest.raises(ValueError):
+            parse_evidence(EvidenceRegion, {"evidence_refs": [REFS[1]], "window": window})
+    with pytest.raises(ValueError):
+        contract.validate_input(asdict(replace(request, views=(replace(request.views[0],
+            display_window=region.window), request.views[1])).with_instruction()))
+
+
+@pytest.mark.parametrize("citation", ["foreign-label", {}, [], None, 1, True])
+def test_invalid_request_local_citations_fail_without_mutating_the_result(citation):
+    from copy import deepcopy
+    from leapflow.learning.media_contract import DemonstrationUnderstandingContract
+
+    request = replace(novelty_request(), prior_understanding=()).with_instruction()
+    payload = asdict(understanding())
+    payload["transitions"][0]["evidence_refs"] = [citation]
+    original = deepcopy(payload)
+    with pytest.raises(ValueError):
+        DemonstrationUnderstandingContract().validate_result(asdict(request), payload)
+    assert payload == original
+
+
+@pytest.mark.parametrize("kind", ["learning_only", "unspecified"])
+def test_empty_learning_goal_preserves_understanding_without_execution_intent(kind):
+    from leapflow.domain.demonstration import IntentSubtask, TaskIntent, validate_intent
+    from leapflow.learning.media_contract import DemonstrationUnderstandingContract
+
+    request = replace(novelty_request(), goal="", prior_understanding=()).with_instruction()
+    intent = TaskIntent(kind, "unassessed", "", subtasks=(
+        IntentSubtask("observe", "", (), "procedure", "Observe readiness", ("lesson1",)),))
+    expected = replace(understanding(), task_intent=(intent,))
+    payload = asdict(expected)
+    contract = DemonstrationUnderstandingContract()
+    contract.validate_input(asdict(request))
+    contract.validate_result(asdict(request), payload)
+    retained = parse_evidence(DemonstrationUnderstanding, payload)
+    assert retained.task_intent == (intent,)
+    assert retained.transitions == expected.transitions and retained.lessons == expected.lessons
+    frozen = evidence_json(retained)
+    contract.validate_result(asdict(request), payload)
+    assert evidence_json(parse_evidence(DemonstrationUnderstanding, payload)) == frozen
+    with pytest.raises(ValueError, match="requires a goal"):
+        validate_intent(replace(intent, input_kind="task"), "", REFS)
+    with pytest.raises(ValueError, match="classification"):
+        validate_intent(replace(intent, task_type="Not a classification"), "", REFS)
+
+
+def test_temporal_reinspection_can_reassess_support_without_losing_the_stage():
+    import json
+    from leapflow.domain.demonstration import GoalClause, IntentSubtask, TaskIntent
+    from leapflow.learning.media_contract import DemonstrationUnderstandingContract, HistoricalMediaView, ReinspectionContext, inspected_coverage
+
+    goal = "Wait for readiness, then continue with the demonstrated repetitions"
+    clauses = (GoalClause("ready", "Wait for readiness", "supported", understanding().transitions[0].effect),
+               GoalClause("repeat", "then continue with the demonstrated repetitions", "supported",
+                          understanding().transitions[0].effect))
+    intent = TaskIntent("task", "readiness-sequence", goal, clauses, subtasks=(
+        IntentSubtask("ready", "", (), "procedure", "Observe readiness", ("lesson1",), goal_clause_ids=("ready",)),
+        IntentSubtask("repeat", "", ("ready",), "observation", "Retain the requested repetition stage",
+                      goal_clause_ids=("repeat",))))
+    overview = replace(understanding(), task_intent=(intent,))
+    context = ReinspectionContext.from_understanding(overview, goal)
+    request = replace(novelty_request(), goal=goal, prior_understanding=(), overview=(context,)).with_instruction()
+    assert context.supported_goal_clauses == tuple(clause.text for clause in clauses)
+    assert set(asdict(context)) == {"source_digest", "source_interval", "revision", "supported_goal_clauses"}
+    assert len(evidence_json(context)) < len(evidence_json(overview))
+    with pytest.raises(ValueError, match="exact historical source"):
+        contract_request = replace(request, overview=(replace(context, source_digest="b" * 64),)).with_instruction()
+        DemonstrationUnderstandingContract().validate_input(asdict(contract_request))
+    with pytest.raises(ValueError, match="exact nonempty segments"):
+        contract_request = replace(request, overview=(replace(context, supported_goal_clauses=("Invented goal",)),)).with_instruction()
+        DemonstrationUnderstandingContract().validate_input(asdict(contract_request))
+    refined = replace(overview, task_intent=(replace(intent, clauses=(clauses[0], replace(clauses[1],
+        support="partial", claim=EvidenceClaim("Repetition order remains unresolved", "unknown")))),))
+    payload = asdict(refined)
+    contract = DemonstrationUnderstandingContract()
+    contract.validate_input(asdict(request))
+    contract.validate_result(asdict(request), payload)
+    retained = parse_evidence(DemonstrationUnderstanding, payload)
+    assert retained.task_intent[0].clauses[1].support == "partial"
+    assert retained.task_intent[0].subtasks == intent.subtasks
+    assert retained.lessons == overview.lessons
+    dropped = replace(refined, task_intent=(replace(intent, clauses=clauses[:1], subtasks=intent.subtasks[:1]),))
+    with pytest.raises(ValueError, match="dropped supported goal clauses"):
+        contract.validate_result(asdict(request), asdict(dropped))
+
+    # Requested-time digits and input ordering cannot substitute for actual PTS.
+    views = tuple(HistoricalMediaView(label, ref, "image", SourceInterval(stamp, stamp), stamp)
+                  for label, ref, stamp in (("dense_999", REFS[1], 12.8),
+                                           ("frame_20", REFS[0], 12.0),
+                                           ("dense_001", "owned-interior", 12.4)))
+    coverage, omitted = inspected_coverage(views, INTERVAL)
+    image_request = replace(request, goal="", views=views, inspected_intervals=coverage,
+                            omitted_intervals=omitted,
+                            overview=(ReinspectionContext.from_understanding(overview, ""),)).with_instruction()
+    contract.validate_input(asdict(image_request))
+    agenda = json.loads(image_request.instruction.split(
+        "Adjacent-pair comparison agenda (exact source times, data): ", 1)[1])
+    assert agenda == [{"before": "frame_20", "after": "dense_001",
+                       "interval": {"start_s": 12.0, "end_s": 12.4}},
+                      {"before": "dense_001", "after": "dense_999",
+                       "interval": {"start_s": 12.4, "end_s": 12.8}}]
+    overview_request = replace(image_request, overview=()).with_instruction()
+    assert "Understand candidate tasks" not in image_request.instruction
+    assert len(image_request.instruction) < len(overview_request.instruction)
+    for guidance in (
+        "First inspect the SUBJECT at each view independently",
+        "Receiving an instruction does not make the actor the manipulated subject",
+        "Actor posture is not subject orientation", "visible face geometry",
+        "support/contact and location separately",
+        "one image has one state", "FIRST return view_states", "omit those fields",
+        "exact cited endpoint PTS, never a nearby image", "omit claim.evidence_refs",
+        "transition.evidence_refs", "Use labels, NEVER sha256 hashes", "single {text,basis} claims",
+        "an asymmetric marking's directed orientation",
+        "unknown, not unchanged", "LEFT is the complete source", "SAME PTS",
+        "consult RIGHT for visible detail", "a crop boundary is not an object edge",
+        "source coordinates and scale stable", "not two objects or a shared coordinate system",
+        "name the visible support surface and the gap or contact at that instant",
+        "actor-subject connection or separation in that same full view",
+        "Do not carry an assumed placement or release forward",
+        "compare EVERY adjacent pair", "change in action.text",
+        "Translation alone is not rotation", "A hold requires matching orientation, outline and foreshortening",
+        "restorations and repetitions without imposing a pose pattern or rotation axis",
+        "Placement needs support contact and release needs agent separation",
+        "Preserve unknown contact as unknown", "negative_scope_complete MUST be false",
+        "BOTH exact endpoint view.labels ONCE in transition.evidence_refs",
+        "Holds/waits are procedures, not observation substitutes",
+        "lesson_ids and transition_ids in source order", "temporal order uses acyclic depends_on",
+        "task_intent is an ARRAY with one intent and historical subtasks, not execution authority",
+        "task_type is lowercase kebab-case or unassessed", 'task_goal="", clauses=[]',
+        "summary covers the WHOLE procedure", "attribute every clause to a leaf and preserve unresolved stages",
+        "Assess evidence_sufficient for the claimed conditional lesson, not an unseen control program",
+        "Keep execution unknowns distinct", "no measurements, permissions or further inference calls",
+    ):
+        assert guidance in image_request.instruction
+    assert "origin at top-left, x increases rightward and y downward" in overview_request.instruction
+    assert "Localize the manipulated subject, not its actuator" in overview_request.instruction
+    assert "not its travel path or the actor's outline" in overview_request.instruction
+    assert "keep the actor's regions empty even during approach and withdrawal" in overview_request.instruction
+    assert "Only when the entire demonstration has no manipulated subject" in overview_request.instruction
+    assert "those actions remain in transitions" in overview_request.instruction
+    assert "in each inspected view where it is discernible" in overview_request.instruction
+    assert "one fixed union of these cited regions" in overview_request.instruction
+    assert "never an interpolated subject position" in overview_request.instruction
+    # Fresh pixels receive no provisional narrative, even when the source carries no caller goal.
+    assert image_request.overview[0].supported_goal_clauses == ()
+    assert image_request.overview[0].source_digest == overview.source_digest
+    assert "Temporal reinspection:" not in replace(image_request, overview=()).with_instruction().instruction
+
+
+def test_temporal_reinspection_reuses_only_exact_cited_endpoint_states():
+    from copy import deepcopy
+    from leapflow.learning.media_contract import (
+        DemonstrationUnderstandingContract, HistoricalMediaView, ReinspectionContext, inspected_coverage,
+    )
+
+    middle = "owned-middle"
+    views = tuple(HistoricalMediaView(label, ref, "image", SourceInterval(stamp, stamp), stamp)
+                  for label, ref, stamp in (("begin", REFS[0], 12.0), ("unused", "owned-quarter", 12.2),
+                                           ("middle", middle, 12.4), ("end", REFS[1], 12.8)))
+    coverage, omitted = inspected_coverage(views, INTERVAL)
+    request = replace(novelty_request(), views=views, inspected_intervals=coverage, omitted_intervals=omitted,
+        prior_understanding=(), overview=(ReinspectionContext.from_understanding(understanding(), ""),)).with_instruction()
+    state = EvidenceClaim("The indicator is lit", "observed", (middle,))
+    first = replace(understanding().transitions[0], interval=SourceInterval(12.0, 12.4), after=(state,),
+        effect=state, action=EvidenceClaim("Wait until the indicator lights", "inferred", (REFS[0], middle)),
+        evidence_refs=(REFS[0], middle))
+    second = replace(first, transition_id="t2", interval=SourceInterval(12.4, 12.8), before=(),
+        after=(understanding().transitions[0].after[0],), ordering_after=("t1",),
+        action=EvidenceClaim("Maintain the observed state", "inferred", (middle, REFS[1])),
+        evidence_refs=(middle, REFS[1]))
+    lesson = replace(understanding().lessons[0], transition_ids=("t1", "t2"), evidence_refs=(*REFS, middle))
+    current = replace(understanding(), inspected_intervals=coverage, omitted_intervals=omitted,
+        transitions=(first, second), lessons=(lesson,))
+    contract = DemonstrationUnderstandingContract()
+    contract.validate_input(asdict(request))
+    payload = asdict(current)
+    original = deepcopy(payload)
+    contract.validate_result(asdict(request), payload)
+    result = parse_evidence(DemonstrationUnderstanding, payload)
+    assert original["transitions"][1]["before"] == ()
+    assert result.transitions[1].before == first.after
+    assert result.transitions[1].action == second.action and result.transitions[1].after == second.after
+    frozen = evidence_json(result)
+    contract.validate_result(asdict(request), payload)
+    assert evidence_json(parse_evidence(DemonstrationUnderstanding, payload)) == frozen
+
+    # No nearby-time, different-role, mixed-time-citation, or conflicting-state guesses.
+    for previous in (
+        replace(first, interval=SourceInterval(12.0, 12.2)),
+        replace(first, roles=()),
+        replace(first, after=(replace(state, evidence_refs=REFS),)),
+    ):
+        changed = asdict(replace(current, transitions=(previous, second)))
+        contract.validate_result(asdict(request), changed)
+        assert changed["transitions"][1]["before"] == []
+    conflicting = replace(first, transition_id="other", after=(replace(state, text="State remains unclear"),))
+    changed = asdict(replace(current, transitions=(first, conflicting, second)))
+    contract.validate_result(asdict(request), changed)
+    assert changed["transitions"][2]["before"] == []
+    explicit = replace(second, before=(replace(state, text="A separately supplied description"),))
+    changed = asdict(replace(current, transitions=(first, explicit)))
+    contract.validate_result(asdict(request), changed)
+    assert parse_evidence(DemonstrationUnderstanding, changed).transitions[1].before == explicit.before
+    unknown = replace(first, after=(EvidenceClaim("Orientation is unknown", "unknown"),))
+    changed = asdict(replace(current, transitions=(unknown, second)))
+    contract.validate_result(asdict(request), changed)
+    assert parse_evidence(DemonstrationUnderstanding, changed).transitions[1].before == unknown.after
+    retained = asdict(current)
+    overview_request = replace(request, overview=()).with_instruction()
+    contract.validate_result(asdict(overview_request), retained)
+    assert retained["transitions"][1]["before"] == []
+
+
+def test_image_state_table_expands_exact_endpoints_without_rewriting_actions():
+    from copy import deepcopy
+    from leapflow.learning.media_contract import (
+        DemonstrationUnderstandingContract, HistoricalMediaView, ReinspectionContext, inspected_coverage,
+    )
+
+    # The same bytes can occur at distinct times. Labels/PTS, not hashes, own states.
+    views = tuple(HistoricalMediaView(label, ref, "image", SourceInterval(stamp, stamp), stamp)
+                  for label, ref, stamp in (("begin", REFS[0], 12.0), ("end", REFS[1], 12.8)))
+    coverage, omitted = inspected_coverage(views, INTERVAL)
+    request = replace(novelty_request(), views=views, inspected_intervals=coverage, omitted_intervals=omitted,
+        prior_understanding=(), overview=(ReinspectionContext.from_understanding(understanding(), ""),)).with_instruction()
+    contract = DemonstrationUnderstandingContract()
+    contract.validate_input(asdict(request))
+    payload = asdict(replace(understanding(), inspected_intervals=coverage, omitted_intervals=omitted))
+    payload["view_states"] = [{"label": view.label, "claims": [
+        {"text": claim.text, "basis": claim.basis, "evidence_refs": [view.label]}]}
+        for view, claim in zip(views, (understanding().transitions[0].before[0], understanding().transitions[0].after[0]))]
+    del payload["transitions"][0]["before"]
+    del payload["transitions"][0]["after"]
+    original = deepcopy(payload)
+    contract.validate_result(asdict(request), payload)
+    result = parse_evidence(DemonstrationUnderstanding, payload)
+    assert result.transitions[0].before == understanding().transitions[0].before
+    assert result.transitions[0].after == understanding().transitions[0].after
+    assert result.transitions[0].action == understanding().transitions[0].action
+    assert "view_states" not in payload and "before" not in original["transitions"][0]
+    frozen = evidence_json(result)
+    contract.validate_result(asdict(request), payload)
+    assert evidence_json(parse_evidence(DemonstrationUnderstanding, payload)) == frozen
+
+    # Compact claims inherit only their explicitly bound parent citations.
+    for empty in (None, []):
+        compact = deepcopy(original)
+        compact["transitions"][0]["evidence_refs"] = [view.label for view in views]
+        claims = [entry["claims"][0] for entry in compact["view_states"]]
+        claims.extend(compact["transitions"][0][field] for field in ("action", "effect"))
+        for claim in claims:
+            if empty is None:
+                claim.pop("evidence_refs")
+            else:
+                claim["evidence_refs"] = empty
+        contract.validate_result(asdict(request), compact)
+        expanded = parse_evidence(DemonstrationUnderstanding, compact).transitions[0]
+        assert expanded.before == result.transitions[0].before
+        assert expanded.after == result.transitions[0].after
+        for field in ("action", "effect"):
+            actual, prior = getattr(expanded, field), getattr(result.transitions[0], field)
+            assert (actual.text, actual.basis) == (prior.text, prior.basis)
+            assert actual.evidence_refs == REFS
+        frozen_compact = evidence_json(parse_evidence(DemonstrationUnderstanding, compact))
+        contract.validate_result(asdict(request), compact)
+        assert evidence_json(parse_evidence(DemonstrationUnderstanding, compact)) == frozen_compact
+
+    # An identical digest does not collapse distinct declared image instants.
+    same_pixels = replace(request, views=(views[0], replace(views[1], evidence_ref=REFS[0]))).with_instruction()
+    shared = deepcopy(original)
+    shared["transitions"][0]["evidence_refs"] = ["begin", "end"]
+    shared["transitions"][0]["action"]["evidence_refs"] = ["begin", "end"]
+    shared["transitions"][0]["effect"]["evidence_refs"] = ["end"]
+    shared["lessons"][0]["evidence_refs"] = ["begin", "end"]
+    contract.validate_input(asdict(same_pixels))
+    contract.validate_result(asdict(same_pixels), shared)
+    endpoints = parse_evidence(DemonstrationUnderstanding, shared).transitions[0]
+    assert endpoints.before[0].text != endpoints.after[0].text
+    assert endpoints.before[0].evidence_refs == endpoints.after[0].evidence_refs == (REFS[0],)
+
+    # Invalid tables fail before mutating the supplied response.
+    invalid = deepcopy(original)
+    invalid["view_states"][1]["claims"][0]["evidence_refs"] = ["begin"]
+    with pytest.raises(ValueError, match="only its own exact image"):
+        contract.validate_result(asdict(request), invalid)
+    assert "view_states" in invalid and "before" not in invalid["transitions"][0]
+    invalid = deepcopy(original)
+    invalid["view_states"][1]["label"] = "begin"
+    with pytest.raises(ValueError, match="unique inspected image"):
+        contract.validate_result(asdict(request), invalid)
+    invalid = deepcopy(original)
+    invalid["transitions"][0]["interval"]["end_s"] = 12.7
+    with pytest.raises(ValueError, match="one exact cited"):
+        contract.validate_result(asdict(request), invalid)
+    # A transition may restate an endpoint inconsistently. The exact-image state table owns
+    # the observation, so the analysis is repaired and disclosed rather than refused.
+    restated = deepcopy(original)
+    restated["transitions"][0]["after"] = [asdict(EvidenceClaim("Conflicting state", "unknown"))]
+    contract.validate_result(asdict(request), restated)
+    repaired = parse_evidence(DemonstrationUnderstanding, restated)
+    assert repaired.transitions[0].after == result.transitions[0].after
+    assert any("restated inconsistently" in item for item in repaired.unknowns)
+    invalid = deepcopy(original)
+    invalid["view_states"] = invalid["view_states"][:1]
+    with pytest.raises(ValueError, match="one exact cited"):
+        contract.validate_result(asdict(request), invalid)
+    invalid = deepcopy(original)
+    invalid["transitions"][0]["evidence_refs"] = [views[0].label]
+    with pytest.raises(ValueError, match="one exact cited"):
+        contract.validate_result(asdict(request), invalid)
+    invalid = deepcopy(original)
+    invalid["transitions"][0]["action"]["evidence_refs"] = ["foreign-image"]
+    with pytest.raises(ValueError, match="not inspected"):
+        contract.validate_result(asdict(request), invalid)
+    invalid = deepcopy(original)
+    with pytest.raises(ValueError, match="cannot supply newly inspected"):
+        contract.validate_result(asdict(novelty_request()), invalid)
+
+
+def test_request_local_label_cannot_shadow_another_owned_reference():
+    from leapflow.learning.media_contract import DemonstrationUnderstandingContract
+
+    request = novelty_request()
+    request = replace(request, views=(replace(request.views[0], label=REFS[1]), request.views[1])).with_instruction()
+    with pytest.raises(ValueError, match="alias a different owned evidence reference"):
+        DemonstrationUnderstandingContract().validate_input(asdict(request))
+
+
 @pytest.mark.parametrize("field", ["summary", "value", "evidence_confidence", "procedure", "postconditions", "before", "missing-lesson"])
 def test_novelty_refinement_cannot_rewrite_historical_claims(field):
     from leapflow.learning.media_contract import DemonstrationUnderstandingContract
@@ -318,16 +710,68 @@ def test_novelty_refinement_cannot_rewrite_historical_claims(field):
         changed = replace(prior, transitions=(transition,))
     else:
         changed = replace(prior, lessons=(), selected_lesson_ids=(), decision="unassessed")
-    with pytest.raises(ValueError, match="Novelty refinement"):
-        DemonstrationUnderstandingContract().validate_result(asdict(request), asdict(changed))
+    payload = asdict(changed)
+    contract = DemonstrationUnderstandingContract()
+    if field == "missing-lesson":
+        with pytest.raises(ValueError, match="Novelty refinement"):
+            contract.validate_result(asdict(request), payload)
+    else:
+        contract.validate_result(asdict(request), payload)
+        assert parse_evidence(DemonstrationUnderstanding, payload) == prior
+        frozen = evidence_json(parse_evidence(DemonstrationUnderstanding, payload))
+        contract.validate_result(asdict(request), payload)
+        assert evidence_json(parse_evidence(DemonstrationUnderstanding, payload)) == frozen
+
+
+def test_retained_goal_clarification_preserves_conditions_stages_and_is_idempotent():
+    from leapflow.domain.demonstration import GoalClause, IntentCondition, IntentSubtask, TaskIntent
+    from leapflow.learning.media_contract import DemonstrationUnderstandingContract
+
+    request = novelty_request()
+    prior = request.prior_understanding[0]
+    condition = IntentCondition("ready", "Observe readiness before proceeding", "indicator", "checkpoint")
+    node = IntentSubtask("observe", "", (), "procedure", "Observe readiness", ("lesson1",), ("ready",))
+    baseline = TaskIntent("unspecified", "observe", "Observe readiness", subtasks=(node,),
+                          conditions=(condition,), required_runtime_inputs=("current_indicator",))
+    prior = replace(prior, task_intent=(baseline,))
+    goal = "Learn readiness and retain the original order"
+    request = replace(request, goal=goal, prior_understanding=(prior,), goal_clarification=True).with_instruction()
+    proposed = replace(baseline, input_kind="task", task_goal=goal,
+        clauses=(GoalClause("goal", goal, "partial", EvidenceClaim("Goal is advisory", "unknown")),),
+        subtasks=(replace(node, intent="Unsupported replacement", checkpoint_ids=(), goal_clause_ids=("goal",)),),
+        conditions=(), required_runtime_inputs=())
+    payload = asdict(replace(prior, task_intent=(proposed,)))
+    contract = DemonstrationUnderstandingContract()
+    contract.validate_input(asdict(request))
+    contract.validate_result(asdict(request), payload)
+    result = parse_evidence(DemonstrationUnderstanding, payload)
+    clarified = result.task_intent[0]
+    assert clarified.conditions == baseline.conditions
+    assert clarified.required_runtime_inputs == baseline.required_runtime_inputs
+    assert clarified.subtasks[0] == replace(node, goal_clause_ids=("goal",))
+    assert result.lessons == prior.lessons and result.transitions == prior.transitions
+    frozen = evidence_json(result)
+    contract.validate_result(asdict(request), payload)
+    assert evidence_json(parse_evidence(DemonstrationUnderstanding, payload)) == frozen
+    foreign = asdict(replace(prior, task_intent=(proposed,), lessons=(replace(prior.lessons[0],
+        evidence_refs=("foreign-frame",)),)))
+    with pytest.raises(ValueError, match="not inspected"):
+        contract.validate_result(asdict(request), foreign)
+    assert foreign["lessons"][0]["evidence_refs"] == ("foreign-frame",)
 
 
 def test_novelty_refinement_rejects_changed_source_basis():
     from leapflow.learning.media_contract import DemonstrationUnderstandingContract
 
     request = replace(novelty_request(), source_digest="b" * 64).with_instruction()
+    contract = DemonstrationUnderstandingContract()
     with pytest.raises(ValueError, match="historical source"):
-        DemonstrationUnderstandingContract().validate_input(asdict(request))
+        contract.validate_input(asdict(request))
+    request = novelty_request()
+    changed = asdict(replace(request.prior_understanding[0], source_digest="b" * 64))
+    with pytest.raises(ValueError, match="pinned source"):
+        contract.validate_result(asdict(request), changed)
+    assert changed["source_digest"] == "b" * 64
 
 
 class _ModelBoundary:
@@ -347,8 +791,12 @@ async def test_actual_visual_understanding_shared_without_second_grading(admitte
         source_digest=SOURCE, source_interval=INTERVAL, revision="analysis-v1",
         evidence_refs=REFS, inspected_intervals=(INTERVAL,))
     assert isinstance(prompts, AnalysisPromptStrategy)
-    assert "action and effect is ONE claim object" in prompts.build_understanding_prompt()
-    assert "no sharing one whole-timeline lesson among stages" in prompts.build_understanding_prompt()
+    prompt = prompts.build_understanding_prompt(goal="Reproduce the demonstrated sequence")
+    assert "action and effect is ONE claim object" in prompt
+    assert "Without such attribution, boundaries remain unresolved" in prompt
+    assert "transition_ids to name each leaf's supported actions" in prompt
+    assert "do not offer a simpler sequence or continuous motion as a new fidelity choice" in prompt
+    assert "Distinguish the supported visible sequence from possible extra unseen actions" in prompt
     messages = prompts.build_l3_messages(b"fixture-jpeg", 12.0, "Inspect readiness", "")
     analyzer = VideoAnalyzer(model, prompt_strategy=prompts)
     result = await analyzer.understand(messages, source_digest=SOURCE, source_interval=INTERVAL,
@@ -386,19 +834,18 @@ def test_novelty_may_cite_the_compared_skill_revisions_it_was_judged_against():
         validate_understanding(cited, source_digest=SOURCE, source_interval=INTERVAL, evidence_refs=REFS)
 
 
-def test_a_transition_cited_by_two_stages_is_refused_naming_the_shared_lesson():
+def test_shared_stage_evidence_is_advisory_but_unknown_lesson_references_are_refused():
     from leapflow.domain.demonstration import IntentSubtask, TaskIntent, validate_understanding
 
     base = understanding()
     leaf = IntentSubtask("s1", "", (), "procedure", "Approach", ("lesson1",))
     shared = replace(base, task_intent=(TaskIntent("task", "pick", "Pick box", subtasks=(leaf,
         IntentSubtask("s2", "", (), "procedure", "Lift", ("lesson1",)))),))
-    # The repair pass receives this reason: it must name the lesson to split and stay within the feedback budget.
-    with pytest.raises(ValueError) as refused:
-        validate_understanding(shared, source_digest=SOURCE, source_interval=INTERVAL, evidence_refs=REFS)
-    reason = f"ValueError: {refused.value}"
-    assert "t1 (lessons lesson1 cited by s1, s2)" in reason
-    assert "cites only its own lessons" in reason and len(reason) <= 240
+    validate_understanding(shared, source_digest=SOURCE, source_interval=INTERVAL, evidence_refs=REFS)
+    unknown = replace(shared, task_intent=(replace(shared.task_intent[0], subtasks=(
+        replace(leaf, lesson_ids=("foreign-lesson",)),)),))
+    with pytest.raises(ValueError, match="unknown historical lesson"):
+        validate_understanding(unknown, source_digest=SOURCE, source_interval=INTERVAL, evidence_refs=REFS)
     disjoint = replace(base, lessons=(*base.lessons, replace(base.lessons[0], lesson_id="lesson2",
         transition_ids=(), evidence_sufficient=False)),
         task_intent=(replace(shared.task_intent[0], subtasks=(leaf, replace(leaf, subtask_id="s2", lesson_ids=("lesson2",)))),))

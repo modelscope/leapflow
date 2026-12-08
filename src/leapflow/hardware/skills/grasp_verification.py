@@ -275,10 +275,21 @@ class WorkcellGraspVerification:
                 raise ValueError("stationary camera measurement window did not qualify")
             await self.ctx.motion.pause(limits["poll_s"])
 
-    async def inspect(self) -> Mapping[str, Any]:
+    async def _advisory(self, reason: str) -> Mapping[str, Any]:
+        report = await self.evidence()
+        return {**report, "warning": reason, "verification_available": False}
+
+    async def inspect(self, *, require_qualified: bool = False) -> Mapping[str, Any]:
         self._stage_at = time.monotonic()
-        scope = self.qualification()
-        qualification = self._qualification()
+        try:
+            scope = self.qualification()
+            qualification = self._qualification()
+        except (SkillError, ValueError) as error:
+            if require_qualified or (
+                isinstance(error, SkillError) and error.failure_code != FAILURE_SKILL_UNAVAILABLE
+            ):
+                raise
+            return await self._advisory(str(error))
         before = await self.ctx.motion.state()
         quality = await self._capture("camera.rgbd.quality")
         sample, alignment = await self._observe(qualification)
@@ -305,6 +316,9 @@ class WorkcellGraspVerification:
         ):
             raise ValueError("report capture moved during the stationary depth window")
         return {
+            "metadata_only": False,
+            "verification_available": True,
+            "measured_task_outcome": "unverified",
             "qualification": scope,
             "calibration_versions": dict(self.ctx.frames.versions),
             "depth_quality": dict(quality.value),
@@ -383,7 +397,8 @@ class WorkcellGraspVerification:
         )
 
     async def verify(
-        self, stage: str, *, samples: int, grasp: Mapping[str, Any] | None = None
+        self, stage: str, *, samples: int, grasp: Mapping[str, Any] | None = None,
+        require_qualified: bool = True,
     ) -> Mapping[str, Any]:
         limits = self.ctx.workcell.grasp_verify
         if (
@@ -397,7 +412,16 @@ class WorkcellGraspVerification:
         observations = []
         self._stage_at = time.monotonic()
         try:
-            qualification = self._qualification()
+            try:
+                qualification = self._qualification()
+            except (SkillError, ValueError) as error:
+                if require_qualified or self._qualification_digest or (
+                    isinstance(error, SkillError) and error.failure_code != FAILURE_SKILL_UNAVAILABLE
+                ):
+                    raise
+                self._observer = None
+                return {**await self._advisory(str(error)), "stage": stage,
+                        "state": GraspState.UNKNOWN.value, "passed": False, "observations": []}
             if self._qualification_digest and qualification.digest != self._qualification_digest:
                 raise ValueError("physical evidence scope changed")
             self._qualification_digest = qualification.digest

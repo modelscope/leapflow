@@ -83,6 +83,60 @@ def test_task_pair_crash_recovery_and_exact_rollback(tmp_path, monkeypatch, cras
         library.close()
 
 
+@pytest.mark.parametrize("historical", [True, False])
+def test_unversioned_pair_survives_renderer_upgrade_recovery_and_rollback(tmp_path, monkeypatch, historical):
+    from tests.test_task_contract import _media_task
+    from leapflow.learning.task_artifact import project_task
+    from leapflow.learning.document import SkillDocRenderer
+
+    documents = SkillDocStore(tmp_path / "tasks")
+    library = SkillLibraryStore(tmp_path / "library.duckdb")
+    artifacts = ContentAddressedArtifactStore(tmp_path / "artifacts")
+    documents.bind_revisions(library, artifacts)
+    task = _media_task(("L1", "L2"))
+    doc = project_task(SkillDocument("box-task", "Box task"), task)
+    doc.metadata["leapflow"].pop("task_projection_revision")
+    if historical:
+        # Original renderer's complete fields, independently constructed.
+        doc.capability_guidance = ["Resolve current capabilities and scene bindings before execution; historical learning grants no motion permission."]
+        doc.unresolved_requirements = [item.text for item in task.requirements if item.category != "constraint"]
+        windows = {item.transition.transition_id: item.transition.interval for item in task.reference_trajectory.transitions}
+        doc.instructions = []
+        for node in task.subtasks:
+            spans = [windows[ref] for ref in node.transition_ids]
+            start, end = min(item.start_s for item in spans), max(item.end_s for item in spans)
+            doc.instructions.append(f"[{node.subtask_id}] {node.intent}\nParent: {node.parent_id}; after: {', '.join(node.depends_on) or 'none'}; kind: {node.kind}."
+                + f"\nDemonstrated: {start:.1f} s–{end:.1f} s ({end - start:.1f} s) in the demonstration; keep this stage's duration, any hold or presentation included."
+                + "\n" + "\n".join(node.procedure))
+    before = SkillDocRenderer().render(doc)
+    try:
+        documents.save(doc, task_content=task.canonical_bytes(), overwrite=False)
+        assert documents.read_pair(doc.name) == (before, task.canonical_bytes())
+        updated = replace(task, revision=2)
+        proposed = project_task(doc, updated)
+        item = SkillUpdateSuggestion("upgrade", task.skill_id, doc.name, "feedback_improvement",
+            proposed_changes={"base_document_digest": hashlib.sha256(before.encode()).hexdigest(),
+                              "proposed_task": updated.canonical_bytes().decode()})
+        library.save_suggestion(item)
+        with monkeypatch.context() as patch:
+            patch.setattr(library, "save_skill", lambda *args: (_ for _ in ()).throw(OSError("Interrupted projection")))
+            with pytest.raises(OSError):
+                documents.revisions.accept(item, proposed)
+        restarted = SkillDocStore(documents.skills_dir)
+        restarted.bind_revisions(library, artifacts)
+        assert restarted.revisions.reconcile() == []
+        after = restarted.read_pair(doc.name)
+        receipt = library.load_suggestion(item.suggestion_id).proposed_changes["document_revision"]
+        assert hashlib.sha256(after[0].encode()).hexdigest() == receipt["after_digest"]
+        assert artifacts.get_bytes(receipt["before_digest"]).decode() == before
+        restarted.revisions.rollback(doc.name, 1)
+        assert restarted.read_pair(doc.name) == (before, task.canonical_bytes())
+        assert restarted.revisions.resume(item.suggestion_id).version == 1
+        assert restarted.read_pair(doc.name) == (before, task.canonical_bytes())
+    finally:
+        library.close()
+
+
 @pytest.mark.parametrize("crash", ["auxiliary", "companion", "markdown"])
 def test_create_only_bundle_publication_recovers_exact_pair(tmp_path, monkeypatch, crash):
     from tests.test_task_contract import example_task

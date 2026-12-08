@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import Any, Callable, Literal, Mapping, Protocol, runtime_checkable
 
 from leapflow.llm.services.codec import validate_schema, validate_schema_definition
-from leapflow.llm.services.protocol import canonical
 
 
 @runtime_checkable
@@ -85,10 +84,13 @@ class TaskContractRegistry:
         validate_schema_definition(dict(output_schema))
         if input_schema.get("type") != "object" or output_schema.get("type") != "object":
             raise ValueError("Task contracts require object input and result schemas")
+        # Detach schemas without discarding their declared prompt presentation order.
+        input_json = json.dumps(input_schema, separators=(",", ":"), allow_nan=False)
+        output_json = json.dumps(output_schema, separators=(",", ":"), allow_nan=False)
         self.version += 1
         entry = RegisteredContract(contract, self.version, contract.task, contract.revision,
                                    contract.classification, contract.description,
-                                   canonical(input_schema), canonical(output_schema), sensitive_input)
+                                   input_json, output_json, sensitive_input)
         self._entries[contract.task] = entry
 
         def undo() -> None:

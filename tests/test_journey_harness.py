@@ -954,6 +954,17 @@ def test_structured_request_symbols_echo_only_current_input() -> None:
     assert content == {"source": "current", "refs": ["owned-current"], "structural": "topology",
                        "escaped": 7, "judgment": "unknown", "literal": template["literal"]}
     assert payload == original and response.body != result.body
+    rendered = deepcopy(payload)
+    rendered["messages"][-1]["content"] = [
+        {"type": "text", "text": json.dumps({key: value for key, value in request.items() if key != "instruction"})},
+        {"type": "text", "text": "Task instruction:\n" + request["instruction"]}]
+    assert bind_request_symbols(rendered, response).body == result.body
+    for duplicate in (rendered["messages"][-1]["content"][1],
+                      {"type": "text", "text": json.dumps(request)}):
+        ambiguous = deepcopy(rendered)
+        ambiguous["messages"][-1]["content"].append(duplicate)
+        with pytest.raises(ValueError, match="exactly one structured"):
+            bind_request_symbols(ambiguous, response)
     for symbol in ("$request:relative", "$request:/views/8/evidence_ref", "$request:/foreign"):
         with pytest.raises(ValueError, match="request symbol"):
             bind_request_symbols(payload, json_response(content=json.dumps({"ref": symbol})))
@@ -963,6 +974,27 @@ def test_structured_request_symbols_echo_only_current_input() -> None:
     assert bind_request_symbols({}, plain) is plain
     streaming = streamed_response("$request:/source_digest")
     assert bind_request_symbols({}, streaming) is streaming
+
+    from tests.journeys.test_r5_learning import _OriginalAnswer, _ORIGINAL_STAGES
+
+    for capacity in (8, 12, 16):
+        views = [{"evidence_ref": f"frame-{index}", "interval": {"start_s": index * 45.535 / (capacity - 1),
+                  "end_s": index * 45.535 / (capacity - 1)}} for index in range(capacity)]
+        data = {"source_digest": "original", "source_interval": {"start_s": 0, "end_s": 45.57},
+                "revision": "current", "inspected_intervals": [view["interval"] for view in views],
+                "omitted_intervals": [], "goal": "Present the carton", "views": views}
+        actual = {"messages": [{"role": "user", "content": [{"type": "text", "text": json.dumps(data)}]}]}
+        template = _OriginalAnswer(requests=[actual], refined=True).render(stream=False, model="cassette-model")
+        bound = bind_request_symbols(actual, template)
+        result = json.loads(json.loads(bound.body)["choices"][0]["message"]["content"])
+        described = {(ref, stamp) for item in result["transitions"]
+                     for claims, stamp in ((item["before"], item["interval"]["start_s"]),
+                                           (item["after"], item["interval"]["end_s"]))
+                     for claim in claims for ref in claim["evidence_refs"]}
+        assert all((view["evidence_ref"], view["interval"]["start_s"]) in described for view in views)
+        actions = [item["action"]["text"] for item in result["transitions"]]
+        assert [action for index, action in enumerate(actions) if index == 0 or action != actions[index - 1]] == [
+            step for stage in _ORIGINAL_STAGES for step in stage[3]]
 
 
 # ── Mode awareness ───────────────────────────────────────────────

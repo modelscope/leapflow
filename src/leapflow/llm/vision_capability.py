@@ -35,6 +35,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Mapping, Optional
 
+from leapflow.llm.services.protocol import ServiceError
+
 logger = logging.getLogger(__name__)
 
 VERDICTS_FILE = "vision_verdicts.json"
@@ -264,7 +266,10 @@ class VisionCapability:
                 if call_provider is not None else llm.achat([message], **options),
                 timeout=self._probe_timeout_s,
             )
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, ServiceError, AttributeError, TypeError, NameError,
+                KeyError, IndexError, ImportError, AssertionError, NotImplementedError):
+            # Governed refusals and local defects say nothing about image support.
+            # Their owner decides recovery; neither may become a cached vision verdict.
             raise
         except Exception as exc:  # noqa: BLE001 - every failure is classified below
             return self._settle(key, model, _refusal(exc), f"{type(exc).__name__}: {exc}"[:240])

@@ -16,8 +16,9 @@ import httpx
 
 from leapflow.llm.base import AsyncCloseableProvider, LLMChatResponse, LLMProvider
 from leapflow.llm.provider_registry import LLMProviderPlugin, LLMProviderRegistry
+from leapflow.security.redact import redact_sensitive_text
 from leapflow.domain.effect_scope import EffectScope
-from leapflow.llm.services.codec import JsonCodec, ResultRefused, strict_wire_schema
+from leapflow.llm.services.codec import JsonCodec, ResultRefused, estimate_wire_tokens, strict_wire_schema
 from leapflow.llm.services.contracts import RegisteredContract, TaskContract, TaskContractRegistry
 from leapflow.llm.services.http_client import build_client
 from leapflow.llm.services.telemetry import (
@@ -50,8 +51,17 @@ def _provider_failure(exc: Exception, service_id: str) -> ServiceError | None:
         retryable = status in {408, 429, 500, 502, 503, 504} or type(exc).__name__ in {
             "APIConnectionError", "APITimeoutError",
         }
+        # SDK error bodies may contain request data. Retain only the bounded,
+        # redacted diagnostic message, never headers, URLs or the complete body.
+        body = getattr(exc, "body", None)
+        error = body.get("error", body) if isinstance(body, dict) else None
+        message = error.get("message", "") if isinstance(error, dict) else ""
+        reason = " ".join(redact_sensitive_text(message, force=True).split())[:240] if isinstance(message, str) else ""
+        logger.warning("Model provider failure service=%s status=%s error_type=%s reason=%s",
+                       service_id, status, type(exc).__name__, reason)
         return ServiceError("Model provider refused or could not complete the request; check configuration",
-                            service_id=service_id, code="model_provider_failed", recoverable=retryable)
+                            service_id=service_id, code="model_provider_failed", recoverable=retryable,
+                            reason=reason)
     return None
 
 
@@ -117,7 +127,7 @@ class ModelServiceRuntime:
         self._registry_version = registry.version
         self._number = 1
         self._codecs: dict[str, ServiceCodec] = {"json.v1": JsonCodec()}
-        self._codec_revisions = {"json.v1": 1}
+        self._codec_revisions = {"json.v1": JsonCodec.revision}
         self._contract_scope = EffectScope("model-task-contracts")
         if contracts is None:
             from leapflow.llm.services.composition import compose_task_contracts
@@ -626,27 +636,14 @@ class ModelServiceHandle:
         size = len(canonical({"model": self.spec.model, "messages": messages, **options}).encode())
         if size > self.spec.limits.max_request_bytes:
             raise ServiceError("Encoded primary request exceeds its byte limit", code="model_invalid_request")
-        from leapflow.llm.model_capabilities import estimate_text_tokens
-
-        text_tokens, images = 0, 0
-        for message in messages:
-            content = message.get("content", "")
-            text_tokens += estimate_text_tokens(str(message.get("role", "")))
-            if isinstance(content, str):
-                text_tokens += estimate_text_tokens(content)
-            elif isinstance(content, list):
-                for part in content:
-                    if part.get("type") == "text":
-                        text_tokens += estimate_text_tokens(str(part.get("text", "")))
-                    elif part.get("type") == "image_url":
-                        images += 1
+        input_tokens, images = estimate_wire_tokens(messages, options, declaration["tokens_per_image"])
         # Use the shared text estimate and declared image cost, never base64 length.
         output = options.get("max_tokens", self.spec.limits.max_output_tokens)
         if type(output) is not int or not 0 < output <= self.spec.limits.max_output_tokens:
             raise ServiceError("Primary output allowance exceeds its admitted limit", code="model_invalid_request")
         if images > self.spec.media.max_images:
             raise ServiceError("Primary request exceeds its image-slot limit", code="model_invalid_request")
-        estimated = text_tokens + estimate_text_tokens(canonical(options)) + images * declaration["tokens_per_image"] + output
+        estimated = input_tokens + output
         context = declaration["context_length"]
         if estimated > context:
             # The output allowance yields to the context before the request is refused: whatever
@@ -658,7 +655,8 @@ class ModelServiceHandle:
                 options["max_tokens"] = room
                 return
             logger.warning("Primary context refused task=%s text_tokens=%d image_tokens=%d output_tokens=%d",
-                           self.spec.task, text_tokens, images * declaration["tokens_per_image"], output)
+                           self.spec.task, input_tokens - images * declaration["tokens_per_image"],
+                           images * declaration["tokens_per_image"], output)
             for message in messages:
                 content = message.get("content")
                 if message.get("role") == "user" and isinstance(content, list):

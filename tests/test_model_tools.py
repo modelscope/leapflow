@@ -757,8 +757,11 @@ async def test_model_media_preserves_declared_order_beyond_ten_frames(tmp_path, 
         assert result["ok"], result
         blocks = requests[0]["messages"][-1]["content"]
         assert json.loads(blocks[0]["text"])["artifact_order"] == labels
+        assert len(blocks) == 2 * len(labels) + 1
+        assert [json.loads(block["text"].removeprefix("Next media artifact (data): "))["label"]
+                for block in blocks[1::2]] == labels
         assert [base64.b64decode(block["image_url"]["url"].split(",", 1)[1])
-                for block in blocks[1:]] == contents
+                for block in blocks[2::2]] == contents
         assert result["provenance"]["media"]["labels"] == labels
         assert [item["label"] for item in result["provenance"]["evidence"]] == labels
     finally:

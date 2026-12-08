@@ -34,8 +34,8 @@ def declaration(**changes):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["valid", "invalid", "missing_usage", "cancelled"])
-async def test_attempt_usage_survives_validation_failure_and_cancellation(mode):
+@pytest.mark.parametrize("mode", ["valid", "invalid", "missing_usage", "cancelled", "provider_error"])
+async def test_attempt_usage_survives_validation_failure_and_cancellation(mode, caplog):
     registry = LLMProviderRegistry()
     registry.discover_builtin()
     entered = asyncio.Event()
@@ -44,6 +44,9 @@ async def test_attempt_usage_survives_validation_failure_and_cancellation(mode):
         entered.set()
         if mode == "cancelled":
             await asyncio.Event().wait()
+        if mode == "provider_error":
+            return httpx.Response(400, json={"error": {"message": "Invalid image geometry\n"
+                "sk-privatecredential123456789 " + "detail " * 100}, "private_body": "not-for-logs"})
         body = recorded_response({"selected_id": "a"} if mode != "invalid" else {"extra": 1})
         if mode == "missing_usage":
             body.pop("usage", None)
@@ -62,10 +65,16 @@ async def test_attempt_usage_survives_validation_failure_and_cancellation(mode):
                 running.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await running
-            elif mode == "invalid":
+            elif mode in {"invalid", "provider_error"}:
                 with pytest.raises(ServiceError) as error:
                     await running
-                assert error.value.failure.code == "model_invalid_output"
+                assert error.value.failure.code == ("model_provider_failed" if mode == "provider_error" else "model_invalid_output")
+                if mode == "provider_error":
+                    assert not error.value.failure.recoverable
+                    assert error.value.reason.startswith("Invalid image geometry ") and len(error.value.reason) == 240
+                    assert "status=400" in caplog.text
+                    assert "not-for-logs" not in caplog.text and "sk-privatecredential123456789" not in caplog.text
+                    assert "\n" not in error.value.reason
             else:
                 result = await running
                 assert result.attempts == tuple(capture.attempts)
@@ -77,14 +86,14 @@ async def test_attempt_usage_survives_validation_failure_and_cancellation(mode):
         assert attempt.service_id == "a" and attempt.generation == handle.generation
         assert attempt.contract_revision == handle.contract.revision
         assert len(attempt.declaration_digest) == 64
-        assert attempt.status == ("cancelled" if mode == "cancelled" else "returned")
+        assert attempt.status == ("cancelled" if mode == "cancelled" else "failed" if mode == "provider_error" else "returned")
         assert {"queue_ms", "encoding_ms", "network_inference_ms"} <= capture.phase_timings.keys()
         assert capture.phase_timings["network_inference_ms"] == attempt.elapsed_ms
-        assert ("validation_ms" in capture.phase_timings) is (mode != "cancelled")
+        assert ("validation_ms" in capture.phase_timings) is (mode not in {"cancelled", "provider_error"})
         combined = tracker.combined_usage()
         assert combined["specialist"]["attempts"] == combined["combined"]["attempts"] == 1
         assert combined["primary"]["attempts"] == tracker.summary().api_calls == 0
-        assert combined["specialist"]["unknown_usage_attempts"] == (1 if mode in {"missing_usage", "cancelled"} else 0)
+        assert combined["specialist"]["unknown_usage_attempts"] == (1 if mode in {"missing_usage", "cancelled", "provider_error"} else 0)
         tracker.record_inference(attempt)
         assert tracker.combined_usage() == combined
     finally:
@@ -141,6 +150,7 @@ def recorded_response(payload):
     {"auth": {"mode": "secret", "ref": "inline-token"}}, {"auth": {"mode": "secret", "ref": "secret://profile/"}},
     {"limits": {"deadline_s": float("nan")}}, {"limits": {"max_queue": -1}},
     {"limits": {"attempts": True}}, {"request_options": {"temperature": True}},
+    {"request_options": {"enable_thinking": True}},
     {"request_options": {"top_p": 2}}, {"output": "json_schema", "provider": "anthropic"},
     {"identity": {"mode": "server_reported"}}, {"api_key": "plaintext"},
     *({"enabled": value} for value in ("true", "false", 0, 1, None, [], {})),
@@ -199,6 +209,62 @@ def test_media_codec_and_capacity():
     with pytest.raises(ServiceError) as encoded:
         JsonCodec().encode(replace(video_spec, processing_location="local"), {"_media": [item, item]}, {"type": "object"})
     assert str(encoded.value) == str(oversized.value)
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+def test_media_blocks_keep_request_local_labels_and_exact_view_times(provider):
+    import base64
+    from dataclasses import replace
+
+    spec = replace(parse_services({"test": declaration()})[0], provider=provider)
+    media = [{"media_type": "image/png", "data": base64.b64encode(raw).decode()}
+             for raw in (b"first", b"second")]
+    views = [{"label": "dense_2083", "interval": {"start_s": 2.1, "end_s": 2.1}, "source_time_origin_s": 2.1},
+             {"label": "frame_7", "interval": {"start_s": 29.0, "end_s": 29.0}, "source_time_origin_s": 29.0}]
+    request = {"_media": media, "artifact_order": [view["label"] for view in views], "views": views}
+    schema = {"type": "object", "properties": {
+        "before": {"type": "string"}, "after": {"type": "string"}, "action": {"type": "string"}},
+        "required": ["before", "after", "action"], "additionalProperties": False}
+    from leapflow.learning.media_contract import DemonstrationUnderstandingContract
+    from leapflow.llm.services.contracts import TaskContractRegistry
+
+    class OrderedContract(DemonstrationUnderstandingContract):
+        def schemas(self):
+            return schema, schema
+
+    contracts = TaskContractRegistry()
+    contract = OrderedContract()
+    contracts.register(contract)
+    pinned = contracts.get(contract.task)
+    detached = pinned.schemas()[1]
+    assert list(detached["properties"]) == ["before", "after", "action"]
+    detached["properties"].clear()
+    assert pinned.schemas()[1] == schema
+    messages, _ = JsonCodec().encode(spec, request, pinned.schemas()[1])
+    shown_schema = json.loads(messages[0]["content"].split("\nResult schema: ", 1)[1])
+    assert list(shown_schema["properties"]) == ["before", "after", "action"]
+    assert JsonCodec().encode(spec, request, schema)[0] == messages
+    from leapflow.llm.services.protocol import canonical
+    assert canonical(schema) == canonical({**schema, "properties": dict(reversed(list(schema["properties"].items())))})
+    content = messages[-1]["content"]
+    assert len(content) == 5
+    instruction = "Compare each visible endpoint.\nDo not infer physical measurements."
+    instructed, _ = JsonCodec().encode(spec, {**request, "instruction": instruction}, schema)
+    instructed_content = instructed[-1]["content"]
+    assert instructed_content[0] == content[0]
+    assert instructed_content[1] == {"type": "text", "text": "Task instruction:\n" + instruction}
+    assert instructed_content[2:] == content[1:]
+    assert "instruction" not in request
+    for index, view in enumerate(views):
+        caption = content[1 + 2 * index]["text"]
+        assert json.loads(caption.removeprefix("Next media artifact (data): ")) == view
+        block = content[2 + 2 * index]
+        encoded = block["source"]["data"] if provider == "anthropic" else block["image_url"]["url"].split(",")[1]
+        assert encoded == media[index]["data"]
+    assert request["_media"] == media and request["views"] == views
+    for labels in (["frame_7"], ["frame_7", "frame_7"], ["frame_7", {}]):
+        with pytest.raises(ValueError, match="artifact_order"):
+            JsonCodec().encode(spec, {**request, "artifact_order": labels}, SCHEMA)
 
 
 def test_v2_state_and_score_identity_bounds():
@@ -868,6 +934,12 @@ async def primary_runtime(tmp_path, monkeypatch):
 
     async def respond(request):
         requests.append(request)
+        payload = json.loads(request.content)
+        message = next(item for item in payload["messages"] if item["role"] == "user")
+        if message["content"][0]["text"].startswith("The image has a left half"):
+            from tests.test_media_analysis import primary_probe_response
+
+            return primary_probe_response(payload)
         return httpx.Response(200, json=recorded_response({"selected_id": "a"}))
 
     def client(spec):
@@ -875,12 +947,19 @@ async def primary_runtime(tmp_path, monkeypatch):
         clients.append(value)
         return value
 
+    from leapflow.security.orchestrator import ApprovalOrchestrator
+    from leapflow.tools.execution_context import ToolExecutionContext, reset_tool_context, set_tool_context
+    from tests.test_media_analysis import Human
+
     owner = ModelServiceRuntime(registry, client_factory=client)
     owner.publish_primary(owner.prepare_primary(settings))
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path),
+        session_id="primary-test", task_id="qualification", orchestrator=ApprovalOrchestrator(Human())))
     try:
         yield owner, settings, configs, requests, clients
     finally:
         await owner.aclose()
+        reset_tool_context(token)
 
 
 def primary_tasks():
@@ -967,9 +1046,93 @@ async def test_primary_bundle_uses_one_credential_and_ignores_specialist_reload(
     result = await handle.invoke({}, SCHEMA)
     assert result.payload() == {"selected_id": "a"} and requests[0].url.port == 8080
     assert budget.remaining_wire_bytes < MediaImportLimits().max_bytes
+
+    # Inspect SDK-shaped HTTP content, not only the codec's intermediate messages.
+    import base64
+    from io import BytesIO
+    from PIL import Image
+    from leapflow.domain.demonstration import SourceInterval, evidence_json
+    from leapflow.learning.media_contract import (
+        HistoricalMediaView, ReinspectionContext, UnderstandingRequest, inspected_coverage,
+    )
+
+    bounds = SourceInterval(0.0, 3.0)
+    views = tuple(HistoricalMediaView(label, f"sha256:{index:064x}", "image",
+        SourceInterval(stamp, stamp), stamp, (.2, .3, .8, .9))
+        for index, (label, stamp) in enumerate((("later_label_99", .5), ("earlier_label_1", 2.5)), 1))
+    inspected, omitted = inspected_coverage(views, bounds)
+    data = UnderstandingRequest("a" * 64, bounds, "wire-test", "", views, inspected, omitted, (),
+        overview=(ReinspectionContext("a" * 64, bounds, "wire-test"),)).with_instruction()
+    source = BytesIO()
+    Image.new("RGB", (320, 240), "blue").save(source, format="PNG")
+    raw = source.getvalue()
+    structured = json.loads(evidence_json(data))
+    handle.contract.validate_input(structured)
+    request = {**structured, "artifact_order": [view.label for view in views],
+        "_media": [{"media_type": "image/png", "data": base64.b64encode(raw).decode()} for _ in views]}
+    schema = handle.contract.schemas()[1]
+    messages, options = JsonCodec().encode(handle.spec, request, schema)
+    await handle.probe(messages, options)
+    wire = json.loads(requests[-1].content)
+    assert wire["messages"] == messages
+    assert wire["model"] == settings.llm_model and wire["temperature"] == 0
+    assert wire["max_tokens"] == options["max_tokens"] == handle.spec.limits.max_output_tokens
+    rendered = json.loads(wire["messages"][0]["content"].split("\nResult schema: ", 1)[1])
+    assert list(rendered["properties"])[:6] == ["roles", "view_states", "transitions", "lessons", "task_intent", "summary"]
+    assert rendered["properties"]["view_states"]["maxItems"] == 16
+    required = rendered["properties"]["transitions"]["items"]["required"]
+    assert "before" not in required and "after" not in required and "evidence_refs" in required
+    transition_fields = list(rendered["properties"]["transitions"]["items"]["properties"])
+    assert transition_fields.index("before") < transition_fields.index("after") < transition_fields.index("action")
+    blocks = wire["messages"][-1]["content"]
+    assert json.loads(blocks[0]["text"]) == {key: value for key, value in request.items()
+        if key not in {"instruction", "_media"}}
+    assert blocks[1] == {"type": "text", "text": "Task instruction:\n" + data.instruction}
+    assert structured["instruction"] == data.instruction  # Rendering never edits admitted evidence.
+    assert len(blocks) == 2 * len(views) + 2
+    for view, caption, image in zip(views, blocks[2::2], blocks[3::2]):
+        assert json.loads(caption["text"].removeprefix("Next media artifact (data): ")) == {
+            "label": view.label, "interval": asdict(view.interval), "source_time_origin_s": view.source_time_origin_s,
+            "display_window": list(view.display_window)}
+        pixels = base64.b64decode(image["image_url"]["url"].split(",", 1)[1], validate=True)
+        assert pixels == raw
+        with Image.open(BytesIO(pixels)) as decoded:
+            assert decoded.size == (320, 240)
     await operation.aclose()
     assert all(client.is_closed for client in clients) and not owner._handles
     handle.check_result_eligibility()  # Normal replacement applies to future operations.
+
+
+@pytest.mark.asyncio
+async def test_primary_structured_calls_do_not_inherit_chat_thinking_display(primary_runtime):
+    from dataclasses import replace
+    from leapflow.learning.media_source import MediaImportLimits
+    from leapflow.learning.media_analysis import MediaAnalysisBudget
+    from leapflow.tools.model_tools import ModelTools
+
+    owner, settings, configs, requests, clients = primary_runtime
+    settings = replace(settings, llm_base_url="https://api.deepseek.com/v1",
+        llm_model="deepseek-flash", show_thinking=True)
+    config = owner.prepare_primary(settings)
+    owner.publish_primary(config)
+    budget = MediaAnalysisBudget(MediaImportLimits())
+    operation = await owner.acquire_primary_operation(primary_tasks(), limits=budget.limits,
+        charge_request=budget.charge_request)
+    try:
+        assert await ModelTools().qualify_primary(operation, budget)
+        probe = json.loads(requests[-1].content)
+        assert probe["thinking"] == {"type": "disabled"} and probe["max_tokens"] == 400
+        for task in primary_tasks():
+            handle = operation.handle(task)
+            assert (await handle.invoke({}, SCHEMA)).payload() == {"selected_id": "a"}
+            wire = json.loads(requests[-1].content)
+            assert wire["thinking"] == {"type": "disabled"}
+            assert wire["max_tokens"] == handle.spec.limits.max_output_tokens == config.binding.max_output_tokens
+            assert wire["model"] == settings.llm_model
+        assert len(requests) == 4
+    finally:
+        await operation.aclose()
+    assert all(client.is_closed for client in clients) and not owner._handles
 
 
 @pytest.mark.asyncio

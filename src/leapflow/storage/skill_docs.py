@@ -19,8 +19,8 @@ from leapflow.learning.document import (
     SkillDocParser, SkillDocRenderer, SkillDocument, canonical_metadata, leapflow_metadata,
 )
 from leapflow.storage.bundle_writer import BundleContext, BundleFiles, BundleWriter
-from leapflow.learning.task_artifact import project_task, validate_pair
-from leapflow.domain.task import TASK_FILENAME, TaskSpec
+from leapflow.learning.task_artifact import validate_pair
+from leapflow.domain.task import TASK_FILENAME
 
 logger = logging.getLogger(__name__)
 
@@ -84,17 +84,7 @@ class SkillDocStore:
                     companion = handle.read(131073)
             except OSError as exc:
                 raise ValueError("Declared task companion unavailable; restore the owned pair") from exc
-        try:
-            validate_pair(doc, companion)
-        except ValueError as exc:
-            # The companion is the reviewed contract. A Markdown that only lags its projection (an older
-            # renderer, or an edit no review accepted) is re-rendered from that contract under the lock,
-            # so every reader sees one content and a published skill is never a dead end.
-            if "differs from validated task projection" not in str(exc):
-                raise
-            content = self._renderer.render(project_task(doc, TaskSpec.parse(companion)))
-            logger.warning("doc_store.rerendered name=%s: Markdown differed from its task companion", name)
-            self._publish_content(name, content)
+        validate_pair(doc, companion)
         return content, companion
 
     def read_pair(self, name: str) -> tuple[str, bytes | None]:

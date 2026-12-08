@@ -13,12 +13,13 @@ import json
 import math
 import re
 import shutil
+from bisect import bisect_left
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from leapflow.domain.demonstration import SourceInterval
+from leapflow.domain.demonstration import EvidenceRegion, SourceInterval
 from leapflow.learning.media_source import MediaImportLimits, MediaSourceError
 from leapflow.llm.services.protocol import ActiveCallBudget
 
@@ -27,6 +28,7 @@ _FRAME_TIMESTAMP = re.compile(rb"\bpts_time:([-+0-9.eE]+)")
 _FRAME_PTS = re.compile(rb"\bpts:\s*(-?\d+)\s+pts_time:")
 _FRAME_TIME_BASE = re.compile(rb"config in time_base:\s*(\d+)/(\d+)")
 _INPUT_FORMATS = "mov,matroska,webm,avi"
+DETAIL_WINDOW_PREFIX = "source-image-detail-window:"
 
 
 @dataclass(frozen=True)
@@ -60,6 +62,101 @@ class SampledFrame:
     content: bytes = field(repr=False, compare=False)
     mime: str = "image/jpeg"
     transformations: tuple[str, ...] = ()
+
+
+def fit_frame_bytes(frame: SampledFrame, max_bytes: int) -> SampledFrame:
+    """Fit an owned display JPEG to its request share; preserve PTS and provenance."""
+    if len(frame.content) <= max_bytes:
+        return frame
+    if max_bytes <= 0 or frame.mime != "image/jpeg":
+        raise MediaSourceError("analysis_budget", "The admitted request has no supported image-byte capacity")
+    from io import BytesIO
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(frame.content)) as decoded:
+            image = decoded.convert("RGB")
+        original_size = image.size
+        while True:
+            # Prefer unchanged geometry and the highest JPEG quality that actually
+            # fits. Search the encoder's quality range, not an RGB byte estimate.
+            low, high, best, quality = 1, 95, b"", 0
+            while low <= high:
+                candidate = (low + high) // 2
+                output = BytesIO()
+                image.save(output, format="JPEG", quality=candidate, optimize=True)
+                content = output.getvalue()
+                if len(content) <= max_bytes:
+                    best, quality, low = content, candidate, candidate + 1
+                else:
+                    high = candidate - 1
+            if best:
+                facts = (f"request-byte JPEG preparation: {original_size[0]}x{original_size[1]} to "
+                         f"{image.width}x{image.height}; quality={quality}; {len(best)} bytes <= {max_bytes}; no crop",)
+                return replace(frame, content=best, content_digest=hashlib.sha256(best).hexdigest(),
+                               transformations=(*frame.transformations, *facts))
+            # Only measured encoded size can justify further aspect-preserving
+            # scaling. Every iteration reduces geometry; a tiny envelope refuses.
+            factor = math.sqrt(max_bytes / len(content))
+            size = tuple(max(1, min(value - 1, math.floor(value * factor))) for value in image.size)
+            if size == image.size:
+                raise MediaSourceError("analysis_budget", "The admitted request cannot hold a JPEG image")
+            image = image.resize(size, Image.Resampling.LANCZOS)
+    except OSError as exc:
+        raise MediaSourceError("invalid_media", "Prepared image could not be encoded within its request share") from exc
+
+
+def anchor_frame_detail(frame: SampledFrame, window: tuple[float, float, float, float], *, max_pixels: int) -> SampledFrame:
+    """Show native declared detail beside an aspect-preserving scene anchor at the same PTS."""
+    from io import BytesIO
+    from PIL import Image
+
+    EvidenceRegion((frame.content_digest,), window)
+    if frame.mime != "image/jpeg" or max_pixels <= 0:
+        raise MediaSourceError("invalid_evidence", "Anchored detail requires a display JPEG and a positive pixel budget")
+    with Image.open(BytesIO(frame.content)) as decoded:
+        image = decoded.convert("RGB")
+    left, top, right, bottom = window
+    box = (math.floor(left * image.width), math.floor(top * image.height),
+           math.ceil(right * image.width), math.ceil(bottom * image.height))
+    declared_box = box
+    # Enclose the declared extent in a source-aspect context window. This adds
+    # surrounding pixels without inventing margins or stretching the subject.
+    # A fixed declaration and source geometry produce one stable comparison frame.
+    extent = max((box[2] - box[0]) / image.width, (box[3] - box[1]) / image.height)
+    width, height = min(image.width, math.ceil(image.width * extent)), min(image.height, math.ceil(image.height * extent))
+    x = max(0, min(image.width - width, (box[0] + box[2] - width) // 2))
+    y = max(0, min(image.height - height, (box[1] + box[3] - height) // 2))
+    box = (x, y, x + width, y + height)
+    window = (box[0] / image.width, box[1] / image.height, box[2] / image.width, box[3] / image.height)
+    detail = image.crop(box)
+    # Preserve native subject pixels instead of spending the request on an
+    # interpolated enlargement. The complete scene remains an independent anchor.
+    anchor_scale = min(1.0, detail.height / image.height)
+    anchor = image.resize((max(1, round(image.width * anchor_scale)),
+                           max(1, round(image.height * anchor_scale))), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGB", (anchor.width + detail.width, detail.height), (40, 40, 40))
+    canvas.paste(anchor, (0, 0))
+    canvas.paste(detail, (anchor.width, 0))
+    initial = canvas.size
+    # Bound both area and longest side by the admitted source, even when the
+    # import ceiling is larger. A wide declared region can otherwise double it.
+    scale = min(1.0, math.sqrt(min(max_pixels, image.width * image.height) / (canvas.width * canvas.height)),
+                max(image.size) / max(canvas.size))
+    if scale < 1:
+        canvas = canvas.resize((max(1, math.floor(canvas.width * scale)), max(1, math.floor(canvas.height * scale))),
+                               Image.Resampling.LANCZOS)
+    output = BytesIO()
+    canvas.save(output, format="JPEG", quality=95, optimize=True)
+    content = output.getvalue()
+    facts = (DETAIL_WINDOW_PREFIX + json.dumps(window, separators=(",", ":")),
+             f"anchored detail: source sha256={frame.content_digest}; source={image.width}x{image.height}; "
+             f"declared extent pixels={declared_box}; crop pixels left/top/right/bottom={box}; "
+             f"full frame LEFT={anchor.width}x{anchor.height}; "
+             f"native detail RIGHT={detail.width}x{detail.height}; anchor Lanczos scale={anchor_scale:.17g}; "
+             f"canvas {initial} to {canvas.size}; Lanczos scale={scale:.17g}; JPEG quality=95; same source PTS")
+    return replace(frame, content=content, content_digest=hashlib.sha256(content).hexdigest(),
+                   transformations=(*frame.transformations, *facts))
 
 
 @dataclass(frozen=True)
@@ -206,13 +303,14 @@ async def _run(argv: tuple[str, ...], *, output_limit: int, timeout_s: float,
 
 class FFmpegMediaDecoder:
     # Changes supersede derived understanding without deleting original evidence.
-    preparation_revision = "oriented-bounded-bt2100-sdr.v1"
+    preparation_revision = "oriented-bounded-bt2100-sdr.v5"
 
     @staticmethod
     def _preparation(metadata: MediaMetadata, limits: MediaImportLimits) -> tuple[str, tuple[str, ...]]:
-        # Bound the prepared RGB footprint by the existing frame-byte envelope.
+        # Pixel capacity bounds decoded geometry; max_frame_bytes separately bounds
+        # the encoded JPEG output. Conflating these destroys small-subject evidence.
         # FFmpeg applies the stream display matrix before this aspect-preserving scale.
-        factor = min(1.0, math.sqrt(limits.max_frame_bytes / (3 * metadata.width * metadata.height)))
+        factor = min(1.0, math.sqrt(limits.max_pixels / (metadata.width * metadata.height)))
         scale = f"scale=w='max(2,trunc(iw*{factor:.17g}/2)*2)':h='max(2,trunc(ih*{factor:.17g}/2)*2)':flags=lanczos"
         filters = [scale]
         facts = [f"stream display matrix auto-orientation: {metadata.rotation_deg:g} degrees",
@@ -284,36 +382,52 @@ class FFmpegMediaDecoder:
             raise MediaSourceError("invalid_interval", "Sample only bounded selected original-source times")
         metadata = await self.probe(path, limits=limits, budget=budget)
         preparation, transformations = self._preparation(metadata, limits)
+        requested = sorted(set(times))
+        # One decode visits each requested instant once. Select the first frame
+        # crossing any not-yet-satisfied time; duplicate requests can share an actual
+        # PTS, but never turn matching pixels at different PTS into one observation.
+        selection = "+".join(f"gte(t\\,{stamp:.17g})*if(isnan(prev_selected_t)\\,1\\,lt(prev_selected_t\\,{stamp:.17g}))"
+                             for stamp in requested)
+        output, diagnostics = await budget.run(_run((self._binary("ffmpeg"), "-v", "info",
+            "-ss", f"{requested[0]:.17g}", "-copyts", *self._input(path),
+            "-map", "0:v:0", "-an", "-sn", "-vf", f"select={selection},showinfo,{preparation}",
+            "-fps_mode", "vfr", "-frames:v", str(len(requested)), "-f", "image2pipe", "-c:v", "mjpeg", "-"),
+            output_limit=min(limits.max_bytes, len(requested) * max(limits.max_frame_bytes, limits.max_pixels * 3)),
+            # Aggregate the unchanged per-sample allowance; budget.run still caps
+            # all decoding and inference at the operation's active-work deadline.
+            timeout_s=len(requested) * limits.probe_timeout_s))
+        # FFmpeg's own MJPEG encoder emits consecutive JPEGs without thumbnails;
+        # entropy marker escaping makes EOI an unambiguous image2pipe delimiter.
+        images = output.split(b"\xff\xd9")
+        if images[-1] or any(not image.startswith(b"\xff\xd8") for image in images[:-1]):
+            raise MediaSourceError("evidence_unavailable", "Decoder did not emit complete sampled JPEGs")
+        timestamps = _FRAME_TIMESTAMP.findall(diagnostics)
+        pts, time_bases = _FRAME_PTS.findall(diagnostics), _FRAME_TIME_BASE.findall(diagnostics)
+        if not images[:-1] or len(timestamps) < len(images) - 1:
+            raise MediaSourceError("evidence_unavailable", "No decoded frame and original-source timestamp at the requested time")
+        time_base = None
+        if pts and time_bases:
+            numerator, denominator = map(int, time_bases[0])
+            if not denominator or len(pts) < len(images) - 1:
+                raise MediaSourceError("invalid_media", "Decoder reported an invalid frame time base or PTS sequence")
+            time_base = Fraction(numerator, denominator)
         frames = []
-        for requested in times:
-            # Input seeking lands on the preceding keyframe so the work is one GOP,
-            # not the whole prefix of a long or high-resolution recording; -copyts
-            # keeps the actual source PTS for select/showinfo, and the frame is the
-            # same one a prefix decode selects (both decode from a keyframe).
-            output, diagnostics = await budget.run(_run((self._binary("ffmpeg"), "-v", "info",
-                "-ss", f"{requested:.17g}", "-copyts", *self._input(path),
-                "-map", "0:v:0", "-an", "-sn", "-vf", f"select=gte(t\\,{requested:.17g}),showinfo,{preparation}",
-                "-fps_mode", "vfr", "-frames:v", "1", "-f", "image2pipe", "-c:v", "mjpeg", "-"),
-                output_limit=limits.max_frame_bytes, timeout_s=limits.probe_timeout_s))
-            timestamps = _FRAME_TIMESTAMP.findall(diagnostics)
-            if not output.startswith(b"\xff\xd8") or not timestamps:
-                raise MediaSourceError("evidence_unavailable", "No decoded frame and original-source timestamp at the requested time")
-            pts, time_bases = _FRAME_PTS.findall(diagnostics), _FRAME_TIME_BASE.findall(diagnostics)
-            if pts and time_bases:
-                numerator, denominator = map(int, time_bases[0])
-                if not denominator:
-                    raise MediaSourceError("invalid_media", "Decoder reported an invalid frame time base")
-                actual = float(Fraction(int(pts[0]) * numerator, denominator))
-            else:
-                actual = float(timestamps[0])
-            # The end of the selected interval is inclusive, as SourceInterval.contains: the closing frame of a
-            # demonstration is inside it, and refusing it would fail an otherwise complete import.
-            if not math.isfinite(actual) or not requested <= actual <= interval.end_s:
-                raise MediaSourceError("evidence_unavailable", "Nearest decoded frame is outside the selected source interval")
-            frames.append(SampledFrame(actual, hashlib.sha256(output).hexdigest(), output,
+        for index, image in enumerate(images[:-1]):
+            actual = float(int(pts[index]) * time_base) if time_base is not None else float(timestamps[index])
+            # SourceInterval contains its closing frame, including fractional PTS.
+            if (not math.isfinite(actual) or not requested[0] <= actual <= interval.end_s
+                    or frames and actual <= frames[-1].source_time_s):
+                raise MediaSourceError("evidence_unavailable", "Sampled PTS is outside the selected interval or out of order")
+            content = image + b"\xff\xd9"
+            frame = SampledFrame(actual, hashlib.sha256(content).hexdigest(), content,
                 transformations=("ffmpeg stream 0:v:0; input seek then nearest source PTS selection",
-                    *transformations, "mjpeg encoding; audio/subtitles omitted")))
-        return tuple(frames)
+                    *transformations, "mjpeg encoding; audio/subtitles omitted"))
+            frames.append(await budget.run(asyncio.to_thread(fit_frame_bytes, frame, limits.max_frame_bytes)))
+        stamps = [frame.source_time_s for frame in frames]
+        selected = [bisect_left(stamps, stamp) for stamp in times]
+        if any(index == len(frames) for index in selected):
+            raise MediaSourceError("evidence_unavailable", "No decoded frame at an admitted requested time")
+        return tuple(frames[index] for index in selected)
 
     async def clip(self, path: Path, *, interval: SourceInterval, limits: MediaImportLimits,
                    budget: ActiveCallBudget) -> MaterializedClip:
