@@ -7,8 +7,8 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal, Mapping, MutableMapping
 
 from leapflow.domain.demonstration import (
-    DemonstrationTransition, DemonstrationUnderstanding, EvidenceClaim, EvidenceLimits, EvidenceRegion, GoalClause, IntentSubtask,
-    SourceInterval, TaskIntent, evidence_schema, normalized_intent,
+    DemonstrationLesson, DemonstrationTransition, DemonstrationUnderstanding, EvidenceClaim, EvidenceLimits, EvidenceRegion,
+    GoalClause, IntentSubtask, SourceInterval, TaskIntent, evidence_schema, normalized_intent,
     evidence_json, parse_evidence, validate_understanding, validate_intent,
 )
 from leapflow.perception.video.prompts import DemonstrationAnalysisPrompts
@@ -40,8 +40,16 @@ class _HistoricalViewState:
 
 @dataclass(frozen=True)
 class ComparedSkillEvidence:
+    """One exact revision disclosed for novelty attribution.
+
+    ``same_source`` is host-owned provenance: this revision was learned from the
+    admitted recording itself, so no model judgment can turn it into a different
+    procedure for the same footage.
+    """
+
     reference: str
     summary: str
+    same_source: bool = False
 
 
 @dataclass(frozen=True)
@@ -135,10 +143,17 @@ class UnderstandingRequest:
             "Otherwise quote request.goal exactly, attribute every clause to a leaf and preserve unresolved stages. "
             "Assess evidence_sufficient for the claimed conditional lesson, not an unseen control program. Missing "
             "optional purpose, measured forces, calibrated amplitudes or continuous coverage does not erase "
-            "endpoint-supported ordering. Keep execution unknowns distinct. Set lesson kind; procedure/recovery "
-            "has supported conditional steps, observation/constraint has none. learn requires selected_lesson_ids; "
-            "ask retains supported subsets and material questions; skip requires no reusable contribution or goal "
-            "irrelevance. Novelty is unassessed without actual compared_skills, otherwise cite their exact refs.\n"
+            "endpoint-supported ordering. Keep execution unknowns distinct and state a sampling or medium limit "
+            "once where it applies to the whole recording, never reworded under every stage. Set lesson kind; "
+            "procedure/recovery has supported conditional steps, observation/constraint has none. learn requires "
+            "selected_lesson_ids; ask retains supported subsets and material questions; skip requires no reusable "
+            "contribution or goal irrelevance. Judge EVERY selected lesson's novelty against compared_skills: "
+            "reinforces = the same procedure and outcome; covered = that revision already supports this lesson; "
+            "contradicts = this recording demonstrates a different duration, order or condition for that "
+            "revision's stage, so the revision must change; new = no compared revision addresses it. A differing "
+            "duration or condition is contradicts with that exact ref, never a separate new skill. Cite those "
+            "refs in existing_skill_refs for every non-new judgment; unassessed is only for absent "
+            "compared_skills. Report value and evidence_confidence for the learned contribution.\n"
             "Return compact schema JSON: roles, view_states, transitions, lessons, task_intent, summary. Omit image_regions "
             "and redundant optional fields. Omit pinned source_digest, source_interval, revision, inspected_intervals "
             "and omitted_intervals; the host restores them. Cite exact labels and actual PTS, never label digits "
@@ -156,7 +171,9 @@ class UnderstandingRequest:
             "uncertainties, value and evidence confidence. Reassess only lesson novelty/existing_skill_refs, "
             "decision/reason/selected_lesson_ids/next_questions/novelty_evidence_refs against the newly retrieved "
             "exact skill revisions. Retrieval scores are not duplication evidence. Distinguish ordering, outcomes, "
-            "recovery and observation differences. This is a bounded novelty refinement, not source reanalysis.\n"
+            "recovery, observation and duration differences; a duration or condition that differs from a compared "
+            "revision's demonstrated stage is contradicts with that exact ref, not new. This is a bounded novelty "
+            "refinement, not source reanalysis.\n"
             if self.prior_understanding else "")
         if self.goal_clarification:
             refinement = ("Interpret the new caller goal against prior_understanding's immutable historical account. "
@@ -342,9 +359,7 @@ class DemonstrationUnderstandingContract:
         entries = complete.pop("view_states", ())
         if not isinstance(entries, (list, tuple)) or len(entries) > len(data.views):
             raise ValueError("view_states requires a bounded image-state collection")
-        if not entries:
-            return complete
-        if data.prior_understanding:
+        if entries and data.prior_understanding:
             raise ValueError("Novelty/goal refinement cannot supply newly inspected view_states")
         views = {view.label: view for view in data.views if view.kind == "image"}
         aliases = {view.label: view.evidence_ref for view in data.views}
@@ -372,11 +387,23 @@ class DemonstrationUnderstandingContract:
                 if not claim.get("evidence_refs"):
                     claim["evidence_refs"] = list(refs)
                 item[field] = claim
+            identity = f"Transition {item.get('transition_id', '?')}"
+            undeclared = []
             for field, stamp in (("before", interval.start_s), ("after", interval.end_s)):
                 labels = [label for label in states if views[label].source_time_origin_s == stamp
                           and (label in refs or views[label].evidence_ref in refs)]
-                if len(labels) != 1:
-                    raise ValueError("A state-table transition needs one exact cited view_states image at each endpoint")
+                if len(labels) > 1:
+                    raise ValueError(f"{identity}: several cited view_states images share its {stamp:.3f} s endpoint; "
+                                     "cite exactly one image at each endpoint")
+                if not labels:
+                    if item.get(field):
+                        continue
+                    # Neither the state table nor the transition declares this endpoint.
+                    # Absence is disclosed and never invented: action, effect and exact
+                    # citations stay, and the draft carries the gap as an unknown.
+                    item[field] = []
+                    undeclared.append(f"{stamp:.3f} s")
+                    continue
                 claims = states[labels[0]]
                 if item.get(field):
                     supplied = parse_evidence(_HistoricalViewState, {"label": labels[0], "claims":
@@ -388,9 +415,31 @@ class DemonstrationUnderstandingContract:
                         warnings.append(f"Endpoint claims at {stamp:.3f} s were restated inconsistently; "
                                         "the exact-image state observation was kept")
                 item[field] = [asdict(claim) for claim in claims]
+            if undeclared:
+                warnings.append(f"{identity} declares no state at {' or '.join(undeclared)}; "
+                                "its endpoint state was left undeclared")
             transitions.append(item)
         complete["transitions"] = transitions
         return complete
+
+    @staticmethod
+    def _inherit_novelty(lessons: tuple[DemonstrationLesson, ...], data: UnderstandingRequest,
+                         warnings: list[str], *, note: bool = True) -> tuple[DemonstrationLesson, ...]:
+        """Resolve undecided novelty only from identical recording provenance.
+
+        A revision learned from this same admitted recording cannot describe a
+        different procedure for it, so an omitted judgment is coverage, never a
+        reason to withhold the analysis or found a duplicate skill.
+        """
+        refs = tuple(item.reference for item in data.compared_skills if item.same_source)
+        if not refs:
+            return lessons
+        resolved = tuple(lesson if lesson.novelty != "unassessed" else
+                         replace(lesson, novelty="covered", existing_skill_refs=refs) for lesson in lessons)
+        if note and resolved != lessons:
+            warnings.append("Novelty was resolved from identical recording provenance: the compared revision was "
+                            "learned from this same source, so retained lessons reinforce it instead of founding a duplicate")
+        return resolved
 
     def _normalize_result(self, data: UnderstandingRequest, result: Mapping[str, Any]) -> DemonstrationUnderstanding:
         """Repair descriptive bookkeeping, never evidence access or physical authority."""
@@ -416,6 +465,7 @@ class DemonstrationUnderstandingContract:
             lessons = tuple(replace(old, novelty=new.novelty, existing_skill_refs=new.existing_skill_refs,
                 goal_relevance=new.goal_relevance if data.goal_clarification else old.goal_relevance)
                 for old, new in zip(prior.lessons, understanding.lessons))
+            lessons = self._inherit_novelty(lessons, data, warnings, note=False)
             intents = prior.task_intent
             if data.goal_clarification:
                 intents = tuple(self._clarify_intent(intent, prior, data.goal,
@@ -454,7 +504,8 @@ class DemonstrationUnderstandingContract:
                 transitions = self._reuse_endpoint_states(data, transitions)
             intents = tuple(self._normalize_intent(intent, data.goal, allowed_refs, warnings)
                             for intent in understanding.task_intent)
-            understanding = replace(understanding, transitions=tuple(transitions), task_intent=tuple(intents),
+            understanding = replace(understanding, lessons=self._inherit_novelty(understanding.lessons, data, warnings),
+                transitions=tuple(transitions), task_intent=tuple(intents),
                 unknowns=tuple(dict.fromkeys((*understanding.unknowns, *warnings))))
         return understanding
 
@@ -545,6 +596,13 @@ class DemonstrationUnderstandingContract:
                     raise ValueError("Detail region must cite an inspected full source image, not a clip or composite")
         for intent in understanding.task_intent:
             validate_intent(intent, data.goal, tuple(item.evidence_ref for item in data.views))
+        if (understanding.decision == "learn" and data.compared_skills
+                and any(lesson.novelty == "unassessed" for lesson in understanding.selected_lessons())):
+            # Without attribution the same answer is a duplicate, a correction and a
+            # new skill at once. Name the fields instead of discarding the analysis.
+            raise ValueError("Compared revisions were supplied: set every selected lesson's novelty to "
+                             "reinforces/covered/contradicts/new with its exact existing_skill_refs; unassessed cannot "
+                             "choose between a duplicate, a correction and a new skill")
         if data.overview and understanding.decision == "learn":
             supported = set(data.overview[0].supported_goal_clauses)
             refined = {clause.text for intent in understanding.task_intent for clause in normalized_intent(intent, data.goal).clauses

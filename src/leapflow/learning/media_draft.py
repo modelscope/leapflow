@@ -257,28 +257,41 @@ def contribution_document(base: SkillDocument, record: MediaCheckpoint) -> Skill
     by_transition = {match.transition_id: match for match in alignment.matches} if alignment else {}
 
     steps, conditions, outcomes = list(base.instructions), list(base.preconditions), list(base.postconditions)
+    known = set(steps)
+
+    def add(line: str) -> None:
+        # Re-proposing the same source must not append the same caveat again.
+        if line not in known:
+            steps.append(line)
+            known.add(line)
+
     selected_transitions = {ref for lesson in lessons for ref in lesson.transition_ids}
     matches = tuple(match for match in by_transition.values() if match.transition_id in selected_transitions)
-    steps.extend(_capability_guidance(matches, capabilities, portable))
+    for value in _capability_guidance(matches, capabilities, portable):
+        add(value)
     roles = "; ".join(portable(f"{role.role_id}: {role.description}") for role in understanding.roles)
     for index, lesson in enumerate(lessons, 1):
         label = f"Supplemental lesson {index}: {portable(lesson.description)}"
-        steps.append(label + ". Apply only within its stated goal and conditions. Resolve its roles freshly and separately "
-                     "from the existing procedure; shared names do not establish shared objects. " + roles)
+        add(label + ". Apply only within its stated goal and conditions. Resolve its roles freshly and separately "
+            "from the existing procedure; shared names do not establish shared objects. " + roles)
         if lesson.kind in ("procedure", "recovery"):
-            steps.extend(portable(value) for value in lesson.procedure)
+            for value in lesson.procedure:
+                add(portable(value))
         conditions.extend(label + ": " + portable(value) for value in lesson.preconditions)
         outcomes.extend("When applying " + label + ": " + portable(value) for value in lesson.postconditions)
-        steps.extend("Unresolved evidence: " + portable(value) for value in lesson.uncertainties)
+        for value in lesson.uncertainties:
+            add("Unresolved evidence: " + portable(value))
         for transition in understanding.transitions:
             if transition.transition_id not in lesson.transition_ids:
                 continue
             projected_steps, projected_conditions = _transition_projection(
                 transition, by_transition.get(transition.transition_id), capabilities, portable)
-            steps.extend("When applying " + label + ": " + value for value in projected_steps)
+            for value in projected_steps:
+                add("When applying " + label + ": " + value)
             conditions.extend("When applying " + label + ": " + value for value in projected_conditions)
     unknowns = (*understanding.unknowns, *(alignment.remaining_questions if alignment else ()))
-    steps.extend("Unresolved supplemental scope: " + portable(value) for value in unknowns)
+    for value in dict.fromkeys(unknowns):
+        add("Unresolved supplemental scope: " + portable(value))
     return replace(base, instructions=steps, preconditions=list(dict.fromkeys(conditions)),
                    postconditions=list(dict.fromkeys(outcomes)))
 
@@ -794,6 +807,7 @@ def render_media_result(result: dict[str, Any], *, nested: bool = False) -> str:
         if item.get("summary"):
             lines.append("**Observed summary**\n\n" + str(item["summary"]))
         assessment = item.get("assessment") or {}
+        details = assessment.get("details") or {}
         if assessment.get("reason"):
             lines.append("**Assessment**\n\n" + str(assessment["reason"]))
         if item.get("lessons"):
@@ -834,6 +848,8 @@ def render_media_result(result: dict[str, Any], *, nested: bool = False) -> str:
             lines.append("Task contract needs review: " + redact_sensitive_text(str(item["contract_error"]), force=True))
         if item.get("next_step"):
             lines.append(str(item["next_step"]))
+        elif details.get("next_step"):
+            lines.append(str(details["next_step"]))
         if item.get("trajectory_id"):
             lines.append(f"Evidence: {item['trajectory_id']}")
         selected_sources = {ref["trajectory_id"] for ref in assessment.get("selected_lessons", ())}

@@ -275,10 +275,13 @@ class DefaultLearnabilityAssessor:
         not semantic rejection. Duration, motion, actors, and raw steps are not
         proxies for learning value. Advisory value never represents trust.
         """
-        def ask(reason: str, *, assessed: bool = False, details: Optional[Dict[str, Any]] = None) -> LearnabilityReport:
-            return LearnabilityReport(LearnabilityDecision.ASK, 0.0, reason,
-                details={**(details or {}), "assessed": assessed, "generation_eligible": False,
-                         "result_branch": "clarification_needed" if assessed else "unassessed"})
+        def ask(reason: str, *, assessed: bool = False, details: Optional[Dict[str, Any]] = None,
+                branch: str = "", next_step: str = "") -> LearnabilityReport:
+            merged = {**(details or {}), "assessed": assessed, "generation_eligible": False,
+                      "result_branch": branch or ("clarification_needed" if assessed else "unassessed")}
+            if next_step:
+                merged["next_step"] = next_step
+            return LearnabilityReport(LearnabilityDecision.ASK, float(merged.get("value") or 0.0), reason, details=merged)
 
         if input.admission is None or not input.admission.admitted:
             return ask("Historical source was not admitted; resolve source access before assessment.")
@@ -302,8 +305,8 @@ class DefaultLearnabilityAssessor:
             "ignored_intervals": [(item.start_s, item.end_s) for item in understanding.ignored_intervals],
             "unknowns": list(understanding.unknowns),
             "next_questions": list(understanding.next_questions),
-            "value": understanding.value,
-            "evidence_confidence": understanding.evidence_confidence,
+            "value": understanding.value or None,
+            "evidence_confidence": understanding.evidence_confidence or None,
             "novelty": {lesson.lesson_id: lesson.novelty for lesson in understanding.lessons},
             "execution_feasibility": "unassessed", "trust": "unverified",
             "generation_eligible": False,
@@ -328,15 +331,27 @@ class DefaultLearnabilityAssessor:
         # and user questions do not negate an otherwise supported advisory draft.
         comparison_required = bool(input.compared_skill_refs or input.target_skill_ref)
         if any(not lesson.evidence_sufficient or lesson.goal_relevance == "irrelevant"
-               or (lesson.novelty == "contradicts" and not input.target_skill_ref)
-               or (comparison_required and lesson.novelty == "unassessed") for lesson in selected):
-            return ask("Retained lessons need evidence or exact-skill comparison before publication; no duplicate or correction was created.",
+               or (lesson.novelty == "contradicts" and not input.target_skill_ref) for lesson in selected):
+            return ask("Retained lessons need evidence or an exact comparable revision before publication; no duplicate or correction was created.",
                        assessed=True, details=details)
+        if comparison_required and any(lesson.novelty == "unassessed" for lesson in selected):
+            # The same answer would be a duplicate, a correction and a new skill at once.
+            # Retain it with the exact gate and the action that resolves it, never an empty
+            # clarification the caller cannot answer by supplying more footage.
+            return ask("Skill comparison was not attributed: these lessons may duplicate, correct or extend the "
+                       "compared revision, so no draft or correction was created.", assessed=True,
+                       details={**details, "remaining_gate": "novelty_attribution"},
+                       branch="comparison_unassessed",
+                       next_step="Retry this retained source: novelty is compared again against the exact revisions. "
+                                 "A longer or shorter demonstrated duration of a compared stage is a correction of "
+                                 "that revision, not a new skill.")
         warnings = list(details["unknowns"])
         if understanding.decision == "ask":
             warnings.append("Clarification remains open: " + understanding.reason)
         if input.goal and any(lesson.goal_relevance in ("unspecified", "uncertain") for lesson in selected):
             warnings.append("Goal relevance remains advisory; resolve it against current intent before execution")
+        if not understanding.evidence_confidence:
+            warnings.append("Evidence confidence was not scored by the analysis; the advisory draft carries no confidence claim")
         details["unknowns"] = list(dict.fromkeys(warnings))
         if all(lesson.novelty in ("covered", "reinforces") for lesson in selected):
             if not input.target_skill_ref:

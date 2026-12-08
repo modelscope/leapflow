@@ -107,8 +107,19 @@ class FiniteMediaImporter:
         if check is not None:
             await check()
 
+    @staticmethod
+    def _owned_sources(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Read declared provenance of both the current and legacy metadata shapes."""
+        sources = metadata.get("media_sources") or [{"source_digest": metadata.get("media_source_digest"),
+            "source_interval": metadata.get("media_source_interval"),
+            "analysis_revision": metadata.get("media_analysis_revision")}]
+        if not isinstance(sources, (list, tuple)) or any(not isinstance(item, dict) for item in sources):
+            return []
+        return [item for item in sources if isinstance(item.get("source_digest"), str) and item["source_digest"]]
+
     async def _comparisons(self, *, source_basis: str, scope: RecordScope, goal: str, revision: str,
-                           skill_name: str, understanding: DemonstrationUnderstanding | None = None
+                           skill_name: str, understanding: DemonstrationUnderstanding | None = None,
+                           source_digests: frozenset[str] = frozenset()
                            ) -> tuple[tuple[ComparedSkillEvidence, ...], str]:
         # A deleted document is coverage the user withdrew; it cannot absorb a new lesson.
         archived = self.index.archived_names()
@@ -127,9 +138,8 @@ class FiniteMediaImporter:
                 selected = semantic[0]
         def own_import(doc: SkillDocument) -> bool:
             owned = leapflow_metadata(doc.metadata)
-            sources = owned.get("media_sources") or [{"source_digest": owned.get("media_source_digest"),
-                "source_interval": owned.get("media_source_interval"), "analysis_revision": owned.get("media_analysis_revision")}]
-            if not isinstance(sources, (list, tuple)) or any(not isinstance(item, dict) for item in sources):
+            sources = self._owned_sources(owned)
+            if not sources:
                 return False
             return (owned.get("media_owner_digest") == hashlib.sha256(canonical(asdict(scope)).encode()).hexdigest()
                     and (owned.get("media_goal_digest") == hashlib.sha256(goal.encode()).hexdigest()
@@ -165,7 +175,13 @@ class FiniteMediaImporter:
             owned = leapflow_metadata(snapshot.metadata)
             digest_doc = hashlib.sha256(content.encode()).hexdigest()
             ref = f"skill:{owned.get('skill_id') or doc.name}:{owned.get('revision', 1)}:{digest_doc}"
-            compared.append(ComparedSkillEvidence(ref, text))
+            same_source = bool(source_digests) and {
+                item["source_digest"] for item in self._owned_sources(owned)} == set(source_digests)
+            if same_source:
+                text = ("This revision was learned from this exact admitted recording (same source digest); it cannot "
+                        "describe a different procedure for this footage. Judge coverage, reinforcement or contradiction, "
+                        "not novelty by title. " + text)
+            compared.append(ComparedSkillEvidence(ref, text, same_source))
         return tuple(compared), compared[0].reference if target else ""
 
     @staticmethod
@@ -249,7 +265,8 @@ class FiniteMediaImporter:
                      claims: set[str]) -> tuple[MediaCheckpoint, tuple[ComparedSkillEvidence, ...]]:
         scope, interval = media.scope, media.interval
         revision = self.analyzer.revision(handle) if handle else "visual-understanding-unassessed"
-        compared, target = await self._comparisons(source_basis=source_basis, scope=scope, goal=goal, revision=revision, skill_name=skill_name)
+        compared, target = await self._comparisons(source_basis=source_basis, scope=scope, goal=goal, revision=revision,
+                                                  skill_name=skill_name, source_digests=frozenset({media.content_digest}))
         claim = hashlib.sha256(canonical([asdict(scope), media.content_digest, asdict(interval), goal, revision,
                                          target, [item.reference for item in compared]]).encode()).hexdigest()
         if claim in self._claims and claim not in claims:
@@ -346,9 +363,11 @@ class FiniteMediaImporter:
             return record
         compared, target = await self._comparisons(source_basis=source_basis, scope=record.manifest.scope,
             goal=record.manifest.goal, revision=record.manifest.analysis_revision, skill_name=skill_name,
-            understanding=understanding)
-        if (set(item.reference for item in compared) == set(record.manifest.compared_skill_refs)
-                and target == record.manifest.target_skill_ref):
+            understanding=understanding, source_digests=frozenset({record.manifest.source_digest}))
+        candidates = {item.reference for item in compared}
+        decided = all(lesson.novelty != "unassessed" for lesson in understanding.selected_lessons())
+        if (candidates == set(record.manifest.compared_skill_refs) and target == record.manifest.target_skill_ref
+                and (decided or not candidates)):
             return record
         await self._stage("Comparing visually supported lessons to relevant existing skill revisions")
         consultation = self.analyzer.consultation

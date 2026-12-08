@@ -430,7 +430,14 @@ def decode_evidence(expected: Any, value: Any, *, limits: EvidenceLimits) -> Any
         if not isinstance(value, (list, tuple)) or len(value) > limits.max_items:
             raise ValueError("Invalid or oversized evidence collection")
         if len(args) == 2 and args[1] is Ellipsis:
-            return tuple(decode_evidence(args[0], item, limits=limits) for item in value)
+            decoded = []
+            for index, item in enumerate(value):
+                try:
+                    decoded.append(decode_evidence(args[0], item, limits=limits))
+                except ValueError as exc:
+                    # A repair pass is told which item failed, never only the private text.
+                    raise ValueError(f"[{index}]: {exc}") from exc
+            return tuple(decoded)
         if len(value) != len(args):
             raise ValueError("Invalid evidence tuple length")
         return tuple(decode_evidence(kind, item, limits=limits) for kind, item in zip(args, value))
@@ -451,7 +458,11 @@ def decode_evidence(expected: Any, value: Any, *, limits: EvidenceLimits) -> Any
         try:
             return expected(**decoded)
         except TypeError as exc:
-            raise ValueError("Missing required evidence fields") from exc
+            absent = sorted(field.name for field in fields(expected)
+                            if field.default is MISSING and field.default_factory is MISSING
+                            and field.name not in decoded)
+            names = f": {', '.join(absent)}" if absent else ""
+            raise ValueError(f"Missing required evidence fields{names}") from exc
     if expected is str:
         if not isinstance(value, str) or len(value) > limits.max_text_chars:
             raise ValueError("Invalid or oversized evidence text")

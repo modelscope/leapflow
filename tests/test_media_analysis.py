@@ -160,6 +160,9 @@ def visual_result(request, branch):
         transition = replace(transition, uncertainties=("The middle interval does not prove the causal mechanism",))
         lesson = replace(lesson, uncertainties=("Execution mechanics still require fresh grounding",),
             novelty=lesson.novelty if data.compared_skills else "unassessed")
+    if branch == "unassessed-novelty":
+        # The observed omission: a supported lesson answered before attributing novelty.
+        lesson = replace(lesson, novelty="unassessed", existing_skill_refs=())
     return asdict(DemonstrationUnderstanding(data.source_digest, data.source_interval, data.revision,
         "Readiness changes between supported states", data.inspected_intervals, data.omitted_intervals,
         (DemonstrationRole("indicator", "Readiness indication"),), (transition,), (lesson,), "learn",
@@ -2666,6 +2669,54 @@ async def test_explicit_goal_ranks_relevant_full_procedure_without_redecoding_co
     summary = json.loads(requests[0][0]["compared_skills"][0]["summary"])
     assert summary["name"] == "z-relevant" and summary["postconditions"] == ["Readiness was observed"]
     assert len(documents.load_all()) == 2
+
+
+@pytest.mark.asyncio
+async def test_same_recording_reinforces_instead_of_asking_an_unanswerable_clarification(composition, finite_import, tmp_path):
+    from leapflow.learning.document import SkillDocument, canonical_metadata
+    from leapflow.storage.skill_library import SkillLibraryStore
+
+    operation, documents, index, source, port = finite_import
+    analyzer, owner, repo, scope, human, requests, mode, settings = composition
+    library = SkillLibraryStore(tmp_path / "same-recording.duckdb")
+    documents.bind_revisions(library, repo.artifacts)
+    try:
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        documents.save(SkillDocument(name="observe-readiness", description="Observe readiness before continuing",
+            goal="Observe readiness before continuing", instructions=["Observe the readiness signal before proceeding"],
+            preconditions=["An observable readiness indication exists"], postconditions=["Readiness was observed"],
+            metadata=canonical_metadata({}, skill_id="same-recording", media_source_digest=digest,
+                media_source_interval={"start_s": 0.0, "end_s": 8.0})))
+        before = documents.read_content("observe-readiness")
+        mode["branch"] = "unassessed-novelty"
+        result = await operation.learn_from_media([str(source)], goal="Observe readiness before continuing")
+        assert result["ok"] and result["results"][0]["status"] == "reinforcement_noop", result
+        assert not port.calls and documents.read_content("observe-readiness") == before
+        assert len(documents.load_all()) == 1
+        assert requests[0][0]["compared_skills"][0].get("same_source") is True
+        record = await repo.load(result["results"][0]["trajectory_id"], scope=scope)
+        understanding = parse_evidence(DemonstrationUnderstanding, record.manifest.understanding_json)
+        assert understanding.lessons[0].novelty == "covered"
+        assert understanding.lessons[0].existing_skill_refs
+        assert any("identical recording provenance" in text for text in understanding.unknowns)
+    finally:
+        library.close()
+
+
+@pytest.mark.asyncio
+async def test_unattributed_comparison_is_repaired_before_the_analysis_is_accepted(composition, finite_import):
+    operation, documents, index, source, port = finite_import
+    analyzer, owner, repo, scope, human, requests, mode, settings = composition
+    comparison_documents(operation, documents)
+    mode["branch"] = "unassessed-novelty"
+    result = await operation.learn_from_media([str(source)], goal="Observe readiness before continuing")
+    # A different recording cannot inherit its revision: the refusal is repaired within the
+    # bounded loop, and an unrepaired omission retains evidence instead of publishing.
+    assert result["ok"] and result["results"][0]["status"] == "evidence_retained_unassessed", result
+    assert not port.calls and len(documents.load_all()) == 2
+    record = await repo.load(result["results"][0]["trajectory_id"], scope=scope)
+    assert not record.manifest.understanding_json
+    assert any("Visual understanding unavailable" in text for text in record.manifest.limitations)
 
 
 @pytest.mark.asyncio

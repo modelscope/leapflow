@@ -126,6 +126,13 @@ async def test_advisory_questions_do_not_override_evidence_or_duplicate_gates(ad
         assert report.details["unknowns"]
     if barrier == "ask":
         assert report.reason == "Show the decisive interval"
+    if barrier == "comparison":
+        # The gate stays, but it names itself and the action that resolves it instead of
+        # ending in an empty clarification the caller cannot answer with more footage.
+        assert report.details["result_branch"] == "comparison_unassessed"
+        assert report.details["remaining_gate"] == "novelty_attribution"
+        assert report.details["next_step"]
+        assert not report.details["next_questions"]
 
 
 @pytest.mark.asyncio
@@ -306,6 +313,27 @@ def test_novelty_refinement_retains_meaning_and_validates_strict_request_schema(
         existing_skill_refs=(request.compared_skills[0].reference,)),), reason="The expected outcome differs")
     contract.validate_result(asdict(request), asdict(refined))
     assert prior.lessons[0].existing_skill_refs == ()
+
+
+def test_compared_revisions_require_an_attributed_lesson():
+    from leapflow.learning.media_contract import DemonstrationUnderstandingContract
+
+    contract = DemonstrationUnderstandingContract()
+    request = novelty_request()
+    prior = request.prior_understanding[0]
+    unattributed = replace(prior, lessons=(replace(prior.lessons[0], novelty="unassessed",
+        existing_skill_refs=()),))
+    # A supported lesson that never judged its compared revision would be a duplicate,
+    # a correction and a new skill at once, so the bounded repair loop must be told.
+    with pytest.raises(ValueError, match="unassessed cannot"):
+        contract.validate_result(asdict(request), asdict(unattributed))
+    # Identical provenance is decided by the host, never guessed from titles.
+    inherited = replace(request, compared_skills=(replace(request.compared_skills[0], same_source=True),)
+                        ).with_instruction()
+    normalized = contract._normalize_result(inherited, asdict(unattributed))
+    assert normalized.lessons[0].novelty == "covered"
+    assert normalized.lessons[0].existing_skill_refs == (inherited.compared_skills[0].reference,)
+    contract.validate_result(asdict(inherited), asdict(unattributed))
 
 
 @pytest.mark.parametrize("retained", [False, True])
@@ -659,7 +687,8 @@ def test_image_state_table_expands_exact_endpoints_without_rewriting_actions():
         contract.validate_result(asdict(request), invalid)
     invalid = deepcopy(original)
     invalid["transitions"][0]["interval"]["end_s"] = 12.7
-    with pytest.raises(ValueError, match="one exact cited"):
+    # An endpoint that cites no inspected image stays a semantic refusal; no state is bound.
+    with pytest.raises(ValueError, match="inspected"):
         contract.validate_result(asdict(request), invalid)
     # A transition may restate an endpoint inconsistently. The exact-image state table owns
     # the observation, so the analysis is repaired and disclosed rather than refused.
@@ -669,14 +698,22 @@ def test_image_state_table_expands_exact_endpoints_without_rewriting_actions():
     repaired = parse_evidence(DemonstrationUnderstanding, restated)
     assert repaired.transitions[0].after == result.transitions[0].after
     assert any("restated inconsistently" in item for item in repaired.unknowns)
-    invalid = deepcopy(original)
-    invalid["view_states"] = invalid["view_states"][:1]
-    with pytest.raises(ValueError, match="one exact cited"):
-        contract.validate_result(asdict(request), invalid)
-    invalid = deepcopy(original)
-    invalid["transitions"][0]["evidence_refs"] = [views[0].label]
-    with pytest.raises(ValueError, match="one exact cited"):
-        contract.validate_result(asdict(request), invalid)
+    # A cited endpoint with no declared state, in the table or in the transition, is left
+    # undeclared and disclosed: the action and its citations stay, the analysis is not lost.
+    unbound = deepcopy(original)
+    unbound["view_states"] = unbound["view_states"][:1]
+    contract.validate_result(asdict(request), unbound)
+    disclosed = parse_evidence(DemonstrationUnderstanding, unbound).transitions[0]
+    assert disclosed.before == result.transitions[0].before and disclosed.after == ()
+    assert disclosed.action == result.transitions[0].action
+    assert any("declares no state at 12.800 s" in item for item in parse_evidence(DemonstrationUnderstanding, unbound).unknowns)
+    # Neither representation at all: still a usable analysis, with the gap named.
+    bare = deepcopy(original)
+    del bare["view_states"]
+    contract.validate_result(asdict(request), bare)
+    naked = parse_evidence(DemonstrationUnderstanding, bare)
+    assert naked.transitions[0].before == naked.transitions[0].after == ()
+    assert any("declares no state at 12.000 s or 12.800 s" in item for item in naked.unknowns)
     invalid = deepcopy(original)
     invalid["transitions"][0]["action"]["evidence_refs"] = ["foreign-image"]
     with pytest.raises(ValueError, match="not inspected"):
@@ -684,6 +721,18 @@ def test_image_state_table_expands_exact_endpoints_without_rewriting_actions():
     invalid = deepcopy(original)
     with pytest.raises(ValueError, match="cannot supply newly inspected"):
         contract.validate_result(asdict(novelty_request()), invalid)
+
+
+def test_a_decode_refusal_names_the_missing_fields_and_the_item():
+    # A repair pass is told which item lacks which fields, never a bare refusal.
+    payload = asdict(understanding())
+    for field in ("before", "after"):
+        del payload["transitions"][0][field]
+    with pytest.raises(ValueError, match=r"transitions: \[0\]: Missing required evidence fields: after, before"):
+        parse_evidence(DemonstrationUnderstanding, payload)
+    payload["transitions"] = [asdict(understanding())["transitions"][0], *payload["transitions"]]
+    with pytest.raises(ValueError, match=r"transitions: \[1\]: Missing required evidence fields: after, before"):
+        parse_evidence(DemonstrationUnderstanding, payload)
 
 
 def test_request_local_label_cannot_shadow_another_owned_reference():
