@@ -394,8 +394,10 @@ class DocumentRevisionService:
             for suggestion in self.library.document_revisions(task.skill_id):
                 receipt = suggestion.proposed_changes.get("document_revision", {})
                 evidence = suggestion.proposed_changes.get("runtime_evidence", {})
+                # Published lineage is owned by the profile; the executing session differs from the
+                # session whose outcome proposed the refinement.
                 if (suggestion.status not in {"accepted", "approved"} or receipt.get("owner") != self._owner
-                        or evidence.get("scope") != asdict(scope)
+                        or (evidence.get("scope") or {}).get("profile_id") != scope.profile_id
                         or receipt.get("after_task_digest") != current.content_digest()
                         or not receipt.get("before_task_digest")):
                     continue

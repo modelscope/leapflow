@@ -24,6 +24,10 @@ from leapflow.learning.document import (
 from leapflow.llm.services.protocol import canonical
 
 
+PROJECTION_REVISION = 4
+"""Current publisher projection; every earlier revision stays readable in ``validate_pair``."""
+
+
 @runtime_checkable
 class TaskRevisionReader(Protocol):
     def task_reference_lineage(self, task: TaskSpec, *, scope: RecordScope) -> tuple[TaskSpec, ...]: ...
@@ -340,9 +344,14 @@ def _compose_goal_validation(tasks: tuple[TaskSpec, ...]) -> GoalValidation:
         for question in task.goal_validation.questions)))
 
 
-def project_task(doc: SkillDocument, task: TaskSpec, *, projection_revision: Literal[2, 3] = 3) -> SkillDocument:
-    """Project the validated contract; revision 2 reads historical reviewed pairs."""
-    if type(projection_revision) is not int or projection_revision not in (2, 3):
+def project_task(doc: SkillDocument, task: TaskSpec, *,
+                  projection_revision: Literal[2, 3, 4] = PROJECTION_REVISION) -> SkillDocument:
+    """Project the validated contract; older revisions read historical reviewed pairs.
+
+    Revision 4 adds each stage's historical endpoint states, so the states the demonstration
+    actually showed at a stage boundary reach execution without reading ``task.json``.
+    """
+    if type(projection_revision) is not int or projection_revision not in (2, 3, 4):
         raise ValueError("Unsupported task projection revision")
     content = task.canonical_bytes()
     metadata = canonical_metadata(doc.metadata, task_schema=TASK_SCHEMA, task_type=task.task_type,
@@ -352,6 +361,7 @@ def project_task(doc: SkillDocument, task: TaskSpec, *, projection_revision: Lit
     guidance = ["Resolve current capabilities and scene bindings before execution; historical learning grants no motion permission. "
                 "Source evidence windows are not measured action or hold durations; preserve supported ordering and holds."]
     windows = {item.transition.transition_id: item.transition.interval for item in task.reference_trajectory.transitions}
+    transitions = {item.transition.transition_id: item.transition for item in task.reference_trajectory.transitions}
     shared = {ref for node in task.subtasks for ref in node.transition_ids
               if sum(ref in other.transition_ids for other in task.subtasks) > 1}
     return replace(doc, description=task.task_goal, goal=task.task_goal, metadata=metadata,
@@ -363,6 +373,8 @@ def project_task(doc: SkillDocument, task: TaskSpec, *, projection_revision: Lit
                       + ("\n" + "\n".join(node.procedure) if node.procedure else
                          "\nProcedure unresolved; do not invent historical mechanics."
                          if projection_revision == 2 or node.kind in {"procedure", "recovery"} else "")
+                      + ("\n" + "\n".join(states) if (states := _stage_states(node, transitions))
+                         and projection_revision >= 4 else "")
                       for node in task.subtasks],
         parameters=[ParameterDoc(item.name, item.type, item.required, description=item.description) for item in task.inputs],
         preconditions=[item.text for item in task.conditions if item.scope == "initial"],
@@ -376,6 +388,30 @@ def project_task(doc: SkillDocument, task: TaskSpec, *, projection_revision: Lit
         checkpoints=[f"{item.condition_id}: {item.text}; subject={item.role_id or 'task'}; mandatory={item.mandatory}; metric={item.metric_required}"
                      for item in task.conditions if item.scope == "checkpoint"],
         references=[f"Canonical procedure and source-qualified evidence: {TASK_FILENAME}"])
+
+
+def _stage_states(node: TaskSubtask, transitions: dict[str, Any]) -> list[str]:
+    """The states the demonstration showed when a stage's transitions started and ended.
+
+    A boundary the source never declared renders no line; the live scene, not this text, is
+    what execution must reach. Sampled frames of a held state repeat one claim, which a
+    stage states once at the boundary where it was first shown.
+    """
+    lines: list[str] = []
+    seen: set[str] = set()
+    ordered = [transitions[ref] for ref in node.transition_ids if ref in transitions]
+    for index, item in enumerate(ordered):
+        boundaries = (("at stage start", item.before),) if index == 0 else ()
+        boundaries += ((f"after {item.transition_id}" if index < len(ordered) - 1 else "at stage end",
+                        item.after),)
+        for label, claims in boundaries:
+            for claim in claims:
+                if claim.text in seen:
+                    continue
+                seen.add(claim.text)
+                refs = ", ".join(claim.evidence_refs)
+                lines.append(f"Historical state {label} ({claim.basis}{'; ' + refs if refs else ''}): {claim.text}")
+    return lines
 
 
 def _stage_timing(node: TaskSubtask, windows: dict[str, SourceInterval]) -> str:
@@ -430,16 +466,18 @@ def validate_pair(doc: SkillDocument, companion: bytes | None) -> TaskSpec | Non
     if task.skill_id != owned.get("skill_id") or task.revision != owned.get("revision"):
         raise ValueError("Task companion identity/revision mismatch")
     revision = owned.get("task_projection_revision")
-    if revision is not None and (type(revision) is not int or revision not in (1, 2, 3)):
+    if revision is not None and (type(revision) is not int or revision not in (1, 2, 3, 4)):
         raise ValueError("Unsupported task projection revision; retain the exact pair for a supported reader")
     projected = project_task(doc, task)
     if any(owned.get(key) != projected.metadata["leapflow"][key] for key in ("task_schema", "task_type", "task_goal")):
         raise ValueError("Markdown task metadata differs from companion")
     # Unversioned pairs were published by both known renderers. Match one entire
     # projection, never a field-wise mixture, and never mutate on read.
-    candidates = ([projected] if revision == 3 else [project_task(doc, task, projection_revision=2)] if revision == 2
+    candidates = ([projected] if revision == 4 else [project_task(doc, task, projection_revision=3)] if revision == 3
+                  else [project_task(doc, task, projection_revision=2)] if revision == 2
                   else [_legacy_task_projection(doc, task)] if revision == 1
-                  else [projected, project_task(doc, task, projection_revision=2), _legacy_task_projection(doc, task)])
+                  else [projected, project_task(doc, task, projection_revision=3),
+                        project_task(doc, task, projection_revision=2), _legacy_task_projection(doc, task)])
     projection_fields = ("goal", "description", "instructions", "parameters", "preconditions", "postconditions",
                          "constraints", "unresolved_requirements", "checkpoints", "references", "capability_guidance")
     if not any(all(getattr(doc, field) == getattr(candidate, field) for field in projection_fields)

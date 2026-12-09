@@ -148,7 +148,10 @@ class SkillInjector:
         parts.append("Skill instructions are not approval or proof of task success. Ground current facts and verify postconditions.")
         if snapshot.task is not None:
             parts.append(f"Task contract: {snapshot.task.task_id}; digest: {snapshot.task_digest}; goal support: {snapshot.task.goal_validation.status}.")
-            parts.append("Use skill_reference for bounded historical subtask references. Historical media never satisfy current checks. "
+            parts.append("A stage may list the historical states the demonstration showed at its boundaries. Before acting on a stage, "
+                         "call skill_reference for its reference ids and compare the historical frames with a fresh snapshot "
+                         "of the current scene. Historical media never satisfy current checks; only a fresh observation or the "
+                         "user's own observation can establish a condition. "
                          "A physical program is bound to the task's open stage; pass task_subtask_id only to target another stage. "
                          "Verify required stage milestones before advancing. "
                          "Capture invocation-local initial targets freshly; resolve requirements and node arguments without inventing measurements.")

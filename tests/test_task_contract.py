@@ -430,6 +430,13 @@ def test_each_stage_renders_its_demonstrated_window_and_the_timing_guidance():
     assert "not measured action or hold durations" in doc.capability_guidance[0]
     assert all(task.task_id not in item for item in doc.instructions)
     assert validate_pair(SkillDocParser().parse(SkillDocRenderer().render(doc)), task.canonical_bytes()) == task
+    # Revision 4 carries the states the demonstration showed at each stage boundary; the
+    # reference ids name the frames skill_reference can return for comparison with the live scene.
+    # A state a stage sampled unchanged is stated once per stage, at the boundary first shown.
+    states = [line for line in doc.instructions[1].split("\n") if line.startswith("Historical state")]
+    assert states == ["Historical state at stage start (observed; source-1-ref-1): Box moves"]
+    assert [line for line in doc.instructions[0].split("\n") if line.startswith("Historical state")] == states
+    assert "Historical state" not in "\n".join(project_task(doc, task, projection_revision=3).instructions)
     # A stage built without a source timeline renders no window rather than an invented one.
     assert "Source evidence window:" not in "\n".join(project_task(SkillDocument("box-task", "goal"), example_task()).instructions)
 
@@ -499,7 +506,7 @@ def test_unreviewed_markdown_is_refused_without_rewriting_either_artifact(tmp_pa
         documents.read_pair(doc.name)
 
 
-@pytest.mark.parametrize("revision", [None, 1, 2, 3, True, "2", 99])
+@pytest.mark.parametrize("revision", [None, 1, 2, 3, 4, True, "2", 99])
 def test_projection_revision_accepts_only_complete_known_formats(revision):
     from leapflow.learning.task_artifact import _legacy_task_projection
 
@@ -507,20 +514,21 @@ def test_projection_revision_accepts_only_complete_known_formats(revision):
     doc = project_task(SkillDocument("box-task", "goal"), task)
     if revision == 1 and type(revision) is int:
         doc = _legacy_task_projection(doc, task)
-    elif revision == 2 and type(revision) is int:
-        doc = project_task(doc, task, projection_revision=2)
+    elif revision in (2, 3) and type(revision) is int:
+        doc = project_task(doc, task, projection_revision=revision)
     if revision is None:
         doc.metadata["leapflow"].pop("task_projection_revision")
     else:
         doc.metadata["leapflow"]["task_projection_revision"] = revision
     parsed = SkillDocParser().parse(SkillDocRenderer().render(doc))
-    if revision is not None and (type(revision) is not int or revision not in (1, 2, 3)):
+    if revision is not None and (type(revision) is not int or revision not in (1, 2, 3, 4)):
         with pytest.raises(ValueError, match="Unsupported task projection"):
             validate_pair(parsed, task.canonical_bytes())
     else:
         assert validate_pair(parsed, task.canonical_bytes()) == task
         # Even an unversioned pair cannot mix old instructions with new guidance.
-        other = _legacy_task_projection(doc, task) if revision != 1 else project_task(doc, task)
+        other = (_legacy_task_projection(doc, task) if revision != 1 else project_task(doc, task)) \
+            if revision != 4 else project_task(doc, task, projection_revision=3)
         mixed = replace(parsed, instructions=other.instructions)
         with pytest.raises(ValueError, match="validated task projection"):
             validate_pair(mixed, task.canonical_bytes())

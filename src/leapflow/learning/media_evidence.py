@@ -2,7 +2,9 @@
 """Owned historical evidence in existing artifacts and trajectory checkpoints.
 
 A digest grants no access. Every read starts from an exact caller-owned retained
-manifest. The trajectory header is the sole mutable publication pointer; each
+manifest: evidence a skill published follows that skill into the profile's later
+sessions; anything unpublished stays owned by the session that retained it.
+The trajectory header is the sole mutable publication pointer; each
 manifest is immutable. No recorder, global signal delivery, or worker is used.
 """
 from __future__ import annotations
@@ -128,6 +130,13 @@ async def _settle_task(task: asyncio.Task[Any]) -> Any:
         raise
 
 
+def _same_owner(retained: dict[str, Any], scope: RecordScope, published: bool) -> bool:
+    # A skill outlives the session and workspace that imported its video, so a frozen task's
+    # evidence is owned by the profile; unpublished evidence stays session-owned.
+    keys = ("profile_id",) if published else ("profile_id", "workspace_id", "session_id")
+    return all(retained.get(key) == getattr(scope, key) for key in keys)
+
+
 class OwnedMediaEvidence:
     def __init__(self, artifacts: ContentAddressedArtifactStore, trajectories: TrajectoryStore,
                  signals: RecordSignalPort, settings: Any, *, max_manifest_bytes: int = 524288,
@@ -243,27 +252,32 @@ class OwnedMediaEvidence:
     async def _write_manifest(self, manifest: MediaAnalysisManifest) -> ArtifactRef:
         return await _settle_io(self._put_manifest, manifest)
 
-    async def load(self, trajectory_id: str, *, scope: RecordScope) -> MediaCheckpoint:
+    async def load(self, trajectory_id: str, *, scope: RecordScope, published: bool = False) -> MediaCheckpoint:
         self._scope(scope)
         trajectory = await asyncio.to_thread(self.trajectories.load_trajectory, trajectory_id)
         header = trajectory.metadata.get("demonstration_import", {}) if trajectory else {}
-        if not header or header.get("scope") != asdict(scope) or not header.get("retained"):
+        if (not header or not isinstance(header.get("scope"), dict)
+                or not _same_owner(header["scope"], scope, published) or not header.get("retained")):
             raise MediaSourceError("evidence_unavailable", "No retained evidence is available in this caller's scope", category="privacy")
         try:
             ref = _artifact_ref(header["manifest"])
             content = await asyncio.to_thread(self.artifacts.get_bytes, ref, max_bytes=self.max_manifest_bytes)
             manifest = parse_evidence(MediaAnalysisManifest, content.decode(), limits=EvidenceLimits(
                 max_bytes=self.max_manifest_bytes, max_text_chars=self.max_manifest_bytes))
-            if (manifest.scope != scope or manifest.trajectory_id != trajectory_id or not manifest.retention_consented
-                    or manifest.admission.scope != scope or not manifest.admission.admitted):
+            if (not all(_same_owner(asdict(owned), scope, published) for owned in (manifest.scope, manifest.admission.scope))
+                    or manifest.trajectory_id != trajectory_id or not manifest.retention_consented
+                    or not manifest.admission.admitted):
                 raise ValueError("Manifest ownership/retention mismatch")
         except (ValueError, OSError, RuntimeError) as exc:
             raise MediaSourceError("evidence_unavailable", "Retained manifest is missing, invalid, or inaccessible") from exc
         return MediaCheckpoint(trajectory_id, header["run_id"], header["stage"], manifest, ref)
 
-    async def read(self, checkpoint: MediaCheckpoint, label: str, *, max_bytes: int) -> bytes:
-        self._scope(checkpoint.manifest.scope)
-        current = await self.load(checkpoint.trajectory_id, scope=checkpoint.manifest.scope)
+    async def read(self, checkpoint: MediaCheckpoint, label: str, *, max_bytes: int,
+                  caller: RecordScope | None = None) -> bytes:
+        # ``caller`` reads a published checkpoint from a later session of the same profile.
+        owner = caller or checkpoint.manifest.scope
+        self._scope(owner)
+        current = await self.load(checkpoint.trajectory_id, scope=owner, published=caller is not None)
         if current.manifest_ref != checkpoint.manifest_ref:
             raise MediaSourceError("evidence_changed", "Evidence checkpoint changed; reload before dereferencing")
         selected = [item for item in current.manifest.artifacts if item.label == label]
@@ -378,7 +392,7 @@ class OwnedMediaEvidence:
             publications += await asyncio.to_thread(self.revisions.task_reference_lineage, task, scope=scope)
         receipt = None
         for identity in trajectory_refs[:self.limits.max_sources]:
-            checkpoint = await self.load(identity, scope=scope)
+            checkpoint = await self.load(identity, scope=scope, published=True)
             bindings = json.loads(checkpoint.manifest.task_bindings_json or "{}")
             for publication in publications:
                 if publication.sources != task.sources or publication.references != task.references:
@@ -401,11 +415,11 @@ class OwnedMediaEvidence:
             for identity in reference_ids:
                 ref = next(item for item in task.references if item.ref_id == identity)
                 binding = receipt["references"][identity]
-                owned = await self.load(binding["trajectory_id"], scope=scope)
+                owned = await self.load(binding["trajectory_id"], scope=scope, published=True)
                 view = next(item for item in owned.manifest.artifacts if item.label == binding["label"])
                 if view.artifact.digest != ref.sha256 or view.source_interval != ref.interval:
                     raise MediaSourceError("evidence_changed", "Historical reference binding no longer matches")
-                content = await self.read(owned, binding["label"], max_bytes=remaining)
+                content = await self.read(owned, binding["label"], max_bytes=remaining, caller=scope)
                 remaining -= len(content)
                 metadata = {"task_digest": task.content_digest(), "ref_id": identity,
                     "trajectory_id": owned.trajectory_id, "label": binding["label"]}
@@ -427,7 +441,9 @@ class OwnedMediaEvidence:
                 result.append({"ref_id": identity, "historical": True, "task_digest": task.content_digest(),
                     "source_alias": ref.source_alias, "source_pts": asdict(ref.interval), "sha256": ref.sha256,
                     "transformations": list(ref.transformations), "mime": view.artifact.media_type,
-                    "artifact_id": entry.entry_id, "egress_authorized": False})
+                    "artifact_id": entry.entry_id, "egress_authorized": False,
+                    # Image bytes for the calling tool's view channel; the tool never returns them as text.
+                    "_frame": content if ref.kind == "image" else None})
 
         def discard() -> None:
             import logging
@@ -459,7 +475,7 @@ class OwnedMediaEvidence:
         ref = next((item for item in task.references if item.ref_id == binding.get("ref_id")), None)
         if ref is None:
             raise MediaSourceError("evidence_unavailable", "Historical cache handle is not a frozen logical reference")
-        owned = await self.load(binding.get("trajectory_id", ""), scope=scope)
+        owned = await self.load(binding.get("trajectory_id", ""), scope=scope, published=True)
         view = next((item for item in owned.manifest.artifacts if item.label == binding.get("label")), None)
         source = next(item for item in task.sources if item.alias == ref.source_alias)
         if (view is None or owned.manifest.source_digest != source.sha256 or view.artifact.digest != ref.sha256

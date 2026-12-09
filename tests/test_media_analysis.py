@@ -3622,6 +3622,45 @@ async def test_task_reference_failed_materialization_cleans_only_its_owned_handl
 
 
 @pytest.mark.asyncio
+async def test_published_task_references_follow_the_skill_into_a_later_session(
+    composition, finite_import, tmp_path,
+):
+    """A skill outlives the session and workspace that imported its video; its frames must too."""
+    from leapflow.learning.document import SkillDocParser
+    from leapflow.learning.task_artifact import validate_pair
+
+    operation, documents, index, source, port = finite_import
+    analyzer, owner, repo, scope, human, requests, mode, settings = composition
+    learned = await operation.learn_from_media([str(source)], skill_name="portable-refs", workcell="node/cell")
+    content, companion = documents.read_pair("portable-refs")
+    task = validate_pair(SkillDocParser().parse(content), companion)
+    trajectory_id = learned["results"][0]["trajectory_id"]
+    node = task.subtasks[0]
+    other = tmp_path / "other-workspace"
+    later = replace(scope, workspace_id=workspace_id_for_path(other), session_id="later-session")
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(other),
+        session_id=later.session_id, task_id="later-turn", orchestrator=ApprovalOrchestrator(human)))
+    try:
+        references = await repo.read_task_references(task, scope=later, trajectory_refs=(trajectory_id,),
+            subtask_id=node.subtask_id, reference_ids=node.evidence_refs[:1], max_bytes=1024)
+        assert references[0]["historical"] and not references[0]["egress_authorized"]
+        assert references[0]["_frame"], "the view channel needs the retained image bytes"
+        entry = analyzer.cache.resolve_session_entry(references[0]["artifact_id"],
+            workspace_id=later.workspace_id, session_id=later.session_id, max_bytes=1024)
+        await repo.verify_task_reference(task, entry, scope=later)
+        analyzer.cache.discard_session_content(entry)
+        # Unpublished evidence stays owned by the session that retained it, and another profile sees nothing.
+        with pytest.raises(MediaSourceError):
+            await repo.load(trajectory_id, scope=later)
+        with pytest.raises(MediaSourceError):
+            await repo.read_task_references(task, scope=replace(later, profile_id="foreign"),
+                trajectory_refs=(trajectory_id,), subtask_id=node.subtask_id,
+                reference_ids=node.evidence_refs[:1], max_bytes=1024)
+    finally:
+        reset_tool_context(token)
+
+
+@pytest.mark.asyncio
 async def test_task_reference_real_registry_rebind_reload_dispose_and_caller_isolation(
     composition, finite_import, tmp_path,
 ):

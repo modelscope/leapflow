@@ -67,7 +67,8 @@ class MediaLearningPlugin:
                 "timeout_s": limits.acquisition_timeout_s + limits.analysis_timeout_s + limits.probe_timeout_s * limits.max_sources}),
             ToolMetadata(name="skill_reference", handler=self._behavior.skill_reference,
                 description="Read up to four historical logical references for the active frozen task/subtask. "
-                    "Returns caller-owned artifact handles, never current scene proof or egress permission.",
+                    "Shows the stored frames when camera frame sharing is enabled and returns caller-owned artifact "
+                    "handles; never current scene proof or egress permission.",
                 parameters_schema={"type": "object", "additionalProperties": False,
                     "required": ["task_digest", "subtask_id", "reference_ids"], "properties": {
                         "task_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},

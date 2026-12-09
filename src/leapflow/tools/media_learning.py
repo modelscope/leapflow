@@ -3,9 +3,36 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 from typing import Any
 
 from leapflow.learning.media_source import MediaResolverRegistry, MediaSourceError
+
+# Longest edge of a historical frame shown to the model; the stored evidence stays untouched.
+_REFERENCE_FRAME_EDGE_PX = 1024
+
+
+def _reference_frame(reference: dict[str, Any]) -> dict[str, str] | None:
+    """One historical image sized for the model's view channel; unreadable frames are skipped."""
+    content = reference.pop("_frame", None)
+    if not content:
+        return None
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        with Image.open(io.BytesIO(content)) as image:
+            image = image.convert("RGB")
+            image.thumbnail((_REFERENCE_FRAME_EDGE_PX, _REFERENCE_FRAME_EDGE_PX))
+            encoded = io.BytesIO()
+            image.save(encoded, format="JPEG", quality=85)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+    start = reference["source_pts"]["start_s"]
+    return {"mime": "image/jpeg", "data": base64.b64encode(encoded.getvalue()).decode("ascii"),
+            "label": f"historical reference {reference['ref_id']} ({reference['source_alias']}, {start:.3f} s)"}
 
 
 class MediaLearningTool:
@@ -29,7 +56,7 @@ class MediaLearningTool:
                              *references, return_exceptions=True)
 
     async def skill_reference(self, task_digest: str, subtask_id: str,
-                              reference_ids: list[str], max_bytes: int = 524288) -> dict[str, Any]:
+                              reference_ids: list[str], max_bytes: int = 0) -> dict[str, Any]:
         from leapflow.domain.events import RecordScope
         from leapflow.domain.task import TaskSpec
         from leapflow.layout import workspace_id_for_path
@@ -49,9 +76,10 @@ class MediaLearningTool:
         scope = RecordScope(deps["settings"].profile, workspace_id_for_path(context.workspace_root), context.session_id)
         if invocation.scope != scope or invocation.task_id != context.task_id:
             return MediaSourceError("evidence_unavailable", "References require this caller's current invocation scope").to_result()
+        limits = MediaImportLimits.from_settings(deps["settings"])
         reader = deps.get("task_evidence_reader") or OwnedMediaEvidence(deps["artifact_store"],
             deps["trajectory_store"], deps["event_bus"], deps["settings"],
-            max_manifest_bytes=MediaImportLimits.from_settings(deps["settings"]).max_manifest_bytes,
+            max_manifest_bytes=limits.max_manifest_bytes,
             revisions=deps["doc_store"].revisions if deps.get("doc_store") is not None else None)
         if not isinstance(reader, TaskEvidenceReader):
             return MediaSourceError("evidence_unavailable", "Invalid task evidence reader").to_result()
@@ -59,14 +87,26 @@ class MediaLearningTool:
         if owner is not None:
             self._reference_tasks.add(owner)
         try:
-            async with asyncio.timeout(MediaImportLimits.from_settings(deps["settings"]).acquisition_timeout_s):
+            async with asyncio.timeout(limits.acquisition_timeout_s):
                 references = await reader.read_task_references(TaskSpec.parse(invocation.task_contract_json),
                     scope=scope, trajectory_refs=tuple(ref.removeprefix("trajectory:")
                         for ref in invocation.evidence_refs if ref.startswith("trajectory:")),
-                    subtask_id=subtask_id, reference_ids=tuple(reference_ids), max_bytes=max_bytes)
-            return {"ok": True, "references": list(references), "side_effect_state": "none",
-                "historical": True, "next_step": "Use caller-owned artifact handles through governed model consultation; "
-                "model egress requires separate consent. These references never verify a current checkpoint."}
+                    subtask_id=subtask_id, reference_ids=tuple(reference_ids),
+                    # Omitted budget: the declared four-frame cap, enough for a stage's start and end.
+                    max_bytes=max_bytes or limits.max_frame_bytes * 4)
+            result: dict[str, Any] = {"ok": True, "references": list(references), "side_effect_state": "none",
+                "historical": True, "next_step": "Compare these historical references with a fresh observation of the "
+                "current scene; they never verify a current checkpoint. Artifact handles feed governed model "
+                "consultation, whose model egress requires separate consent."}
+            shown = []
+            if getattr(deps["settings"], "hardware_share_frames", False):
+                # The operator's camera-frame consent covers showing stored demonstration frames too.
+                shown = [frame for frame in map(_reference_frame, references) if frame is not None]
+            for reference in references:
+                reference.pop("_frame", None)  # stored evidence never travels as tool text
+            if shown:
+                result["_attachments"] = shown
+            return result
         except MediaSourceError as exc:
             return exc.to_result()
         except TimeoutError:
