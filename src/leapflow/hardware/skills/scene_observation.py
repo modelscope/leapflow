@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Sequence
 
 from leapflow.hardware.skills.observability import ObservationReport, ObservationSettings, ViewEvidence
 from leapflow.hardware.skills.protocol import (
@@ -161,6 +161,17 @@ class SceneObservations:
         blocked = any(link.blocks(origin, top) for link in body)
         return replace(evidence, occluder='arm_predicted' if blocked else 'unknown')
 
+    def freshness(self, handle: str, *, kind: Literal["object", "grasp", "frame", "view"] = "object") -> dict[str, Any]:
+        """Actionable native lifetime metadata; recovery never renews an old handle."""
+        scene = self.scene
+        ttl = scene._settings.frame_ttl_s if kind in {"frame", "view"} else scene._settings.memory_ttl_s
+        fresh = scene._memory.freshness(handle, scene._basis, ttl, kind=kind)
+        return {"freshness": fresh, **({"recovery": {
+            "action": "obtain_fresh_observation_and_rebind",
+            "detail": "Obtain a permitted fresh observation, rebind the task role to current handles, and replan. "
+                      "Preserve the invocation's original return-target evidence; do not replay an expired plan."}}
+            if not fresh["valid"] else {})}
+
     def report(self, obj: LocatedObject) -> ObservationReport:
         found = self.scene._memory.observation(obj, self.scene._basis, self.scene._settings.memory_ttl_s)
         return found if isinstance(found, ObservationReport) else ObservationReport(obj.object_id)
@@ -220,7 +231,7 @@ class SceneObservations:
         detail = 'moved or disappeared from its measured position' if gone else 'cannot be measured reliably (occlusion, missing depth, or measurement disagreement)'
         raise SkillError(FAILURE_TARGET_NOT_FOUND if gone else FAILURE_OBSERVATION_INSUFFICIENT,
                          f'{obj.object_id} {detail}; observe again and replan',
-                         result={'observation': report.to_dict(self.settings),
+                         result={'observation': report.to_dict(self.settings), **self.freshness(obj.object_id),
                                  'next': ['perceive.survey', 'perceive.snapshot with_cameras=[all]']})
 
     async def measure(self, obj: LocatedObject, captures: Sequence[SceneCapture], *,

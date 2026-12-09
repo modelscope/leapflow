@@ -218,6 +218,40 @@ def record(active=None, observations=(), **overrides):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["partial", "unknown"])
+@pytest.mark.parametrize("terminal", ["completed", "failed", "refused", "cancelled"])
+@pytest.mark.parametrize("condition_status", ["unknown", "satisfied", "violated", "undeclared"])
+async def test_uncertain_effect_notice_stays_recovery_first_without_changing_evidence(state, terminal, condition_status):
+    from leapflow.learning.skill_outcome import collect_user_observations
+
+    active = invocation(postconditions=() if condition_status == "undeclared" else invocation().postconditions)
+    effect = record(active, execution_id="effect", policy="external_side_effect", status="failed_final",
+        result={"ok": False, "failure_code": "guard_failed", "side_effect_state": state})
+    records = (effect,)
+    if condition_status in {"satisfied", "violated"}:
+        check = observation(active, status=condition_status, observed_at=104.5)
+        records += (record(active, (check,), execution_id="check", created_at=104, completed_at=105),)
+    outcome = assemble_skill_outcome(active, records, terminal, now=106)
+    before = outcome.to_dict()
+
+    class Human:
+        async def observe_outcome(self, request):
+            pytest.fail("Task outcome confirmation cannot settle uncertain effects")
+
+    for current in (outcome, SkillOutcomeEvidence.from_mapping(before)):
+        notice = outcome_notice(current)
+        assert "unverified" in notice
+        assert f"side effects are {state}" in notice
+        assert "user-mediated or checkpoint recovery" in notice
+        assert "Do not repeat actions blindly" in notice
+        assert "not verified task success" in notice
+        assert "Obtain an observation or explicit user confirmation" not in notice
+        assert await collect_user_observations(current, Human(), ttl_s=60) == ()
+        assert current.to_dict() == before and not current.verified_success
+    assert outcome.task_status == (condition_status if condition_status in {"satisfied", "violated"} else "unknown")
+
+
+@pytest.mark.asyncio
 async def test_user_confirmation_only_asks_unresolved_conditions_and_cannot_override_native():
     from leapflow.domain.skill_types import UserObservationResponse
     from leapflow.learning.skill_outcome import collect_user_observations
@@ -1032,3 +1066,180 @@ def test_an_unnamed_stage_binds_to_the_open_stage_and_the_run_is_attributed_to_i
     completed = record(active, task_subtask_id="").mark_completed({"ok": True, "side_effect_state": "committed", "task_subtask_id": "pick"})
     assert completed.task_subtask_id == "pick"
     assert record(active, task_subtask_id="").mark_completed({"ok": True, "task_subtask_id": "nowhere"}).task_subtask_id == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected", ["", "pick"])
+@pytest.mark.parametrize("retryable", [True, False])
+async def test_failed_guard_attribution_survives_real_ledger_completion(selected, retryable):
+    from tests.test_task_contract import example_task
+    from leapflow.domain.task import TaskInput
+    from leapflow.engine.session.task_progress import guard_effect
+    task = example_task()
+    task = replace(task, inputs=task.inputs + (TaskInput("required-target", "requirement", "Declared target"),))
+    active = invocation(skill_id=task.skill_id, revision=task.revision,
+        postconditions=(task.conditions[-1].text,), task_contract_json=task.canonical_bytes().decode(),
+        task_digest=task.content_digest())
+    ledger = ToolExecutionLedger()
+    running, _ = ledger.reserve(session_id=active.scope.session_id, turn_id=active.task_id,
+        command_id="cmd", tool_call_id="effect", tool_name="capability", arguments={"task_subtask_id": selected},
+        policy="mutating_once", skill_invocation=active)
+    refusal = guard_effect(active, (), selected, {"digest": "planned", "skill_id": "capability"}, now=103)
+    assert refusal["ok"] is False
+    completed = ledger.complete(running, {**refusal, "retryable": retryable})
+    assert completed.task_subtask_id == "pick"
+    outcome = assemble_skill_outcome(active, ledger.snapshot(turn_id=active.task_id), "completed", now=time.time())
+    assert outcome.task_blocker is not None and not outcome.verified_success
+    assert outcome.observation_ineligible_conditions == active.postconditions
+    assert record(active, task_subtask_id="").mark_failed({"task_subtask_id": "foreign"}, retryable=False).task_subtask_id == ""
+    assert record(active, task_subtask_id="pick").mark_failed({"task_subtask_id": "display"}, retryable=False).task_subtask_id == "pick"
+
+
+@pytest.mark.parametrize("change", [{}, {"side_effect_state": "invalid"}, {"side_effect_uncertain": True, "side_effect_state": "none"}])
+def test_task_guard_does_not_advance_with_missing_or_invalid_effect_state(change):
+    from tests.test_task_contract import example_task
+    from leapflow.engine.session.task_progress import guard_effect
+    task = example_task()
+    active = invocation(skill_id=task.skill_id, revision=task.revision,
+        task_contract_json=task.canonical_bytes().decode(), task_digest=task.content_digest())
+    uncertain = record(active, task_subtask_id="pick", policy="mutating_once", result={"ok": True, **change})
+    guarded = guard_effect(active, (uncertain,), "display", {"digest": "planned", "skill_id": "capability"}, now=104)
+    assert guarded["ok"] is False and "uncertain effects" in guarded["error"]
+
+
+@pytest.mark.parametrize("change", [{}, {"status": "unknown"}, {"status": "violated"}, {"expires_at": 104},
+    {"observed_at": 101}, {"basis": "model_assessed"}, {"evidence_refs": ("historical-1",)}])
+def test_progress_retains_mandatory_terminal_work_without_stage_checkpoints(change):
+    from tests.test_task_contract import example_task
+    from leapflow.engine.session.task_progress import project_progress
+    task = example_task()
+    task = replace(task, subtasks=tuple(replace(node, checkpoint_ids=()) for node in task.subtasks))
+    active = invocation(skill_id=task.skill_id, revision=task.revision,
+        postconditions=(task.conditions[-1].text,), task_contract_json=task.canonical_bytes().decode(),
+        task_digest=task.content_digest())
+    effects = tuple(record(active, execution_id=node.subtask_id, task_subtask_id=node.subtask_id,
+        policy="mutating_once", created_at=100.5, completed_at=102,
+        result={"ok": True, "side_effect_state": "committed"}) for node in task.subtasks)
+    check = replace(observation(active, subject=task.task_id, observed_at=103, expires_at=110), **change)
+    observed = record(active, (check,), created_at=102.5, completed_at=103.5)
+    missing = project_progress(active, effects, now=104)
+    assert missing.unresolved_conditions == ("terminal",) and missing.unresolved_work == 1
+    progress = project_progress(active, (*effects, observed), now=104)
+    assert progress.unresolved_conditions == (("terminal",) if change else ())
+    assert progress.verified_stages == ()
+    # Optional terminal conditions never suppress ordinary convergence.
+    optional = replace(task, conditions=tuple(replace(item, mandatory=False) for item in task.conditions))
+    optional_active = replace(active, task_contract_json=optional.canonical_bytes().decode(), task_digest=optional.content_digest())
+    assert project_progress(optional_active, tuple(replace(row, skill_invocation=optional_active) for row in effects), now=104).unresolved_work == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["procedure", "observation", "mixed"])
+async def test_pre_effect_blocker_preserves_declared_observation_eligibility(kind):
+    from tests.test_task_contract import example_task
+    from leapflow.learning.skill_outcome import collect_user_observations
+    task = example_task()
+    if kind == "observation":
+        task = replace(task, subtasks=tuple(replace(node, kind="observation") for node in task.subtasks))
+    elif kind == "mixed":
+        task = replace(task, subtasks=(*task.subtasks[:-1], replace(task.subtasks[-1], kind="observation")))
+    active = invocation(skill_id=task.skill_id, revision=task.revision, postconditions=(task.conditions[-1].text,),
+        task_contract_json=task.canonical_bytes().decode(), task_digest=task.content_digest())
+    failed = record(active, task_subtask_id="pick", result={"ok": False, "failure_code": "native_refusal", "side_effect_state": "none"})
+    # A foreign committed effect cannot make this invocation eligible.
+    foreign = record(replace(active, invocation_id="foreign"), policy="mutating_once",
+                     result={"ok": True, "side_effect_state": "committed"})
+    outcome = assemble_skill_outcome(active, (failed, foreign), "completed", now=104)
+    requests = []
+    class Human:
+        async def observe_outcome(self, request):
+            requests.append(request)
+            return None
+    await collect_user_observations(outcome, Human(), ttl_s=60)
+    assert bool(requests) is (kind != "procedure")
+    assert (outcome.task_blocker is not None) is (kind != "observation")
+    assert outcome.terminal_status == "completed" and outcome.task_status == "unknown"
+    assert all(item.status == "unknown" for item in outcome.postconditions)
+    assert not outcome.verified_success
+    assert SkillOutcomeEvidence.from_mapping(outcome.to_dict()) == outcome
+    if kind == "procedure":
+        assert "incomplete/blocked" in outcome_notice(outcome)
+    # Legacy outcome payloads keep their observation behavior on resume.
+    legacy = {key: value for key, value in outcome.to_dict().items()
+              if key not in {"task_blocker", "observation_ineligible_conditions"}}
+    assert SkillOutcomeEvidence.from_mapping(legacy).task_blocker is None
+
+
+@pytest.mark.parametrize("state", ["none", "committed", "partial", "unknown"])
+def test_progress_distinguishes_commitment_verification_and_unsettled_effects(state):
+    from tests.test_task_contract import example_task
+    from leapflow.engine.session.task_progress import project_progress
+    task = example_task()
+    active = invocation(skill_id=task.skill_id, revision=task.revision,
+        task_contract_json=task.canonical_bytes().decode(), task_digest=task.content_digest())
+    effect = record(active, task_subtask_id="pick", policy="mutating_once",
+                    result={"ok": state == "committed", "side_effect_state": state})
+    progress = project_progress(active, (effect,), now=104)
+    assert progress.verified_stages == ()
+    assert progress.committed_stages == (("pick",) if state == "committed" else ())
+    assert progress.unsettled_effects is (state in {"partial", "unknown"})
+    assert progress.unresolved_work > 0
+    assert project_progress(None, (effect,)).unresolved_work == 0
+
+
+@pytest.mark.parametrize("change,unsettled", [
+    ({"status": "failed_final"}, False),
+    ({"result": {"ok": False, "side_effect_state": "committed"}}, False),
+    ({"status": "running"}, True),
+    ({"result": {"ok": True, "side_effect_state": "committed", "effect_uncertain": True}}, True),
+    ({"result": {"ok": True}}, True),
+])
+def test_unsuccessful_effect_is_neither_unattempted_nor_a_completed_stage(change, unsettled):
+    from tests.test_task_contract import example_task
+    from leapflow.engine.session.task_progress import open_stage, project_progress
+    task = example_task()
+    active = invocation(skill_id=task.skill_id, revision=task.revision,
+        task_contract_json=task.canonical_bytes().decode(), task_digest=task.content_digest())
+    records = tuple(record(active, execution_id=node.subtask_id, task_subtask_id=node.subtask_id,
+        policy="mutating_once", result={"ok": True, "side_effect_state": "committed"}) for node in task.subtasks)
+    failed = replace(records[0], **change)
+    progress = project_progress(active, (failed, *records[1:]), now=104)
+    assert "pick" not in progress.committed_stages and "pick" not in progress.unattempted_effects
+    assert progress.unsettled_effects is unsettled
+    assert progress.failed_effects == (() if unsettled else ("pick",))
+    assert progress.unresolved_work > 0 and open_stage(task, (failed,)) == "pick"
+
+
+@pytest.mark.parametrize("attribution", ["", "foreign", "observation"])
+def test_unrelated_failure_cannot_suppress_human_task_observation(attribution):
+    from tests.test_task_contract import example_task
+    task = example_task()
+    task = replace(task, subtasks=(*task.subtasks, replace(task.subtasks[-1],
+        subtask_id="observation", kind="observation", checkpoint_ids=(), depends_on=())))
+    active = invocation(skill_id=task.skill_id, revision=task.revision,
+        postconditions=(task.conditions[-1].text,), task_contract_json=task.canonical_bytes().decode(),
+        task_digest=task.content_digest())
+    failed = record(active, task_subtask_id=attribution,
+        result={"ok": False, "failure_code": "native_refusal", "side_effect_state": "none"})
+    outcome = assemble_skill_outcome(active, (failed,), "completed", now=104)
+    assert outcome.task_blocker is None and not outcome.observation_ineligible_conditions
+
+
+def test_outcome_observation_eligibility_follows_transitive_declared_dependencies():
+    from tests.test_task_contract import example_task
+    task = example_task()
+    task = replace(task, subtasks=tuple(replace(node, kind="observation")
+        if node.subtask_id != "pick" else node for node in task.subtasks),
+        conditions=(*task.conditions[:-1], replace(task.conditions[-1], scope="checkpoint")))
+    task = replace(task, subtasks=(*task.subtasks[:-1], replace(task.subtasks[-1],
+        checkpoint_ids=(*task.subtasks[-1].checkpoint_ids, "terminal"))))
+    active = invocation(skill_id=task.skill_id, revision=task.revision,
+        postconditions=(task.conditions[-1].text,), task_contract_json=task.canonical_bytes().decode(),
+        task_digest=task.content_digest())
+    failed = record(active, task_subtask_id="pick",
+        result={"ok": False, "failure_code": "native_refusal", "side_effect_state": "none"})
+    outcome = assemble_skill_outcome(active, (failed,), "completed", now=104)
+    assert outcome.task_blocker is not None
+    assert outcome.observation_ineligible_conditions == active.postconditions
+    absent = assemble_skill_outcome(active, (), "completed", now=104)
+    assert not absent.observation_ineligible_conditions

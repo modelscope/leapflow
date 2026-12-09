@@ -1483,7 +1483,7 @@ async def test_hub_fallback_message_formats_command_without_literal_strip(monkey
 @pytest.mark.parametrize("local", [False, True])
 @pytest.mark.parametrize("mock_host", [False, True])
 @pytest.mark.parametrize("flag_position", ["before", "after"])
-@pytest.mark.parametrize("explicit", ["", " --accept-partial"])
+@pytest.mark.parametrize("explicit", ["", " --trajectory media-" + "a" * 64])
 def test_cli_repeatable_media_sources_preserve_options_and_runtime(monkeypatch, local, mock_host, flag_position, explicit):
     from leapflow.cli import cli
     from leapflow.cli.commands.teach import media_prompt_from_args
@@ -1509,8 +1509,39 @@ def test_cli_repeatable_media_sources_preserve_options_and_runtime(monkeypatch, 
     assert captured[0].sources == ("my file.mp4", "https://example.com/video?a=b&c=d")
     assert captured[0].goal == "Observe readiness" and captured[0].skill_name == "Readiness lesson"
     assert captured[0].workcell == "node/cell"
-    # A draft is published with its visible gaps unless the caller narrows that.
-    assert captured[0].accept_partial is True
+    assert captured[0].trajectory_ids == (("media-" + "a" * 64,) if explicit else ())
+    assert "accept_partial" not in captured[0].arguments()
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_cli_retained_only_sources_use_media_route(monkeypatch, local):
+    from leapflow.cli import cli
+    from leapflow.cli.commands.teach import media_prompt_from_args
+    from leapflow.learning.media_source import parse_media_command
+
+    captured = []
+    async def entry(args):
+        captured.append(parse_media_command(media_prompt_from_args(args)))
+        return 0
+    async def wrong_entry(args):
+        pytest.fail("retained media entered live teaching or the wrong runtime")
+    monkeypatch.setenv("LEAPFLOW_DAEMON", "1")
+    monkeypatch.setattr(cli, "_async_main", entry if local else wrong_entry)
+    monkeypatch.setattr(cli, "_async_daemon_main", wrong_entry if local else entry)
+    ids = ("media-" + "a" * 64, "media-" + "b" * 64)
+    argv = ["teach", "--trajectory", ids[0], "--trajectory", ids[1], "--skill", "retained lesson"]
+    assert cli.main((["--no-daemon"] if local else []) + argv) == 0
+    assert captured[0].sources == () and captured[0].trajectory_ids == ids
+
+
+@pytest.mark.parametrize("argv", [["teach", "--trajectory", "invalid"],
+                                  ["teach", "--trajectory", "media-" + "a" * 64, "--timeout", "5"]])
+def test_cli_retained_sources_reject_invalid_identity_and_live_options(argv):
+    from leapflow.cli import cli
+
+    with pytest.raises(SystemExit) as error:
+        cli.main(argv)
+    assert error.value.code == 2
 
 
 @pytest.mark.parametrize("argv", [["teach", "--accept-partial"],
@@ -1676,7 +1707,8 @@ async def test_standalone_cli_invokes_exact_document_in_both_runtime_modes():
         documents.save(SkillDocument("disabled-document", "A disabled procedure",
             metadata=canonical_metadata({}, revision=1, source="learned")))
         turns = [tool_call("tool_describe", tool_name="time_get"), tool_call("time_get"), answer("Time observed")]
-        with CassetteProxy(CassetteStore(root / "cassettes"), mode="seed", script=Script.of(*turns, *turns),
+        blocked = answer("Declared capability unavailable_observation is absent; the requested skill is not activated or executed.")
+        with CassetteProxy(CassetteStore(root / "cassettes"), mode="seed", script=Script.of(*turns, blocked, *turns, blocked),
                 max_calls=8, max_tokens=140_000) as proxy:
             daemon = await asyncio.to_thread(start_leapd, root=root, llm_base_url=proxy.base_url,
                 extra_env={"LEAPFLOW_HARDWARE_ENABLED": "0", "LEAPFLOW_OBSERVER_AUTO_START": "0",
@@ -1709,13 +1741,21 @@ async def test_standalone_cli_invokes_exact_document_in_both_runtime_modes():
                 disabled = await daemon.client().command_execute("skill disable", "disabled-document")
                 assert disabled["ok"]
                 async def assert_refusals(*flags):
-                    for name, options in (("missing-document", []), ("missing-capability", []),
-                                          ("disabled-document", []), ("check-time", ["--step"])):
+                    for name, options in (("missing-document", []), ("disabled-document", []), ("check-time", ["--step"])):
                         refused = await run_cli(owner, *flags, "run", "inspect only", "--skill", name, *options)
                         assert refused.returncode == 1, refused.stdout + refused.stderr
-                    assert proxy.stats.call_count == (6 if flags else 3)
+                    before = proxy.stats.call_count
+                    unresolved = await run_cli(owner, *flags, "run", "inspect only", "--skill", "missing-capability")
+                    assert unresolved.returncode == 0, unresolved.stdout + unresolved.stderr
+                    assert "not activated or executed" in unresolved.stdout
+                    assert "🔧" not in unresolved.stdout, "A different procedure was substituted during resolution"
+                    assert proxy.stats.call_count == before + 1
+                    requests = proxy.stats.prompts_containing("Requested skill /missing-capability")
+                    assert len(requests) == (2 if flags else 1)
+                    assert all("dependency_unavailable" in json.dumps(request["messages"]) for request in requests)
+                    assert proxy.stats.call_count == (8 if flags else 4)
                 await assert_refusals()
-                assert proxy.stats.call_count == 3
+                assert proxy.stats.call_count == 4
                 await asyncio.to_thread(daemon.stop)
                 daemon = await asyncio.to_thread(start_leapd, root=root, llm_base_url=proxy.base_url,
                     extra_env={key: value for key, value in env.items() if key.startswith("LEAPFLOW_")})
@@ -1742,7 +1782,7 @@ async def test_standalone_cli_invokes_exact_document_in_both_runtime_modes():
                     assert all(row.runtime_outcome.invocation.revision == 4 for row in executions)
                 finally:
                     library.close()
-                assert proxy.stats.call_count == 6 and proxy.stats.upstream_calls == 0
+                assert proxy.stats.call_count == 8 and proxy.stats.upstream_calls == 0
             finally:
                 await asyncio.to_thread(daemon.stop)
 

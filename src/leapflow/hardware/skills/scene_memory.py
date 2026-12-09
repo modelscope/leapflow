@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from leapflow.hardware.rgbd import RgbdFrame
 from leapflow.hardware.skills.geometry import Plane, Transform
@@ -182,6 +182,18 @@ class SceneMemory:
         if entry is None or not self._valid(entry[1], basis, ttl_s):
             return None
         return entry[0]
+
+    def freshness(self, handle: str, basis: Mapping[str, float], ttl_s: float, *,
+                  kind: Literal["object", "grasp", "frame", "view"] = "object") -> dict[str, Any]:
+        """Describe the existing native clocks without extending validity or retaining tombstones."""
+        entries = {"object": self._objects, "grasp": self._grasps, "frame": self._frames, "view": self._views}
+        entry = entries[kind].get(handle)
+        age = max(0.0, self._clock() - entry[1]) if entry is not None else None
+        cause = ("calibration_changed" if dict(basis) != self._basis else "unavailable" if entry is None
+                 else "expired" if not self._valid(entry[1], basis, ttl_s) else "current")
+        return {"handle": handle, "kind": kind, "age_s": age, "ttl_s": ttl_s,
+                "remaining_s": max(0.0, ttl_s - age) if cause == "current" and age is not None else 0.0,
+                "validity_timebase": "node_remaining_duration", "valid": cause == "current", "cause": cause}
 
     def objects(self, basis: Mapping[str, float], ttl_s: float) -> tuple[LocatedObject, ...]:
         """Every object still referable, oldest id first."""

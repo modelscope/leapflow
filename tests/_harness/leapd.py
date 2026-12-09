@@ -322,6 +322,61 @@ def start_leapd(
     return daemon
 
 
+class TuiTerminal:
+    """An owned real CLI/TUI process, driven only through its terminal input."""
+
+    def __init__(self, daemon: Leapd, workspace: Path, session_id: str) -> None:
+        import fcntl
+        import pty
+        import struct
+        import termios
+
+        self.master, slave = pty.openpty()
+        self.output = bytearray()
+        env = {**daemon.env, "TERM": "xterm-256color"}
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0))
+            self.process = subprocess.Popen(
+                [sys.executable, "-m", "leapflow", "--mock-host", "--resume", session_id],
+                cwd=workspace, env=env, stdin=slave, stdout=slave, stderr=slave)
+        except OSError:
+            os.close(self.master)
+            raise
+        finally:
+            os.close(slave)
+
+    def send(self, text: str) -> None:
+        os.write(self.master, text.encode("utf-8"))
+
+    def drain(self) -> str:
+        import errno
+        import re
+        import select
+
+        while select.select([self.master], [], [], 0)[0]:
+            try:
+                data = os.read(self.master, 65536)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                break
+            if not data:
+                break
+            self.output.extend(data)
+        text = self.output.decode("utf-8", "replace")
+        return re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", text)
+
+    def close(self) -> None:
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=5)
+        os.close(self.master)
+
+
 async def await_for(
     predicate: Any,
     *,

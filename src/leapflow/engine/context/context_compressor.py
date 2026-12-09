@@ -17,7 +17,9 @@ Design principles:
 
 Size note (>800-line registered exception per AGENTS.md): the stage protocol
 and all four stage implementations live together so frozen-segment and
-cache-boundary invariants stay reviewable in one file.
+cache-boundary invariants stay reviewable in one file. Narrow task-packet
+retirement shares the forced-stage boundary so generated evidence cannot enter
+summaries or archives; ordinary volatile messages retain existing behavior.
 """
 from __future__ import annotations
 
@@ -701,10 +703,14 @@ class ArchiveStage:
         if len(messages) <= self._keep_recent + 2:
             return messages
 
-        # Keep system head + recent tail
-        head = messages[:1] if messages and messages[0].get("role") == "system" else []
-        tail = messages[-self._keep_recent:]
-        archived = messages[len(head) : -self._keep_recent]
+        # Keep system head, existing frozen segments and the recent tail.
+        head_end = 1 if messages and messages[0].get("role") == "system" else 0
+        while head_end < len(messages) and messages[head_end].get("_compressed_summary"):
+            head_end += 1
+        tail_start = max(head_end, len(messages) - self._keep_recent)
+        head = messages[:head_end]
+        tail = messages[tail_start:]
+        archived = messages[head_end:tail_start]
 
         if not archived:
             return messages
@@ -950,6 +956,9 @@ class ContextCompressor:
             if stage.should_apply(messages, token_count, budget):
                 before_count = token_count
                 before_messages = len(messages)
+                from leapflow.learning.task_execution import retire_task_context
+
+                messages = retire_task_context(messages)
                 messages = stage.apply(messages, budget)
                 next_count = self._count_tokens(messages)
                 changed = next_count != before_count or len(messages) != before_messages
@@ -983,6 +992,14 @@ class ContextCompressor:
         messages_before = len(messages)
         stages_applied: List[str] = []
         stage_effects: List[Dict[str, Any]] = []
+        from leapflow.learning.task_execution import retire_task_context
+
+        messages = retire_task_context(messages)
+        current_tokens = self._count_tokens(messages)
+        if current_tokens != original_tokens:
+            stages_applied.append("task-context-retirement")
+            stage_effects.append({"stage": "task-context-retirement", "tokens_before": original_tokens,
+                "tokens_after": current_tokens, "messages_before": messages_before, "messages_after": len(messages)})
         for stage in self._stages:
             before_count = current_tokens
             before_messages = len(messages)
@@ -1084,6 +1101,11 @@ class ContextCompressor:
         Strategy: truncate any non-system message exceeding huge_message_chars,
         preserving head + tail with a truncation notice.
         """
+        from leapflow.learning.task_execution import TASK_CONTEXT, retire_task_context
+
+        if any(msg.get(TASK_CONTEXT) and isinstance(msg.get("content"), str)
+               and len(msg["content"]) > huge_message_chars for msg in messages):
+            messages = retire_task_context(messages)
         truncated_count = 0
         result = []
         for msg in messages:

@@ -396,7 +396,13 @@ async def test_real_passive_node_snapshot_exports_without_motion(settings, tmp_p
     sink = SnapshotEvidenceService(lambda: settings, bus())
     rig.service.set_evidence_sink(sink)
     token = context(settings, ApprovalOrchestrator(Human()))
+    from leapflow.domain.skill_types import SkillInvocation
+    from leapflow.learning.task_execution import returned_live_image
+
+    scope = RecordScope(settings.profile, workspace_id_for_path(settings.workspace_root), "own")
+    active = SkillInvocation("snapshot-invocation", "turn-own", scope, "scene", "scene", 1, "digest")
     try:
+        started = time.monotonic()
         result = await rig.service.hw_skill_run(workcell=WORKCELL_ID, skill="perceive.snapshot",
                                                 args={"camera": "camera"}, export_evidence=True)
         assert result["ok"] is node_share, json.dumps(result)
@@ -404,11 +410,44 @@ async def test_real_passive_node_snapshot_exports_without_motion(settings, tmp_p
         assert "image" not in result["result"] and bool(result.get("_attachments")) is node_share
         assert not rig.sim.batches and not rig.gate.seen
         if node_share:
+            paired = returned_live_image(active, scope=scope, call_id="exported", result=result,
+                images=result["_attachments"], started_mono=started)
+            assert paired is not None and json.loads(paired.metadata_json)["evidence_reference"] == result["evidence"]
+            assert paired.deadline <= time.monotonic() + result["evidence"]["expires_at"] - time.time() + .1
+            started = time.monotonic()
             ordinary = await rig.service.hw_skill_run(workcell=WORKCELL_ID, skill="perceive.snapshot", args={})
             assert ordinary["ok"] and ordinary.get("_attachments")
+            paired = returned_live_image(active, scope=scope, call_id="ordinary", result=ordinary,
+                images=ordinary["_attachments"], started_mono=started)
+            assert paired is not None and "evidence_reference" not in json.loads(paired.metadata_json)
     finally:
         reset_tool_context(token)
         await sink.aclose()
+
+
+@pytest.mark.parametrize("remaining", [-1.0, 1.0])
+def test_task_live_pairing_never_renews_retained_evidence_lifetime(remaining):
+    from leapflow.domain.skill_types import SkillInvocation
+    from leapflow.learning.task_execution import returned_live_image
+    import hashlib
+
+    shot = snapshot()
+    image = shot.pop("image")
+    scope = RecordScope("p", "w", "s")
+    active = SkillInvocation("inv", "turn", scope, "scene", "scene", 1, "digest")
+    expires = time.time() + remaining
+    result = {"ok": True, "observation": True, "side_effect_state": "none", "result": shot,
+        "evidence": {"status": "retained", "frame": shot["frame"], "capture_id": shot["capture_id"],
+            "observed_at": shot["observed_at"], "expires_at": expires,
+            "content_hash": hashlib.sha256(base64.b64decode(image["data"])).hexdigest()}}
+    started = time.monotonic()
+    live = returned_live_image(active, scope=scope, call_id="snapshot", result=result,
+        images=[image], started_mono=started)
+    if remaining < 0:
+        assert live is None
+    else:
+        assert live is not None and live.deadline <= started + remaining + .1
+        assert json.loads(live.metadata_json)["evidence_reference"]["expires_at"] == expires
 
 
 @pytest.mark.parametrize("stage", ["cache", "admission"])

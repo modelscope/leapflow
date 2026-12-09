@@ -158,7 +158,8 @@ async def test_batch_refusal_never_delivers_partial_advice(tmp_path, monkeypatch
     try:
         result = await registry.tool_handlers["model_query_batch"]("specialist", inputs())
         assert result["ok"] is False and "results" not in result
-        assert len(sent) == {"denial": 1, "invalid_output": 2, "revocation": 1, "final_cleanup": 3}[mode]
+        # Invalid output receives one bounded contract-repair pass; no partial advice escapes.
+        assert len(sent) == {"denial": 1, "invalid_output": 3, "revocation": 1, "final_cleanup": 3}[mode]
         if mode in {"denial", "invalid_output"}:
             assert result["completed"] == 1 and result["failed_id"] == "D2"
             assert len(result["consultations"]) == 1

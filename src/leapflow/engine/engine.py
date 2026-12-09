@@ -13,7 +13,10 @@ this orchestrator only routes the existing calls through that delegate. Child
 frames use the session factory before disclosure; tracked child tasks propagate
 cancellation, and only inference costs merge back, never consultation authority.
 Canonical turn finalization lives in SessionPersistence; this module adds only
-entry/exit adapters and retains a single OutputSink loop."""
+entry/exit adapters and retains a single OutputSink loop. Video evidence preparation
+is awaited at that loop's existing continuation boundary and retired on exit;
+projection, acquisition and presentation remain in focused helpers. Task-work
+convergence is a thin delegation to the existing invocation-local projection."""
 
 from __future__ import annotations
 
@@ -151,6 +154,7 @@ from leapflow.engine.tool_dispatch_engine import ToolDispatchEngine
 
 if TYPE_CHECKING:
     from leapflow.engine.subagent import SubagentResult
+    from leapflow.learning.task_artifact import TaskEvidenceReader
     from leapflow.learning.skill_outcome import UserOutcomeObserver
 
 logger = logging.getLogger(__name__)
@@ -183,6 +187,7 @@ class AgentEngine:
         skill_index: Optional[Any] = None,
         concurrency_policy: Optional[ToolConcurrencyPolicy] = None,
         action_executor: Optional[ActionExecutor] = None,
+        task_evidence_reader: Optional[TaskEvidenceReader] = None,
     ) -> None:
         self._settings = settings
         self._rpc = rpc
@@ -216,6 +221,7 @@ class AgentEngine:
 
         # Skill discovery (SkillInjector for slash commands)
         self._skill_injector = skill_injector
+        self._task_evidence_reader = task_evidence_reader
         self._active_skill_invocation = None
 
         # Tool concurrency policy (None = sequential fallback)
@@ -1170,6 +1176,10 @@ class AgentEngine:
         ledger = self._research_ledger
         return None if ledger.is_empty else ledger.open_question_count
 
+    def _task_progress(self) -> Any:
+        """Frozen task-work signal, separate from research-ledger convergence."""
+        return self._skill_dispatcher.task_progress()
+
     def orientation_view(self, *, now: Optional[float] = None) -> Any:
         """Read-only unified orientation across immediate/working/long-term layers (S4-D1).
 
@@ -1837,6 +1847,8 @@ class AgentEngine:
                 status="cancelled" if cancelled else "failed",
             )
             raise
+        finally:
+            self._skill_dispatcher.retire_execution_context(frame)
 
     async def _run_agent_loop_body(
         self, frame: AgentLoopFrame, *, sink: Optional[OutputSink] = None
@@ -1986,6 +1998,9 @@ class AgentEngine:
                 status = budget.status()
 
             self._inject_live_signals(messages, _signal_watermark)
+            await self._skill_dispatcher.prepare_execution_context(
+                self._skill_dispatcher.execution_catalog(), suppressed=bool(terminal_refusal or fatal_error),
+            )
 
             healed = self._healer.heal(messages)
             compressed = self._prompt_assembler._prepare_llm_messages(

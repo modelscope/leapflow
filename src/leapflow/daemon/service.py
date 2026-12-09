@@ -1888,7 +1888,20 @@ class RuntimeLeapService:
     async def command_execute(
         self, name: str, args: str = "", session_id: str = "", workspace_root: str = "",
     ) -> dict[str, Any]:
-        from leapflow.cli.commands.slash_handlers import command_execute
+        from leapflow.cli.commands.slash_handlers import build_status_payload, command_execute
+        if name == "status":
+            engine = self._active_engine(session_id) if session_id else None
+            if engine is not None and str(getattr(engine, "_current_session_id", "") or "") != session_id:
+                engine = None
+            registry = self._session_registry
+            owned = registry.get(session_id) if registry is not None and session_id else None
+            root = str(owned.workspace_root) if owned is not None else ""
+            session = getattr(engine, "_session", None) if engine is not None else None
+            if str(getattr(session, "session_id", "") or "") != session_id:
+                session = None
+            payload = build_status_payload(self.context, engine=engine, session=session, workspace_root=root)
+            metadata = engine_context_metadata(engine, self.context.settings)
+            return {**payload, **metadata, "context_length": metadata["llm_context_length"]}
         if name == "config" or name == "skill" or name.startswith("skill "):
             # Relative fixtures and private suggestions belong to the named
             # caller, never the daemon template or the most recently active client.

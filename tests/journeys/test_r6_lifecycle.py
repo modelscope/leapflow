@@ -223,7 +223,13 @@ async def test_r6_daemon_lifecycle(journeys: JourneyFactory) -> None:
                                                  session_id=SESSION)
         assert registered.get("ok"), registered
         calls = journey.proxy.stats.call_count
-        await _specialist_fixture(client, cancel=True)
+        cancelled_session = SESSION + "-cancelled"
+        _ = [event async for event in client.engine_chat("/teach import",
+            session_id=cancelled_session, workspace_root=workspace)]
+        await _specialist_fixture(client, cancel=True, session_id=cancelled_session, workspace=workspace)
+        denied = await client.command_execute("config", "llm services check fixture --case case.json",
+            session_id=cancelled_session, workspace_root=workspace)
+        assert not denied.get("ok") and denied["result"]["failure_code"] == "permission_denied", denied
         assert journey.proxy.stats.call_count == calls, "Cancelled consent reached the provider"
         await _specialist_fixture(client)
         assert journey.proxy.stats.call_count == calls + 1
@@ -518,7 +524,8 @@ def _assert_terminal_effectiveness(boundary: dict, detail: dict, workspace: str)
     return expected
 
 
-async def _specialist_fixture(client: Any, *, cancel: bool = False) -> None:
+async def _specialist_fixture(client: Any, *, cancel: bool = False, session_id: str = SESSION,
+                              workspace: str = "") -> None:
     """Drive the real command approval route before and after process restart."""
     prompts = []
 
@@ -526,14 +533,14 @@ async def _specialist_fixture(client: Any, *, cancel: bool = False) -> None:
         if event.type == "approval_request":
             request = event.metadata["approval"]
             prompts.append(request)
-            assert request["action"]["session_id"] == SESSION
+            assert request["action"]["session_id"] == session_id
             if cancel:
                 await client.approval_cancel(request["pending_id"], reason="r6 cancelled fixture")
             else:
                 await client.approval_resolve(request["pending_id"], "allow_once", reason="r6 explicit fixture")
 
     checked = await client.command_execute("config", "llm services check fixture --case case.json",
-                                           session_id=SESSION, on_stream_event=decide)
+                                           session_id=session_id, workspace_root=workspace, on_stream_event=decide)
     assert prompts, "The specialist fixture bypassed its caller's consent route"
     assert checked.get("ok") is (not cancel), checked
     if cancel:

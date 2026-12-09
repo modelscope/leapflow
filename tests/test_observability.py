@@ -60,6 +60,62 @@ async def test_visible_extent_and_unknown_accuracy_are_separate(tmp_path):
     assert ObservationReport(obj.object_id, (evidence,)).to_dict(ObservationSettings())['verdict'] == 'sufficient'
 
 
+@pytest.mark.parametrize("yaw", [0., 35., 80.])
+@pytest.mark.parametrize("geometry,pad", [("mask", 0.), ("box", 0.), ("box", 8.)])
+@pytest.mark.parametrize("damage", ["none", "holes", "outliers"])
+async def test_depth_roi_geometry_and_native_width_validation(tmp_path, yaw, geometry, pad, damage):
+    from array import array
+    from leapflow.hardware.model_contract import Detection
+    from leapflow.hardware.skills.perception import lift_detection, reproject
+    from leapflow.hardware.skills.grasp import TopDownPlanner, TopDownSettings
+    from tests._harness.skill_stubs import SimBox, TABLE_Z
+    target = SimBox("target", CUP.center, 106., 40., 24., yaw_deg=yaw)
+    neighbour = SimBox("neighbour", (400., 100.), 30., 20., 75.)
+    scene = accurate(_scene(_calibrated(tmp_path, target, neighbour)))
+    capture = await scene.capture()
+    native = _object(center=(*target.center, TABLE_Z + target.height/2), length=target.length,
+                     width=target.width, height=target.height, yaw_deg=yaw)
+    detection = reproject(native, capture)
+    if geometry == "box":
+        x0, y0, x1, y1 = detection.box
+        detection = Detection("target", .9, box=(x0-pad, y0-pad, x1+pad, y1+pad))
+    if damage != "none":
+        depth = array("H", capture.frame.depth_units())
+        for index in range(0, len(depth), 13):
+            depth[index] = 0 if damage == "holes" else 5000
+        capture = replace(capture, frame=replace(capture.frame, depth=depth.tobytes()))
+    lifted = lift_detection(detection, capture, scene._settings)
+    assert lifted.center[:2] == pytest.approx(target.center, abs=3.)
+    assert (lifted.length, lifted.width, lifted.height) == pytest.approx((106., 40., 24.), abs=4.)
+    evidence = scene._observations.analyze(lifted, capture)
+    assert evidence.error_mm is not None and evidence.support > .75
+    planner = TopDownPlanner({"max_width_mm": 69.5}, TopDownSettings(min_slack_mm=4.))
+    candidates = await planner.candidates(lifted, table=_TABLE, current=_HOME)
+    assert candidates and all(candidate.width_mm + 4. <= 69.5 for candidate in candidates)
+    oversized = replace(lifted, width=78.3, length=105.5)
+    with pytest.raises(SkillError) as refusal:
+        await planner.candidates(oversized, table=_TABLE, current=_HOME)
+    assert refusal.value.failure_code == 'grasp_infeasible'
+
+
+async def test_elevated_neighbour_contamination_cannot_certify_target_extent(tmp_path):
+    from leapflow.hardware.model_contract import Detection
+    from leapflow.hardware.skills.perception import lift_detection, reproject
+    from tests._harness.skill_stubs import SimBox
+    neighbour = SimBox('neighbour', (300., 80.), 50., 30., 75.)
+    scene = accurate(_scene(_calibrated(tmp_path, CUP, neighbour)))
+    (target,) = await scene.locate(['cup'])
+    capture = await scene.capture()
+    x0, y0, x1, y1 = reproject(target, capture).box
+    loose = Detection('target', .9, box=(x0-30, y0-45, x1+30, y1+45))
+    contaminated = lift_detection(loose, capture, scene._settings)
+    assert abs(contaminated.height - target.height) > 10
+    evidence = scene._observations.analyze(contaminated, capture)
+    assert not evidence.extent_supported
+    report = ObservationReport(contaminated.object_id, (evidence,)).to_dict(ObservationSettings())
+    assert report['verdict'] != 'sufficient'
+
+
 async def test_sampling_density_is_not_a_confidence_multiplier(tmp_path):
     registry = _calibrated(tmp_path, CUP)
     scene = accurate(_scene(registry))

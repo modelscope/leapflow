@@ -2044,8 +2044,17 @@ class Context:
         if self._evolution_artifact_store is not None:
             self.doc_store.bind_revisions(self.skill_lib, self._evolution_artifact_store)
             await asyncio.to_thread(self.doc_store.revisions.reconcile)
+        task_evidence_reader = None
+        if self._evolution_artifact_store is not None and traj_store is not None:
+            from leapflow.learning.media_evidence import OwnedMediaEvidence
+            from leapflow.learning.media_source import MediaImportLimits
+
+            task_evidence_reader = OwnedMediaEvidence(self._evolution_artifact_store, traj_store,
+                self.event_bus, settings, max_manifest_bytes=MediaImportLimits.from_settings(settings).max_manifest_bytes,
+                revisions=self.doc_store.revisions)
         _get_tool_registry().bind_runtime(event_bus=self.event_bus, trajectory_store=traj_store,
-            artifact_store=self._evolution_artifact_store, doc_store=self.doc_store, skill_index=skill_index)
+            artifact_store=self._evolution_artifact_store, doc_store=self.doc_store, skill_index=skill_index,
+            task_evidence_reader=task_evidence_reader)
 
         self.session_store = LearningSessionStore(self._db_holder)
 
@@ -2358,6 +2367,7 @@ class Context:
             skill_injector=skill_injector,
             skill_index=skill_index,
             action_executor=self._action_executor,
+            task_evidence_reader=task_evidence_reader,
         )
         self.engine.set_distilled_knowledge_store(self._evolution_knowledge_store)
         hardware_registry = getattr(self, "_hardware_registry", None)

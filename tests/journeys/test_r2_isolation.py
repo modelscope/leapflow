@@ -98,6 +98,13 @@ async def test_r2_two_workspaces_stay_isolated(journeys: JourneyFactory) -> None
         assert status_a["session_id"] == SESSION_A
         assert status_b["session_id"] == SESSION_B
         assert status_a["session_id"] != status_b["session_id"]
+        for client, session, workspace, status in (
+                (client_a, SESSION_A, workspace_a, status_a), (client_b, SESSION_B, workspace_b, status_b)):
+            payload = await client.command_execute("status", session_id=session)
+            assert payload["session_id"] == session and payload["cwd"] == str(workspace)
+            assert payload["context_used"] == status["context_used"]
+            assert payload["context_length"] == status["llm_context_length"]
+            assert payload["turn_count"] == status["session_turn_count"]
 
     with journey.phase("anonymous status still reveals nobody after both are live"):
         anonymous = await client_a.status()
@@ -109,6 +116,11 @@ async def test_r2_two_workspaces_stay_isolated(journeys: JourneyFactory) -> None
             "unscoped status reported per-session context usage that belongs to "
             "some other client"
         )
+        payload = await client_a.command_execute("status")
+        assert payload["session_id"] == payload["cwd"] == ""
+        assert payload["context_used"] == payload["turn_count"] == 0
+        missing = await client_a.command_execute("status", session_id="never-opened")
+        assert missing["session_id"] == "" and missing["context_used"] == 0
 
     with journey.phase("history: neither client can read the other's conversation"):
         history_a = await client_a.session_history(session_id=SESSION_A)
@@ -250,19 +262,8 @@ async def _unattended_and_cancelled_outcomes(
     with journey.phase("human outcomes: cancel pending observation without a late positive result"):
         from leapflow.domain.skill_types import UserObservationRequest, UserObservationResponse
 
-        questions, events = [], []
-        async def cancel_pending() -> None:
-            async for event in client_a.engine_chat("/inspect-relation cancel pending observation",
-                    session_id=SESSION_A, workspace_root=str(workspace_a), observe_outcomes=True):
-                events.append(event)
-                if event.type != "outcome_request":
-                    continue
-                question = UserObservationRequest.from_mapping(event.metadata["observation"])
-                questions.append((event.metadata["request_id"], question))
-                assert await client_a.engine_cancel(event.metadata["request_id"])
-        await asyncio.wait_for(cancel_pending(), 15)
-        assert len(questions) == 1
-        owner, question = questions[0]
+        owner, question = await _cancel_from_two_tuis(journey, client_a, client_b, workspace_a, workspace_b)
+        assert isinstance(question, UserObservationRequest)
         late = UserObservationResponse(question.request_id, question.invocation.invocation_id,
             question.invocation.scope, question.condition, "observed subject", "satisfied")
         assert not (await client_a.outcome_respond(owner, late.to_dict()))["ok"]
@@ -275,6 +276,81 @@ async def _unattended_and_cancelled_outcomes(
         assert matching[0]["task_status"] == "unknown" and not matching[0]["verified_success"]
         assert matching[0]["side_effect_state"] == "none"
         assert (await client_b.status(SESSION_B))["session_id"] == SESSION_B
+
+
+async def _cancel_from_two_tuis(journey: Any, client_a: Any, client_b: Any,
+                                workspace_a: Path, workspace_b: Path) -> tuple[str, Any]:
+    """Real terminal clients share leapd while only A's observation is cancelled."""
+    from leapflow.domain.skill_types import UserObservationRequest
+    from tests._harness.leapd import TuiTerminal, await_for
+
+    terminals: list[TuiTerminal] = []
+    async def ready() -> bool:
+        return all("Ask LeapFlow" in terminal.drain() for terminal in terminals)
+    try:
+        for workspace, session in ((workspace_a, SESSION_A), (workspace_b, SESSION_B)):
+            terminals.append(TuiTerminal(journey.daemon, workspace, session))
+        a, b = terminals
+        await await_for(ready, timeout_s=15, what="both real TUI input prompts")
+        status = await client_a.status()
+        for terminal, workspace, session in zip(terminals, (workspace_a, workspace_b), (SESSION_A, SESSION_B)):
+            matching = [item for item in status.get("clients", []) if item.get("pid") == terminal.process.pid]
+            assert len(matching) == 1 and matching[0]["kind"] == "tui"
+            assert matching[0]["session_id"] == session
+            assert matching[0]["workspace_root"] == str(workspace)
+        a.send("/inspect-relation cancel pending observation\r")
+        async def active() -> str:
+            a.drain()
+            b.drain()
+            ids = (await client_a.status()).get("turn_admission", {}).get("active_request_ids", [])
+            return ids[0] if len(ids) == 1 else ""
+        request = await await_for(active, timeout_s=15, what="A's terminal-owned request")
+        # A live attach transfers the pump's single subscriber. Keep A's original
+        # stream attached until its terminal cancels; inspect the ledger afterward.
+        async def observation_ready() -> bool:
+            text = a.drain()
+            return "Current condition:" in text and "/cancel stops the task" in text
+        try:
+            await await_for(observation_ready, timeout_s=10, what="A's human observation prompt")
+        except AssertionError as exc:
+            raise AssertionError(a.drain()) from exc
+        before = await client_b.status(SESSION_B)
+        offset = len(b.drain())
+        b.send("/status\r")
+        async def rendered() -> bool:
+            import re
+
+            text = b.drain()[offset:]
+            return (bool(re.search(r"CWD:\s+" + re.escape(str(workspace_b)), text))
+                and bool(re.search(r"Context:\s+" + re.escape(f"{before['context_used']:,} /"), text))
+                and bool(re.search(r"Session:\s+" + re.escape(SESSION_B), text)))
+        try:
+            await await_for(rendered, timeout_s=10, what="B's own live status while A waits")
+        except AssertionError as exc:
+            raise AssertionError(b.drain()[offset:]) from exc
+        assert str(workspace_a) not in b.drain()[offset:]
+        a.send("/cancel\r")
+        async def terminal() -> bool:
+            import re
+
+            return bool(re.search(r"\|--\s+LEAP\b.*cancelled", a.drain()))
+        try:
+            await await_for(terminal, timeout_s=10, what="A's terminal cancellation")
+        except AssertionError as exc:
+            raise AssertionError(a.drain()) from exc
+        questions = [UserObservationRequest.from_mapping(event.metadata["observation"])
+                     async for event in client_a.engine_attach(request) if event.type == "outcome_request"]
+        assert len(questions) == 1
+        question = questions[0]
+        assert question.invocation.scope.session_id == SESSION_A
+        after_a, after_b = await asyncio.gather(client_a.status(SESSION_A), client_b.status(SESSION_B))
+        assert after_a["session_id"] == SESSION_A and after_b["session_id"] == SESSION_B
+        assert after_b["context_used"] == before["context_used"]
+        assert not after_a["turn_admission"]["active_request_ids"]
+        assert not (await client_a.approval_status()).get("pending")
+        return request, question
+    finally:
+        await asyncio.gather(*(asyncio.to_thread(terminal.close) for terminal in terminals))
 
 
 async def _runtime_refinement_isolation(

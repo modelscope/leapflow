@@ -109,6 +109,37 @@ async def test_movement_is_bounded_checked_and_stops_at_first_adequate_view(tmp_
     assert result.result['trials'][1]['after']['verdict'] == 'sufficient'
 
 
+@pytest.mark.parametrize('mode', ['active', 'passive'])
+async def test_approval_delay_expires_native_handles_without_capture_or_commands(tmp_path, monkeypatch, mode):
+    from unittest.mock import AsyncMock
+    r = await rig(tmp_path, monkeypatch)
+    ttl = r.scene._settings.memory_ttl_s
+    clock = r.scene._memory._clock
+    original = r.obj.to_dict()
+    clock.now += ttl + .01
+    capture = AsyncMock(wraps=r.scene.capture)
+    monkeypatch.setattr(r.scene, 'capture', capture)
+    measure = AsyncMock(wraps=r.survey._measure)
+    monkeypatch.setattr(r.survey, '_measure', measure)
+    with pytest.raises(SkillError) as error:
+        await r.survey.execute(replace(r.plan, args={**r.plan.args, 'mode': mode}))
+    assert error.value.side_effect_state == SIDE_EFFECT_NONE and r.motion.writes == []
+    capture.assert_not_awaited()
+    measure.assert_not_awaited()
+    freshness = error.value.result['freshness']
+    assert freshness['cause'] == 'expired' and freshness['remaining_s'] == 0
+    assert freshness['age_s'] == pytest.approx(ttl + .01)
+    assert error.value.result['recovery']['action'] == 'obtain_fresh_observation_and_rebind'
+    assert r.scene._memory.freshness(r.obj.object_id, r.scene._basis, ttl)['cause'] == 'expired'
+    # An explicit new observation creates a new identity; the initial target is untouched.
+    (fresh,) = await r.scene.locate(['cup'])
+    assert fresh.object_id != r.obj.object_id and r.obj.to_dict() == original
+    assert r.scene.observation(fresh)['freshness']['valid']
+    with pytest.raises(SkillError):
+        await r.survey.execute(r.plan)
+    assert r.motion.writes == []
+
+
 @pytest.mark.parametrize('kind', ['scope', 'object', 'start', 'held'])
 async def test_stale_survey_refuses_before_capture_or_motion(tmp_path, monkeypatch, kind):
     r = await rig(tmp_path, monkeypatch)

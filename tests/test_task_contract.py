@@ -159,6 +159,25 @@ def test_parent_groups_expand_dependencies_without_execution_graph():
         invalid.canonical_bytes()
 
 
+def test_execution_projection_preserves_group_scopes_and_expanded_dependencies():
+    from leapflow.domain.events import RecordScope
+    from leapflow.domain.skill_types import SkillInvocation
+    from leapflow.learning.task_execution import ExecutionView, ordered_stages
+
+    task = example_task()
+    group = TaskSubtask("group", task.task_id, (), "group", "Pick and display")
+    task = replace(task, subtasks=(group, replace(task.subtasks[0], parent_id="group"),
+        replace(task.subtasks[1], parent_id="group"), replace(task.subtasks[2], depends_on=("group",))))
+    active = SkillInvocation("inv", "turn", RecordScope("p", "w", "s"), task.skill_id, "grouped-task",
+        task.revision, "doc-digest", task_contract_json=task.canonical_bytes().decode(), task_digest=task.content_digest())
+    content = json.loads(ExecutionView(active, task).compact(max_chars=32000))
+    assert content["stages"][0]["id"] == "group" and content["stages"][0]["kind"] == "group"
+    assert content["stages"][1]["parent_id"] == "group"
+    assert content["stages"][-1]["depends_on"] == ["group"]
+    assert [stage.subtask_id for stage in ordered_stages(task)] == ["pick", "display", "return"]
+    assert task_dependencies(task, "return") == ("display", "pick")
+
+
 def test_missing_or_tampered_companion_never_falls_back_to_markdown():
     task = example_task()
     doc = project_task(SkillDocument("task", "Task"), task)

@@ -15,6 +15,9 @@ state. Task-specific progress validation is delegated to session/task_progress;
 this root adds only the live-ledger handoff, not a second execution subsystem.
 Dependency recovery retains the same document snapshot at this activation boundary;
 live resolution remains delegated to LearningBridge and governed plugin owners.
+Invocation-local video context is projected/acquired by learning/task_execution;
+this delegate only supplies the live frame, caller catalog, existing ledger and
+normal tool-owner context around awaited reference acquisition.
 """
 
 from __future__ import annotations
@@ -166,7 +169,16 @@ class SkillDispatcher:
             "turn_id": engine._current_turn_id, "session_id": invocation.scope.session_id,
             "tool_names": snapshot.requires_tools,
         }
-        return {"ok": True, "name": snapshot.name, "revision": snapshot.revision,
+        from leapflow.learning.task_execution import ExecutionView, TASK_VIEW, video_task
+
+        task = video_task(invocation)
+        if task is not None and frame is not None:
+            view = frame.metadata.get(TASK_VIEW)
+            if not isinstance(view, ExecutionView) or view.invocation != invocation:
+                view = ExecutionView(invocation, task)
+                frame.metadata[TASK_VIEW] = view
+            content = view.compact(max_chars=engine._effective_tool_result_budget())
+        result = {"ok": True, "name": snapshot.name, "revision": snapshot.revision,
                 "document_digest": snapshot.document_digest, "invocation_id": invocation.invocation_id,
                 "content": content, "maturity": maturity, "task_digest": snapshot.task_digest,
                 "task_goal": snapshot.task.task_goal if snapshot.task else "",
@@ -174,6 +186,153 @@ class SkillDispatcher:
                 "requires_tools": list(snapshot.requires_tools),
                 "readiness": "dependencies_resolved" if snapshot.dependencies_assessed else "unassessed",
                 "hint": "Continue in this loop. Disclose dependencies with tool_describe if needed; all approvals still apply."}
+        if task is not None:
+            result["_context_fields"] = {key: True for key in (
+                "ok", "name", "revision", "task_digest", "document_digest", "invocation_id", "content", "hint")}
+        return result
+
+    def task_progress(self) -> Any:
+        """Project active task obligations without adding session state or a scheduler."""
+        from leapflow.engine.session.task_progress import project_progress
+
+        engine = self._engine
+        invocation = getattr(engine._active_frame, "skill_invocation", None)
+        records = engine._tool_execution_ledger.snapshot(turn_id=invocation.task_id, invocation=invocation) if invocation else ()
+        return project_progress(invocation, records)
+
+    def execution_catalog(self) -> List[Dict[str, Any]]:
+        """Recheck this caller's live catalog only for an active video-task view."""
+        from leapflow.learning.task_execution import ExecutionView, TASK_VIEW
+
+        frame = self._engine._active_frame
+        if frame is None or not isinstance(frame.metadata.get(TASK_VIEW), ExecutionView):
+            return []
+        return [entry for entry in self._engine._tool_dispatch._unified_tool_catalog()
+                if frame.allows_tool(entry["function"]["name"])]
+
+    async def prepare_execution_context(self, catalog: List[Dict[str, Any]], *, suppressed: bool = False) -> None:
+        """Await optional context only at an eligible shared pre-reasoning boundary."""
+        from dataclasses import replace
+        from leapflow.engine.session.task_progress import checkpoints, open_stage, _effect
+        from leapflow.learning.media_source import MediaImportLimits
+        from leapflow.learning.task_execution import (
+            EvidenceReason, ExecutionView, TASK_VIEW, TASK_LIVE, historical_failure, prepare_history, reference_authority,
+        )
+        from leapflow.tools.execution_context import reset_tool_context, set_tool_context
+
+        engine = self._engine
+        frame = engine._active_frame
+        if frame is None:
+            return
+        view = frame.metadata.get(TASK_VIEW)
+        if not isinstance(view, ExecutionView) or frame.skill_invocation != view.invocation:
+            return
+        records = tuple(row for row in engine._tool_execution_ledger.snapshot(turn_id=view.invocation.task_id, invocation=view.invocation)
+                        if row.skill_invocation == view.invocation)
+        effects = tuple(row for row in records if _effect(row))
+        unsettled = any(row.status == "running" or not isinstance(row.result, dict)
+            or row.result.get("effect_uncertain") or row.result.get("side_effect_uncertain")
+            or row.result.get("side_effect_state") in {"partial", "unknown"} for row in effects)
+        receipts = checkpoints(view.invocation, records)
+        facts = {"executions": [{"id": row.execution_id, "stage": row.task_subtask_id,
+            "status": row.status, "side_effect_state": row.result.get("side_effect_state")
+            if isinstance(row.result, dict) else "unknown"} for row in records],
+            "verified_checkpoints": [{"stage": item.subtask_id, "condition_id": item.condition_id,
+                "status": item.observation.status, "basis": item.observation.basis} for item in receipts],
+            "stages_without_checkpoints": [node.subtask_id for node in view.task.subtasks
+                if node.kind != "group" and not node.checkpoint_ids], "unsettled_effects": unsettled}
+        authority = reference_authority(catalog)
+        updated = replace(view, suggested=open_stage(view.task, records), facts_json=json.dumps(facts),
+                          authorization=authority)
+        self._qualify_execution_images(frame)
+        # A changed authorization retires bytes without renewing this selection.
+        if (not authority or not getattr(engine._settings, "hardware_share_frames", False)
+                or view.authorization and authority != view.authorization):
+            frame.metadata.pop(TASK_LIVE, None)
+            if updated.packet:
+                updated = replace(updated, packet=replace(updated.packet, sheet_url="",
+                    reason=EvidenceReason.AUTHORIZATION_RESTRICTED if not authority or authority != view.authorization
+                    else EvidenceReason.SHARING_RESTRICTED))
+        frame.metadata[TASK_VIEW] = updated
+        if (suppressed or unsettled or engine._cancel_requested or engine._tool_dispatch.task_completion_ready()
+                or not engine._within_resource_limits() or (frame.budget and frame.budget.exhausted)
+                or (engine._recovery_coordinator._budget.is_deadline_exceeded())):
+            return
+        if updated.packet is not None and updated.packet.selection == updated.selection:
+            return  # Success, expiry and unavailability all retain one attempt per selection.
+        reader = engine._task_evidence_reader
+        # Acquisition precedes tool execution, but uses the same owning caller boundary.
+        token = set_tool_context(engine._tool_dispatch._tool_execution_context(task_subtask_id=updated.selection.focus))
+        try:
+            packet = await prepare_history(updated, reader, limits=MediaImportLimits.from_settings(engine._settings),
+                authorized=bool(authority) and bool(getattr(engine._settings, "hardware_share_frames", False)),
+                restriction=EvidenceReason.AUTHORIZATION_RESTRICTED if not authority else EvidenceReason.SHARING_RESTRICTED)
+        finally:
+            reset_tool_context(token)
+        if (engine._active_frame is frame and frame.skill_invocation == updated.invocation
+                and frame.metadata.get(TASK_VIEW) == updated and not engine._cancel_requested):
+            current_authority = reference_authority(self.execution_catalog())
+            if current_authority != authority:
+                packet = historical_failure(packet.selection, EvidenceReason.AUTHORIZATION_RESTRICTED, attempted=True)
+                frame.metadata.pop(TASK_LIVE, None)
+            if not getattr(engine._settings, "hardware_share_frames", False):
+                packet = replace(packet, sheet_url="", reason=EvidenceReason.SHARING_RESTRICTED)
+            frame.metadata[TASK_VIEW] = replace(updated, authorization=current_authority, packet=packet)
+
+    def _qualify_execution_images(self, frame: Any) -> None:
+        """Read existing qualification only at the awaited boundary; never probe a model."""
+        engine = self._engine
+        llm = engine._llm
+        model = str(getattr(llm, "model", None) or getattr(engine._settings, "llm_model", "") or "")
+        resolver = getattr(engine, "_vision_capability", None)
+        mode = str(getattr(engine._settings, "llm_supports_vision", "auto"))
+        if mode == "auto" and resolver is not None:
+            mode = resolver.mode
+        qualified = mode == "true"
+        if mode == "auto" and resolver is not None:
+            verdict = resolver.remembered(llm, model)
+            qualified = bool(verdict and verdict.vision)
+        frame.metadata["_task_execution_vision"] = (id(llm), model, mode, qualified)
+
+    def capture_execution_images(self, *, context: Any, scope: RecordScope,
+                                 call: Dict[str, Any], result: Dict[str, Any],
+                                 attachments: Any, started_mono: float, tool_call_id: str) -> None:
+        """Capture returned data only; no reference, model or camera I/O at extraction."""
+        from dataclasses import replace
+        from leapflow.learning.task_execution import (
+            ExecutionView, TASK_VIEW, TASK_LIVE, TASK_BASELINE, returned_live_image, reference_authority,
+        )
+        frame = self._engine._active_frame
+        view = frame.metadata.get(TASK_VIEW) if frame is not None else None
+        if (not isinstance(view, ExecutionView) or context is None or context.skill_invocation != view.invocation
+                or context.task_id != view.invocation.task_id or scope != view.invocation.scope):
+            return
+        arguments = call.get("arguments") or {}
+        explicit = str(arguments.get("task_subtask_id") or "")
+        if call.get("name") in reference_authority(self._engine._tool_dispatch._frame_catalog()) and result.get("ok"):
+            explicit = str(arguments.get("subtask_id") or explicit)
+        if explicit in {node.subtask_id for node in view.task.subtasks}:
+            view = replace(view, explicit=explicit)
+            frame.metadata[TASK_VIEW] = view
+        images = [{"mime": item.mime, "data": item.data} for item in attachments]
+        live = returned_live_image(view.invocation, scope=scope, call_id=tool_call_id,
+            result=result, images=images, started_mono=started_mono)
+        if live is not None:
+            frame.metadata[TASK_LIVE] = live
+            if TASK_BASELINE not in frame.metadata:
+                from leapflow.engine.session.task_progress import _effect
+                records = self._engine._tool_execution_ledger.snapshot(turn_id=view.invocation.task_id, invocation=view.invocation)
+                if not any(_effect(row) for row in records if row.skill_invocation == view.invocation
+                           and row.tool_call_id != tool_call_id):
+                    frame.metadata[TASK_BASELINE] = live.metadata_json
+
+    @staticmethod
+    def retire_execution_context(frame: Any) -> None:
+        """Drop transient bytes/baselines without disposing a shared evidence reader."""
+        from leapflow.learning.task_execution import TASK_VIEW, TASK_LIVE, TASK_BASELINE
+        if frame is not None:
+            for key in (TASK_VIEW, TASK_LIVE, TASK_BASELINE, "_task_execution_vision"):
+                frame.metadata.pop(key, None)
 
     async def _document_dependencies(self, snapshot: Any) -> Dict[str, Any] | None:
         """Resolve declared dependencies without treating policy or readiness as absence."""

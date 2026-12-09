@@ -442,6 +442,7 @@ class OwnedMediaEvidence:
                     "source_alias": ref.source_alias, "source_pts": asdict(ref.interval), "sha256": ref.sha256,
                     "transformations": list(ref.transformations), "mime": view.artifact.media_type,
                     "artifact_id": entry.entry_id, "egress_authorized": False,
+                    "size_bytes": len(content), "monotonic_deadline": entry.metadata["_monotonic_deadline"],
                     # Image bytes for the calling tool's view channel; the tool never returns them as text.
                     "_frame": content if ref.kind == "image" else None})
 

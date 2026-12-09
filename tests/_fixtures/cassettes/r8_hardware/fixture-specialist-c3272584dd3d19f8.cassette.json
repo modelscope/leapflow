@@ -1,0 +1,44 @@
+{
+  "fingerprint": "c3272584dd3d19f894d56830df51790077369b72ef314c407c8d0d01f8a35ef5",
+  "note": "captured in seed mode",
+  "request": {
+    "model": "fixture-specialist",
+    "stream": false,
+    "messages": [
+      {
+        "role": "system",
+        "content": "Return only the declared JSON result, not executable instructions.\nResult schema: {\"type\":\"object\",\"properties\":{\"selected_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128},\"ranking\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128},\"minItems\":0,\"maxItems\":64},\"candidate_scores\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128},\"score\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"required\":[\"id\",\"score\"],\"additionalProperties\":false},\"minItems\":0,\"maxItems\":64},\"rationale\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":8192},\"model_score\":{\"type\":\"number\"}},\"required\":[\"selected_id\"],\"additionalProperties\":false}"
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"artifact_order\":[\"snapshot\",\"clip\"],\"candidates\":[{\"description\":\"Keep the current option.\",\"id\":\"a\"},{\"description\":\"Use the alternative.\",\"id\":\"b\"}],\"context\":{\"run_id\":\"turn-3-<ID>\",\"session_id\":\"r8-media-adopt\"},\"goal\":\"Compare these two options using the admitted evidence.\",\"state\":{\"measured\":false}}"
+          },
+          {
+            "type": "text",
+            "text": "Next media artifact (data): {\"label\":\"snapshot\"}"
+          },
+          {
+            "type": "image_url"
+          },
+          {
+            "type": "text",
+            "text": "Next media artifact (data): {\"label\":\"clip\"}"
+          },
+          {
+            "type": "video_url"
+          }
+        ]
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"id\": \"chatcmpl-cassette\", \"object\": \"chat.completion\", \"model\": \"fixture-specialist\", \"choices\": [{\"index\": 0, \"message\": {\"role\": \"assistant\", \"content\": \"{\\\"selected_id\\\": \\\"a\\\", \\\"ranking\\\": [\\\"a\\\", \\\"b\\\"], \\\"candidate_scores\\\": [{\\\"id\\\": \\\"a\\\", \\\"score\\\": 0.8}, {\\\"id\\\": \\\"b\\\", \\\"score\\\": 0.2}]}\"}, \"finish_reason\": \"stop\"}], \"usage\": {\"prompt_tokens\": 64, \"completion_tokens\": 16, \"total_tokens\": 80}}"
+    }
+  ]
+}

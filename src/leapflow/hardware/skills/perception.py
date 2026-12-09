@@ -536,7 +536,8 @@ class WorkcellScene:
     def object(self, object_id: str) -> LocatedObject:
         obj = self._memory.recall(object_id, self._basis, self._settings.memory_ttl_s)
         if obj is None:
-            raise SkillError(FAILURE_TARGET_NOT_FOUND, self._forgotten(object_id))
+            raise SkillError(FAILURE_TARGET_NOT_FOUND, self._forgotten(object_id),
+                             result=self._observations.freshness(object_id))
         return obj
 
     def remember_grasps(
@@ -550,7 +551,8 @@ class WorkcellScene:
     def grasp(self, grasp_id: str) -> GraspCandidate:
         found = self._memory.recall_grasp(grasp_id, self._basis, self._settings.memory_ttl_s)
         if found is None:
-            raise SkillError(FAILURE_TARGET_NOT_FOUND, self._forgotten(grasp_id))
+            raise SkillError(FAILURE_TARGET_NOT_FOUND, self._forgotten(grasp_id),
+                             result=self._observations.freshness(grasp_id, kind="grasp"))
         return found
 
     def grasps(self, object_id: str) -> tuple[GraspCandidate, ...]:
@@ -603,7 +605,8 @@ class WorkcellScene:
     def observation(self, obj: LocatedObject, grasp: GraspCandidate | None = None) -> Mapping[str, Any]:
         report = self._observations.report(obj)
         settings = self._observations.settings
-        return report.to_dict(settings) if grasp is None else report.for_grasp(obj, grasp, settings)
+        return {**(report.to_dict(settings) if grasp is None else report.for_grasp(obj, grasp, settings)),
+                **self._observations.freshness(obj.object_id)}
 
     @property
     def held(self) -> HeldObject | None:

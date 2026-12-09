@@ -146,9 +146,9 @@ def test_per_category_exhaustion_halts_deterministically() -> None:
     assert first.action in _AUTOMATIC_RETRY_ACTIONS
     assert second.action in _AUTOMATIC_RETRY_ACTIONS
     assert third.action == RecoveryAction.HALT_CLEAN, "category budget must stop retrying"
-    # A different category is still serviceable: the limit is per-category.
+    # A different category is still serviceable without replaying a failed tool.
     assert coord.evaluate(_envelope(category="tool_timeout", source=FailureSource.TOOL)).action \
-        in _AUTOMATIC_RETRY_ACTIONS
+        == RecoveryAction.SKIP_AND_CONTINUE
 
 
 def test_global_budget_exhaustion_halts_and_stays_halted() -> None:

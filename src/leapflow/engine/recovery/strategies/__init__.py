@@ -48,6 +48,6 @@ def default_strategies(credential_availability=None) -> list:
         ThinkingDisableStrategy(),
         NativeToTextFallbackStrategy(),
         ToolSchemaExpandStrategy(),
-        JitteredRetryStrategy(),
         ToolFeedbackStrategy(),
+        JitteredRetryStrategy(),
     ]

@@ -3,36 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import io
 from typing import Any
 
 from leapflow.learning.media_source import MediaResolverRegistry, MediaSourceError
 
-# Longest edge of a historical frame shown to the model; the stored evidence stays untouched.
-_REFERENCE_FRAME_EDGE_PX = 1024
-
-
 def _reference_frame(reference: dict[str, Any]) -> dict[str, str] | None:
-    """One historical image sized for the model's view channel; unreadable frames are skipped."""
-    content = reference.pop("_frame", None)
-    if not content:
-        return None
-    try:
-        from PIL import Image
-    except ImportError:
-        return None
-    try:
-        with Image.open(io.BytesIO(content)) as image:
-            image = image.convert("RGB")
-            image.thumbnail((_REFERENCE_FRAME_EDGE_PX, _REFERENCE_FRAME_EDGE_PX))
-            encoded = io.BytesIO()
-            image.save(encoded, format="JPEG", quality=85)
-    except (OSError, ValueError, Image.DecompressionBombError):
-        return None
-    start = reference["source_pts"]["start_s"]
-    return {"mime": "image/jpeg", "data": base64.b64encode(encoded.getvalue()).decode("ascii"),
-            "label": f"historical reference {reference['ref_id']} ({reference['source_alias']}, {start:.3f} s)"}
+    """Preserve the explicit detail-frame adapter and byte retirement contract."""
+    from leapflow.learning.task_execution import reference_frame
+
+    frame = reference_frame(reference)
+    reference.pop("_frame", None)
+    return frame
 
 
 class MediaLearningTool:
@@ -63,6 +44,7 @@ class MediaLearningTool:
         from leapflow.learning.media_evidence import OwnedMediaEvidence
         from leapflow.learning.media_source import MediaImportLimits
         from leapflow.learning.task_artifact import TaskEvidenceReader
+        from leapflow.learning.task_execution import ReferenceSelection, acquire_references
         from leapflow.tools.execution_context import current_tool_context
 
         context = current_tool_context()
@@ -87,13 +69,9 @@ class MediaLearningTool:
         if owner is not None:
             self._reference_tasks.add(owner)
         try:
-            async with asyncio.timeout(limits.acquisition_timeout_s):
-                references = await reader.read_task_references(TaskSpec.parse(invocation.task_contract_json),
-                    scope=scope, trajectory_refs=tuple(ref.removeprefix("trajectory:")
-                        for ref in invocation.evidence_refs if ref.startswith("trajectory:")),
-                    subtask_id=subtask_id, reference_ids=tuple(reference_ids),
-                    # Omitted budget: the declared four-frame cap, enough for a stage's start and end.
-                    max_bytes=max_bytes or limits.max_frame_bytes * 4)
+            references = await acquire_references(reader, TaskSpec.parse(invocation.task_contract_json), invocation,
+                ReferenceSelection(subtask_id, tuple((subtask_id, ref) for ref in reference_ids)),
+                limits=limits, max_bytes=max_bytes)
             result: dict[str, Any] = {"ok": True, "references": list(references), "side_effect_state": "none",
                 "historical": True, "next_step": "Compare these historical references with a fresh observation of the "
                 "current scene; they never verify a current checkpoint. Artifact handles feed governed model "
@@ -104,6 +82,7 @@ class MediaLearningTool:
                 shown = [frame for frame in map(_reference_frame, references) if frame is not None]
             for reference in references:
                 reference.pop("_frame", None)  # stored evidence never travels as tool text
+                reference.pop("monotonic_deadline", None)  # host lifetime is internal presentation metadata
             if shown:
                 result["_attachments"] = shown
             return result

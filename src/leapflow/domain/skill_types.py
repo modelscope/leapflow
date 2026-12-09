@@ -283,6 +283,21 @@ class TaskRunAssociation:
 
 
 @dataclass(frozen=True)
+class TaskBlocker:
+    """Settled execution incompleteness, not a violated condition or chat failure."""
+
+    code: Literal["required_effects_not_started"]
+    subtask_ids: tuple[str, ...] = ()
+    evidence_refs: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.code != "required_effects_not_started":
+            raise ValueError("Invalid task blocker")
+        object.__setattr__(self, "subtask_ids", tuple(self.subtask_ids))
+        object.__setattr__(self, "evidence_refs", tuple(self.evidence_refs))
+
+
+@dataclass(frozen=True)
 class SkillOutcomeEvidence:
     """One terminal invocation with task conclusions separate from transport status."""
 
@@ -294,6 +309,8 @@ class SkillOutcomeEvidence:
     completed_at: float = field(default_factory=time.time)
     checkpoints: tuple[TaskCheckpoint, ...] = ()
     task_runs: tuple[TaskRunAssociation, ...] = ()
+    task_blocker: TaskBlocker | None = None
+    observation_ineligible_conditions: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         import math
@@ -308,8 +325,20 @@ class SkillOutcomeEvidence:
         object.__setattr__(self, "evidence_refs", tuple(self.evidence_refs))
         object.__setattr__(self, "checkpoints", tuple(self.checkpoints))
         object.__setattr__(self, "task_runs", tuple(self.task_runs))
+        object.__setattr__(self, "observation_ineligible_conditions", tuple(self.observation_ineligible_conditions))
+        if not set(self.observation_ineligible_conditions) <= set(self.invocation.postconditions):
+            raise ValueError("Observation eligibility must name declared conditions")
+        if self.task_blocker is not None and (not isinstance(self.task_blocker, TaskBlocker)
+                or self.side_effect_state != "none" or not self.invocation.task_contract_json):
+            raise ValueError("A task blocker requires settled no-effect task evidence")
         task = TaskSpec.parse(self.invocation.task_contract_json) if self.invocation.task_contract_json else None
         nodes = {node.subtask_id for node in task.subtasks if node.kind != "group"} if task else set()
+        if self.task_blocker is not None:
+            effects = {node.subtask_id for node in task.subtasks if node.kind in {"procedure", "recovery"}}
+            if (not self.task_blocker.subtask_ids or not set(self.task_blocker.subtask_ids) <= effects
+                    or not self.task_blocker.evidence_refs or not set(self.task_blocker.evidence_refs) <= set(self.evidence_refs)
+                    or set(self.task_blocker.evidence_refs).intersection(self.invocation.evidence_refs)):
+                raise ValueError("A task blocker requires declared stages and task-local execution references")
         for item in self.task_runs:
             if (item.invocation_id != self.invocation.invocation_id or item.task_digest != self.invocation.task_digest
                     or item.subtask_id not in nodes or not item.execution_id or not item.run_id):
@@ -400,7 +429,7 @@ class SkillOutcomeEvidence:
     @property
     def verified_success(self) -> bool:
         task = TaskSpec.parse(self.invocation.task_contract_json) if self.invocation.task_contract_json else None
-        return (self.terminal_status == "completed" and self.task_status == "satisfied"
+        return (self.terminal_status == "completed" and self.task_blocker is None and self.task_status == "satisfied"
                 and self.postconditions_verified and (task is None or not task.goal_source.confirmation_required
                 and task.goal_validation.status != "contradicted"))
 
@@ -415,6 +444,8 @@ class SkillOutcomeEvidence:
         data["evidence_refs"] = tuple(data.get("evidence_refs", ()))
         data["checkpoints"] = tuple(TaskCheckpoint.from_mapping(item) for item in data.get("checkpoints", ()))
         data["task_runs"] = tuple(TaskRunAssociation(**item) for item in data.get("task_runs", ()))
+        data["task_blocker"] = TaskBlocker(**data["task_blocker"]) if data.get("task_blocker") else None
+        data["observation_ineligible_conditions"] = tuple(data.get("observation_ineligible_conditions", ()))
         return cls(**data)
 
 

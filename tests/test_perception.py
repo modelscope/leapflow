@@ -443,6 +443,29 @@ async def test_a_turned_object_is_remeasured_through_its_silhouette(tmp_path: Pa
     assert (second.length, second.width) == pytest.approx((first.length, first.width), abs=3.0)
 
 
+async def test_native_freshness_is_read_only_and_preserves_ttl_boundary(tmp_path):
+    clock = _Clock()
+    scene = _scene(_calibrated(tmp_path, CUP), clock=clock)
+    (obj,) = await scene.locate(["cup"])
+    ttl = scene._settings.memory_ttl_s
+    frame = scene._memory.remember_frame(await scene.capture("camera"), scene._basis, keep=2)
+    clock.now += ttl
+    boundary = scene.observation(obj)["freshness"]
+    assert boundary["valid"] and boundary["remaining_s"] == 0
+    assert scene.object(obj.object_id) == obj
+    frame_fresh = scene._observations.freshness(frame, kind="frame")["freshness"]
+    assert frame_fresh["ttl_s"] == scene._settings.frame_ttl_s
+    assert frame_fresh["valid"] and frame_fresh["remaining_s"] > 0
+    clock.now += .01
+    for _ in range(2):
+        with pytest.raises(SkillError) as expired:
+            scene.object(obj.object_id)
+        assert expired.value.result["freshness"]["cause"] == "expired"
+        assert expired.value.result["freshness"]["age_s"] == pytest.approx(ttl + .01)
+    mismatch = scene._memory.freshness(obj.object_id, {"other": 1.}, ttl)
+    assert mismatch["cause"] == "calibration_changed" and not mismatch["valid"]
+
+
 async def test_a_point_grounding_is_one_surface_point_with_no_extent(tmp_path: Path) -> None:
     registry = _calibrated(tmp_path, CUP)
     registry.devices[LOCATOR_ID].geometry = "point"

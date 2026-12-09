@@ -905,6 +905,19 @@ def test_long_exploration_converges_only_when_no_new_evidence_arrives() -> None:
     assert controller.snapshot(round_number=8).evidence_count == 0
 
 
+def test_unresolved_task_work_only_suppresses_low_end_convergence() -> None:
+    controller = ContextGovernanceController(evidence_builder=ToolEvidenceBuilder(), convergence_round=100)
+    controller.compact_tool_result("declared_program", {}, {"ok": True, "task_progress": {"key": "program"}})
+    ordinary = controller.snapshot(round_number=6, open_questions=0)
+    assert ordinary.convergence_reason == "answer-ready"
+    active = controller.snapshot(round_number=6, open_questions=0, unresolved_task_work=3)
+    assert not active.should_converge and active.convergence_reason != "answer-ready"
+    assert controller.convergence_notice(6, open_questions=0, unresolved_task_work=3) == ""
+    pressure = controller.snapshot(round_number=6, context_ratio=.99, unresolved_task_work=3)
+    assert pressure.should_converge and pressure.dominant_signal == "context-critical"
+    assert controller.snapshot(round_number=6).convergence_reason == "answer-ready"
+
+
 # ── P1-4: shell timeout configurable ────────────────────────────────────────
 
 

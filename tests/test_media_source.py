@@ -485,18 +485,18 @@ async def test_strict_curl_overflow_terminates_and_drains_process(monkeypatch):
 
 
 @pytest.mark.parametrize("prefix", ["/teach", "/teach import", "  /TEACH import"])
-@pytest.mark.parametrize("explicit", ["", " --accept-partial"])
+@pytest.mark.parametrize("explicit", ["", " --trajectory media-" + "a" * 64])
 def test_source_command_preserves_quoted_data_and_roundtrips(prefix, explicit):
     from leapflow.learning.media_source import parse_media_command
 
-    # An import publishes its draft with its visible gaps by default.
+    # Source and retained-trajectory selection remain explicit command data.
     command = parse_media_command(prefix + ' "demo with spaces.mp4" "https://example.com/v?token=secret&a=1" '
                                   '--goal "Observe readiness" --skill "Readiness lesson" --workcell node/cell'
                                   + explicit)
     assert command.sources == ("demo with spaces.mp4", "https://example.com/v?token=secret&a=1")
     assert command.goal == "Observe readiness" and command.skill_name == "Readiness lesson"
-    assert command.accept_partial is True
-    assert command.arguments()["accept_partial"] is True
+    assert command.trajectory_ids == (("media-" + "a" * 64,) if explicit else ())
+    assert "accept_partial" not in command.arguments()
     assert parse_media_command(command.slash_text()) == command
     assert "secret" not in repr(command)
 
@@ -543,12 +543,13 @@ def test_retained_command_rejects_non_owned_identity(value):
     assert error.value.failure.failure_code == "invalid_source"
 
 
-def test_partial_flag_cannot_reinterpret_a_positional_source():
+def test_option_like_filename_cannot_reinterpret_a_positional_source():
     from leapflow.learning.media_source import MediaLearningCommand, parse_media_command
 
     command = MediaLearningCommand(("--accept-partial", "-source.mp4"))
     assert parse_media_command(command.slash_text()) == command
-    assert command.accept_partial
+    assert command.sources == ("--accept-partial", "-source.mp4")
+    assert not command.trajectory_ids
 
 
 @pytest.mark.parametrize("category, source", [("validation", "tool"), ("security", "security"), ("privacy", "security")])

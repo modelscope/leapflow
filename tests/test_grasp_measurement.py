@@ -388,7 +388,7 @@ async def test_standalone_verify_remains_read_only_and_returns_failure_state(sta
     result = await GraspVerify().plan(ctx, {"stage": "hold", "samples": 3})
     assert result.ok is passed and result.side_effect_state == "none"
     assert GraspVerify.spec.effect == "read" and not GraspVerify.spec.motion_allowed
-    ctx.grasp_verification.verify.assert_awaited_once_with("hold", samples=3, grasp=None)
+    ctx.grasp_verification.verify.assert_awaited_once_with("hold", samples=3, grasp=None, require_qualified=False)
     measurements = result.evidence["measured_conditions"]
     assert tuple(row["condition"] for row in measurements) == GraspVerify.conditions
     assert tuple(row["status"] for row in measurements) == conclusions

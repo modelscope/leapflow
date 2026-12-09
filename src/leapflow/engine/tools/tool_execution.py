@@ -310,11 +310,13 @@ class ToolExecutionRecord:
                        task_subtask_id=self.task_subtask_id or named)
 
     def mark_failed(self, result: Any, *, retryable: bool) -> "ToolExecutionRecord":
+        named = validated_subtask(self.skill_invocation, result) if isinstance(result, dict) else ""
         return replace(
             self,
             status="failed_retryable" if retryable else "failed_final",
             result=result,
             completed_at=time.time(),
+            task_subtask_id=self.task_subtask_id or named,
         )
 
 

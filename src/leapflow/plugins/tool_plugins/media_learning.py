@@ -25,7 +25,7 @@ class MediaLearningPlugin:
     @property
     def dependencies(self) -> list[str]:
         return ["settings", "model_services", "primary_models", "model_approval_gate", "event_bus", "trajectory_store", "artifact_store",
-                "doc_store", "skill_index", "effect_scope", "media_source_resolvers"]
+                "doc_store", "skill_index", "effect_scope", "media_source_resolvers", "task_evidence_reader"]
 
     def bind_runtime(self, **deps: Any) -> None:
         self._behavior.bind_runtime(**{key: value for key, value in deps.items() if key != "effect_scope"})

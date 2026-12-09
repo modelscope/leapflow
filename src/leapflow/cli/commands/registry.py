@@ -137,8 +137,8 @@ COMMAND_REGISTRY: Tuple[CommandDef, ...] = (
     CommandDef("orient", "Show the agent's unified orientation (layered) and pending re-entries", "Chat", effect=CommandEffect.READ_ONLY),
 
     # Teaching
-    CommandDef("teach", "Learn a media source, or start live teaching without arguments", "Teaching", args_hint="[<path-or-url> --goal <text> --skill <name> --workcell <node/cell>]", effect=CommandEffect.SESSION, execution=CommandExecution.STREAMING),
-    CommandDef("teach import", "Assess and learn from finite media without recording or motion", "Teaching", args_hint="<path-or-url> [--goal <text>] [--skill <name>] [--workcell <node/cell>]", effect=CommandEffect.SESSION, execution=CommandExecution.STREAMING),
+    CommandDef("teach", "Learn a media source, or start live teaching without arguments", "Teaching", args_hint="[<path-or-url> --goal <text> --skill <name> --workcell <node/cell> --trajectory <id>]", effect=CommandEffect.SESSION, execution=CommandExecution.STREAMING),
+    CommandDef("teach import", "Assess and learn from finite media without recording or motion", "Teaching", args_hint="<path-or-url> [--goal <text>] [--skill <name>] [--workcell <node/cell>] [--trajectory <id>]", effect=CommandEffect.SESSION, execution=CommandExecution.STREAMING),
     CommandDef("teach start", "Start teaching mode", "Teaching", args_hint="[goal] [--mode=gui|teleop|kinesthetic] [--leader=<dev> --follower=<dev>] [--device=<dev>]"),
     CommandDef("teach stop", "Stop and distill skill", "Teaching"),
     CommandDef("teach status", "Show distillation progress", "Teaching"),

@@ -26,6 +26,8 @@ Cancelled-call run identities settle here alongside notes, preserving task/episo
 joins without treating a confirmed start or stop as successful task verification.
 Governed installation extends only the installing turn's allowed catalog with new
 handlers; recovery feedback and audit remain on this single dispatch boundary.
+Video-task presentation captures exact returned producer metadata here before
+attachment retirement; acquisition and reasoning remain outside dispatch.
 """
 
 from __future__ import annotations
@@ -1193,6 +1195,7 @@ class ToolDispatchEngine:
         result: Dict[str, Any] = {"ok": False, "failure_code": "tool_failed"}
         completed = False
         capture: InferenceCapture | None = None
+        started_mono = time.monotonic()
         try:
             with capture_inference(scope=scope, task_id=context.task_id if context else "",
                 tool_call_id=tool_call_id, sink=self._engine._usage_tracker) as capture:
@@ -1218,6 +1221,9 @@ class ToolDispatchEngine:
         attachments = take_attachments(
             result, tool_call_id=tool_call_id, tool_name=str(tool_call.get("name", ""))
         )
+        self._engine._skill_dispatcher.capture_execution_images(context=context, scope=scope,
+            call=tool_call, result=result, attachments=attachments,
+            started_mono=started_mono, tool_call_id=tool_call_id)
         if attachments:
             self._attachments[tool_call_id] = attachments
         return result

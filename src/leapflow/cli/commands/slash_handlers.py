@@ -2047,7 +2047,8 @@ async def command_execute(
     the calling client's session for commands that observe it (e.g. ``/board``).
     """
     if name == "status":
-        return build_status_payload(ctx)
+        return build_status_payload(ctx, engine=ctx.engine, session=ctx.session,
+                                    workspace_root=str(ctx.settings.workspace_root))
     if name == "orient":
         return build_orient_payload(ctx)
     if name == "tool":
@@ -3256,9 +3257,9 @@ def _is_app_command_name(name: str) -> bool:
     return name == "app" or name.startswith("app ")
 
 
-def build_status_payload(ctx: "Context") -> dict[str, Any]:
-    """Build a serializable status summary."""
-    engine = ctx.engine
+def build_status_payload(ctx: "Context", *, engine: Any, session: Any,
+                         workspace_root: str) -> dict[str, Any]:
+    """Build status from explicitly owned state; daemon templates are not sessions."""
     context_length = 0
     context_used = 0
     turn_count = 0
@@ -3271,14 +3272,14 @@ def build_status_payload(ctx: "Context") -> dict[str, Any]:
         turn_count = int(getattr(engine, "turn_count", 0))
 
     platform_status = "connected" if (hasattr(ctx.rpc, "connected") and ctx.rpc.connected) else "mock"
-    cwd = os.getcwd().replace(os.path.expanduser("~"), "~")
+    cwd = workspace_root.replace(os.path.expanduser("~"), "~")
 
     from leapflow.engine.session.session import SessionMode
     mode = "idle"
-    if ctx.session:
-        if ctx.session.mode == SessionMode.LEARNING:
+    if session:
+        if session.mode == SessionMode.LEARNING:
             mode = "learning"
-        elif ctx.session.mode == SessionMode.EXECUTING:
+        elif session.mode == SessionMode.EXECUTING:
             mode = "executing"
 
     gateway_connected: list[str] = []
@@ -3301,8 +3302,9 @@ def build_status_payload(ctx: "Context") -> dict[str, Any]:
         "cwd": cwd,
         "config_path": str(ctx.settings.profile_layout.config_dir).replace(os.path.expanduser("~"), "~"),
         "user_config_path": str(ctx.settings.layout.user_config_path).replace(os.path.expanduser("~"), "~"),
-        "workspace_config_path": str(ctx.settings.workspace_root / ".leapflow" / "config.yaml").replace(os.path.expanduser("~"), "~"),
-        "session_id": getattr(ctx.session, "session_id", "") if ctx.session else "",
+        "workspace_config_path": str(ctx.settings.layout.workspace_config_path(Path(workspace_root))).replace(
+            os.path.expanduser("~"), "~") if workspace_root else "",
+        "session_id": str(getattr(engine, "_current_session_id", "") or "") if engine is not None else "",
         "mode": mode,
         "gateway_connected": gateway_connected,
     }

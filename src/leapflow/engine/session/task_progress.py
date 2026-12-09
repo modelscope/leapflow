@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import dataclass
 from typing import Any, Mapping
 
 from leapflow.domain.skill_types import (
@@ -20,7 +21,9 @@ if TYPE_CHECKING:
 def _effect(record: ToolExecutionRecord) -> bool:
     from leapflow.engine.tools.tool_execution import result_is_observation, result_reports_no_effect
 
-    return record.policy != "read_only" and not result_reports_no_effect(record.result) and not result_is_observation(record.result)
+    uncertain = isinstance(record.result, dict) and (record.result.get("effect_uncertain") or record.result.get("side_effect_uncertain"))
+    return record.policy != "read_only" and bool(
+        uncertain or not result_reports_no_effect(record.result) and not result_is_observation(record.result))
 
 
 def _valid(observation: PostconditionEvidence, record: ToolExecutionRecord,
@@ -147,7 +150,7 @@ def guard_effect(invocation: SkillInvocation | None, records: tuple[ToolExecutio
     finished = time.time() if now is None else now
     if any(_effect(row) and (row.status == "running" or not isinstance(row.result, dict)
            or row.result.get("effect_uncertain") or row.result.get("side_effect_uncertain")
-           or row.result.get("side_effect_state") in {"partial", "unknown"}) for row in related):
+           or row.result.get("side_effect_state") != "committed") for row in related):
         reasons.append("Resolve in-flight/uncertain effects through the existing recovery coordinator before advancing")
     last_effect = max((row.completed_at or row.created_at for row in related if _effect(row)), default=invocation.started_at)
     for condition in task.conditions:
@@ -179,10 +182,80 @@ def guard_effect(invocation: SkillInvocation | None, records: tuple[ToolExecutio
     return None
 
 
+@dataclass(frozen=True)
+class TaskProgress:
+    """Advisory projection, distinct from canonical verification and loop termination."""
+
+    unattempted_effects: tuple[str, ...] = ()
+    committed_stages: tuple[str, ...] = ()
+    verified_stages: tuple[str, ...] = ()
+    unresolved_observations: tuple[str, ...] = ()
+    unsettled_effects: bool = False
+    failed_effects: tuple[str, ...] = ()
+    unresolved_conditions: tuple[str, ...] = ()
+
+    @property
+    def unresolved_work(self) -> int:
+        return (len(self.unattempted_effects) + len(self.failed_effects)
+                + len(self.unresolved_observations) + len(self.unresolved_conditions) + int(self.unsettled_effects))
+
+
+def project_progress(invocation: SkillInvocation | None, records: tuple[ToolExecutionRecord, ...], *,
+                     now: float | None = None) -> TaskProgress:
+    """Read only frozen declarations and exact invocation records; never infer from prose."""
+    if invocation is None or not invocation.task_contract_json:
+        return TaskProgress()
+    task = TaskSpec.parse(invocation.task_contract_json)
+    related = tuple(row for row in records if row.skill_invocation == invocation)
+    effects = tuple(row for row in related if _effect(row))
+    unsettled_stages = {row.task_subtask_id for row in effects if row.status == "running"
+        or not isinstance(row.result, dict) or row.result.get("effect_uncertain")
+        or row.result.get("side_effect_uncertain") or row.result.get("side_effect_state") != "committed"}
+    committed = {row.task_subtask_id for row in effects if row.status == "completed"
+        and isinstance(row.result, dict) and row.result.get("ok") is not False
+        and not row.result.get("effect_uncertain") and not row.result.get("side_effect_uncertain")
+        and row.result.get("side_effect_state") == "committed"}
+    receipts = checkpoints(invocation, related, now=now)
+    satisfied = {(item.subtask_id, item.condition_id) for item in receipts if item.observation.status == "satisfied"}
+    mandatory = {item.condition_id for item in task.conditions if item.mandatory}
+    failed = {row.task_subtask_id for row in related if isinstance(row.result, dict)
+              and row.result.get("ok") is False and row.result.get("failure_code")
+              and row.result.get("side_effect_state") == "none" and row.status != "running"}
+    unattempted, blocked, verified, observations = [], [], [], []
+    for node in task.subtasks:
+        if node.kind == "group":
+            continue
+        required = {(node.subtask_id, ref) for ref in node.checkpoint_ids if ref in mandatory}
+        if node.kind in {"procedure", "recovery"} and node.subtask_id not in committed:
+            attempted = any(row.task_subtask_id == node.subtask_id for row in effects)
+            if node.subtask_id not in unsettled_stages:
+                (blocked if attempted or node.subtask_id in failed else unattempted).append(node.subtask_id)
+        elif required and required <= satisfied:
+            verified.append(node.subtask_id)
+        elif required or node.kind == "observation":
+            observations.append(node.subtask_id)
+    finished = time.time() if now is None else now
+    last_effect = max((row.completed_at or row.created_at for row in effects), default=invocation.started_at)
+    unresolved_conditions = []
+    for condition in task.conditions:
+        if condition.scope != "terminal" or not condition.mandatory:
+            continue
+        observed = [observation for row in related if row.status == "completed"
+            and isinstance(row.result, dict) and row.result.get("ok") is not False
+            for observation in row.postcondition_evidence
+            if _valid(observation, row, invocation, task, condition, finished, last_effect)]
+        if not observed or {item.status for item in observed} != {"satisfied"} or len({item.subject for item in observed}) != 1:
+            unresolved_conditions.append(condition.condition_id)
+    return TaskProgress(tuple(unattempted), tuple(sorted(committed)), tuple(verified),
+                        tuple(observations), bool(unsettled_stages), tuple(blocked), tuple(unresolved_conditions))
+
+
 def open_stage(task: TaskSpec, related: tuple[ToolExecutionRecord, ...]) -> str:
     """The physical leaf whose turn it is: the first uncommitted one whose prerequisites are committed."""
     physical = [item for item in task.subtasks if item.kind in {"procedure", "recovery"}]
     committed = {row.task_subtask_id for row in related if _effect(row) and row.status == "completed"
-                 and isinstance(row.result, dict) and row.result.get("side_effect_state") == "committed"}
+                 and isinstance(row.result, dict) and row.result.get("ok") is not False
+                 and not row.result.get("effect_uncertain") and not row.result.get("side_effect_uncertain")
+                 and row.result.get("side_effect_state") == "committed"}
     return next((item.subtask_id for item in physical if item.subtask_id not in committed
                  and set(task_dependencies(task, item.subtask_id)) <= committed), "")

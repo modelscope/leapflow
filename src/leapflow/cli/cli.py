@@ -64,7 +64,7 @@ async def _async_main(args: argparse.Namespace) -> int:
             from leapflow.cli.commands.chat import cmd_chat
             return await cmd_chat(ctx, args.prompt, getattr(args, "thinking", False))
         elif cmd == "teach":
-            if getattr(args, "from_video", None):
+            if getattr(args, "from_video", None) or getattr(args, "trajectory", None):
                 from leapflow.cli.commands.chat import cmd_chat
                 from leapflow.cli.commands.teach import media_prompt_from_args
 
@@ -191,7 +191,7 @@ async def _async_daemon_main(args: argparse.Namespace) -> int:
         return await cmd_chat_daemon(client, args.prompt, getattr(args, "thinking", False),
             session_id=getattr(args, "resume", None) or "", profile_id=settings.profile)
 
-    if cmd == "teach" and getattr(args, "from_video", None):
+    if cmd == "teach" and (getattr(args, "from_video", None) or getattr(args, "trajectory", None)):
         from leapflow.cli.commands.chat import cmd_chat_daemon
         from leapflow.cli.commands.teach import media_prompt_from_args
 
@@ -276,6 +276,8 @@ def main(argv: list[str] | None = None) -> int:
                               help="Learn from finite media (repeatable); does not start a recorder")
     teach_parser.add_argument("--skill", help="Explicit existing skill or new draft name")
     teach_parser.add_argument("--workcell", help="Explicit node/workcell for advisory alignment")
+    teach_parser.add_argument("--trajectory", action="append", default=[], metavar="ID",
+                              help="Learn from an exact owned retained trajectory (repeatable)")
     teach_parser.add_argument("--timeout", type=float, help="Idle timeout in seconds")
     teach_parser.add_argument("--resume", metavar="ID", help="Resume a previous teaching session")
     teach_parser.add_argument(
@@ -575,9 +577,9 @@ def main(argv: list[str] | None = None) -> int:
         if not goal:
             goal = getattr(args, "goal_flag", "") or getattr(args, "goal_opt", "") or ""
         args.goal = goal
-        if args.from_video:
+        if args.from_video or args.trajectory:
             if args.resume or args.timeout is not None or args.field:
-                parser.error("--from-video cannot be combined with live --resume, --timeout or --field")
+                parser.error("Media sources cannot be combined with live --resume, --timeout or --field")
             from leapflow.cli.commands.teach import media_prompt_from_args
             from leapflow.learning.media_source import MediaSourceError
 
@@ -586,7 +588,7 @@ def main(argv: list[str] | None = None) -> int:
             except MediaSourceError as exc:
                 parser.error(str(exc))
         elif args.skill or args.workcell:
-            parser.error("--skill and --workcell require --from-video")
+            parser.error("--skill and --workcell require --from-video or --trajectory")
 
     if args.command == "run" and not args.prompt and not args.skill:
         parser.error("run requires a prompt or --skill")
@@ -644,7 +646,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if (args.command in {"interactive", "chat", "run"} or
-                (args.command == "teach" and getattr(args, "from_video", None)) or
+                (args.command == "teach" and (getattr(args, "from_video", None) or getattr(args, "trajectory", None))) or
                 (args.command == "skills" and args.action in DAEMON_SKILL_ACTIONS)) and _daemon_enabled(args):
             return asyncio.run(_async_daemon_main(args))
         return asyncio.run(_async_main(args))

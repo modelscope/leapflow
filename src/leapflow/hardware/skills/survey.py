@@ -111,7 +111,8 @@ class WorkcellSurvey:
         planned = SkillPlan('perceive.survey', args, f"Bounded {args['mode']} survey of {obj.object_id}; {len(legs)} views",
             targets=tuple(Pose.from_mapping(leg['pose']) for leg in legs),
             limits={'speed_pct': min(settings.speed_pct, ctx.limits['speed_pct_max'])},
-            basis={'object': obj.to_dict(), 'grasp': None if grasp is None else grasp.to_dict(),
+            basis={'object': obj.to_dict(), 'freshness': ctx.scene.observation(obj).get('freshness'),
+                   'grasp': None if grasp is None else grasp.to_dict(),
                    'start': state.tcp.to_dict(), 'start_joints': dict(state.joints), 'observation_scope': scope,
                    'legs': legs, 'refused': refused})
         ctx.planning_settings.check_size(planned.to_dict())
@@ -282,6 +283,7 @@ class WorkcellSurvey:
         result = {'object': obj.to_dict(), 'observation': dict(self.report(obj, grasp, reference)),
                   'before': before, 'trials': trials, 'moves': moves, 'duration_s': time.monotonic()-started,
                   'observation_scope': plan.basis['observation_scope'], 'refused': plan.basis['refused'],
+                  'freshness': ctx.scene.observation(obj).get('freshness'),
                   'grasp_handles_invalidated': obj.to_dict() != plan.basis['object'],
                   'grasp_is_tolerance_only': grasp is not None,
                   'next_grasp': 'grasp.propose with the updated object id'}

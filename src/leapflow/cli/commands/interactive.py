@@ -1620,6 +1620,10 @@ async def cmd_interactive_daemon(
                 await _stream_response(str(payload["prompt"]))
                 return
 
+            if payload.get("view") == "status":
+                _apply_daemon_runtime_metadata(payload)
+                _update_status()
+
             # Special case: /host with runtime metadata
             if payload.get("view") == "host" and payload.get("result"):
                 _apply_daemon_runtime_metadata({"host_backend": payload["result"]})

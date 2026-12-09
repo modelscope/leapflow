@@ -284,7 +284,13 @@ async def test_revoke_via_cli_and_slash_refreshes_running_gate_and_preserves_oth
         human.choice = ApprovalDecision.DENY
         assert (await query(registry, gate, tmp_path, "a"))["failure_code"] == "permission_denied"
         assert len(sent) == 1 and len(human.requests) == 2
-        assert {g.key for g in gate.grants.list()} == {"other", "other-model"}
+        remaining = gate.grants.list()
+        assert {g.key for g in remaining if not g.decision.startswith("deny")} == {"other", "other-model"}
+        denied = [g for g in remaining if g.decision.startswith("deny")]
+        assert len(denied) == 1 and denied[0].scope == "session"
+        assert denied[0].binding["service_id"] == "specialist"
+        revoked_denial = execute_service_config(service, parse_service_arguments(["revoke", "specialist"]))
+        assert revoked_denial["ok"] and revoked_denial["revoked"] == 1
         noop = execute_service_config(service, parse_service_arguments(["revoke", "specialist"]))
         assert noop["ok"] and noop["revoked"] == 0
         audit = [json.loads(line) for line in settings.profile_layout.approval.audit_path.read_text().splitlines()]
@@ -382,7 +388,9 @@ async def test_remembered_permission_never_shares_artifacts_across_workspaces_or
             envelope = json.loads(contents[0]["text"])
             session = envelope["context"]["session_id"]
             import base64
-            image = base64.b64decode(contents[1]["image_url"]["url"].split(",", 1)[1])
+            images = [part for part in contents if part.get("type") == "image_url"]
+            assert len(images) == 1
+            image = base64.b64decode(images[0]["image_url"]["url"].split(",", 1)[1])
             assert image == IMAGE + session.encode()
         reads = []
         monkeypatch.setattr(CacheManager, "read_session_entry", lambda *args, **kwargs: reads.append(True))
