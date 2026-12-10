@@ -33,6 +33,11 @@ maps to an ``internal_error`` error frame, which the host classifies as
 ``unknown``. A ``TransportError`` -- by contract "could not attempt" -- maps to
 an error frame carrying its ``failure_code`` so the host can raise the same
 typed error it would have seen locally.
+
+Size note (over 800 lines): socket and direct dispatch share one connection identity,
+write authority and lease owner. Authority, sessions and planning are delegated;
+keeping the remaining handlers here prevents divergent authorization or teardown
+between the two entry points, including canonical declaration review evidence.
 """
 
 from __future__ import annotations
@@ -308,7 +313,7 @@ class LhpNodeServer:
             "protocol": protocol,
             "node_id": self._node_id,
             "device_count": len(contexts),
-            "declarations": _declarations_digest(contexts),
+            "declarations": _declarations_digest((*contexts, *self._canonical_contexts())),
             "capabilities": caps,
             "write_mode": self._authority.mode,
         }
@@ -321,7 +326,15 @@ class LhpNodeServer:
         return {
             "node_id": self._node_id,
             "devices": [_wire_context(context) for context in self._exported_contexts()],
+            "declarations": [_wire_context(raw) for raw in self._canonical_contexts()],
         }
+
+    def _canonical_contexts(self) -> tuple[HardwareContext, ...]:
+        declaration = getattr(self._registry, 'declaration', None)
+        if declaration is None:
+            return ()  # Legacy registries cannot supply raw review evidence.
+        return tuple(raw for context in self._exported_contexts()
+                     if (raw := declaration(context.device_id)) is not None)
 
     async def _handle_read(self, params: Mapping[str, Any]) -> dict[str, Any]:
         device_id = require_str(params, "device_id")

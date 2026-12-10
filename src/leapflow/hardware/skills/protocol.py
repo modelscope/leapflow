@@ -22,6 +22,10 @@ Two-phase execution:
 
 READ-effect skills fold both phases into one call and need no approval. The
 digests that bind an approval to one plan live in ``digest``.
+
+Size note (over 800 lines): these frozen wire values form the shared import boundary
+for independent skill plugins. Keeping plans, outcomes and their geometry values
+together avoids split contract versions; behavior and I/O remain in port adapters.
 """
 
 from __future__ import annotations
@@ -587,6 +591,8 @@ class GraspCandidate:
     retreat_mm: float = 0.0
     grasp_id: str = ""
     object_id: str = ""
+    # A requested operating assumption; only the host's motion review grants consent.
+    measurement_assumption: str = ""
 
     @property
     def pregrasp(self) -> Pose:
@@ -623,6 +629,7 @@ class GraspCandidate:
             "retreat_mm": round(self.retreat_mm or self.approach_mm, 1),
             "score": round(self.score, 3),
             "planner": self.planner,
+            **({"measurement_assumption": self.measurement_assumption} if self.measurement_assumption else {}),
         }
 
     @classmethod
@@ -638,6 +645,7 @@ class GraspCandidate:
             retreat_mm=float(data.get("retreat_mm") or 0.0),
             grasp_id=str(data.get("grasp_id") or ""),
             object_id=str(data.get("object_id") or ""),
+            measurement_assumption=str(data.get("measurement_assumption") or ""),
         )
 
 

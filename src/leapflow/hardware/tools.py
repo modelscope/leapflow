@@ -31,9 +31,12 @@ delegate as the next structural step; the present size is the justified interim.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import math
 import time
+from dataclasses import replace
 from typing import Any, Mapping, Sequence
 
 from leapflow.hardware.audit import HardwareAuditLog
@@ -280,6 +283,15 @@ class HardwareTools:
         demotions = self._demotions(device_id)
         if demotions:
             payload["admission_notes"] = [note.to_dict() for note in demotions]
+        preview = getattr(self._registry, 'review_preview', lambda _: None)(device_id)
+        if preview is not None:
+            from leapflow.hardware.attestation import declaration_digest, declaration_payload
+            canonical = self._registry.declaration(device_id)
+            payload['pending_declaration_review'] = {'authorizing': False,
+                'declaration_digest': declaration_digest(canonical), 'declaration': declaration_payload(canonical),
+                'detail': 'An otherwise feasible exact command can review this declaration in the normal approval prompt.'}
+        elif any(note.rule == 'V7' for note in demotions):
+            payload['declaration_review_available'] = False
         return payload
 
     def _prior_experience(self, context: HardwareContext) -> dict[str, Any]:
@@ -548,6 +560,9 @@ class HardwareTools:
                 result["interaction_request"] = no_gate_interaction(device_id)
             return result
 
+        refusal = await self._confirm_review(feasibility.descriptor)
+        if refusal is not None:
+            return refusal
         with execution_authorization(self._authorization(feasibility.descriptor)):
             return await self._execute_batch_write(feasibility)
 
@@ -568,6 +583,12 @@ class HardwareTools:
         context = self._registry.context(device_id)
         if context is None:
             return BatchFeasibilityResult(ok=False, error=self._unknown_device(device_id))
+        review = False
+        if any((ch := context.channel(str(cmd.get('channel_id') or ''))) is not None
+               and not ch.is_writable for cmd in commands):
+            preview = getattr(self._registry, 'review_preview', lambda _: None)(device_id)
+            if preview is not None:
+                context, review = preview, True
 
         if self._requires_describe(device_id):
             return BatchFeasibilityResult(
@@ -737,6 +758,8 @@ class HardwareTools:
             },
         )
 
+        if review:
+            descriptor = _declaration_review(descriptor, self._registry, device_id)
         return BatchFeasibilityResult(
             ok=True,
             context=context,
@@ -760,6 +783,13 @@ class HardwareTools:
 
         try:
             async with self._registry.device_io(device_id):
+                checked = await self._check_batch_feasibility({'device_id': device_id,
+                    'commands': [{'channel_id': ch.channel_id, 'value': v} for ch, v in resolved],
+                    'verify': feasibility.verify, 'source': feasibility.source})
+                refusal = await self._recheck_refusal(feasibility, checked)
+                if refusal is not None:
+                    return refusal
+                context = checked.context
                 transport = await self._registry.transport(device_id)
                 if isinstance(transport, BatchTransport):
                     command_tuples = tuple((ch.channel_id, v) for ch, v in resolved)
@@ -1510,6 +1540,9 @@ class HardwareTools:
                 result["interaction_request"] = no_gate_interaction(feasibility.context.device_id)
             return result
 
+        refusal = await self._confirm_review(feasibility.descriptor)
+        if refusal is not None:
+            return refusal
         with execution_authorization(self._authorization(feasibility.descriptor)):
             return await self._execute_single_write(feasibility)
 
@@ -1542,10 +1575,13 @@ class HardwareTools:
         # Writability is checked before the effect class, because a channel demoted
         # by an admission rule is the *root* cause and naming anything else sends the
         # reader looking in the wrong place.
+        review = False
         if not channel.is_writable:
-            return WriteFeasibilityResult(
-                ok=False, error=self._not_writable(device_id, channel_id)
-            )
+            preview = getattr(self._registry, 'review_preview', lambda _: None)(device_id)
+            candidate = preview.channel(channel_id) if preview is not None else None
+            if candidate is None or not candidate.is_writable:
+                return WriteFeasibilityResult(ok=False, error=self._not_writable(device_id, channel_id))
+            context, channel, review = preview, candidate, True
 
         if channel.effect != expected_effect:
             return WriteFeasibilityResult(
@@ -1644,6 +1680,8 @@ class HardwareTools:
             },
         )
 
+        if review:
+            descriptor = _declaration_review(descriptor, self._registry, device_id)
         return WriteFeasibilityResult(
             ok=True,
             context=context,
@@ -1672,6 +1710,12 @@ class HardwareTools:
 
         try:
             async with self._registry.device_io(device_id):
+                checked = await self._check_write_feasibility(_tool_for_effect(channel.effect),
+                    {'device_id': device_id, 'channel_id': channel_id, 'value': value, 'conditions': conditions})
+                refusal = await self._recheck_refusal(feasibility, checked)
+                if refusal is not None:
+                    return refusal
+                context, channel = checked.context, checked.channel
                 transport = await self._registry.transport(device_id)
                 outcome = await transport.write(channel_id, value)
         except TransportError as exc:
@@ -1757,6 +1801,51 @@ class HardwareTools:
                 verdict = self._write_verifier.defer_or_refuse(context, expectation)
             result["verification"] = verdict.to_dict()
         return result
+
+    async def _confirm_review(self, descriptor: ActionDescriptor) -> dict[str, Any] | None:
+        """The governor requires real user consent before this ledger commit."""
+        review = descriptor.metadata.get('declaration_review')
+        if not review:
+            return None
+        device_id, digest = review['device_id'], review['declaration_digest']
+        if descriptor.metadata.get('approval_binding', {}).get('action_digest') != _command_identity(descriptor):
+            return self._refusal(device_id, '', 'approval_stale', 'Exact command changed during review; nothing was confirmed or commanded.')
+        try:
+            if not await self._registry.declaration_is_current(device_id, digest):
+                return self._refusal(device_id, '', 'declaration_review_stale', 'Declaration changed during review; no write occurred. Describe and review again.')
+            self._registry.confirm_declaration(device_id, digest,
+                verifier='user:' + (self._session_identity() or descriptor.action_id))
+        except Exception:  # noqa: BLE001 - failed confirmation never authorizes a physical write
+            logger.warning('Declaration confirmation failed for %s', device_id, exc_info=True)
+            return self._refusal(device_id, '', 'declaration_confirmation_failed', 'Human review could not be persisted or re-admitted; nothing was commanded.')
+        return None
+
+    async def _recheck_refusal(self, approved: Any, checked: Any) -> dict[str, Any] | None:
+        """Full live feasibility after approval; an old preview is never authority."""
+        review = approved.descriptor.metadata.get('declaration_review')
+        if review:
+            if approved.descriptor.metadata.get('approval_binding', {}).get('action_digest') != _command_identity(approved.descriptor):
+                return self._refusal(review['device_id'], '', 'approval_stale', 'Exact command changed after approval; no command was sent.')
+            try:
+                current = await self._registry.declaration_is_current(
+                    review['device_id'], review['declaration_digest'])
+            except Exception:  # noqa: BLE001 - unavailable source cannot authorize a reviewed write
+                logger.warning('Pre-write declaration check failed', exc_info=True)
+                current = False
+            if not current:
+                return self._refusal(review['device_id'], '', 'declaration_review_stale',
+                    'Declaration changed or is unavailable before write; no command was sent. Describe and review again.')
+        if not checked.ok:
+            return checked.error
+        if checked.interlocks_failed:
+            channel = checked.channel if isinstance(checked, WriteFeasibilityResult) else checked.resolved[0][0]
+            return self._not_ready(checked.context, channel, checked.interlocks_failed)
+        if (_command_identity(approved.descriptor) != _command_identity(checked.descriptor)
+                or replace(approved.context, provenance=checked.context.provenance) != checked.context
+                or checked.descriptor.metadata.get('declaration_review')
+                or (isinstance(checked, WriteFeasibilityResult) and not checked.in_envelope)):
+            return self._refusal(checked.context.device_id, '', 'approval_stale', 'Exact action or admission changed after approval; no command was sent.')
+        return None
 
     def _learn_from_write(
         self,
@@ -2338,6 +2427,32 @@ def _write_result(device_id: str, channel: Channel, outcome: WriteOutcome) -> di
     return payload
 
 
+def _command_identity(descriptor: ActionDescriptor) -> str:
+    meta = descriptor.metadata
+    commands = meta.get('commands') if meta.get('batch') else [
+        {'channel_id': meta.get('channel_id'), 'value': meta.get('value')}]
+    exact = {'kind': descriptor.kind, 'device': meta.get('device_id'),
+             'commands': [{'channel_id': c['channel_id'], 'value': c.get('value')} for c in commands]}
+    return hashlib.sha256(json.dumps(exact, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+
+
+def _declaration_review(descriptor: ActionDescriptor, registry: Any, device_id: str) -> ActionDescriptor:
+    from leapflow.hardware.attestation import declaration_digest, declaration_payload
+    canonical = registry.declaration(device_id)
+    review = {'device_id': device_id, 'declaration_digest': declaration_digest(canonical),
+              'declaration': declaration_payload(canonical)}
+    return replace(descriptor, metadata={**descriptor.metadata, 'human_review': True,
+        'declaration_review': review, 'approval_binding': {
+            'purpose': 'declaration_and_command', 'device_id': device_id,
+            'declaration_digest': review['declaration_digest'], 'action_digest': _command_identity(descriptor)},
+        'task_review': ['Confirm this canonical device declaration and the exact command(s) together. '
+                        'This is not calibration, firmware certification or trust promotion.',
+                        json.dumps(review, sort_keys=True),
+                        json.dumps(descriptor.metadata.get('commands') or {
+                            'channel_id': descriptor.metadata.get('channel_id'),
+                            'value': descriptor.metadata.get('value')}, sort_keys=True)]})
+
+
 def _preview_result(
     device_id: str,
     channel: Channel,
@@ -2373,6 +2488,8 @@ def _preview_result(
             "effect": channel.effect,
             "reversible": channel.envelope.reversible,
             "requires_approval": True,
+            **({'pending_declaration_review': descriptor.metadata['declaration_review']}
+               if descriptor.metadata.get('declaration_review') else {}),
             "value_in_envelope": in_envelope,
             "interlocks_satisfied": not interlocks_failed,
             "interlocks_failed": list(interlocks_failed),
@@ -2415,6 +2532,8 @@ def _batch_preview_result(feasibility: BatchFeasibilityResult) -> dict[str, Any]
             "summary": descriptor.summary,
             "detail": descriptor.detail,
             "resource": descriptor.resource,
+            **({'pending_declaration_review': descriptor.metadata['declaration_review']}
+               if descriptor.metadata.get('declaration_review') else {}),
             "batch_size": len(feasibility.resolved),
             "commands": list(feasibility.channel_summaries),
             "any_irreversible": feasibility.any_irreversible,

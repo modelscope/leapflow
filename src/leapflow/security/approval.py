@@ -142,13 +142,14 @@ class SessionAwareGate:
         session_id = request.action.session_id if request.action is not None else ""
         # A daemon shares this wrapper across clients. Anonymous legacy callers
         # retain their local bypass, but it cannot authorize a named session.
-        if (session_id in self._session_bypasses if session_id else self._bypass_all):
+        human_review = bool(request.action and request.action.metadata.get("human_review"))
+        if not human_review and (session_id in self._session_bypasses if session_id else self._bypass_all):
             self._log_decision(request, ApprovalDecision.ALLOW, auto=True)
             return ApprovalDecision.ALLOW
 
         grant_key = f"{session_id}:{request.grant_key}" if session_id else request.grant_key
         orchestrator_owned = request.metadata.get("grant_owner") == "orchestrator"
-        if not orchestrator_owned and grant_key in self._approved_categories:
+        if not human_review and not orchestrator_owned and grant_key in self._approved_categories:
             self._log_decision(request, ApprovalDecision.ALLOW, auto=True)
             return ApprovalDecision.ALLOW
 

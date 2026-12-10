@@ -308,7 +308,8 @@ class ScenePort(Protocol):
         """A remembered object; raises ``target_not_found`` when unknown or aged out."""
         ...
 
-    async def relocate(self, obj: LocatedObject, *, commit: bool = True) -> LocatedObject:
+    async def relocate(self, obj: LocatedObject, *, commit: bool = True,
+                       camera: str | None = None) -> LocatedObject:
         """Measure *obj* again only where its approved geometry projects.
 
         This never grounds by label or selects another candidate; it raises when

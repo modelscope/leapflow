@@ -318,7 +318,7 @@ async def test_top_down_offers_nothing_wider_than_the_gripper() -> None:
     assert fit["measured_width_mm"] == 68.0
     assert fit["max_object_width_mm"] == 66.0
     assert fit["available_slack_mm"] == 2.0
-    assert "camera.wrist" in refusal.value.message
+    assert "declared gripper limits" in refusal.value.message
 
 
 async def test_top_down_tuning_comes_from_the_declaration() -> None:
@@ -732,6 +732,7 @@ async def test_locate_then_propose_shares_one_scene_across_runs(tmp_path: Path) 
     assert proposed.ok, proposed
     (grasp,) = proposed.result["grasps"]
     assert grasp["grasp_id"] == "g1" and grasp["object_id"] == "o1"
+    assert grasp.get('measurement_assumption', '') == ''
     assert proposed.result["planner"] == TOP_DOWN
     assert proposed.evidence["grasps"]["proposed"] == 2
     assert registry.devices[CAMERA_ID].captures == 1  # propose recalled o1
@@ -741,6 +742,10 @@ async def test_grasp_response_budget_uses_exact_outcome_without_consuming_handle
     registry = _calibrated(tmp_path, CUP)
     runtime = _runtime(tmp_path, registry, PERCEPTION_WORKCELL_YAML, skills=scene_skills())
     assert (await _read(runtime, "perceive.locate", {"queries": ["cup"]})).ok
+    # Hold only the native scene clock fixed so exact response sizes are comparable.
+    memory = runtime._scenes[WORKCELL_ID]
+    now = memory._clock()
+    memory._clock = lambda: now
     first = await _read(runtime, "grasp.propose", {"object": "o1", "top_k": 1})
     assert first.ok
     size = len(encoded({"outcome": first.to_dict()}).encode("utf-8"))
@@ -764,7 +769,11 @@ async def test_propose_refuses_a_forgotten_id_and_an_ungraspable_object(tmp_path
     assert unknown.failure_code == FAILURE_TARGET_NOT_FOUND
     assert (await _read(runtime, "perceive.locate", {"queries": ["tray"]})).ok
     refused = await _read(runtime, "grasp.propose", {"object": "o1"})
-    assert refused.failure_code == FAILURE_GRASP_INFEASIBLE
+    assert refused.failure_code == 'observation_insufficient'
+    assert refused.result['geometry_failure_code'] == FAILURE_GRASP_INFEASIBLE
+    assert refused.result['observation']['extent_is_lower_bound'] is False
+    assert refused.result['observation']['position_bound_mm'] is None
+    assert refused.result['next'][0]['skill'] == 'perceive.remeasure'
     assert refused.result["fit"]["measured_width_mm"] > refused.result["fit"]["max_object_width_mm"]
     assert "gripper opening needs" in refused.message
 

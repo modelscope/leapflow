@@ -109,7 +109,10 @@ class ApprovalOrchestrator:
         risk = self._risk.assess(action)
         policy = self._policy.evaluate(action, risk)
         frozen_review = bool(action.metadata.get("frozen_change_review") and action.metadata.get("approval_binding"))
-        if policy.verdict == PolicyVerdict.ALLOW and not frozen_review:
+        human_review = bool(action.metadata.get("human_review"))
+        if human_review and not action.metadata.get("approval_binding"):
+            return await asyncio.to_thread(self._denied, action, risk, actor="policy", reason="human review requires exact binding")
+        if policy.verdict == PolicyVerdict.ALLOW and not (frozen_review or human_review):
             self._denial_breaker.record_approval()
             return await asyncio.to_thread(self._approved, action, risk, actor="policy", reason=policy.reason)
         if policy.verdict == PolicyVerdict.DENY:
@@ -128,12 +131,13 @@ class ApprovalOrchestrator:
             if existing.decision.startswith("deny"):
                 self._denial_breaker.record_denial()
                 return await asyncio.to_thread(self._denied, action, risk, actor="grant", reason=existing.reason)
-            self._denial_breaker.record_approval()
-            return await asyncio.to_thread(self._approved, action, risk, actor="grant", scope=existing.scope, reason=existing.reason)
+            if not human_review:
+                self._denial_breaker.record_approval()
+                return await asyncio.to_thread(self._approved, action, risk, actor="grant", scope=existing.scope, reason=existing.reason)
 
         # Model-service consent is an explicit human choice, not a Guardian exemption.
         model_consent = action.metadata.get("platform") == "model_services" and action.metadata.get("approval_binding")
-        explicit_binding = action.metadata.get("approval_binding") if model_consent or frozen_review else None
+        explicit_binding = action.metadata.get("approval_binding") if model_consent or frozen_review or human_review else None
         revision = (await asyncio.to_thread(self._grants.revision, explicit_binding)
                     if explicit_binding and isinstance(self._grants, RevocableApprovalGrantStore) else None)
         guardian_result = None if explicit_binding else await self._try_guardian(action, risk)
@@ -147,13 +151,13 @@ class ApprovalOrchestrator:
             metadata={
                 "action": action.to_dict(),
                 "risk": risk.to_dict(),
-                "allow_permanent": policy.allow_permanent and not (frozen_review or action.metadata.get("media_learning_scope")),
+                "allow_permanent": policy.allow_permanent and not (frozen_review or human_review or action.metadata.get("media_learning_scope")),
                 "grant_owner": "orchestrator",
             },
             action=action,
             risk=risk,
-            choices=("allow_once", "deny", "show_details") if frozen_review or action.metadata.get("media_learning_scope") else self._choices(policy.allow_permanent, action.kind),
-            default_choice="deny" if risk.level in {RiskLevel.HIGH, RiskLevel.CRITICAL} else "allow_once",
+            choices=("allow_once", "deny", "show_details") if frozen_review or human_review or action.metadata.get("media_learning_scope") else self._choices(policy.allow_permanent, action.kind),
+            default_choice="deny" if human_review or risk.level in {RiskLevel.HIGH, RiskLevel.CRITICAL} else "allow_once",
             display={
                 "title": self._title(risk),
                 "summary": action.summary,
@@ -166,6 +170,8 @@ class ApprovalOrchestrator:
 
         with exclude_approval_wait():
             decision = await self._gate.request_approval(request)
+        if human_review and decision.value not in request.choices:
+            decision = ApprovalDecision.DENY
         if decision == ApprovalDecision.ALLOW_ALWAYS and not policy.allow_permanent:
             decision = ApprovalDecision.DENY
         if decision in {
@@ -180,6 +186,8 @@ class ApprovalOrchestrator:
             # including continuation; it never grants unknown future changes.
             if frozen_review or action.metadata.get("media_learning_scope"):
                 scope = ApprovalScope.SESSION.value
+            if human_review:
+                scope = ApprovalScope.ONCE.value
             if scope == ApprovalScope.SESSION.value and not action.session_id:
                 # Session consent must be keyed to the session that granted it. An
                 # action that names no session cannot carry it, so honor it once

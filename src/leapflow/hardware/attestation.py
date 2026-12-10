@@ -37,6 +37,7 @@ from typing import Any, Mapping
 import yaml
 
 from leapflow.hardware.context import HardwareContext, epoch_seconds
+from leapflow.utils.file_lock import lock_fd, unlock_fd
 
 logger = logging.getLogger(__name__)
 
@@ -195,18 +196,28 @@ def store_verification(
         raise ValueError("a confirmation must name the person who made it")
     if not digest:
         raise ValueError("a confirmation must carry the digest of what was reviewed")
-    entries = read_verified(verified_path)
     entry = {
         "verifier": verifier,
         "declaration_digest": digest,
         "verified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-    entries[device_id] = entry
     target = Path(str(verified_path)).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True)
-    pending = target.with_name(target.name + ".tmp")
-    pending.write_text(yaml.dump(entries, default_flow_style=False, sort_keys=True), encoding="utf-8")
-    os.replace(pending, target)
+    with target.with_name(target.name + '.lock').open('a+b') as lock:
+        lock_fd(lock)
+        try:
+            entries = yaml.safe_load(target.read_text(encoding='utf-8')) if target.exists() else {}
+            if not isinstance(entries, dict):
+                raise ValueError('confirmation ledger is malformed; refusing to overwrite it')
+            entries[device_id] = entry
+            pending = target.with_name(target.name + ".tmp")
+            with pending.open('w', encoding='utf-8') as output:
+                output.write(yaml.dump(entries, default_flow_style=False, sort_keys=True))
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(pending, target)
+        finally:
+            unlock_fd(lock)
     logger.info("Recorded %r as verifier of device %r (digest=%s)", verifier, device_id, digest[:12])
     return entry
 

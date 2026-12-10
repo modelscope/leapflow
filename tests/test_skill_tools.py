@@ -1095,3 +1095,42 @@ async def test_tampered_plan_never_produces_verified_lineage(tmp_path, rigs):
         result = await rig.service.hw_skill_run(**MOVE, consultation_refs=[{"call_id": "a", "disposition": "adopted"}])
     assert result["failure_code"] == FAILURE_PLAN_UNVERIFIED
     assert not capture.plans and not rig.sim.batches
+
+
+async def test_measurement_assumption_rides_exact_motion_review_and_denial_moves_nothing(tmp_path, rigs):
+    from leapflow.hardware.skills.builtin.scene import skills as scene_skills
+    from leapflow.security.approval import ApprovalDecision, SessionAwareGate
+    from leapflow.security.orchestrator import ApprovalOrchestrator
+    from leapflow.security.policy import ApprovalPolicyEngine
+    from tests._harness.hardware_stubs import ScriptedHuman
+    from tests._harness.skill_stubs import PERCEPTION_WORKCELL_YAML
+    from tests.test_perception import CUP, _calibrated
+    cell = {**PERCEPTION_WORKCELL_YAML, 'grasp': {'open_margin_mm': 25.}}
+    human = ScriptedHuman(ApprovalDecision.DENY)
+    gate = ApprovalOrchestrator(SessionAwareGate(human), risk_classifier=HardwareRiskClassifier(None),
+                                policy=ApprovalPolicyEngine(bypass=True))
+    rig = rigs(tmp_path, cell=cell, devices=_calibrated(tmp_path / 'devices', CUP).devices,
+               node_skills=(*scene_skills(), *sequence_skills()), gate=gate)
+    rig.nodes[0].registry.calibrate_perception()
+    located = await rig.service.hw_skill_run(workcell=WORKCELL_ID, skill='perceive.locate', args={'queries': ['cup']})
+    assert located['ok'], located
+    proposed = await rig.service.hw_skill_run(workcell=WORKCELL_ID, skill='grasp.propose',
+        args={'object': 'o1', 'accept_measurement': 'camera', 'top_k': 1})
+    assert proposed['ok'], proposed
+    candidate = proposed['result']['grasps'][0]
+    assert candidate['measurement_assumption'] == 'camera'
+    request = {'workcell': WORKCELL_ID, 'skill': SEQUENCE,
+               'args': {'steps': [{'op': 'move', 'ref': 'grasp:g1.pregrasp'}]}}
+    preview = await rig.service.hw_skill_run(**request, dry_run=True)
+    assert preview['ok'] and not human.prompts, preview
+    assert preview['measurement_review'] and preview['task_review']
+    plan = preview['plan']
+    assert plan['basis']['grasps']['g1']['measurement_assumption'] == 'camera'
+    result = await rig.service.hw_skill_run(**{**request, 'args': plan['args']}, approved_plan=plan)
+    assert result['failure_code'] == FAILURE_APPROVAL_DENIED, result
+    assert not rig.sim.batches and len(human.prompts) == 1
+    prompt = human.prompts[0]
+    assert prompt.action.metadata['approval_binding'] == {
+        'purpose': 'measurement_assumption', 'target': QUALIFIED, 'plan_digest': plan['digest']}
+    assert 'unknown precision' in ' '.join(prompt.display['task_review'])
+    assert prompt.choices == ('allow_once', 'deny', 'show_details')

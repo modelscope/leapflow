@@ -326,7 +326,9 @@ async def test_auto_locate_fuses_unique_geometry_but_not_ambiguous_instances(tmp
                          'camera.other': {'parent': 'base', 'procedure': 'other.handeye'}})
     scene = accurate(_scene(registry, spec=spec), 'camera', 'camera.other')
     (obj,) = await scene.locate(['cup'], camera='auto')
-    assert len(scene.observation(obj)['views']) == 2
+    report = scene.observation(obj)
+    assert len(report['views']) == 1 and len(report['corroboration']) == 1
+    assert report['views'][0]['camera'] == obj.camera
     assert not scene.observation(obj)['conflict']
     locator = registry.devices[spec.model('locator')]
     infer = locator.infer
@@ -418,7 +420,7 @@ async def test_production_grasp_publication_keeps_observation_and_reach_separate
         result = await propose(ctx, plan)
         assert result.ok and result.result['grasps']
         assert result.result['reach']['verified']
-        assert bool(result.result['observation']) == (case != 'legacy')
+        assert result.result['observation']  # Raw evidence remains visible on legacy cells too.
 
 
 def test_optional_view_planner_discovery_preserves_builtin_and_loads_plugin(monkeypatch):
@@ -428,3 +430,136 @@ def test_optional_view_planner_discovery_preserves_builtin_and_loads_plugin(monk
                SimpleNamespace(name='ring', value='override:planner', load=lambda: None)]
     monkeypatch.setattr(metadata, 'entry_points', lambda **kw: entries)
     assert discover_view_planners() == {'ring': RingViewPlanner, 'custom': RingViewPlanner}
+
+
+@pytest.mark.parametrize('case,lower', [('unknown', None), ('clipped', True), ('supported', False)])
+def test_extent_lower_bound_needs_positive_evidence(case, lower):
+    view = ViewEvidence('camera', 'live', 'visible', support=1.)
+    if case == 'clipped':
+        view = replace(view, truncated=True)
+    elif case == 'supported':
+        view = replace(view, extent_supported=True, error_mm=.2)
+    report = ObservationReport('o1', (view,)).to_dict(ObservationSettings())
+    assert report['extent_is_lower_bound'] is lower
+    if case == 'unknown':
+        assert report['precision'] == 'unknown' and report['position_bound_mm'] is None
+        assert report['purpose']['localization'] and not report['purpose']['dimensions']
+
+
+@pytest.mark.parametrize('problem', ['', 'clipped', 'holes', 'occluded', 'boundary', 'calibration',
+                                      'known_error', 'translation', 'negative', 'nonfinite', 'rotation_wrap',
+                                      'version', 'conflict', 'camera', 'point'])
+async def test_source_assumption_relaxes_only_unknown_precision(problem):
+    from leapflow.hardware.skills.protocol import GraspCandidate
+    obj = _object()
+    candidate = replace((await _PLANNER.candidates(obj, table=_TABLE, current=_HOME))[0],
+                        measurement_assumption=obj.camera)
+    candidate = GraspCandidate.from_mapping(candidate.to_dict())
+    assert candidate.measurement_assumption == obj.camera
+    view = ViewEvidence(obj.camera, 'live', 'visible', support=1., boundary_observed=True,
+                        calibration_status='valid', calibration_version=1.)
+    changes = {'clipped': {'truncated': True}, 'holes': {'missing': .01},
+               'occluded': {'nearer': .01}, 'boundary': {'boundary_observed': False},
+               'calibration': {'calibration_status': 'dependency_superseded'},
+               'known_error': {'error_mm': 100., 'extent_supported': True},
+               'translation': {'translation_error_mm': 100.},
+               'negative': {'translation_error_mm': -100.},
+               'nonfinite': {'rotation_error_deg': float('nan')},
+               'rotation_wrap': {'rotation_error_deg': 720.},
+               'version': {'calibration_version': float('nan')}}
+    view = replace(view, **changes.get(problem, {}))
+    if problem == 'camera':
+        candidate = replace(candidate, measurement_assumption='camera.other')
+    if problem == 'point':
+        obj = replace(obj, geometry='point')
+    report = ObservationReport(obj.object_id, (view,), conflict=problem == 'conflict')
+    observed = report.for_grasp(obj, candidate, ObservationSettings())
+    assert observed['assumption_usable'] is (problem == '')
+    assert not observed['sufficient']
+    assert view.error_mm is None or problem == 'known_error'
+    corroborated = replace(report, views=(view, replace(view, camera='camera.other', error_mm=.01,
+                                                       extent_supported=True)))
+    assert corroborated.for_grasp(obj, candidate, ObservationSettings())['position_bound_mm'] == observed['position_bound_mm']
+
+
+async def test_explicit_remeasure_preserves_identity_and_has_no_source_fallback(tmp_path):
+    from leapflow.hardware.skills.builtin.scene import Remeasure
+    registry = _calibrated(tmp_path, CUP)
+    scene = _scene(registry)
+    (obj,) = await scene.locate(['cup'])
+    (grasp, _) = scene.remember_grasps(obj, await _PLANNER.candidates(obj, table=_TABLE, current=_HOME))
+    locator = registry.devices[scene._spec.model('locator')]
+    requests = len(locator.requests)
+    skill, ctx = Remeasure(), SimpleNamespace(scene=scene)
+    plan = await skill.plan(ctx, {'object': obj.object_id, 'camera': obj.camera})
+    result = await skill.execute(ctx, plan)
+    assert result.ok and result.side_effect_state == SIDE_EFFECT_NONE
+    assert result.result['object']['object_id'] == obj.object_id
+    assert result.result['object']['source'] == obj.source
+    assert len(locator.requests) == requests
+    with pytest.raises(SkillError):
+        scene.grasp(grasp.grasp_id)
+    captures = registry.devices[CAMERA_ID].captures
+    with pytest.raises(SkillError):
+        await skill.execute(ctx, replace(plan, args={**plan.args, 'camera': 'camera.absent'}))
+    assert registry.devices[CAMERA_ID].captures == captures
+    scene._memory._clock.now += scene._settings.memory_ttl_s + .01
+    with pytest.raises(SkillError):
+        await skill.execute(ctx, plan)
+    assert registry.devices[CAMERA_ID].captures == captures
+
+
+async def test_dimensional_fit_isolated_from_other_camera_cloud(tmp_path):
+    registry = _calibrated(tmp_path, CUP)
+    registry.devices['second'] = SimRgbdCamera((replace(CUP, width=CUP.width+8.),))
+    version = registry.calibrate('other.handeye', pose=CAMERA_POSE, parameters={'target_mount': IDENTITY_MATRIX})
+    registry.calibrate('camera.other.verify', parameters={
+        'training_disjoint': True, 'p95_mm': .5, 'depends_on': {'camera.other': version}})
+    spec = _spec(roles={**PERCEPTION_WORKCELL_YAML['roles'], 'camera.other': 'second'},
+                 frames={**PERCEPTION_WORKCELL_YAML['frames'],
+                         'camera.other': {'parent': 'base', 'procedure': 'other.handeye'}})
+    scene = accurate(_scene(registry, spec=spec), 'camera', 'camera.other')
+    (obj,) = await scene.locate(['cup'])
+    primary, other = await scene.capture(), await scene.capture('camera.other')
+    baseline = await scene._observations.measure(obj, (primary,), latest=(primary,), camera='camera')
+    fitted = await scene._observations.measure(baseline, (primary, other), latest=(primary, other), camera='camera')
+    assert fitted.camera == 'camera'
+    assert fitted.width == pytest.approx(baseline.width, abs=.1)
+    report = scene.observation(fitted)
+    assert {v['camera'] for v in report['views']} == {'camera'}
+    assert {v['camera'] for v in report['corroboration']} == {'camera.other'}
+
+
+@pytest.mark.parametrize('certified', [False, True])
+async def test_native_oversize_refusal_is_source_aware_without_resizing(tmp_path, certified):
+    from leapflow.hardware.skills.builtin._grasp_planning import _candidates
+    scene = _scene(_calibrated(tmp_path, CUP))
+    (obj,) = await scene.locate(['cup'])
+    obj = replace(obj, width=100., length=120.)
+    scene._memory.update(obj, scene._basis)
+    scene._observations.record(obj, full_report(obj).views if certified else ())
+    ctx = SimpleNamespace(scene=scene, grasp_planner=_PLANNER)
+    with pytest.raises(SkillError) as error:
+        await _candidates(ctx, SkillPlan('grasp.propose', {}, 'propose'), obj, _TABLE, ArmState(_HOME, _HOME, {}))
+    assert error.value.failure_code == ('grasp_infeasible' if certified else 'observation_insufficient')
+    assert scene.object(obj.object_id).width == 100.
+    assert error.value.result['fit']['max_width_mm'] == _PLANNER._max_width
+
+
+def test_supported_extent_can_have_unknown_precision_without_being_a_lower_bound():
+    report = ObservationReport('o1', (ViewEvidence('camera', 'c1', 'visible', support=1.,
+                               boundary_observed=True),)).to_dict(ObservationSettings())
+    assert report['extent_is_lower_bound'] is False
+    assert report['precision'] == 'unknown' and report['position_bound_mm'] is None
+
+
+async def test_native_configuration_refusal_is_not_reclassified_as_uncertain_geometry():
+    from unittest.mock import AsyncMock
+    from leapflow.hardware.skills.builtin._grasp_planning import _candidates
+    error = SkillError('grasp_infeasible', 'insufficient configured margin',
+                       result={'fit': {'cause': 'opening_margin'}})
+    ctx = SimpleNamespace(grasp_planner=SimpleNamespace(candidates=AsyncMock(side_effect=error)))
+    with pytest.raises(SkillError) as caught:
+        await _candidates(ctx, SkillPlan('grasp.propose', {}, 'propose'), _object(), _TABLE,
+                          ArmState(_HOME, _HOME, {}))
+    assert caught.value is error

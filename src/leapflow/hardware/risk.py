@@ -82,6 +82,8 @@ class HardwareRiskClassifier:
         device_id = str(metadata.get("device_id") or "")
         channel_id = str(metadata.get("channel_id") or "")
         context = self._registry.context(device_id) if self._registry is not None else None
+        if context is not None and action.metadata.get("human_review"):
+            context = self._review_preview(action, context)
         channel = context.channel(channel_id) if context is not None else None
 
         if context is None or channel is None:
@@ -152,6 +154,23 @@ class HardwareRiskClassifier:
         # is sought, in HardwareTools, which can say how long to wait.
 
         return self._tier_for(channel.effect, envelope, device_id, channel_id)
+
+    def _review_preview(self, action: ActionDescriptor, context: Any) -> Any:
+        """Assess a digest-bound V7 review without granting write authority."""
+        from leapflow.hardware.attestation import declaration_digest, declaration_payload
+
+        binding = action.metadata.get("approval_binding") or {}
+        review = action.metadata.get("declaration_review") or {}
+        device_id = context.device_id
+        canonical = self._registry.declaration(device_id)
+        if (binding.get("purpose") != "declaration_and_command"
+                or binding.get("device_id") != device_id or review.get("device_id") != device_id
+                or canonical is None or not binding.get("action_digest")
+                or binding.get("declaration_digest") != declaration_digest(canonical)
+                or review.get("declaration_digest") != binding.get("declaration_digest")
+                or review.get("declaration") != declaration_payload(canonical)):
+            return context
+        return self._registry.review_preview(device_id) or context
 
     def _tier_for(
         self, effect: str, envelope: Envelope, device_id: str, channel_id: str

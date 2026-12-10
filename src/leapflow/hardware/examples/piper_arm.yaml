@@ -564,10 +564,12 @@ channels:
     description: >-
       Control mode the firmware reports: "standby", "can" or "teach" (other
       modes read as "other(0xNN)"). Host commands are only accepted in "can".
-      Teach mode is entered only by the physical button (p22-23), never by a
-      host write, and its indicator is a separate LED with three states: dark
-      (idle), steady green (recording) and 500 ms blink (replaying, capped at
-      3 minutes). Host control resumes only from a dark LED via standby.
+      A governed arm.enable=true performs the bounded software transition to CAN
+      and confirms stable controller feedback, even when motor enable flags are
+      already true. Teach indicators alone do not establish that software control
+      is impossible. Only after piper_mode_switch_refused should an operator inspect
+      the reported mode, teach switch, pendant and emergency stop; do not infer
+      a hidden firmware condition from an LED or historical readiness.
 
   - channel_id: "arm.motion"
     direction: "read"

@@ -66,7 +66,8 @@ class SceneObservations:
         supported = nearer = missing = outside = 0
         depth = frame.depth_units()
         scale = frame.depth_scale_m * 1000
-        bound = self.scene._frames.diagnosis(capture.camera).achieved
+        diagnosis = self.scene._frames.diagnosis(capture.camera)
+        bound = diagnosis.achieved
         # Unknown angular calibration accuracy cannot establish a metric bound.
         error = None if bound is None or bound.rotation_deg is None else bound.translation_mm
         camera_settings = self.scene._spec.observation.get('cameras', {}).get(capture.camera, {})
@@ -105,10 +106,17 @@ class SceneObservations:
             error += max_range / min(frame.intrinsics.fx, frame.intrinsics.fy) + depth_error
         state = 'visible' if supported/count >= settings.min_support else (
             'occluded' if nearer else 'out_of_view' if outside == count else 'no_depth' if missing else 'moved_or_gone')
-        extent = (state == 'visible' and not nearer and not outside and error is not None
-                  and self._boundary(obj, capture, error, side))
+        boundary = (state == 'visible' and not nearer and not outside
+                    and self._boundary(obj, capture, error if error is not None else depth_error, side))
+        extent = boundary and error is not None
         return ViewEvidence(capture.camera, capture.capture_id, state, supported/count,
-                            outside > 0, nearer/count, missing/count, error, extent_supported=extent)
+                            outside > 0, nearer/count, missing/count, error, extent_supported=extent,
+                            boundary_observed=boundary, calibration_status=diagnosis.status.value,
+                            calibration_version=diagnosis.version,
+                            translation_error_mm=None if bound is None else bound.translation_mm,
+                            rotation_error_deg=None if bound is None else bound.rotation_deg,
+                            depth_error_mm=depth_error,
+                            pixel_error_mm=max_range / min(frame.intrinsics.fx, frame.intrinsics.fy))
 
     def _boundary(self, obj: LocatedObject, capture: SceneCapture, error: float, side: int) -> bool:
         """Require measured background outside all four edges; projection alone is insufficient.
@@ -182,12 +190,13 @@ class SceneObservations:
         self.scene._memory.remember_observation(obj, report, self.scene._basis)
         self.scene._note('observation', report.to_dict(self.settings))
 
-    async def relocate(self, obj: LocatedObject, *, commit: bool = True) -> LocatedObject:
+    async def relocate(self, obj: LocatedObject, *, commit: bool = True,
+                       camera: str | None = None) -> LocatedObject:
         """Remeasure without grounding; read-only confirmation never refreshes memory."""
         from leapflow.hardware.skills.perception import lift_detection, reproject
         from leapflow.hardware.skills.scene_fusion import presence
         scene = self.scene
-        roles = tuple(dict.fromkeys((obj.camera, *self.roles())))
+        roles = (camera,) if camera is not None else tuple(dict.fromkeys((obj.camera, *self.roles())))
         attempts = []
         for role in roles:
             try:
@@ -219,7 +228,7 @@ class SceneObservations:
             if self.settings.enabled and math.dist(moved.center, obj.center) > self.settings.disagreement_mm:
                 continue
             if commit:
-                scene._memory.update(moved, scene._basis)
+                scene._memory.update(moved, scene._basis, invalidate_grasps=True)
                 # Earlier views describe the old geometry; never certify the new fit
                 # with evidence measured against a different extent.
                 self.record(moved, (await self.evidence(moved, capture),), attempts=attempts)
@@ -235,7 +244,8 @@ class SceneObservations:
                                  'next': ['perceive.survey', 'perceive.snapshot with_cameras=[all]']})
 
     async def measure(self, obj: LocatedObject, captures: Sequence[SceneCapture], *,
-                      latest: Sequence[SceneCapture] | None = None) -> LocatedObject:
+                      latest: Sequence[SceneCapture] | None = None,
+                      camera: str | None = None) -> LocatedObject:
         """Bounded geometric reacquisition and cloud fusion, never label re-grounding.
 
         An expanded footprint may recover a previously clipped edge only within
@@ -248,7 +258,9 @@ class SceneObservations:
         latest = tuple(captures) if latest is None else tuple(latest)
         anchor_ids = {c.capture_id for c in latest}
         newest = max((c.monotonic_at for c in latest), default=0.)
-        captures = tuple(c for c in captures if 0 <= newest-c.monotonic_at <= scene._settings.memory_ttl_s)
+        camera = camera or obj.camera
+        captures = tuple(c for c in captures if c.camera == camera
+                         and 0 <= newest-c.monotonic_at <= scene._settings.memory_ttl_s)
         margin = settings.disagreement_mm
         search = replace(obj, length=obj.length+2*margin, width=obj.width+2*margin)
         neighbours = scene._memory.objects(scene._basis, scene._settings.memory_ttl_s)
@@ -300,7 +312,7 @@ class SceneObservations:
                         conflict=True, attempts=attempts)
             return obj
         fresh = replace(fitted, object_id=obj.object_id, source=obj.source,
-                        camera=obj.camera, geometry=obj.geometry, table_offset_mm=obj.table_offset_mm)
+                        camera=camera, geometry=obj.geometry, table_offset_mm=obj.table_offset_mm)
         scene._memory.update(fresh, scene._basis, invalidate_grasps=True)
         # Historic captures improve the fit, but never authorize an absent live target.
         views = [await self.evidence(fresh, c) for c in latest]
@@ -308,8 +320,8 @@ class SceneObservations:
         return fresh
 
     async def locate(self, queries: Sequence[str], floor: float) -> tuple[LocatedObject, ...]:
-        """Fuse only mutually unique geometric associations; ambiguous objects stay distinct."""
-        from leapflow.hardware.skills.perception import describe, lift_detection, lift_mask, lift_box
+        """Associate unique measurements; keep the measured source's geometry intact."""
+        from leapflow.hardware.skills.perception import lift_detection
         scene = self.scene
         captures, sync = await self.captures(self.roles())
         if not sync.get('within_tolerance', True):
@@ -325,14 +337,7 @@ class SceneObservations:
                     continue
                 try:
                     obj = lift_detection(detection, capture, scene._settings)
-                    mount, table = capture.placement()
-                    box = mask_box(detection.mask) if detection.mask is not None else detection.box
-                    viewed = table_plane(box, capture.frame, mount, table, scene._settings) if box is not None else None
-                    viewed = viewed or table
-                    points = rebased(lift_mask(detection.mask, capture.frame, mount, viewed, scene._settings)
-                              if detection.mask is not None else lift_box(detection.box, capture.frame, mount, viewed, scene._settings)
-                              if detection.box is not None else [], viewed, table)
-                    detected.append((obj, points, await self.evidence(obj, capture)))
+                    detected.append((obj, [], await self.evidence(obj, capture)))
                 except LookupError:
                     continue
                 except ValueError as exc:
@@ -350,12 +355,9 @@ class SceneObservations:
                         conflicted.update((i, len(groups)))
                         groups.append((obj, points, [evidence], {role}))
                         continue
-                    merged = cloud + points
-                    if merged and capture.table is not None:
-                        fitted = describe(merged, capture.table, label=old.label, score=max(old.score, obj.score),
-                                          observed_at=max(old.observed_at, obj.observed_at), top_quantile=scene._settings.top_quantile)
-                        old = replace(fitted, camera=old.camera, geometry=old.geometry, table_offset_mm=old.table_offset_mm)
-                    groups[i] = (old, merged, views + [evidence], cameras | {role})
+                    # Association is corroboration, not permission to concatenate
+                    # unequal-source clouds or change the measured camera's fit.
+                    groups[i] = (old, cloud, views + [evidence], cameras | {role})
                 else:
                     nearby = [i for i, (old, _, _, cameras) in enumerate(groups)
                               if role not in cameras and math.dist(old.center, obj.center) <= self.settings.disagreement_mm]

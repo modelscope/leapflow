@@ -490,6 +490,18 @@ class SkillService:
             review = tuple(guarded.get("review") or ()) if guarded else ()
             if guarded and not context.task_subtask_id:
                 progress["task_subtask_id"] = guarded["task_subtask_id"]
+        basis = as_mapping(plan.get("basis"))
+        grasps = list(as_mapping(basis.get("grasps")).values())
+        if basis.get("grasp"):
+            grasps.append(basis["grasp"])
+        assumptions = tuple(dict.fromkeys(
+            f"Use {g['measurement_assumption']} measurement for object {g.get('object_id', '')} "
+            "as a task-local operating assumption despite unknown precision. This does not certify "
+            "calibration or remove clipping, conflict, freshness, jaw or IK limits."
+            for g in grasps if isinstance(g, Mapping) and g.get("measurement_assumption")))
+        if assumptions:
+            base["measurement_review"] = True
+            review += assumptions
         if review:
             base["task_review"] = list(review)
         if request.dry_run:
@@ -639,7 +651,13 @@ class SkillService:
             plan_digest=str(plan.get("digest") or ""),
             consent=str(base["plan"]["consent"]),
             limits={str(k): float(v) for k, v in as_mapping(plan.get("limits")).items()},
-            metadata={"task_review": list(base["task_review"])} if base.get("task_review") else None,
+            metadata={
+                **({"task_review": list(base["task_review"])} if base.get("task_review") else {}),
+                **({"human_review": True, "approval_binding": {
+                    "purpose": "measurement_assumption", "target": target.qualified,
+                    "plan_digest": str(plan["digest"]),
+                }} if base.get("measurement_review") else {}),
+            },
         )
         decision = await self._governor.evaluate(
             WriteGovernanceRequest(

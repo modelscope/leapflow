@@ -96,12 +96,15 @@ async def test_movement_is_bounded_checked_and_stops_at_first_adequate_view(tmp_
     r = await rig(tmp_path, monkeypatch)
     second = {**r.plan.basis['legs'][0], 'feature': 'declared:two'}
     plan = replace(r.plan, basis={**r.plan.basis, 'legs': [r.plan.basis['legs'][0], second]})
+    sources = []
     async def measure(obj, role, history):
-        if role != 'auto':
+        sources.append(role)
+        if len(sources) > 1:
             r.scene._observations.record(obj, full_report(obj).views)
         return obj
     monkeypatch.setattr(r.survey, '_measure', measure)
     result = await r.survey.execute(plan)
+    assert sources == [r.obj.camera, r.obj.camera]
     assert result.ok and result.result['moves'] == 1
     assert result.side_effect_state == SIDE_EFFECT_COMMITTED
     assert r.motion.writes == [({'joint.axis': 1.}, 7.)]

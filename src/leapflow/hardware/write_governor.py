@@ -284,7 +284,8 @@ class WriteGovernor:
         )
 
         # ── Trust-based short-circuit ──
-        if self._trust_gate is not None and self._trust_skip_enabled:
+        human_review = bool(descriptor.metadata.get("human_review"))
+        if self._trust_gate is not None and self._trust_skip_enabled and not human_review:
             try:
                 may_skip = self._can_trust_skip(request)
             except Exception:  # noqa: BLE001 - uncertain trust requires consent
@@ -323,7 +324,10 @@ class WriteGovernor:
             )
 
         if getattr(result, "approved", False):
-            return GovernanceDecision(allowed=True, prompted=bool(getattr(result, "user_consent", False)))
+            consent = getattr(result, "user_consent", False) is True
+            if human_review and not consent:
+                return GovernanceDecision(allowed=False, denial="Exact human review is required; policy, trust and grants do not confirm this assumption or declaration.")
+            return GovernanceDecision(allowed=True, prompted=consent)
 
         message = getattr(result, "denial_message", "") or getattr(result, "reason", "")
         return GovernanceDecision(

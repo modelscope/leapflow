@@ -167,8 +167,8 @@ class TopDownPlanner:
                 f"{obj.object_id} ({obj.label}) measures {obj.width:.1f} mm across its narrow "
                 f"side; the {self._max_width:.1f} mm gripper opening needs {slack:.1f} mm "
                 f"clearance (supported width at most {self._max_width - slack:.1f} mm, "
-                f"configured opening margin {margin:.1f} mm). Re-measure with a suitable "
-                "camera, such as camera.wrist when available, before proposing again",
+                f"configured opening margin {margin:.1f} mm). This is the supplied geometry's "
+                "fit against the declared gripper limits",
                 result={"fit": {
                     "measured_width_mm": obj.width, "max_width_mm": self._max_width,
                     "min_slack_mm": slack, "open_margin_mm": margin,

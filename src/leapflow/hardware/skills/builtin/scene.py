@@ -24,6 +24,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from leapflow.hardware.skills.builtin._grasp_planning import propose
+from leapflow.hardware.skills.builtin._remeasure import Remeasure
 from leapflow.hardware.skills.ports import SkillContext
 from leapflow.hardware.skills.protocol import (
     COORDS,
@@ -393,13 +394,20 @@ class GraspPropose:
             "point transit to pregrasp and linear grasp/retreat are IK-checked from the "
             "current joints; result.reach labels an unverified check. A gripper/geometry "
             "mismatch is grasp_infeasible, distinct from unreachable. Grasp ids expire "
-            "with their object; motion.sequence rechecks paths before approval."
+            "with their object; motion.sequence rechecks paths before approval. "
+            "Unknown camera precision is not physical infeasibility: choose a source using "
+            "observation evidence and perceive.remeasure. A user's explicit source acceptance "
+            "may be requested with accept_measurement, without inventing measured accuracy."
         ),
         args_schema={
             "type": "object",
             "properties": {
                 "object": {"type": "string", "minLength": 1, "maxLength": 16},
                 "top_k": {"type": "integer", "minimum": 1, "maximum": 10, "default": 3},
+                "accept_measurement": {"type": "string", "pattern": _CAMERA_ARG["pattern"], "description":
+                    "Request task-local use of this object's current camera despite unknown precision. "
+                    "Honor an explicit user preference; otherwise choose sources from observation evidence. "
+                    "Does not certify accuracy or relax geometry. Motion approval reviews the assumption."},
             },
             "required": ["object"],
         },
@@ -419,9 +427,9 @@ class GraspPropose:
         return await propose(ctx, plan)
 
 
-def skills() -> tuple[Locate, Snapshot, Lift, GraspPropose]:
+def skills() -> tuple[Locate, Snapshot, Lift, GraspPropose, Remeasure]:
     """Entry point for ``leapflow.hardware.skills``."""
-    return (Locate(), Snapshot(), Lift(), GraspPropose())
+    return (Locate(), Snapshot(), Lift(), GraspPropose(), Remeasure())
 
 
-__all__ = ["GraspPropose", "Lift", "Locate", "Snapshot", "skills"]
+__all__ = ["GraspPropose", "Lift", "Locate", "Remeasure", "Snapshot", "skills"]

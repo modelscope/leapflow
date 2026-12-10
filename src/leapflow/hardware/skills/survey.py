@@ -91,6 +91,9 @@ class WorkcellSurvey:
         grasp = ctx.scene.grasp(args['grasp']) if args.get('grasp') else None
         if grasp is not None and grasp.object_id != obj.object_id:
             raise SkillError('invalid_args', 'survey grasp belongs to a different object')
+        camera = str(args.get('camera') or obj.camera)
+        if camera not in ctx.scene._observations.roles():
+            raise SkillError('calibration_missing', 'survey measured camera has no usable calibration')
         basis = await ctx.planning_basis()
         scope = self.scope()
         state = await ctx.motion.state()
@@ -99,7 +102,7 @@ class WorkcellSurvey:
         if not self.adequate(obj, grasp) and args['mode'] != 'passive':
             if not settings.enabled:
                 raise SkillError('skill_unavailable', 'survey motion requires observation.enabled')
-            proposals, posture, proposal_jobs = await self._proposals(obj, state, args, deadline)
+            proposals, posture, proposal_jobs = await self._proposals(obj, state, {**args, 'camera': camera}, deadline)
             legs, refused = await self._routes(state, proposals, posture, deadline, proposal_jobs)
             if not legs:
                 raise SkillError('observation_insufficient', 'no survey view has a verified safe route',
@@ -111,7 +114,8 @@ class WorkcellSurvey:
         planned = SkillPlan('perceive.survey', args, f"Bounded {args['mode']} survey of {obj.object_id}; {len(legs)} views",
             targets=tuple(Pose.from_mapping(leg['pose']) for leg in legs),
             limits={'speed_pct': min(settings.speed_pct, ctx.limits['speed_pct_max'])},
-            basis={'object': obj.to_dict(), 'freshness': ctx.scene.observation(obj).get('freshness'),
+            basis={'object': obj.to_dict(), 'camera': camera,
+                   'freshness': ctx.scene.observation(obj).get('freshness'),
                    'grasp': None if grasp is None else grasp.to_dict(),
                    'start': state.tcp.to_dict(), 'start_joints': dict(state.joints), 'observation_scope': scope,
                    'legs': legs, 'refused': refused})
@@ -130,6 +134,8 @@ class WorkcellSurvey:
             return (ViewCandidate(state.tcp, 'auto', PoseTransform(state.tcp), 'observe', 1.),), FrozenJoints.capture(posture), 0
         result, proposal_jobs = [], 0
         for role, values in raw.get('cameras', {}).items():
+            if role != args['camera']:
+                continue
             if proposal_jobs >= ctx.planning_settings.max_jobs-1:
                 break
             if ctx.frames.parent(role) != 'flange' or 'near_mm' not in values:
@@ -243,6 +249,9 @@ class WorkcellSurvey:
                 or set(state.joints) != set(plan.basis['start_joints'])
                 or any(abs(state.joints[n]-v) > ctx.workcell.freshness['start_deg'] for n, v in plan.basis['start_joints'].items())):
             raise SkillError('plan_stale', 'survey start changed since approval')
+        camera = plan.basis.get('camera', obj.camera)
+        if plan.args.get('camera', camera) != camera:
+            raise SkillError('plan_stale', 'survey measured source differs from the approved basis')
         started, trials = time.monotonic(), []
         reference = obj
         before = dict(self.report(obj, grasp, reference))
@@ -251,7 +260,7 @@ class WorkcellSurvey:
                   'refused': plan.basis['refused']}
         ctx.note('survey', record)
         with self.trial(trials, 'passive', before) as trial:
-            obj = await self._measure(obj, 'auto', history)
+            obj = await self._measure(obj, camera, history)
             trial['after'] = dict(self.report(obj, grasp, reference))
         for leg in plan.basis['legs']:
             if self.adequate(obj, grasp, reference):
@@ -277,7 +286,7 @@ class WorkcellSurvey:
                     if not ctx.motion.reached(Pose.from_mapping(waypoint['pose']), moved.state):
                         raise SkillError('guard_failed', 'survey approved waypoint was not reached')
                 await ctx.motion.pause(settings.settle_s)
-                obj = await self._measure(obj, leg['camera'], history)
+                obj = await self._measure(obj, camera, history)
                 trial['after'] = dict(self.report(obj, grasp, reference))
         moves = record['moves']
         result = {'object': obj.to_dict(), 'observation': dict(self.report(obj, grasp, reference)),
@@ -300,7 +309,10 @@ class WorkcellSurvey:
         if not sync.get('within_tolerance', True):
             raise SkillError('device_fault', 'survey cameras are not synchronized', result={'sync': sync})
         history.extend(captures.values())
-        fresh = await scene._observations.measure(obj, history, latest=tuple(captures.values()))
+        if role != 'auto' and role not in captures:
+            raise SkillError('device_fault', 'selected survey camera did not capture; no source fallback')
+        fresh = await scene._observations.measure(obj, history, latest=tuple(captures.values()),
+                                                 camera=obj.camera if role == 'auto' else role)
         self.ctx.note('survey_capture', {'sync': sync, 'views': len(history)})
         return fresh
 

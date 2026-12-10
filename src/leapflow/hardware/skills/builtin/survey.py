@@ -14,7 +14,7 @@ class Survey:
         bounded_planning=True,
         requires=('role:arm', 'calib:tcp', 'calib:workspace'),
         card='Measure one current object id without grounding or sharing images. mode=passive '
-             'captures calibrated cameras without motion; observe uses a declared yielding '
+             'fits only the named/current measured camera without motion; observe uses a declared yielding '
              'joint posture; active uses a declared moving camera and ViewPlanner proposals. '
              'Motion requires verified kinematics, declared body envelopes and obstacle-free '
              'volume. Finite views, travel, speed and joint waypoints are bounded by the '
@@ -26,6 +26,8 @@ class Survey:
         args_schema={'type': 'object', 'properties': {
             'object': {'type': 'string', 'minLength': 1, 'maxLength': 16},
             'grasp': {'type': 'string', 'minLength': 1, 'maxLength': 16},
+            'camera': {'type': 'string', 'pattern': '^camera(?:\\.[a-z0-9_]+)?$',
+                       'description': 'Dimensional source; defaults to the current measured camera. No fallback.'},
             'mode': {'type': 'string', 'enum': ['passive', 'observe', 'active'], 'default': 'passive'},
             'prior_scope': {'type': 'string', 'maxLength': 64},
             'priors': {'type': 'object', 'maxProperties': 64,

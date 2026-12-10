@@ -145,7 +145,8 @@ class GraspCycle:
             if ctx.grasp_verification.qualification() != plan.basis["qualification"]:
                 raise SkillError(FAILURE_PLAN_STALE, "cycle physical qualification changed")
             planned_obj = LocatedObject.from_mapping(plan.basis["object"])
-            seen = await ctx.scene.relocate(planned_obj)
+            assumption = plan.basis['grasp'].get('measurement_assumption')
+            seen = await ctx.scene.relocate(planned_obj, **({'camera': assumption} if assumption else {}))
             if (
                 math.dist(seen.center, planned_obj.center)
                 > ctx.workcell.grasp_verify["alignment_mm"]
