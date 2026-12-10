@@ -114,7 +114,8 @@ class ConversationStore(Protocol):
     def get_tool_execution_by_key(self, session_id: str, idempotency_key: str) -> Optional["ToolExecutionRecord"]: ...
     def get_messages(
         self, session_id: str, *, limit: int = 100, active_only: bool = True, offset: int = 0,
-        message_ids: Optional[List[str]] = None,
+        message_ids: Optional[List[str]] = None, source_refs: Optional[List[str]] = None,
+        pinned_evidence: bool = False,
     ) -> List[ConversationMessage]: ...
     def search_messages(
         self,
@@ -489,7 +490,8 @@ class DuckDBConversationStore:
         limit: int = 100,
         active_only: bool = True,
         offset: int = 0,
-        message_ids: Optional[List[str]] = None,
+        message_ids: Optional[List[str]] = None, source_refs: Optional[List[str]] = None,
+        pinned_evidence: bool = False,
     ) -> List[ConversationMessage]:
         limit = max(0, int(limit))
         offset = max(0, int(offset))
@@ -504,11 +506,25 @@ class DuckDBConversationStore:
             sql += " AND message_id IN (" + ",".join("?" for _ in identities) + ")"
             params.extend(identities)
             limit = min(limit, 32)
+        if source_refs is not None:
+            references = list(dict.fromkeys(source_refs))[:32]
+            if not references:
+                return []
+            # Exact source identity, never substring matching in serialized evidence.
+            placeholders = ",".join("?" for _ in references)
+            sql += (" AND (json_extract_string(TRY_CAST(json_extract_string(TRY_CAST(metadata_json AS JSON), "
+                "'$.task_evidence.payload_json') AS JSON), '$.value.source_id') IN (" + placeholders + ")"
+                " OR (role = 'user' AND json_extract_string(TRY_CAST(metadata_json AS JSON), "
+                "'$.source_message_ref') IN (" + placeholders + ")))" )
+            params.extend([*references, *references])
+            limit = min(limit, 32)
+        if pinned_evidence:
+            sql += " AND json_extract_string(TRY_CAST(metadata_json AS JSON), '$.pinned_evidence') = 'true'"
         if active_only:
             sql += " AND active = TRUE"
-        sql += " ORDER BY created_at ASC LIMIT ? OFFSET ?"
+        sql += " ORDER BY created_at " + ("DESC" if pinned_evidence else "ASC") + " LIMIT ? OFFSET ?"
         rows = self._conn.execute(sql, [*params, limit, offset]).fetchall()
-        return [self._row_to_message(r) for r in rows]
+        return [self._row_to_message(r) for r in (reversed(rows) if pinned_evidence else rows)]
 
     def _prepare_fts_query(self, query: str) -> str:
         """Prepare query for DuckDB FTS. CJK chars become individual tokens."""

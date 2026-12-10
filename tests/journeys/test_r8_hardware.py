@@ -382,6 +382,7 @@ async def _media_phases(journey: Journey, node: Any, requests: list[dict[str, An
             for prompt in ("Capture and retain a snapshot without motion.", "Capture and retain a bounded clip without motion."):
                 with journey.phase(prompt):
                     events = await _drive_with_auto_approval(client, f"/r8-capture {prompt}", session_id=session, workspace=str(workspace))
+                    journey.proxy.assert_no_misses()
                     assert _completed_ok(events, "hw_skill_run"), journey.daemon.tail_log()
                     assert _detail(events, "hw_skill_run")["side_effect_state"] == "none"
                     assert not node.sim.batches

@@ -1876,6 +1876,8 @@ class AgentEngine:
         self._usage_tracker.reset()
         self._cancel_requested = False
         session_id = self._session_persistence._ensure_session_for_frame(frame, frame.user_text)
+        if frame.is_root:
+            await self._session_persistence.retain_user_report(frame.user_text)
         recovery_budget = RecoveryBudget(
             turn_deadline_s=self._settings.recovery_turn_deadline_s,
             total_recovery_actions=self._settings.recovery_total_actions,

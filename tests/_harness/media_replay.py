@@ -58,11 +58,41 @@ def _references(value: Any, result: dict[str, str]) -> None:
             _references(item, result)
 
 
-def _stable_request(payload: dict[str, Any]) -> dict[str, Any]:
-    """Fingerprint capture timing/encoder telemetry separately from semantic data.
+def _stable_capture(result: Any) -> bool:
+    """Normalize retained capture telemetry, not geometry, verdicts or identity."""
+    evidence = result.get("evidence") if isinstance(result, dict) else None
+    if not isinstance(evidence, dict) or evidence.get("status") != "retained":
+        return False
+    values = result.get("result")
+    if isinstance(values, dict):
+        for key in ("liftable_for_s", "valid_for_s", "duration_s"):
+            if key in values:
+                values[key] = "<CAPTURE_TIME>"
+        for change in values.get("changes", {}).values():
+            if not isinstance(change, dict) or "age_s" not in change:
+                continue
+            change["age_s"] = "<CAPTURE_TIME>"
+            summary = change.get("summary")
+            if not isinstance(summary, str):
+                continue
+            stable_summary = re.sub(r"\(\d+ s ago\)", "(<CAPTURE_TIME> s ago)", summary)
+            change["summary"] = stable_summary
+            if isinstance(result.get("message"), str):
+                result["message"] = result["message"].replace(summary, stable_summary)
+            if "situation" in values:
+                values["situation"] = [stable_summary if item == summary else item for item in values["situation"]]
+    if evidence.get("duration_s") is not None:
+        evidence["duration_s"] = "<CAPTURE_TIME>"
+    if evidence.get("kind") == "video":
+        evidence["size_bytes"] = "<ENCODED_SIZE>"
+    return True
 
-    Only evidence-bearing skill results are normalized. Actual traffic, media
-    bytes, task measurements, ownership checks, and approvals remain unchanged.
+
+def _stable_request(payload: dict[str, Any]) -> dict[str, Any]:
+    """Fingerprint capture telemetry in tool results and admitted projections.
+
+    Actual traffic, media bytes, task measurements, ownership checks, and
+    approvals remain unchanged. Operator reports are never normalized here.
     """
     stable = deepcopy(payload)
     for message in stable.get("messages", []):
@@ -71,35 +101,32 @@ def _stable_request(payload: dict[str, Any]) -> dict[str, Any]:
                 result = json.loads(original)
             except ValueError:
                 continue
-            evidence = result.get("evidence") if isinstance(result, dict) else None
-            if not isinstance(evidence, dict) or evidence.get("status") != "retained":
+            if _stable_capture(result):
+                message["content"] = message["content"].replace(original, json.dumps(result, ensure_ascii=False))
+        content = message.get("content")
+        if message.get("role") != "system" or not isinstance(content, str) or not content.startswith("## Task evidence ("):
+            continue
+        for line in content.splitlines():
+            if not line.startswith('{"records":'):
                 continue
-            values = result.get("result")
-            if isinstance(values, dict):
-                for key in ("liftable_for_s", "valid_for_s", "duration_s"):
-                    if key in values:
-                        values[key] = "<CAPTURE_TIME>"
-                # Snapshot differences retain their geometry and verdict; only
-                # elapsed capture time and its derived prose vary with scheduling.
-                for change in values.get("changes", {}).values():
-                    if not isinstance(change, dict) or "age_s" not in change:
-                        continue
-                    change["age_s"] = "<CAPTURE_TIME>"
-                    summary = change.get("summary")
-                    if not isinstance(summary, str):
-                        continue
-                    stable_summary = re.sub(r"\(\d+ s ago\)", "(<CAPTURE_TIME> s ago)", summary)
-                    change["summary"] = stable_summary
-                    if isinstance(result.get("message"), str):
-                        result["message"] = result["message"].replace(summary, stable_summary)
-                    if "situation" in values:
-                        values["situation"] = [stable_summary if item == summary else item
-                                               for item in values["situation"]]
-            if evidence.get("duration_s") is not None:
-                evidence["duration_s"] = "<CAPTURE_TIME>"
-            if evidence.get("kind") == "video":
-                evidence["size_bytes"] = "<ENCODED_SIZE>"
-            message["content"] = message["content"].replace(original, json.dumps(result, ensure_ascii=False))
+            try:
+                projection = json.loads(line)
+                for record in projection["records"]:
+                    if record.get("kind") in ("observation", "historical"):
+                        result = json.loads(record["value_json"])
+                        if _stable_capture(result):
+                            record["value_json"] = json.dumps(result, ensure_ascii=False)
+                        # Source interval survives even when the bounded value body is omitted.
+                        validity = json.loads(record.get("validity_json", "{}"))
+                        remaining = validity.get("valid_for_s")
+                        if (record.get("source") == "hw_skill_run"
+                                and validity.get("validity_timebase") == "node_remaining_duration"
+                                and isinstance(remaining, (int, float)) and remaining > 0):
+                            validity["valid_for_s"] = "<CAPTURE_TIME>"
+                            record["validity_json"] = json.dumps(validity, ensure_ascii=False)
+            except (ValueError, KeyError, TypeError):
+                continue
+            message["content"] = message["content"].replace(line, json.dumps(projection, ensure_ascii=False))
     return stable
 
 

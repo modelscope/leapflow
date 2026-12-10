@@ -762,7 +762,9 @@ def test_node_listing_preserves_exact_correlated_prerequisite_tuples(store: _Sto
     assert evidence["status"] == "assessed" and evidence["bindings"] == list(tuples)
     selected = workcell_view("node", listing, skill=request.skill_id)
     assert selected["skills"][0]["prerequisite_bindings"] == evidence
-    assert "prerequisite_bindings" not in workcell_view("node", listing)["skills"][0]
+    compact = workcell_view("node", listing)["skills"][0]
+    assert compact["prerequisite_bindings"] == evidence
+    assert "args_schema" not in compact  # Exact tuples support discovery without full schema disclosure.
 
 
 @pytest.mark.parametrize("ceiling", ["tuples", "bytes"])

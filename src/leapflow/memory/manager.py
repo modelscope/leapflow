@@ -205,7 +205,7 @@ class MemoryManager:
         if inserted_by:
             self._fire_on_inserted(entry)
 
-        return entry_id
+        return entry_id if inserted_by else ""
 
     async def search(self, query: MemoryQuery) -> List[MemoryEntry]:
         """Aggregate search results from all relevant providers.
@@ -245,6 +245,11 @@ class MemoryManager:
         # global (user prefs, cross-project facts, legacy) and always pass.
         unique = self._isolate_by_workspace(unique, query.workspace_root)
         unique = self._isolate_by_session(unique, query.session_scope)
+        unique = [entry for entry in unique if
+            (not query.entry_ids or entry.entry_id in query.entry_ids) and
+            (not query.entity or entry.metadata.get("entity") == query.entity) and
+            (not query.workcell or entry.metadata.get("workcell") == query.workcell) and
+            (not query.time_range or query.time_range[0] <= entry.source_time <= query.time_range[1])]
         return unique[:query.limit]
 
     async def search_cross_domain(
@@ -531,12 +536,13 @@ class MemoryManager:
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Search keywords"},
-                    "domain": {
-                        "type": "string",
-                        "enum": [d.value for d in SignalDomain],
-                        "description": "Filter by signal domain",
-                    },
-                    "limit": {"type": "integer", "default": 10},
+                    "domain": {"type": "string", "enum": [d.value for d in SignalDomain],
+                        "description": "Filter by signal domain"},
+                    "limit": {"type": "integer", "default": 10, "minimum": 1, "maximum": 32},
+                    "entry_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 32,
+                        "description": "Expand exact authorized memory IDs; query may be empty"},
+                    "entity": {"type": "string"}, "workcell": {"type": "string"},
+                    "time_range": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
                 },
                 "required": ["query"],
             },
@@ -548,17 +554,17 @@ class MemoryManager:
             parameters={
                 "type": "object",
                 "properties": {
-                    "content": {"type": "string", "description": "What to remember"},
-                    "kind": {
-                        "type": "string",
-                        "enum": [k.value for k in MemoryKind if k not in (
-                            MemoryKind.SKILL_EPISODE, MemoryKind.SKILL_PATTERN,
-                        )],
-                    },
-                    "domain": {
-                        "type": "string",
-                        "enum": [d.value for d in SignalDomain],
-                    },
+                    "content": {"type": "string", "description": "What to remember; model interpretations remain unverified"},
+                    "entity": {"type": "string"}, "workcell": {"type": "string"},
+                    "evidence_refs": {"type": "array", "items": {"type": "string"}, "maxItems": 24},
+                    "supersedes": {"type": "array", "items": {"type": "string"}, "maxItems": 24,
+                        "description": "Authorized memory IDs whose interpretation this revises; retains originals"},
+                    "disagrees_with": {"type": "array", "items": {"type": "string"}, "maxItems": 24},
+                    "observed_at": {"type": "number", "description": "Applicable source time, not a freshness guarantee"},
+                    "timebase": {"type": "string"},
+                    "kind": {"type": "string", "enum": [k.value for k in MemoryKind if k not in (
+                        MemoryKind.SKILL_EPISODE, MemoryKind.SKILL_PATTERN)]},
+                    "domain": {"type": "string", "enum": [d.value for d in SignalDomain]},
                 },
                 "required": ["content"],
             },
@@ -593,7 +599,8 @@ class MemoryManager:
         ]
 
     async def handle_tool_call(
-        self, tool_name: str, args: Dict[str, Any], *, workspace_root: str = ""
+        self, tool_name: str, args: Dict[str, Any], *, workspace_root: str = "",
+        authorized_source_refs: tuple[str, ...] = (), session_scope: str = "",
     ) -> str:
         """Route LLM tool calls to the appropriate handler.
 
@@ -604,9 +611,10 @@ class MemoryManager:
         """
         # Manager-level tools
         if tool_name == "memory_search":
-            return await self._handle_memory_search(args, workspace_root=workspace_root)
+            return await self._handle_memory_search(args, workspace_root=workspace_root, session_scope=session_scope)
         if tool_name == "memory_add":
-            return await self._handle_memory_add(args, workspace_root=workspace_root)
+            return await self._handle_memory_add(args, workspace_root=workspace_root,
+                authorized_source_refs=authorized_source_refs, session_scope=session_scope)
 
         # Provider-specific tools
         provider_name = self._tool_dispatch.get(tool_name)
@@ -667,40 +675,74 @@ class MemoryManager:
                     pass
 
     async def _handle_memory_search(
-        self, args: Dict[str, Any], *, workspace_root: str = ""
+        self, args: Dict[str, Any], *, workspace_root: str = "", session_scope: str = ""
     ) -> str:
         """Handle manager-level memory_search tool call."""
         query_text = args.get("query", "")
         domain_str = args.get("domain")
-        limit = int(args.get("limit", 10))
+        try:
+            limit = min(32, max(1, int(args.get("limit", 10))))
+        except (ValueError, TypeError, OverflowError):
+            return json.dumps({"error": "limit must be an integer"})
+        if not isinstance(query_text, str):
+            return json.dumps({"error": "query must be a string"})
+        ids = args.get("entry_ids", [])
+        if not isinstance(ids, list) or len(ids) > 32 or any(not isinstance(item, str) or not item for item in ids):
+            return json.dumps({"error": "entry_ids must contain at most 32 nonempty IDs"})
+        time_range = args.get("time_range")
+        if time_range is not None and (not isinstance(time_range, list) or len(time_range) != 2 or
+                any(isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value) for value in time_range)
+                or time_range[0] > time_range[1]):
+            return json.dumps({"error": "time_range must be ordered finite source timestamps"})
 
-        domains = [SignalDomain(domain_str)] if domain_str else None
+        try:
+            domains = [SignalDomain(domain_str)] if domain_str else None
+        except ValueError:
+            return json.dumps({"error": "unknown domain"})
         mq = MemoryQuery(
-            keywords=_tokenize_for_search(query_text),
+            keywords=[] if ids else _tokenize_for_search(query_text),
             domains=domains,
             limit=limit,
-            workspace_root=workspace_root,
+            workspace_root=workspace_root, session_scope=session_scope,
+            entry_ids=ids, entity=str(args.get("entity") or ""), workcell=str(args.get("workcell") or ""),
+            time_range=tuple(time_range) if time_range is not None else None,
         )
         results = await self.search(mq)
+        # Retrieve cited interpretations and relevant corrections, not just lexical winners.
+        linked_ids = list(dict.fromkeys(ref for entry in results for key in ("supersedes", "disagrees_with")
+            for ref in entry.references(key)))[:32]
+        linked = await self.search(MemoryQuery(entry_ids=linked_ids, limit=32, workspace_root=workspace_root, session_scope=session_scope)) if linked_ids else []
+        corrections = await self.search(MemoryQuery(keywords=[entry.entry_id for entry in results][:8],
+            limit=32, workspace_root=workspace_root, session_scope=session_scope)) if results else []
+        related = [entry for entry in corrections if any(set(entry.references(key)) &
+            {candidate.entry_id for candidate in results} for key in ("supersedes", "disagrees_with"))]
+        all_entries = list({entry.entry_id: entry for entry in [*results, *linked, *related]}.values())
+        rows, used = [], 0
+        for entry in all_entries[:32]:
+            row = entry.search_projection(content_limit=2200 if ids else 400)
+            row["superseded_by"] = [candidate.entry_id for candidate in related
+                if entry.entry_id in candidate.references("supersedes")]
+            size = len(json.dumps(row, ensure_ascii=False, default=str))
+            if used + size > 30000:
+                continue
+            rows.append(row)
+            used += size
         return json.dumps({
-            "results": [
-                {
-                    "content": e.content[:200],
-                    "kind": e.kind.value,
-                    "domain": e.domain.value,
-                    "score": round(e.score, 3),
-                }
-                for e in results
-            ]
-        }, ensure_ascii=False)
+            "score_semantics": "retrieval relevance, not truth or physical freshness",
+            "omitted_related": len(all_entries) - len(rows),
+            "related_search_complete": False,
+            "detail": "Bounded provider candidates; expand cited memory/session references. Missing links do not prove agreement.",
+            "results": rows,
+        }, ensure_ascii=False, default=str)
 
     async def _handle_memory_add(
-        self, args: Dict[str, Any], *, workspace_root: str = ""
+        self, args: Dict[str, Any], *, workspace_root: str = "",
+        authorized_source_refs: tuple[str, ...] = (), session_scope: str = "",
     ) -> str:
         """Handle manager-level memory_add tool call."""
         content = args.get("content", "")
-        if not content:
-            return json.dumps({"error": "content is required"})
+        if not isinstance(content, str) or not content:
+            return json.dumps({"error": "nonempty content string is required"})
 
         kind_str = args.get("kind", "observation")
         domain_str = args.get("domain")
@@ -710,13 +752,48 @@ class MemoryManager:
         except ValueError:
             kind = MemoryKind.OBSERVATION
 
-        domain = SignalDomain(domain_str) if domain_str else SignalDomain.SYSTEM
+        try:
+            domain = SignalDomain(domain_str) if domain_str else SignalDomain.SYSTEM
+        except ValueError:
+            return json.dumps({"error": "unknown domain"})
 
+        for key in ("entity", "workcell", "timebase"):
+            if key in args and (not isinstance(args[key], str) or len(args[key]) > 256):
+                return json.dumps({"error": f"{key} must be a bounded string"})
+        metadata: Dict[str, Any] = {"evidence_kind": "inference", "source": "assistant_memory_write",
+            "verified_fact": False, "entity": str(args.get("entity") or ""),
+            "workcell": str(args.get("workcell") or ""), "timebase": str(args.get("timebase") or "unknown")}
+        for key in ("evidence_refs", "supersedes", "disagrees_with"):
+            refs = args.get(key, [])
+            if not isinstance(refs, list) or len(refs) > 24 or any(not isinstance(ref, str) or not ref or len(ref) > 256 for ref in refs):
+                return json.dumps({"error": f"{key} must contain at most 24 nonempty references"})
+            metadata[key] = list(dict.fromkeys(refs))
+        unverified = set(metadata["evidence_refs"]) - set(authorized_source_refs)
+        if unverified:
+            references = await self.search(MemoryQuery(entry_ids=list(unverified), limit=32, workspace_root=workspace_root, session_scope=session_scope))
+            if unverified != {entry.entry_id for entry in references}:
+                return json.dumps({"error": "source references are not available in the authorized evidence/memory scope"})
+        targets = list(dict.fromkeys([*metadata["supersedes"], *metadata["disagrees_with"]]))
+        if targets:
+            existing = await self.search(MemoryQuery(entry_ids=targets, limit=32, workspace_root=workspace_root, session_scope=session_scope))
+            if set(targets) != {entry.entry_id for entry in existing} or any(
+                entry.metadata.get(key, "") != metadata[key] for entry in existing for key in ("entity", "workcell")):
+                return json.dumps({"error": "correction references are unavailable or outside the declared scope"})
+        if "observed_at" in args:
+            value = args["observed_at"]
+            if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value):
+                return json.dumps({"error": "observed_at must be a finite source time"})
+            metadata["observed_at"] = value
+        metadata["reference_integrity"] = "authorized_reference_attribution; not semantic verification"
+        metadata["truncated"] = len(content) > 2200
         entry = MemoryEntry(
             kind=kind,
             domain=domain,
             content=content[:2200],  # Safety cap per design doc
+            metadata=metadata,
         )
         self.tag_entry_workspace(entry, workspace_root)
         entry_id = await self.insert(entry)
-        return json.dumps({"success": True, "id": entry_id})
+        if not entry_id:
+            return json.dumps({"error": "memory insertion unavailable; no evidence was stored"})
+        return json.dumps({"success": True, "id": entry_id, **metadata})

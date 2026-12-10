@@ -209,9 +209,10 @@ async def test_dense_tool_batch_retains_bounded_evidence_for_follow_up() -> None
             assert len(records) <= 128
             assert sum(len(record["content"]) for record in records) <= 262_144
             assert all(len(record["content"]) <= 32_768 for record in records)
-            assert "FINDING-7" in records[-1]["content"]
+            research = next(record for record in records if record["tool_name"] == "web_fetch"
+                            and "FINDING-7" in record["content"])
             detail = engine._session_persistence.evidence_detail(
-                engine._current_session_id, message_ids=[records[-1]["message_id"]])
+                engine._current_session_id, message_ids=[research["message_id"]])
             assert detail["messages"][0]["metadata"]["truncated"] is True
             follow_up_prompt = "\n".join(
                 str(message.get("content", "")) for message in llm.calls[2]
@@ -697,18 +698,31 @@ def _writeback_engine(td, *, enabled: bool):
     return engine, lt
 
 
-def test_compression_writeback_persists_when_enabled() -> None:
+@pytest.mark.parametrize("stage", ["summarize", "drop"])
+def test_compression_writeback_persists_when_enabled(stage) -> None:
     """E-3 (CL-8): with writeback on, structural compression is persisted back into
     the loop's message history (so the frozen prefix stays byte-stable). Off = intact.
     """
     with tempfile.TemporaryDirectory() as td:
         engine, lt = _writeback_engine(td, enabled=True)
+        from leapflow.engine.context.context_compressor import CompressorConfig, ContextCompressor
+        from leapflow.engine.context.evidence import EVIDENCE_PACKET
+
+        engine._compressor = ContextCompressor(CompressorConfig(token_budget=400, enabled_stages=[stage]))
+        engine._settings = replace(engine._settings, llm_context_length=100_000)
         try:
             messages = _long_messages()
+            frozen = {"role": "user", "content": "Earlier frozen summary", "_compressed_summary": True}
+            messages.insert(1, frozen)
+            messages.append({"role": "system", "content": "STALE GENERATED FINDING", "_volatile_context": True,
+                             EVIDENCE_PACKET: True})
             before = len(messages)
-            engine._prompt_assembler._prepare_llm_messages(messages)
-            assert len(messages) < before        # write-back shrank the history
+            prepared = engine._prompt_assembler._prepare_llm_messages(messages)
+            assert len(messages) < before        # write-back shrank the caller-owned history
             assert messages[0]["role"] == "system"  # cacheable prefix preserved
+            assert frozen in messages and frozen in prepared
+            assert not any(message.get("_volatile_context") for message in messages)
+            assert "STALE GENERATED FINDING" not in str(messages)
         finally:
             lt.close()
 

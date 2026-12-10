@@ -46,6 +46,7 @@ class PromptAssembler:
 
     def __init__(self, engine: "AgentEngine") -> None:
         self._engine = engine
+        self._provider_plan: PromptAssemblyPlan | None = None
 
     def _begin_turn_context(self, user_text: str) -> None:
         """Reset turn-scoped state and build the stable task contract."""
@@ -405,9 +406,9 @@ class PromptAssembler:
         # Volatile context is assembled only after a resumed plan has been
         # restored. It remains a separate message, outside the stable prefix.
         subagent_status = self._active_subagent_status_section(plan)
-        provider_context = self._provider_volatile_context(plan)
+        self._provider_plan = plan
         volatile_context = "\n\n".join(
-            part for part in (memory_context, subagent_status, provider_context) if part
+            part for part in (memory_context, subagent_status) if part
         )
         # PCD cache-aware (5b): remember exactly what this turn assembled so the
         # turn-end persistence path can snapshot the committed prefix and the
@@ -563,18 +564,21 @@ class PromptAssembler:
         provider cache markers are applied with the newly resolved boundary.
         Other callers retain the legacy one-step behaviour by default.
         """
+        if self._provider_plan is not None and isinstance(tools, list):
+            from dataclasses import replace
+            self._provider_plan = replace(self._provider_plan, tool_definitions=tools)
+        caller_messages = messages
+        messages = self._refresh_task_evidence(messages)
         context_length = self._engine._active_context_length()
         token_count = self._engine._context_controller.estimator.estimate_messages(messages)
         # Raw observations are retained by source in session evidence, not adopted as findings.
         prepared = self._engine._compressor.compress(messages, token_count=token_count)
-        if getattr(self._engine._settings, "agent_compression_writeback", False) and len(prepared) < len(
-            messages
-        ):
+        if getattr(self._engine._settings, "agent_compression_writeback", False) and len(prepared) < len(messages):
             # E-3 (CL-8): persist the structural compression so append-only frozen
             # segments stay byte-stable across rounds -> continuous prefix-cache
             # reuse. The volatile notices appended below are NOT written back; the
             # recent raw tail is preserved by the compressor. Opt-in (default off).
-            messages[:] = prepared
+            caller_messages[:] = [message for message in prepared if not message.get("_volatile_context")]
         prepared = self._ensure_task_contract_message(prepared)
         compression_trace = self._engine._compressor.last_trace.as_dict()
         from leapflow.learning.task_execution import TASK_DIAGNOSTICS
@@ -593,6 +597,12 @@ class PromptAssembler:
             compressor=self._engine._compressor,
         )
         prepared = self._ensure_task_contract_message(decision.messages)
+        from leapflow.engine.context.evidence import EVIDENCE_PACKET
+        if not any(message.get(EVIDENCE_PACKET) for message in prepared) and any(
+                message.get(EVIDENCE_PACKET) for message in messages):
+            prepared = [*prepared, {"role": "system", "_volatile_context": True, EVIDENCE_PACKET: True,
+                "content": "Task evidence projection omitted by context budget. Earlier corrections and uncertain "
+                    "effects remain unresolved; expand authorized session_detail references before relying on a missing fact."}]
         compression_trace = self._engine._compressor.last_trace.as_dict()
         warning = self._engine._context_controller.warning_notice(
             decision.snapshot,
@@ -682,6 +692,20 @@ class PromptAssembler:
             self._engine._usage_tracker.mark_compression()
         return prepared
 
+    def _refresh_task_evidence(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Replace the dynamic packet each call; admitted state only, no sensor I/O."""
+        from leapflow.engine.context.evidence import EVIDENCE_PACKET
+
+        prepared = [message for message in messages if not message.get(EVIDENCE_PACKET)]
+        persistence = self._engine._session_persistence
+        evidence = persistence.task_evidence_context()
+        provider = self._provider_volatile_context(self._provider_plan) if self._provider_plan is not None else ""
+        content = "\n\n".join(part for part in (evidence, provider) if part)
+        if content:
+            prepared.append({"role": "system", "content": content,
+                             "_volatile_context": True, EVIDENCE_PACKET: True})
+        return prepared
+
     def _prepare_execution_view(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Insert request-only context before budget decisions, without I/O or inference."""
         from leapflow.learning.task_execution import (
@@ -744,37 +768,12 @@ class PromptAssembler:
 
     def _provider_volatile_context(self, plan: PromptAssemblyPlan) -> str:
         """Render relevant plugin context without changing the stable prefix."""
-        if plan.level == DisclosureLevel.CORE:
-            return ""
-        providers = getattr(self._engine, "_volatile_context_providers", {})
-        if not providers:
-            return ""
-        disclosed_categories = {
-            manifest.category
-            for manifest in build_capability_manifests(plan.tool_definitions)
-            if manifest.category
-        }
-        sections: list[str] = []
-        for provider_id in sorted(providers):
-            provider = providers[provider_id]
-            categories = frozenset(getattr(provider, "categories", ()) or ())
-            if plan.level != DisclosureLevel.FULL and categories.isdisjoint(
-                disclosed_categories
-            ):
-                continue
-            try:
-                section = provider.render_volatile_context(
-                    session_id=str(self._engine._current_session_id or ""),
-                    disclosure_level=plan.level.value,
-                )
-            except Exception:  # noqa: BLE001 - dynamic context is never a turn gate
-                logger.debug(
-                    "volatile context provider %s failed", provider_id, exc_info=True
-                )
-                continue
-            if isinstance(section, str) and section.strip():
-                sections.append(section.strip())
-        return "\n\n".join(sections)
+        from leapflow.engine.context.volatile_context import render_provider_context
+
+        persistence = getattr(self._engine, "_session_persistence", None)
+        return render_provider_context(getattr(self._engine, "_volatile_context_providers", {}), plan,
+            session_id=str(self._engine._current_session_id or ""),
+            scope=persistence.task_evidence_scope() if persistence is not None else {})
 
     def _active_subagent_status_section(self, plan: PromptAssemblyPlan) -> str:
         """Render active-subagent status for the volatile prompt context.

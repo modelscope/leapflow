@@ -938,7 +938,8 @@ class SkillDispatcher:
             async def _memory_action() -> Dict[str, Any]:
                 try:
                     result = await self._engine._memory_manager.handle_tool_call(
-                        tool_name, payload, workspace_root=workspace_root
+                        tool_name, payload, workspace_root=workspace_root,
+                        session_scope=str(self._engine._current_session_id or "")
                     )
                     logger.info("audit.memory_tool name=%s", tool_name)
                     return {"ok": True, "result": result}

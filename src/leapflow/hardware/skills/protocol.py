@@ -443,6 +443,8 @@ class ArmState:
             "gripper_mm": self.gripper_mm,
             "enabled": self.enabled,
             "arrived": self.arrived,
+            "observed_at": self.observed_at,
+            "observation_timebase": "node_wall_clock",
             "ctrl_mode": self.ctrl_mode,
             "arm_status": self.arm_status,
             "joint_communication_errors": list(self.joint_communication_errors),
@@ -647,6 +649,39 @@ class GraspCandidate:
             object_id=str(data.get("object_id") or ""),
             measurement_assumption=str(data.get("measurement_assumption") or ""),
         )
+
+
+@dataclass(frozen=True)
+class GripperEvidence:
+    """Native contact continuity, not object identity or qualified grasp proof.
+
+    The originating observation identity survives later width checks. Invalidating
+    a claim retains its measurements and reason; it never establishes emptiness.
+    Times belong to the node wall clock, not the receiving host's clock.
+    """
+
+    observation_id: str
+    observed_at: float
+    width_mm: float | None
+    command_mm: float | None = None
+    blocked: bool | None = None
+    status: str = "unknown"
+    valid: bool = False
+    reason: str = "No contact evidence"
+    object_id: str = ""
+    ctrl_mode: str | None = None
+    evidence_refs: tuple[str, ...] = ()
+    checked_at: float = 0.0
+    timebase: str = "node_wall_clock"
+
+    @property
+    def contact_mm(self) -> float | None:
+        return self.width_mm if (self.valid and self.width_mm is not None
+            and math.isfinite(self.width_mm) and self.width_mm >= 0 and self.status in (
+                "contact_candidate", "identified_contact", "verified_hold")) else None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {f.name: getattr(self, f.name) for f in fields(self)}
 
 
 @dataclass(frozen=True)

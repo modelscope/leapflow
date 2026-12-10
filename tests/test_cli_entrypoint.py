@@ -319,12 +319,19 @@ def test_load_config_degrades_when_workspace_manifest_write_fails(monkeypatch, t
 
 
 def test_visual_track_defaults_off_without_env(monkeypatch, tmp_path) -> None:
-    from leapflow.config import DEFAULT_LLM_CONTEXT_LENGTH, DEFAULT_LLM_MODEL, _build_settings_from_env
+    from leapflow.config import (
+        DEFAULT_LLM_BASE_URL,
+        DEFAULT_LLM_CONTEXT_LENGTH,
+        DEFAULT_LLM_MODEL,
+        _build_settings_from_env,
+    )
     from leapflow.security.path_sensitivity import configured_path_sensitivity_roots
 
     monkeypatch.delenv("LEAPFLOW_VISUAL_TRACK_ENABLED", raising=False)
     monkeypatch.delenv("LEAPFLOW_LLM_API_KEY", raising=False)
     monkeypatch.delenv("LEAPFLOW_VLM_API_KEY", raising=False)
+    monkeypatch.delenv("LEAPFLOW_LLM_MODEL", raising=False)
+    monkeypatch.delenv("LEAPFLOW_LLM_BASE_URL", raising=False)
     monkeypatch.delenv("LEAPFLOW_LLM_CONTEXT_LENGTH", raising=False)
     monkeypatch.setenv("LEAPFLOW_DATA_DIR", str(tmp_path))
 
@@ -333,8 +340,8 @@ def test_visual_track_defaults_off_without_env(monkeypatch, tmp_path) -> None:
     assert settings.visual_track_enabled is False
     assert settings.has_vlm_credentials is False
     assert settings.llm_context_length == DEFAULT_LLM_CONTEXT_LENGTH
-    assert settings.llm_model == DEFAULT_LLM_MODEL
-    assert settings.llm_model == "qwen3.7-plus"
+    assert settings.llm_model == DEFAULT_LLM_MODEL == "deepseek-flash"
+    assert settings.llm_base_url == DEFAULT_LLM_BASE_URL == "https://api.deepseek.com"
     assert configured_path_sensitivity_roots() == (settings.layout.root.resolve(),)
 
 

@@ -32,7 +32,8 @@ from leapflow.layout import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_LLM_MODEL = "qwen3.7-plus"
+DEFAULT_LLM_MODEL = "deepseek-flash"
+DEFAULT_LLM_BASE_URL = "https://api.deepseek.com"
 DEFAULT_LLM_CONTEXT_LENGTH = 1_000_000
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -1082,10 +1083,7 @@ def _build_settings_from_env(
 ) -> Settings:
     """Build Settings from current os.environ."""
     api_key = os.getenv("LEAPFLOW_LLM_API_KEY", "").strip()
-    base_url = os.getenv(
-        "LEAPFLOW_LLM_BASE_URL",
-        "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    ).strip()
+    base_url = os.getenv("LEAPFLOW_LLM_BASE_URL", DEFAULT_LLM_BASE_URL).strip()
     model = os.getenv("LEAPFLOW_LLM_MODEL", DEFAULT_LLM_MODEL).strip()
     max_retries = int(os.getenv("LEAPFLOW_LLM_MAX_RETRIES", "3"))
 

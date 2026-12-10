@@ -95,6 +95,51 @@ def _normalize_content(content: Any) -> Any:
     return scrub(str(content))
 
 
+def _normalize_hardware_context(text: str) -> str:
+    """Ignore sampling cadence only in the generated topology's replay key.
+
+    The foreground journey verifies delivery/governance, not sampling counts or
+    elapsed heartbeat intervals. Raw requests and production observations remain
+    intact; null/zero, health, dropped samples, geometry and permissions still match
+    exactly. User/tool evidence outside this generated system section is untouched.
+    """
+    marker = "\n## Hardware runtime context\n"
+    section = text.find(marker)
+    if section < 0:
+        return text
+    start = text.find("\n{", section + len(marker))
+    if start < 0:
+        return text
+    start += 1
+    try:
+        view, length = json.JSONDecoder().raw_decode(text[start:])
+    except json.JSONDecodeError:
+        return text
+    if not isinstance(view, dict) or view.get("source") != "registry/fleet/native_skill_catalog":
+        return text
+
+    def normalize_positive(row: dict[str, Any], key: str, label: str) -> None:
+        value = row.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            row[key] = label
+
+    for node in view.get("nodes", []):
+        if isinstance(node, dict):
+            normalize_positive(node, "heartbeat_age_s", "<HEARTBEAT_INTERVAL>")
+    for device in view.get("devices", []):
+        if not isinstance(device, dict):
+            continue
+        for channel in device.get("channels", []):
+            if not isinstance(channel, dict):
+                continue
+            identity, summary = channel.get("source_identity"), channel.get("summary")
+            if isinstance(identity, dict):
+                normalize_positive(identity, "sequence", "<SAMPLE_SEQUENCE>")
+            if isinstance(summary, dict):
+                normalize_positive(summary, "samples", "<SAMPLE_COUNT>")
+    return text[:start] + json.dumps(view, ensure_ascii=False) + text[start + length:]
+
+
 def normalize_request(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Reduce a chat-completions body to its fingerprint-relevant shape.
 
@@ -106,9 +151,13 @@ def normalize_request(payload: Mapping[str, Any]) -> dict[str, Any]:
     for message in payload.get("messages") or []:
         if not isinstance(message, Mapping):
             continue
+        role = str(message.get("role", ""))
+        content = message.get("content")
+        if role == "system" and isinstance(content, str):
+            content = _normalize_hardware_context(content)
         entry: dict[str, Any] = {
-            "role": str(message.get("role", "")),
-            "content": _normalize_content(message.get("content")),
+            "role": role,
+            "content": _normalize_content(content),
         }
         calls = message.get("tool_calls") or []
         if calls:
@@ -353,7 +402,11 @@ class CassetteStore:
         re-record everything. The nearest-neighbour diff names the change.
         """
         wanted = normalize_request(payload)
-        rendered = json.dumps(wanted, indent=2, sort_keys=True, ensure_ascii=False)
+        def diagnostic(request: Mapping[str, Any]) -> str:
+            # Dense evidence JSON otherwise occupies one giant diff line, hiding
+            # the first mismatch behind repeated fallback request diagnostics.
+            return json.dumps(request, indent=2, sort_keys=True, ensure_ascii=False).replace(r"\n", "\n").replace(", ", ",\n")
+        rendered = diagnostic(wanted)
         header = (
             f"no cassette for fingerprint {fingerprint(payload)} "
             f"(model={wanted.get('model')}, stream={wanted.get('stream')}, "
@@ -364,14 +417,12 @@ class CassetteStore:
 
         best_key, best_ratio = "", -1.0
         for key, record in self._records.items():
-            candidate = json.dumps(record.request, indent=2, sort_keys=True, ensure_ascii=False)
+            candidate = diagnostic(record.request)
             ratio = difflib.SequenceMatcher(None, rendered, candidate).quick_ratio()
             if ratio > best_ratio:
                 best_key, best_ratio = key, ratio
 
-        nearest = json.dumps(
-            self._records[best_key].request, indent=2, sort_keys=True, ensure_ascii=False
-        )
+        nearest = diagnostic(self._records[best_key].request)
         diff = difflib.unified_diff(
             nearest.splitlines(),
             rendered.splitlines(),

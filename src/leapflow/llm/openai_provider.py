@@ -17,6 +17,8 @@ import openai
 from openai import AsyncOpenAI, OpenAI
 
 from leapflow.llm.base import ChunkCallback, LLMChatResponse, LLMProvider, ToolCallInfo
+from leapflow.llm.replay import make_replay, replay_scope, restore_replay
+from leapflow.llm.request_budget import PreparedRequest, admit_request, strip_cache_markers
 from leapflow.llm.services.telemetry import ProviderAttempt, new_call_id
 
 logger = logging.getLogger(__name__)
@@ -209,6 +211,36 @@ class OpenAIChat(LLMProvider):
     def model(self) -> str:
         return self._model
 
+    def prepare_request(self, messages: List[Dict[str, Any]], options: Dict[str, Any]) -> PreparedRequest:
+        """Restore transport history and admit each actual endpoint attempt."""
+        from leapflow.llm.model_capabilities import ModelCapabilityRegistry
+
+        options = dict(options)
+        model = options.get("model", self._model)
+        caps = ModelCapabilityRegistry().resolve(model)
+        context = int(options.pop("_context_length", caps.context_length))
+        ratio = float(options.pop("_context_margin_ratio", 1.0))
+        output = int(options.setdefault("max_tokens", caps.max_output_tokens))
+        scope = replay_scope(self._profile.name, self._base_url, model)
+        thinking_requested = bool(options.pop("_replay_required", False))
+        required = self._profile.thinking_type_toggle and thinking_requested
+        restored = restore_replay(messages, scope, required=required)
+        wire = strip_cache_markers(_sanitize_messages(restored))
+        options = strip_cache_markers(options)
+        return admit_request(wire, options, context_length=context, output_tokens=output,
+                             tokens_per_image=caps.tokens_per_image, margin_ratio=ratio)
+
+    def _response_replay(self, response: LLMChatResponse, model: str) -> None:
+        """Keep original prose and raw argument strings, separate from rendering."""
+        message: dict[str, Any] = {"role": "assistant", "content": response.content}
+        if response.thinking_content is not None:
+            message["reasoning_content"] = response.thinking_content
+        if response.tool_calls:
+            message["tool_calls"] = [{"id": call.id, "type": "function", "function": {
+                "name": call.name, "arguments": call.raw_arguments if call.raw_arguments is not None
+                else json.dumps(call.arguments, ensure_ascii=False)}} for call in response.tool_calls]
+        response.replay = make_replay(replay_scope(self._profile.name, self._base_url, model), message)
+
     async def aclose(self) -> None:
         """Close both SDK clients once, even if the awaiting consumer is canceled."""
         if self._close_task is None:
@@ -261,7 +293,8 @@ class OpenAIChat(LLMProvider):
         on_chunk: ChunkCallback = None,
         **kwargs: Any,
     ) -> OpenAIChatResponse:
-        messages = _sanitize_messages(messages)
+        prepared = self.prepare_request(messages, {**kwargs, "_replay_required": enable_thinking})
+        messages, kwargs = prepared.messages, prepared.options
         call_id = new_call_id()
         last_err: Optional[BaseException] = None
         for attempt in range(self._max_retries):
@@ -277,6 +310,7 @@ class OpenAIChat(LLMProvider):
                         response = await self._achat_nonstream(
                             messages, enable_thinking=enable_thinking, accounting=accounting, **kwargs
                         )
+                    self._response_replay(response, kwargs.get("model", self._model))
                     return accounting.response(response)
             except _RETRYABLE_ERRORS as exc:
                 last_err = exc
@@ -421,7 +455,9 @@ class OpenAIChat(LLMProvider):
         enable_thinking: bool = False,
         **kwargs: Any,
     ) -> AsyncIterator[str]:
-        messages = _sanitize_messages(messages)
+        on_replay = kwargs.pop("_on_replay", None)
+        prepared = self.prepare_request(messages, {**kwargs, "_replay_required": enable_thinking})
+        messages, kwargs = prepared.messages, prepared.options
         create_kwargs = {
             "model": kwargs.pop("model", self._model),
             "messages": messages,
@@ -437,6 +473,8 @@ class OpenAIChat(LLMProvider):
             try:
                 with ProviderAttempt(call_id, attempt + 1, self._profile.name, create_kwargs["model"]) as accounting:
                     stream = await self._async.chat.completions.create(**create_kwargs)
+                    parts: list[str] = []
+                    reasoning: list[str] = []
                     async for chunk in stream:
                         accounting.observe(_parse_provider_usage(getattr(chunk, "usage", None)),
                                            getattr(chunk, "model", None))
@@ -445,8 +483,16 @@ class OpenAIChat(LLMProvider):
                             continue
                         delta = ch0.delta
                         d_content = getattr(delta, "content", None)
+                        thought = getattr(delta, self._profile.thinking_content_field or "reasoning_content", None)
+                        if isinstance(thought, str):
+                            reasoning.append(thought)
                         if d_content:
+                            parts.append(d_content)
                             yield d_content
+                    response = OpenAIChatResponse(content="".join(parts), thinking_content="".join(reasoning) or None)
+                    self._response_replay(response, create_kwargs["model"])
+                    if on_replay is not None:
+                        on_replay(response.replay)
                     return
             except _RETRYABLE_ERRORS as exc:
                 last_err = exc
@@ -467,7 +513,8 @@ class OpenAIChat(LLMProvider):
         **kwargs: Any,
     ) -> OpenAIChatResponse:
         """Synchronous chat with retry (uses the synchronous OpenAI client)."""
-        messages = _sanitize_messages(messages)
+        prepared = self.prepare_request(messages, {**kwargs, "_replay_required": enable_thinking})
+        messages, kwargs = prepared.messages, prepared.options
 
         call_id = new_call_id()
         last_err: Optional[BaseException] = None
@@ -483,6 +530,7 @@ class OpenAIChat(LLMProvider):
                         response = self._chat_nonstream(
                             messages, enable_thinking=enable_thinking, accounting=accounting, **kwargs
                         )
+                    self._response_replay(response, kwargs.get("model", self._model))
                     return accounting.response(response)
             except _RETRYABLE_ERRORS as exc:
                 last_err = exc

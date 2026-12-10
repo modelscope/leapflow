@@ -81,6 +81,71 @@ def _pending_expectation(
     )
 
 
+def test_real_registry_topology_scoping_delivery_schema_and_no_sensor_io() -> None:
+    import json
+    import time
+    from leapflow.engine.context.context_disclosure import DisclosureLevel, PromptAssemblyPlan
+    from leapflow.engine.context.volatile_context import render_provider_context
+    from leapflow.hardware.context import Channel, Envelope, HardwareContext, TransportRef
+    from leapflow.hardware.fleet import FleetNode, FleetTopology
+    from leapflow.hardware.registry import HardwareRegistry, HardwareSettings
+    from leapflow.hardware.topology import compact_topology, topology_view
+    from leapflow.hardware.transport import Reading
+
+    def forbidden_transport(*args, **kwargs):
+        raise AssertionError("Prompt projection must not perform sensor I/O")
+
+    registry = HardwareRegistry(HardwareSettings(persist_readings=False),
+        transport_factories={"offline_test": forbidden_transport})
+    contexts = tuple(HardwareContext(device_id=identity, transport=TransportRef(kind="offline_test"),
+        channels=(Channel("measurement", unit="mm", sample_rate_hz=2,
+            envelope=Envelope(declared=True, min_value=0, max_value=100)),))
+        for identity in ("a_unrelated", "edge__sensor"))
+    registry.register_external_contexts("edge", contexts)
+    assert registry.load().admitted == ("a_unrelated", "edge__sensor")
+    source = next(source for source in registry.stream_sources() if source.source_id == "hw:edge__sensor:measurement")
+    source.ring.record(Reading("edge__sensor", "measurement", 51.4, observed_at=123.0, sequence=4,
+        acquisition_epoch="epoch", sequence_scope="channel"))
+    node = FleetNode("edge", "Edge", "tcp://not-disclosed", token="not-disclosed",
+        device_ids=("sensor",), status="online", last_heartbeat=time.monotonic() - 2, declarations="digest")
+    fleet = SimpleNamespace(topology=lambda: FleetTopology(nodes=(node,)))
+    cells = ({"workcell": "edge/cell", "roles": {"measurement": {"device_id": "sensor"}},
+        "skills": [{"skill_id": "perceive.snapshot", "provides": ["snapshot"]}],
+        "native_write_mode": "permit_required"},)
+
+    def projection(**kwargs):
+        return topology_view(registry, fleet=fleet, skill_catalog=cells, **kwargs)
+
+    view = projection(workcells=("edge/cell",), max_devices=1)
+    device, = view["devices"]
+    channel, = device["channels"]
+    assert device["device"] == "edge__sensor" and device["node"] == "edge"
+    assert device["raw_writable_channels"] == 0
+    assert 2 <= view["nodes"][0]["heartbeat_age_s"] < 3
+    assert view["nodes"][0]["heartbeat_timebase"] == "host_monotonic_interval_not_observation_time"
+    assert "last_heartbeat" not in view["nodes"][0]
+    assert view["workcells"][0]["native_write_mode"] == "permit_required"
+    assert channel["delivery"] == "sample_present" and channel["source_time"] == 123.0
+    assert channel["source_identity"]["acquisition_epoch"] == "epoch"
+    assert channel["summary"]["samples"] == 1
+    compact = compact_topology(view)
+    assert compact["devices"][0]["channels"][0]["schema"]["max_value"] == 100
+    assert "not-disclosed" not in json.dumps(compact)
+    assert len(json.dumps(compact_topology(view, max_chars=1500), ensure_ascii=False)) <= 1500
+    assert projection(resource_ids=("missing",))["unresolved_resources"] == ["missing"]
+    provider = HardwareVolatileContextProvider(registry, max_devices=1, topology_provider=projection)
+    core = PromptAssemblyPlan(level=DisclosureLevel.CORE)
+    providers = {provider.provider_id: provider}
+    assert render_provider_context(providers, core, session_id="owned",
+        scope={"resource_ids": (), "workcells": (), "entities": ("generic-topic",)}) == ""
+    text = render_provider_context(providers, core, session_id="owned",
+        scope={"resource_ids": ("edge__sensor",), "workcells": ("edge/cell",), "entities": ()})
+    assert "edge__sensor" in text and "permit_required" in text
+    assert "a_unrelated: available" not in text
+    registry.load()
+    assert projection(resource_ids=("edge__sensor",))["devices"][0]["channels"][0]["delivery"] == "not_observed_in_local_ring"
+
+
 # ── Provider identity ──────────────────────────────────────────────────
 
 

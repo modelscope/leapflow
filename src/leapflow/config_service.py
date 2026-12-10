@@ -15,7 +15,7 @@ from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
 import yaml
 
-from leapflow.config import Settings
+from leapflow.config import DEFAULT_LLM_MODEL, Settings
 from leapflow.config_transaction import config_transaction
 from leapflow.security.secrets import ScopedSecretResolver, secret_ref, secret_scope
 
@@ -1347,7 +1347,7 @@ def _default_value_hint(spec: ConfigFieldSpec) -> str:
 
 def _examples_for_key(key: str) -> tuple[str, ...]:
     examples = {
-        "llm.model": ("leap config set llm.model qwen3.7-plus",),
+        "llm.model": (f"leap config set llm.model {DEFAULT_LLM_MODEL}",),
         "llm.context_length": ("leap config set llm.context_length 1000000",),
         "llm.supports_vision": ("leap config set llm.supports_vision true",),
         "runtime.mock_host": ("leap config set runtime.mock_host true",),

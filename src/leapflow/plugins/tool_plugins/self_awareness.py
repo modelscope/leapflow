@@ -107,6 +107,7 @@ class SelfAwarenessPlugin:
         # runtime/evolution/platform facets degrade when it is unbound.
         self._status_provider: Any = None
         self._model_services: Any = None
+        self._hardware_topology_provider: Any = None
 
         # Captured once per process, mirroring how the daemon captures its own
         # build fingerprint at startup, so identity works without any wiring.
@@ -194,7 +195,7 @@ class SelfAwarenessPlugin:
 
     @property
     def dependencies(self) -> list[str]:
-        return ["runtime_status_provider", "model_services"]
+        return ["runtime_status_provider", "model_services", "hardware_topology_provider"]
 
     def bind_runtime(self, **deps: Any) -> None:
         """Receive runtime-injected dependencies.
@@ -206,6 +207,8 @@ class SelfAwarenessPlugin:
             self._status_provider = deps["runtime_status_provider"]
         if "model_services" in deps:
             self._model_services = deps["model_services"]
+        if "hardware_topology_provider" in deps:
+            self._hardware_topology_provider = deps["hardware_topology_provider"]
 
     # ── Tool handlers ────────────────────────────────────────────────────
 
@@ -429,6 +432,11 @@ class SelfAwarenessPlugin:
         """Gateway connections, hardware backend, environment sources, active clients."""
         services = self._model_services.describe() if self._model_services is not None else {}
         service_fields = {"model_services": services} if services.get("services") else {}
+        if self._hardware_topology_provider is not None:
+            try:
+                service_fields["hardware_topology"] = self._hardware_topology_provider()
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                service_fields["hardware_topology"] = {"available": False, "reason": "topology projection unavailable"}
         if not status:
             return {"available": False, "reason": "platform status unavailable (no daemon bound)", **service_fields}
         return {

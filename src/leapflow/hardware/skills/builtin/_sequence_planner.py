@@ -7,9 +7,9 @@ import math
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Mapping, Sequence
 
-from leapflow.hardware.skills.builtin._sequence_guards import ReleaseRule, current_hold
+from leapflow.hardware.skills.builtin._sequence_guards import ReleaseRule, current_grip, current_hold
 from leapflow.hardware.skills.builtin._sequence_schema import (
-    COMMON_FIELDS, EXPECT_REACHED, EXPECT_RELEASED, EXPECTS, FIELDS, GRASP_POINTS,
+    COMMON_FIELDS, EXPECT_HELD, EXPECT_REACHED, EXPECT_RELEASED, EXPECTS, FIELDS, GRASP_POINTS,
     OBJECT_POINTS, ON_FAIL_STOP, OP_GRIPPER, OP_MOVE_JOINTS, OP_MOVE_LINEAR, POSE_OPS,
 )
 from leapflow.hardware.skills.geometry import Plane, Pose, mat_vec, tool_cone_deg
@@ -20,7 +20,8 @@ from leapflow.hardware.skills.ports import (
 from leapflow.hardware.skills.protocol import (
     FAILURE_CALIBRATION_MISSING, FAILURE_INVALID_ARGS, FAILURE_OUT_OF_WORKSPACE,
     FAILURE_SKILL_UNAVAILABLE, FAILURE_TARGET_NOT_FOUND, FAILURE_UNREACHABLE,
-    ArmState, GraspCandidate, HeldObject, LocatedObject, SkillError, SkillOutcome, SkillPlan,
+    FAILURE_OBSERVATION_INSUFFICIENT,
+    ArmState, GraspCandidate, GripperEvidence, HeldObject, LocatedObject, SkillError, SkillOutcome, SkillPlan,
 )
 
 
@@ -136,13 +137,17 @@ class PlanningView:
 class _Planner:
     """Resolves steps in order, tracking predicted TCP and joint targets."""
 
-    def __init__(self, ctx: PlanningView, state: ArmState, held: HeldObject | None) -> None:
+    def __init__(self, ctx: PlanningView, state: ArmState, held: HeldObject | None,
+                 grip: GripperEvidence | None) -> None:
         self._ctx = ctx
         self._start = state
         self._previous: Pose | None = state.tcp
         # The width the jaws are predicted to hold at, when it is known: what they
         # hold now, or the width of a grasp the program closes on.
-        self._held_mm: float | None = None if held is None else held.width_mm
+        self._held_mm = None if grip is None else grip.contact_mm
+        self._hold_possible = (self._held_mm is not None
+            and self._held_mm >= ctx.workcell.gripper_spec["min_hold_width_mm"])
+        self._jaw_target = state.gripper_mm
         self._joints = frozenset(state.joints)
         self._joint_state: dict[str, float] | None = dict(state.joints)
         self._kinematics_checked = False
@@ -172,6 +177,12 @@ class _Planner:
             resolved.update(self._gripper(index, step))
         else:
             resolved.update(self._wait(index, step))
+        if expect == EXPECT_HELD and not self._hold_possible:
+            raise SkillError(FAILURE_OBSERVATION_INSUFFICIENT,
+                f"step {index}: held guard has no admitted contact continuity or preceding closure; "
+                "observe the gripper/object before movement; missing identity does not prove emptiness",
+                result={"guard": EXPECT_HELD, "requires_observation": True,
+                        "guard_scope": "native_width_continuity_not_qualified_hold"})
         if expect == EXPECT_REACHED and self._previous is None:
             raise _invalid(index, "expect reached needs a known TCP target")
         return resolved
@@ -376,7 +387,12 @@ class _Planner:
                       widest: float, grasp: GraspCandidate | None) -> None:
         """Refuse a release no width can confirm; follow what the jaws will hold."""
         held = self._held_mm
+        closing = self._jaw_target is None or width < self._jaw_target - self._ctx.workcell.freshness["hold_tolerance_mm"]
+        self._jaw_target = width
         if held is None:
+            self._hold_possible = closing
+            if grasp is not None and grasp.width_mm < self._ctx.workcell.gripper_spec["min_hold_width_mm"]:
+                self._hold_possible = False
             # Closing on a planned grasp holds at its width; any other close holds
             # something of unknown width, which only the run can judge.
             if grasp is not None and width < grasp.width_mm:
@@ -387,6 +403,7 @@ class _Planner:
             rule.check(index, held, width, widest)
         if rule.threshold(held, width) is not None:
             self._held_mm = None
+            self._hold_possible = False
 
     def _wait(self, index: int, step: Mapping[str, Any]) -> dict[str, Any]:
         if "seconds" not in step:
@@ -417,6 +434,7 @@ class SequenceJob:
     state: ArmState
     held: HeldObject | None
     args_json: str
+    grip: GripperEvidence | None
 
     def evaluate(self, checkpoint: PlanningCheckpoint) -> Evaluation:
         ctx = replace(self.view, motion=self.view.motion.bind(checkpoint))
@@ -425,7 +443,7 @@ class SequenceJob:
         if len(args["steps"]) > most:
             raise SkillError(FAILURE_INVALID_ARGS,
                 f"{len(args['steps'])} steps exceed this workcell's limit of {most}; split the program")
-        planner = _Planner(ctx, self.state, self.held)
+        planner = _Planner(ctx, self.state, self.held, self.grip)
         try:
             resolved = self._resolve(planner, args["steps"])
         except SkillError as error:
@@ -448,6 +466,8 @@ class SequenceJob:
                 "start_joint_tolerances": {n: float(e.tolerance) if e.tolerance is not None else 0.0
                                                            for n, e in ctx.motion.joint_envelopes},
                 "held": "" if self.held is None else self.held.obj.object_id,
+                "gripper_evidence": None if self.grip is None else self.grip.to_dict(),
+                "guard_scope": "native_width_continuity_not_qualified_hold",
                 "objects": {oid: obj.to_dict() for oid, obj in planner.objects.items()},
                 "grasps": {gid: grasp.to_dict() for gid, grasp in planner.grasps.items()},
                 "steps": resolved, "envelope": envelope, "reach": reach, "metrics": metrics})
@@ -479,6 +499,7 @@ async def prepare(ctx: SkillContext, skill_id: str,
     state = await ctx.motion.state()
     state = replace(state, joints=FrozenJoints.capture(state.joints))
     held = current_hold(ctx, state)
+    grip = current_grip(ctx, state)
     motion = ctx.motion.geometry_snapshot()
     objects: dict[str, LocatedObject] = {}
     grasps: dict[str, GraspCandidate] = {}
@@ -503,6 +524,6 @@ async def prepare(ctx: SkillContext, skill_id: str,
         PlanningFrames(ctx.frames.table), PlanningScene(
             encoded({n: asdict(o) for n, o in objects.items()}),
             encoded({n: asdict(g) for n, g in grasps.items()})), encoded(dict(ctx.limits)))
-    jobs = tuple(errors[i] if i in errors else SequenceJob(skill_id, view, state, held, encoded(a))
+    jobs = tuple(errors[i] if i in errors else SequenceJob(skill_id, view, state, held, encoded(a), grip)
                  for i, a in enumerate(args))
     return PreparedPlanning(jobs, tuple(objects.values()), tuple(grasps.values()), held, state_reads=1)

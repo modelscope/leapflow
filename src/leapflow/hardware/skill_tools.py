@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import json
 import time
 import uuid
 from dataclasses import dataclass
@@ -212,6 +213,8 @@ class SkillService:
         self._links: dict[str, _Link] = {}
         self._runs: dict[str, _HostRun] = {}
         self._lineage: dict[str, GovernedPlanRecord] = {}
+        # Immutable serialized declaration snapshots, never session grants or physical truth.
+        self._catalog: dict[str, tuple[str, float, str, str]] = {}
         self._background: set[asyncio.Task[Any]] = set()
 
     def set_gate(self, gate: Any) -> None:
@@ -232,6 +235,7 @@ class SkillService:
             _cancel(tracked.renewer)
         self._runs.clear()
         self._lineage.clear()
+        self._catalog.clear()
         for task in list(self._background):
             task.cancel()
         links, self._links = self._links, {}
@@ -240,6 +244,22 @@ class SkillService:
                 await link.client.close()
             except (*_WIRE_ERRORS, RuntimeError):
                 logger.debug("skill client close failed", exc_info=True)
+
+    def cached_workcells(self) -> tuple[dict[str, Any], ...]:
+        """Project previously observed native declarations without opening a connection."""
+        cells: list[dict[str, Any]] = []
+        for node in self._nodes():
+            snapshot = self._catalog.get(node.node_id)
+            if snapshot is None:
+                continue
+            digest, observed_at, mode, payload = snapshot
+            view = json.loads(payload)
+            for cell in view.get("workcells", ()):
+                cells.append({**cell, "catalog_omitted_workcells": view.get("omitted_workcells", 0),
+                    "catalog_observed_at": observed_at, "catalog_timebase": "host_wall_clock",
+                    "catalog_current": digest == str(getattr(node, "declarations", "")) and node.status == "online",
+                    "native_write_mode": mode, "permission": "per-plan native admission and ordinary consent; no grant inferred"})
+        return tuple(cells)
 
     # ── Tools ──
 
@@ -262,8 +282,19 @@ class SkillService:
                 link = await self._link(node)
                 listed = as_mapping(await self._request(node.node_id, link, "skill.list", {}))
             except SkillRefusal as refusal:
+                self._catalog.pop(node.node_id, None)
                 unavailable.append(unavailable_entry(node.node_id, refusal))
                 continue
+            catalog = [workcell_view(node.node_id, cell) for cell in listed.get("workcells") or ()
+                       if isinstance(cell, Mapping)]
+            from leapflow.hardware.topology import compact_topology
+
+            cached = compact_topology({"workcells": catalog[:64],
+                "omitted_workcells": max(0, len(catalog) - 64)}, max_chars=8192)
+            if node.node_id not in self._catalog and len(self._catalog) >= 32:
+                self._catalog.pop(next(iter(self._catalog)))
+            self._catalog[node.node_id] = (str(getattr(node, "declarations", "")), time.time(),
+                link.write_mode, json.dumps(cached, ensure_ascii=False))
             views = (
                 workcell_view(node.node_id, cell, skill=skill)
                 for cell in listed.get("workcells") or ()

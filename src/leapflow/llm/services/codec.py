@@ -257,16 +257,17 @@ def estimate_wire_tokens(messages: list[dict[str, Any]], options: Mapping[str, A
 
     text, images = estimate_text_tokens(canonical(options)), 0
     for message in messages:
-        text += estimate_text_tokens(str(message.get("role", "")))
+        fields = {key: value for key, value in message.items() if key != "content" and not key.startswith("_")}
+        text += estimate_text_tokens(canonical(fields))
         content = message.get("content", "")
         if isinstance(content, str):
             text += estimate_text_tokens(content)
         elif isinstance(content, list):
             for part in content:
-                if part.get("type") == "text":
-                    text += estimate_text_tokens(str(part.get("text", "")))
-                elif part.get("type") in {"image_url", "image"}:
+                if part.get("type") in {"image_url", "image"}:
                     images += 1
+                else:
+                    text += estimate_text_tokens(canonical(part))
     return text + images * tokens_per_image, images
 
 

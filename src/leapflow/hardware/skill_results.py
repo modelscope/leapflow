@@ -285,6 +285,9 @@ def workcell_view(
         if not isinstance(entry, Mapping) or (skill and entry.get("skill_id") != skill):
             continue
         card = {key: entry.get(key) for key in ("skill_id", "version", "effect", "card", "consent", "evidence_media")}
+        for key in ("requires", "provides", "provides_when", "motion_allowed", "prerequisite_bindings"):
+            if key in entry:
+                card[key] = entry[key]
         if skill:
             card["args_schema"] = entry.get("args_schema")
             for key in ("requires", "provides", "provides_when", "leased",

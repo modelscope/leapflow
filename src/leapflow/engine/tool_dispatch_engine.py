@@ -1228,6 +1228,24 @@ class ToolDispatchEngine:
             self._attachments[tool_call_id] = attachments
         return result
 
+    async def _admit_tool_result(self, tool_name: str, arguments: Dict[str, Any],
+                                 result: Dict[str, Any]) -> Dict[str, Any]:
+        """Preserve source accounts through the same private-record boundary on every exit."""
+        from leapflow.domain.events import RecordScope
+        from leapflow.layout import workspace_id_for_path
+        from leapflow.engine.context.evidence import admit_evidence, tool_envelope
+
+        result = dict(result)
+        source_id = str(result.get("execution_id") or f"tool-{uuid.uuid4().hex}")
+        if result.get("duplicate_suppressed"):
+            result.update(historical=True, evidence_refs=[source_id])
+            source_id = f"reuse-{uuid.uuid4().hex}"
+        scope = RecordScope(str(getattr(self._engine._settings, "profile", "") or ""),
+            workspace_id_for_path(self._engine._settings.workspace_root), str(self._engine._current_session_id or ""))
+        result["task_evidence"] = await admit_evidence(self._engine._event_bus, self._engine._settings,
+            tool_envelope(scope, tool_name, source_id, arguments, result))
+        return result
+
     def _persist_cancelled_record(self, tool_name: str, tool_call_id: str, record: Dict[str, Any]) -> None:
         """Write a cancelled call's verdict where its result would have stood.
 
@@ -1257,7 +1275,7 @@ class ToolDispatchEngine:
         resolution = registry.resolve(proposed_name, args)
         unavailable = self._capability_unavailable(resolution.normalized_name or proposed_name)
         if unavailable is not None:
-            return unavailable
+            return await self._admit_tool_result(proposed_name, args, {**unavailable, "side_effect_state": "none"})
         if not resolution.auto_executable or resolution.normalized_name is None:
             # Semantic desktop tools are registered at runtime rather than in the
             # static name resolver. They still need the same failure fingerprint
@@ -1269,14 +1287,31 @@ class ToolDispatchEngine:
                     tool_call, handlers, tool_call_id=tool_call_id
                 )
 
-            unresolved_result = await self._engine._skill_dispatcher._execute_action_boundary(
-                action_type="tool",
-                action_name=proposed_name,
-                arguments=args,
-                execution_id=execution_id,
-                execution_policy="external_side_effect",
-                execute=_run_unresolved,
-            )
+            try:
+                unresolved_result = await self._engine._skill_dispatcher._execute_action_boundary(
+                    action_type="tool",
+                    action_name=proposed_name,
+                    arguments=args,
+                    execution_id=execution_id,
+                    execution_policy="external_side_effect",
+                    execute=_run_unresolved,
+                )
+            except (asyncio.CancelledError, Exception) as exc:
+                from leapflow.tools.execution_context import take_cancellation_evidence
+
+                terminated = {"ok": False, "execution_id": execution_id, "tool_call_id": tool_call_id,
+                    "execution_policy": "external_side_effect", "retryable": False,
+                    "failure_code": "tool_cancelled" if isinstance(exc, asyncio.CancelledError) else "tool_failed",
+                    "error": "Tool terminated before delivering a result."}
+                evidence = take_cancellation_evidence()
+                terminated["cancellation_notes"] = [item.note for item in evidence if item.note]
+                terminated["run_ids"] = list(dict.fromkeys(item.run_id for item in evidence if item.run_id))
+                _annotate_uncertain_effect(terminated, "external_side_effect")
+                try:
+                    terminated = await self._admit_tool_result(proposed_name, args, terminated)
+                finally:
+                    self._persist_cancelled_record(proposed_name, tool_call_id, terminated)
+                raise
             if isinstance(unresolved_result, dict):
                 unresolved_result.setdefault("execution_id", execution_id)
                 unresolved_result.setdefault("execution_policy", "external_side_effect")
@@ -1288,7 +1323,11 @@ class ToolDispatchEngine:
                     arguments=args,
                     result=unresolved_result,
                 )
-            return unresolved_result
+            try:
+                return await self._admit_tool_result(proposed_name, args, unresolved_result)
+            except asyncio.CancelledError:
+                self._persist_cancelled_record(proposed_name, tool_call_id, unresolved_result)
+                raise
 
         tool_name = resolution.normalized_name
         spec = registry.specs.get(tool_name)
@@ -1301,7 +1340,7 @@ class ToolDispatchEngine:
                 )
                 self._annotate_argument_repair_repeat(tool_name, invalid_args)
                 self._record_usage(tool_name, invalid_args, 0.0)
-                return invalid_args
+                return await self._admit_tool_result(tool_name, args, {**invalid_args, "side_effect_state": "none"})
         session_id = self._engine._current_session_id or "ephemeral"
         turn_id = self._engine._current_turn_id or f"turn-{self._engine._session_turn_count}"
         command_id = self._engine._current_command_id or turn_id
@@ -1342,7 +1381,7 @@ class ToolDispatchEngine:
                 existing.policy,
                 existing.idempotency_key[:12],
             )
-            return duplicate
+            return await self._admit_tool_result(tool_name, args, duplicate)
 
         async def _execute_and_finalize() -> Dict[str, Any]:
             try:
@@ -1369,7 +1408,10 @@ class ToolDispatchEngine:
                     cancelled["run_ids"] = run_ids
                 _annotate_uncertain_effect(cancelled, policy)
                 self._engine._tool_execution_ledger.complete(record, cancelled)
-                self._persist_cancelled_record(tool_name, tool_call_id, cancelled)
+                try:
+                    cancelled = await self._admit_tool_result(tool_name, args, cancelled)
+                finally:
+                    self._persist_cancelled_record(tool_name, tool_call_id, cancelled)
                 raise
             except Exception as exc:
                 failed_result: Dict[str, Any] = {
@@ -1383,6 +1425,10 @@ class ToolDispatchEngine:
                 }
                 _annotate_uncertain_effect(failed_result, policy)
                 self._engine._tool_execution_ledger.complete(record, failed_result)
+                try:
+                    failed_result = await self._admit_tool_result(tool_name, args, failed_result)
+                finally:
+                    self._persist_cancelled_record(tool_name, tool_call_id, failed_result)
                 raise
             if isinstance(result, dict):
                 result_for_ledger: Dict[str, Any] = {
@@ -1413,6 +1459,12 @@ class ToolDispatchEngine:
             )
             completed = self._engine._tool_execution_ledger.complete(record, result_for_ledger)
             delivered = dict(completed.result)
+            try:
+                delivered = await self._admit_tool_result(tool_name, args, delivered)
+            except asyncio.CancelledError:
+                # Admission must not leave an already-executed action in flight.
+                self._persist_cancelled_record(tool_name, tool_call_id, dict(completed.result))
+                raise
             delivered["execution_status"] = completed.status
             return delivered
 
@@ -1442,7 +1494,8 @@ class ToolDispatchEngine:
                 "counts_as_failure": False,
             }
             self._engine._tool_execution_ledger.complete(record, failed_result)
-            return failed_result
+            return await self._admit_tool_result(tool_name, args, failed_result)
+
     async def _execute_general_tool(
         self, tool_call: Dict[str, Any], handlers: Dict[str, Any]
     ) -> Dict[str, Any]:
@@ -1630,6 +1683,9 @@ class ToolDispatchEngine:
             "audit_returncode",
             "collaboration_signal_receipts",
             "collaboration_signal_status",
+            "side_effect_state",
+            "effect_uncertain",
+            "task_evidence",
         ):
             if key in result:
                 metadata[key] = result[key]

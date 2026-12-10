@@ -118,7 +118,35 @@ class PrivacyManager:
         return True
 
     def redact_payload(self, event_type: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Redact sensitive fields from clipboard and text content."""
+        """Redact sensitive fields from clipboard, text, and structured private records."""
+        if payload.get("event_class") == "record":
+            import json
+            changed = False
+
+            def redact(value: Any, key: str = "", depth: int = 0) -> Any:
+                nonlocal changed
+                if depth > 12:
+                    changed = True
+                    return "[REDACTED: nested content]"
+                if isinstance(value, dict):
+                    return {name: redact(item, name, depth + 1) for name, item in value.items()}
+                if isinstance(value, (list, tuple)):
+                    return [redact(item, depth=depth + 1) for item in value]
+                if isinstance(value, str):
+                    if key.endswith("_json"):
+                        try:
+                            return json.dumps(redact(json.loads(value), depth=depth + 1), ensure_ascii=False)
+                        except (ValueError, TypeError):
+                            pass
+                    if value and self._policy.should_redact(value):
+                        changed = True
+                        return "[REDACTED]"
+                return value
+
+            sanitized = redact(payload)
+            if changed:
+                sanitized["redacted"] = True
+            return sanitized
         if event_type == "clipboard.change" and self._policy.redact_clipboard_sensitive:
             text = payload.get("text", "")
             if text and self._policy.should_redact(text):

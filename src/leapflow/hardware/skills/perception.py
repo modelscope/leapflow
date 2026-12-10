@@ -68,6 +68,7 @@ from leapflow.hardware.skills.protocol import (
     FAILURE_TARGET_NOT_FOUND,
     SOURCE_LIFT,
     GraspCandidate,
+    GripperEvidence,
     HeldObject,
     LocatedObject,
     PixelTarget,
@@ -622,6 +623,13 @@ class WorkcellScene:
 
     def release(self) -> HeldObject | None:
         return self._memory.release()
+
+    @property
+    def gripper_evidence(self) -> "GripperEvidence | None":
+        return self._memory.gripper_evidence
+
+    def remember_gripper(self, evidence: "GripperEvidence") -> None:
+        self._memory.remember_gripper(evidence)
 
     # ── GraspSensing ──
 

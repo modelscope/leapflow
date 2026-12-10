@@ -18,8 +18,9 @@ Design principles:
 Size note (>800-line registered exception per AGENTS.md): the stage protocol
 and all four stage implementations live together so frozen-segment and
 cache-boundary invariants stay reviewable in one file. Narrow task-packet
-retirement shares the forced-stage boundary so generated evidence cannot enter
-summaries or archives; ordinary volatile messages retain existing behavior.
+retirement shares the forced-stage boundary with per-call evidence projections
+so generated context cannot enter summaries or archives; ordinary volatile
+messages retain existing behavior.
 """
 from __future__ import annotations
 
@@ -957,8 +958,9 @@ class ContextCompressor:
                 before_count = token_count
                 before_messages = len(messages)
                 from leapflow.learning.task_execution import retire_task_context
+                from leapflow.engine.context.evidence import retire_evidence_projection
 
-                messages = retire_task_context(messages)
+                messages = retire_evidence_projection(retire_task_context(messages))
                 messages = stage.apply(messages, budget)
                 next_count = self._count_tokens(messages)
                 changed = next_count != before_count or len(messages) != before_messages
@@ -993,8 +995,9 @@ class ContextCompressor:
         stages_applied: List[str] = []
         stage_effects: List[Dict[str, Any]] = []
         from leapflow.learning.task_execution import retire_task_context
+        from leapflow.engine.context.evidence import retire_evidence_projection
 
-        messages = retire_task_context(messages)
+        messages = retire_evidence_projection(retire_task_context(messages))
         current_tokens = self._count_tokens(messages)
         if current_tokens != original_tokens:
             stages_applied.append("task-context-retirement")
@@ -1102,10 +1105,11 @@ class ContextCompressor:
         preserving head + tail with a truncation notice.
         """
         from leapflow.learning.task_execution import TASK_CONTEXT, retire_task_context
+        from leapflow.engine.context.evidence import EVIDENCE_PACKET, retire_evidence_projection
 
-        if any(msg.get(TASK_CONTEXT) and isinstance(msg.get("content"), str)
+        if any((msg.get(TASK_CONTEXT) or msg.get(EVIDENCE_PACKET)) and isinstance(msg.get("content"), str)
                and len(msg["content"]) > huge_message_chars for msg in messages):
-            messages = retire_task_context(messages)
+            messages = retire_evidence_projection(retire_task_context(messages))
         truncated_count = 0
         result = []
         for msg in messages:

@@ -21,7 +21,7 @@ DEMONSTRATION_ASSESSED = "learning.demonstration.assessed"
 DEMONSTRATION_ALIGNED = "learning.demonstration.aligned"
 
 PRE_NORMALIZED_EVENT_PREFIXES: tuple[str, ...] = (
-    "gateway.", "daemon.", "hw.", "model.", "learning.demonstration.",
+    "gateway.", "daemon.", "hw.", "model.", "learning.demonstration.", "engine.evidence.",
 )
 """Event-type prefixes whose producers already emit normalized types.
 
@@ -73,6 +73,33 @@ class RecordAdmission:
     scope: RecordScope
     event_type: str
     payload_json: str = "{}"
+
+
+@dataclass(frozen=True)
+class EvidenceEnvelope:
+    """Bounded source data; admission establishes attribution, not semantic truth."""
+
+    scope: RecordScope
+    source: str
+    source_id: str
+    kind: str
+    value_json: str
+    evidence_refs: Tuple[str, ...] = ()
+    workcell: str = ""
+    entity: str = ""
+    observed_at: float | None = None
+    timebase: str = "unknown"
+    validity_json: str = "{}"
+    unit: str = ""
+    frame: str = ""
+    calibration_json: str = "{}"
+    uncertainty_json: str = "{}"
+    purpose: str = ""
+    source_dependence: Tuple[str, ...] = ()
+    supersedes: Tuple[str, ...] = ()
+    disagrees_with: Tuple[str, ...] = ()
+    resources: Tuple[str, ...] = ()
+    omitted: Tuple[str, ...] = ()
 
 
 @runtime_checkable

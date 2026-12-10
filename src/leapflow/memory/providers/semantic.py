@@ -177,13 +177,38 @@ class SemanticMemoryProvider:
             conditions.append("session_id = ?")
             params.append(query.session_scope)
 
+        if query.workspace_root:
+            root = str(Path(query.workspace_root).expanduser().resolve())
+            conditions.append("(COALESCE(json_extract_string(TRY_CAST(metadata AS JSON), '$.workspace_root'), "
+                "json_extract_string(TRY_CAST(metadata AS JSON), '$.project_root'), '') IN ('', ?))")
+            params.append(root)
+        # Session-private or ownerless workspace records must not crowd out authorized candidates.
+        conditions.append("(COALESCE(json_extract_string(TRY_CAST(metadata AS JSON), '$.scope'), "
+            "json_extract_string(TRY_CAST(metadata AS JSON), '$.privacy_class'), '') != 'session' OR "
+            "(? != '' AND COALESCE(json_extract_string(TRY_CAST(metadata AS JSON), '$._session_id'), "
+            "json_extract_string(TRY_CAST(metadata AS JSON), '$.session_id'), '') = ?))")
+        params.extend([query.session_scope, query.session_scope])
+        conditions.append("(COALESCE(json_extract_string(TRY_CAST(metadata AS JSON), '$.scope'), "
+            "json_extract_string(TRY_CAST(metadata AS JSON), '$.privacy_class'), '') NOT IN ('workspace', 'session') OR "
+            "COALESCE(json_extract_string(TRY_CAST(metadata AS JSON), '$.workspace_root'), "
+            "json_extract_string(TRY_CAST(metadata AS JSON), '$.project_root'), '') != '')")
+
+        if query.entry_ids:
+            conditions.append("id IN (" + ",".join("?" for _ in query.entry_ids) + ")")
+            params.extend(query.entry_ids)
+        for field in ("entity", "workcell"):
+            value = getattr(query, field)
+            if value:
+                conditions.append(f"json_extract_string(TRY_CAST(metadata AS JSON), '$.{field}') = ?")
+                params.append(value)
+
         # Keyword filter (OR semantics — broadens recall for CJK bigrams)
         keywords = [k.strip() for k in query.keywords if k.strip()][:8] if query.keywords else []
         if keywords:
-            or_clause = " OR ".join(["content ILIKE ?"] * len(keywords))
+            or_clause = " OR ".join(["(content ILIKE ? OR metadata::VARCHAR ILIKE ?)"] * len(keywords))
             conditions.append(f"({or_clause})")
             for kw in keywords:
-                params.append(f"%{kw}%")
+                params.extend([f"%{kw}%", f"%{kw}%"])
 
         # Kind filter
         if query.kinds:
@@ -200,7 +225,8 @@ class SemanticMemoryProvider:
         # Time range filter
         if query.time_range:
             t_min, t_max = query.time_range
-            conditions.append("created_at >= ? AND created_at <= ?")
+            source_time = "COALESCE(TRY_CAST(json_extract_string(TRY_CAST(metadata AS JSON), '$.observed_at') AS DOUBLE), created_at)"
+            conditions.append(f"{source_time} >= ? AND {source_time} <= ?")
             params.extend([t_min, t_max])
 
         where_clause = " AND ".join(conditions) if conditions else "1=1"
@@ -223,14 +249,14 @@ class SemanticMemoryProvider:
 
             # Compute semantic weight from keyword overlap
             if keywords:
-                content_lower = str(content).lower()
+                content_lower = (str(content) + ' ' + str(metadata)).lower()
                 matched = sum(1 for k in keywords if k.lower() in content_lower)
                 semantic = matched / n_kws
             else:
                 semantic = 1.0
 
             score = _decay_score(semantic, age, freq)
-            if score < query.min_score:
+            if not query.entry_ids and score < query.min_score:
                 continue
 
             meta = _parse_metadata(metadata)
@@ -388,7 +414,7 @@ class SemanticMemoryProvider:
             results = con.execute(
                 "SELECT content, created_at, metadata FROM leap_memory "
                 "WHERE kind = 'session_summary' "
-                "AND json_extract_string(metadata, '$.workspace_root') = ? "
+                "AND json_extract_string(TRY_CAST(metadata AS JSON), '$.workspace_root') = ? "
                 "ORDER BY created_at DESC LIMIT ?",
                 [root, min(max(1, int(limit)), 100)],
             ).fetchall()

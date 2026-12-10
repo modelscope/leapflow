@@ -48,6 +48,8 @@ class SessionPersistence:
 
     def __init__(self, engine: "AgentEngine") -> None:
         self._engine = engine
+        from leapflow.engine.session.response_replay import ResponseReplay
+        self._replay = ResponseReplay(engine)
 
     def reporting_context(self, progress: TaskProgress) -> str:
         """Project current invocation evidence before generation, without finalizing a turn."""
@@ -163,10 +165,12 @@ class SessionPersistence:
             skill_invocation=invocation, skill_outcome=skill_outcome,
         )
         engine._last_turn_outcome = outcome
-        engine._wm.remember_chat(build_assistant_message(answer), turn_id=turn_id, kind="final")
+        final_message = self._replay.message(answer, consume=True)
+        engine._wm.remember_chat(final_message, turn_id=turn_id, kind="final")
         from dataclasses import asdict
 
         self._persist_message(session_id, "assistant", answer, metadata={
+            **{key: value for key, value in final_message.items() if key == "_provider_replay"},
             "turn_id": turn_id, "message_kind": "final", "terminal_status": status,
             "skill_invocation": asdict(outcome.skill_invocation) if outcome.skill_invocation else None,
             "skill_outcome": outcome.skill_outcome.to_dict() if outcome.skill_outcome else None,
@@ -223,6 +227,61 @@ class SessionPersistence:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
+    async def retain_user_report(self, text: str) -> None:
+        """Retain verbatim user evidence without requiring an optional model memory write."""
+        import time
+        from leapflow.domain.events import EvidenceEnvelope
+        from leapflow.engine.context.evidence import admit_evidence
+        from leapflow.layout import workspace_id_for_path
+
+        engine = self._engine
+        session_id = str(engine._current_session_id or "")
+        if not session_id:
+            return
+        scope = RecordScope(str(getattr(engine._settings, "profile", "") or ""),
+            workspace_id_for_path(engine._settings.workspace_root), session_id)
+        source_id = f"user:{engine._current_turn_id}"
+        task_scope = self.task_evidence_scope()
+        envelope = EvidenceEnvelope(scope, "user", source_id, "operator_report",
+            json.dumps(text[:8000], ensure_ascii=False), (source_id,),
+            workcell=task_scope["workcells"][0] if len(task_scope["workcells"]) == 1 else "",
+            entity=task_scope["entities"][0] if len(task_scope["entities"]) == 1 else "", observed_at=time.time(),
+            timebase="host_message_receipt", purpose="Verbatim operator report; applicable physical time is not inferred",
+            omitted=("user_report_tail",) if len(text) > 8000 else ())
+        receipt = await admit_evidence(engine._event_bus, engine._settings, envelope)
+        self._persist_message(session_id, "tool", "Operator evidence reference", tool_name="user_report",
+            metadata={"task_evidence": receipt, "source_message_ref": source_id})
+
+    def task_evidence_context(self) -> str:
+        """Rebuild only from this session's admitted evidence, without sensor reads."""
+        from leapflow.engine.context.evidence import project_evidence
+
+        engine = self._engine
+        return project_evidence(engine._session_evidence.values(),
+            session_id=str(engine._current_session_id or ""),
+            workspace_root=str(engine._settings.workspace_root), turn_id=engine._current_turn_id,
+            profile_id=str(getattr(engine._settings, "profile", "") or ""))
+
+    def task_evidence_scope(self) -> dict[str, tuple[str, ...]]:
+        """Resolve declared resource/entity scope from admitted source records only."""
+        from leapflow.engine.context.evidence import task_scope
+        from leapflow.layout import workspace_id_for_path
+
+        engine = self._engine
+        scope = RecordScope(str(getattr(engine._settings, "profile", "") or ""),
+            workspace_id_for_path(engine._settings.workspace_root), str(engine._current_session_id or ""))
+        focus = getattr(engine._focus_state, "active_focus", None)
+        invocation = getattr(engine._active_frame, "skill_invocation", None)
+        parameters = None
+        if invocation is not None:
+            try:
+                value = json.loads(invocation.parameters_json)
+                parameters = value if isinstance(value, dict) else None
+            except (TypeError, ValueError, AttributeError):
+                pass
+        return task_scope(engine._session_evidence.values(), scope, engine._current_turn_id,
+            entity=focus.entity_id if focus is not None else "", parameters=parameters)
+
     def historical_evidence_context(self) -> str:
         """Disclose references, not earlier tool bodies or implied task relevance."""
         records = list(self._engine._session_evidence.values())[-12:]
@@ -255,8 +314,19 @@ class SessionPersistence:
                          "workspace_root": str(self._engine._settings.workspace_root),
                          "truncated": len(content) > 32768 or bool((metadata or {}).get("truncated"))},
         }
-        while len(records) > 128 or sum(len(r["content"]) for r in records.values()) > 262144:
-            records.pop(next(iter(records)))
+        from leapflow.engine.context.evidence import admitted_envelope, evidence_is_pinned
+        from leapflow.layout import workspace_id_for_path
+        scope = RecordScope(str(getattr(self._engine._settings, "profile", "") or ""),
+            workspace_id_for_path(self._engine._settings.workspace_root), session_id)
+        while len(records) > 128 or sum(len(r["content"]) + len(json.dumps(r["metadata"], default=str))
+                                       for r in records.values()) > 262144:
+            removable = next((key for key, row in records.items()
+                if not evidence_is_pinned(admitted_envelope(row, scope) or {})), next(iter(records)))
+            retired = records.pop(removable)
+            if records:
+                newest = records[next(reversed(records))]["metadata"]
+                newest["omitted_records_before"] = (newest.get("omitted_records_before", 0) + 1
+                    + retired["metadata"].get("omitted_records_before", 0))
 
     def evidence_detail(self, session_id: str, *, message_ids: list[str] | None = None,
                         limit: int = 32, **kwargs: Any) -> dict[str, Any]:
@@ -264,23 +334,65 @@ class SessionPersistence:
         if not session_id or session_id != self._engine._current_session_id:
             return {"ok": False, "code": "not_found", "error": "session evidence unavailable"}
         from copy import deepcopy
+        from leapflow.engine.context.evidence import admitted_envelope
+        from leapflow.layout import workspace_id_for_path
+        scope = RecordScope(str(getattr(self._engine._settings, "profile", "") or ""),
+            workspace_id_for_path(self._engine._settings.workspace_root), session_id)
 
         if message_ids is not None and (not isinstance(message_ids, list)
                 or any(not isinstance(mid, str) or not mid for mid in message_ids)):
             return {"ok": False, "code": "invalid_message_ids", "error": "message_ids must be nonempty strings"}
         identities = list(dict.fromkeys(message_ids or []))[:32]
+        source_refs = kwargs.get("source_refs", [])
+        if not isinstance(source_refs, list) or len(source_refs) > 32 or any(not isinstance(ref, str) for ref in source_refs):
+            return {"ok": False, "code": "invalid_source_refs"}
+        def source_identity(record: dict[str, Any]) -> str:
+            return ((admitted_envelope(record, scope) or {}).get("source_id", "")
+                or (record.get("metadata", {}).get("source_message_ref", "") if record.get("role") == "user" else ""))
+        def matches(record: dict[str, Any]) -> bool:
+            if message_ids is not None:
+                return record["message_id"] in identities
+            if source_refs:
+                return source_identity(record) in source_refs
+            return True
         records = [deepcopy(record) for record in self._engine._session_evidence.values()
-                   if record["session_id"] == session_id
-                   and (message_ids is None or record["message_id"] in identities)]
+                   if record["session_id"] == session_id and matches(record)]
         try:
             bounded_limit = min(max(1, int(limit)), 32)
         except (ValueError, TypeError, OverflowError):
             return {"ok": False, "code": "invalid_limit", "error": "limit must be an integer"}
+        # Expand cache misses through the existing conversation owner, never another session.
+        store = self._engine._conversation_store
+        missing = set(identities) - {r["message_id"] for r in records}
+        missing_refs = [ref for ref in source_refs if not any(source_identity(row) == ref for row in records)
+            or any(row.get("role") != "user" and row["metadata"].get("source_message_ref") == ref for row in records)]
+        if (missing or missing_refs) and store is not None:
+            try:
+                from pathlib import Path
+                session = store.get_session(session_id)
+                if session and session.cwd and Path(session.cwd).resolve() == Path(self._engine._settings.workspace_root).resolve():
+                    queries = ([{"message_ids": list(missing)}] if missing else []) + (
+                        [{"source_refs": missing_refs}] if missing_refs else [])
+                    for query in queries:
+                        for message in store.get_messages(session_id, limit=32, active_only=False, **query):
+                            row = {"message_id": message.message_id, "session_id": session_id,
+                                "role": message.role, "content": message.content[:32768],
+                                "tool_name": message.tool_name, "metadata": {**deepcopy(message.metadata or {}),
+                                    "workspace_root": str(self._engine._settings.workspace_root),
+                                    "truncated": len(message.content) > 32768}}
+                            if row["role"] in ("tool", "user") and matches(row) and not any(
+                                    existing["message_id"] == row["message_id"] for existing in records):
+                                records.append(row)
+            except (OSError, RuntimeError, ValueError, AttributeError, TypeError):
+                logger.debug("durable evidence expansion unavailable", exc_info=True)
+        has_more = len(records) > bounded_limit
         records = records[:bounded_limit]
         return {"ok": True, "session": {"session_id": session_id}, "messages": records,
                 "missing_message_ids": [identity for identity in identities
                                         if not any(r["message_id"] == identity for r in records)],
-                "source": "session_local", "has_more": False}
+                "source": "session_local_or_authorized_conversation", "has_more": has_more,
+                "matched_source_refs": [ref for ref in source_refs if any(
+                    source_identity(row) == ref for row in records)]}
 
     def mandatory_memory_context(self) -> str:
         """Keep explicit preferences/safety separate from discretionary retrieval."""
@@ -305,6 +417,10 @@ class SessionPersistence:
             return False
         try:
             messages = self._engine._conversation_store.get_messages(session_id, limit=500)
+            # Compression retires replay text, not applicable corrections or uncertain effects.
+            pinned = self._engine._conversation_store.get_messages(session_id, limit=128,
+                active_only=False, pinned_evidence=True)
+            messages = list({msg.message_id: msg for msg in [*messages, *pinned]}.values())
             if not messages:
                 return False
             session = self._engine._conversation_store.get_session(session_id)
@@ -324,7 +440,10 @@ class SessionPersistence:
                 elif role == "assistant" and not getattr(msg, "tool_calls_json", None):
                     self._restore_skill_outcome(msg, session_id)
                     kind = metadata.get("message_kind", "final")
-                    self._engine._wm.remember_chat(build_assistant_message(content), turn_id=owner, kind=kind)
+                    restored = build_assistant_message(content)
+                    if "_provider_replay" in metadata:
+                        restored["_provider_replay"] = metadata["_provider_replay"]
+                    self._engine._wm.remember_chat(restored, turn_id=owner, kind=kind)
                 elif role == "tool":
                     self.retain_evidence(session_id, content, tool_name=str(msg.tool_name or ""),
                                          message_id=msg.message_id, tool_call_id=str(msg.tool_call_id or ""), metadata=metadata)
@@ -509,6 +628,7 @@ class SessionPersistence:
                 )
             self._persist_message(self._engine._current_session_id, "user", user_text, metadata={
                 "turn_id": self._engine._current_turn_id, "message_kind": "request",
+                "source_message_ref": f"user:{self._engine._current_turn_id}",
             })
             return self._engine._current_session_id
         except Exception:
@@ -529,6 +649,21 @@ class SessionPersistence:
     ) -> None:
         """Persist dialogue or bounded evidence independently of provider replay budget."""
         metadata = {"turn_id": self._engine._current_turn_id, **(metadata or {})}
+        receipt = metadata.get("task_evidence", {})
+        if role == "tool" and isinstance(receipt, dict) and receipt.get("admitted"):
+            try:
+                from leapflow.engine.context.evidence import admitted_envelope, admitted_value, evidence_is_pinned
+                from leapflow.layout import workspace_id_for_path
+                scope = RecordScope(str(getattr(self._engine._settings, "profile", "") or ""),
+                    workspace_id_for_path(self._engine._settings.workspace_root), str(session_id or ""))
+                record = {"session_id": session_id, "metadata": metadata}
+                source = admitted_envelope(record, scope)
+                if source is not None:
+                    evidence_payload = admitted_value(record, scope)
+                    metadata["evidence_omitted"] = source.get("omitted", [])
+                    metadata["pinned_evidence"] = evidence_is_pinned(source)
+            except (KeyError, TypeError, ValueError):
+                metadata["evidence_omitted"] = ["invalid_admitted_reference"]
         if role == "tool" and evidence_payload is not None:
             from leapflow.engine.context.result_budget import fit_result_to_budget
 
@@ -630,7 +765,10 @@ class SessionPersistence:
             if entries:
                 parts.append(
                     "## Recent Context\n"
-                    + "\n".join(f"- [{e.kind.value}] {e.content[:500]}" for e in entries)
+                    + "Historical candidates; relevance is not truth or current physical state. Expand memory_search(entry_ids).\n"
+                    + "\n".join(json.dumps({"id": e.entry_id, "kind": e.kind.value,
+                        "timestamp": e.timestamp, "content": e.content[:500], "truncated": len(e.content) > 500,
+                        "metadata": e.metadata}, default=str, ensure_ascii=False) for e in entries)
                 )
         except asyncio.TimeoutError:
             logger.debug(

@@ -52,8 +52,8 @@ leap
 ```
 
 ```text
-/config llm set --base-url https://dashscope.aliyuncs.com/compatible-mode/v1 \
-  --model qwen3.8-flash --api-key sk-...
+/config llm set --base-url https://api.deepseek.com \
+  --model deepseek-flash --api-key sk-...
 ```
 
 Any OpenAI-compatible endpoint works — DashScope, OpenAI, DeepSeek, Anthropic, etc.

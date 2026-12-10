@@ -79,6 +79,49 @@ def test_media_fingerprinting_normalizes_only_capture_telemetry(role) -> None:
     assert _stable_request(changed) != stable
 
 
+@pytest.mark.parametrize("kind", ["observation", "historical"])
+def test_admitted_capture_projection_replay_ignores_only_encoder_telemetry(kind) -> None:
+    from copy import deepcopy
+    from tests._harness.media_replay import _stable_request
+
+    value = {"result": {"duration_s": 1.95, "state": {"age_s": 12.5}},
+        "evidence": {"kind": "video", "status": "retained", "artifact_id": "own", "size_bytes": 2000}}
+    def body(result, record_kind=kind, remaining=179.993, timebase="node_remaining_duration"):
+        projection = {"records": [{"kind": record_kind, "source": "hw_skill_run", "source_id": "exact-source",
+            "scope": {"session_id": "own"}, "value_json": json.dumps(result),
+            "validity_json": json.dumps({"valid_for_s": remaining, "validity_timebase": timebase})}]}
+        return {"messages": [{"role": "system", "content": "## Task evidence (source statements)\n"
+            "Guidance.\n" + json.dumps(projection)}]}
+
+    first = body(value)
+    original = deepcopy(first)
+    later = deepcopy(value)
+    later["result"]["duration_s"] = 2.01
+    later["evidence"]["size_bytes"] = 2100
+    stable = _stable_request(first)
+    assert stable == _stable_request(body(later, remaining=179.998)) and first == original
+    assert _stable_request(stable) == stable
+    assert '12.5' in stable["messages"][0]["content"]
+    for remaining in (None, 0, -1):
+        assert _stable_request(body(value, remaining=remaining)) != stable
+    assert _stable_request(body(value, timebase="unknown")) != stable
+    omitted = {"omitted": "source exceeds evidence budget"}
+    assert _stable_request(body(omitted)) == _stable_request(body(omitted, remaining=179.998))
+    foreign_source = deepcopy(first)
+    foreign_source["messages"][0]["content"] = foreign_source["messages"][0]["content"].replace(
+        '"source": "hw_skill_run"', '"source": "operator"')
+    assert _stable_request(foreign_source) != stable
+    assert _stable_request(body(value, "operator_report", remaining=179.998)) != _stable_request(
+        body(value, "operator_report"))
+    assert _stable_request(body(value, "operator_report")) != _stable_request(body(later, "operator_report"))
+    changed = deepcopy(value)
+    changed["evidence"]["artifact_id"] = "other"
+    assert _stable_request(body(changed)) != stable
+    changed["evidence"]["artifact_id"] = "own"
+    changed["evidence"]["status"] = "unavailable"
+    assert _stable_request(body(changed)) != stable
+
+
 @pytest.mark.parametrize("role", ["tool", "assistant"])
 def test_snapshot_change_age_is_volatile_but_geometry_and_identity_are_not(role) -> None:
     from copy import deepcopy
@@ -205,6 +248,53 @@ def test_scrub_removes_volatile_substrings() -> None:
     assert "1785000000" not in cleaned
     assert "54321" not in cleaned
     assert "<TS>" in cleaned and "<ID>" in cleaned and "<TMP>" in cleaned
+
+
+def test_generated_topology_replay_ignores_cadence_not_delivery_or_safety() -> None:
+    from copy import deepcopy
+
+    view = {"source": "registry/fleet/native_skill_catalog", "sensor_io": False,
+        "nodes": [{"node": "edge", "status": "online", "heartbeat_age_s": 0.17}],
+        "devices": [{"device": "sensor", "channels": [{"delivery": "sample_present",
+            "source_identity": {"sequence": 28, "acquisition_epoch": "epoch"},
+            "summary": {"samples": 27, "dropped": 0, "quality": "ok", "stale": False},
+            "schema": {"min_value": 0, "max_value": 100}, "permission": "governed"}]}]}
+
+    def body(value, role="system"):
+        return {"messages": [{"role": role, "content": "Evidence\n## Hardware runtime context\n"
+            "Declarations and outcomes.\n" + json.dumps(value)}]}
+
+    first = body(view)
+    original = deepcopy(first)
+    later = deepcopy(view)
+    later["nodes"][0]["heartbeat_age_s"] = 0.93
+    later["devices"][0]["channels"][0]["source_identity"]["sequence"] = 36
+    later["devices"][0]["channels"][0]["summary"]["samples"] = 35
+    assert fingerprint(first) == fingerprint(body(later))
+    assert first == original
+    normalized = normalize_request(first)
+    assert normalize_request(normalized) == normalized
+    for role in ("user", "tool"):
+        assert fingerprint(body(view, role)) != fingerprint(body(later, role))
+    for field, value in (("heartbeat_age_s", None), ("heartbeat_age_s", 0), ("status", "offline")):
+        changed = deepcopy(view)
+        changed["nodes"][0][field] = value
+        assert fingerprint(first) != fingerprint(body(changed))
+    for path, value in ((["summary", "samples"], 0), (["summary", "dropped"], 1),
+                        (["summary", "stale"], True), (["summary", "quality"], "bad"),
+                        (["source_identity", "sequence"], None),
+                        (["source_identity", "acquisition_epoch"], "other"),
+                        (["schema", "max_value"], 99), (["permission"], "denied"),
+                        (["delivery"], "not_observed_in_local_ring")):
+        changed = deepcopy(view)
+        parent = changed["devices"][0]["channels"][0]
+        for key in path[:-1]:
+            parent = parent[key]
+        parent[path[-1]] = value
+        assert fingerprint(first) != fingerprint(body(changed))
+    other = deepcopy(view)
+    other["source"] = "other"
+    assert "<SAMPLE_COUNT>" not in str(normalize_request(body(other)))
 
 
 def test_context_warning_estimate_is_volatile_but_capacity_and_round_are_not() -> None:

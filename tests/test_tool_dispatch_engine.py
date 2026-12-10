@@ -672,6 +672,78 @@ def test_admission_and_transcript_retention_use_real_engine_and_store(tmp_path):
     asyncio.run(exercise())
 
 
+def test_dispatch_preserves_native_none_and_cancelled_call_evidence(tmp_path, monkeypatch):
+    import asyncio
+    import pytest
+    from leapflow.storage.conversation_store import DuckDBConversationStore
+    from leapflow.tools.execution_context import note_cancellation
+    from leapflow.hardware.skill_tool_defs import build_skill_tools
+    from leapflow.plugins import ToolPluginRegistry
+
+    async def exercise():
+        engine, memory = await _collaboration_engine(tmp_path)
+        store = DuckDBConversationStore(tmp_path / "effects.duckdb")
+        engine.set_conversation_store(store)
+        engine._current_turn_id = "effects-turn"
+        store.create_session("own", cwd=str(engine._settings.workspace_root))
+        try:
+            async def passive(**params):
+                return {"ok": True, "side_effect_state": "none", "observed_at": 123.0,
+                    "observation_timebase": "node_wall_clock", "jaw_mm": 30.0}
+
+            class NativeBoundaryPlugin:
+                plugin_id = "native-effect-boundary"
+                category = "hardware"
+                dependencies = []
+
+                def bind_runtime(self, **deps):
+                    pass
+
+                @property
+                def tools(self):
+                    service = SimpleNamespace(**{f"hw_skill_{op}": passive
+                        for op in ("list", "run", "status", "stop", "label")})
+                    return build_skill_tools(service)
+
+            plugins = ToolPluginRegistry()
+            plugins.register(NativeBoundaryPlugin())
+            plugins.assemble()
+            monkeypatch.setattr("leapflow.plugins._registry", plugins)
+            call = {"name": "hw_skill_run", "arguments": {"workcell": "node/cell",
+                "skill": "perceive.snapshot", "args": {}}}
+            result = await engine._tool_dispatch._execute_tool_with_ledger(call,
+                {"hw_skill_run": passive}, tool_call_id="passive")
+            assert result["ok"] and result["side_effect_state"] == "none", result
+            assert result["task_evidence"]["admitted"]
+            assert not result.get("side_effect_uncertain")
+            engine._session_persistence._persist_message("own", "tool", "compact", tool_name="hw_skill_run",
+                metadata=engine._tool_dispatch._tool_execution_metadata(result))
+            assert "jaw_mm" in store.get_messages("own")[0].content
+
+            async def interrupted(**params):
+                note_cancellation("Native run stopped; physical effects require observation", run_id="owned-run")
+                raise asyncio.CancelledError
+
+            call = {"name": "hw_skill_run", "arguments": {"workcell": "node/cell",
+                "skill": "motion.sequence", "args": {"steps": []}}}
+            with pytest.raises(asyncio.CancelledError):
+                await engine._tool_dispatch._execute_tool_with_ledger(call,
+                    {"hw_skill_run": interrupted}, tool_call_id="interrupted")
+            row = store.get_messages("own")[-1]
+            assert row.metadata["task_evidence"]["admitted"]
+            assert "owned-run" in row.content and "tool_cancelled" in row.content
+            assert row.metadata["pinned_evidence"]
+            projection = engine._session_persistence.task_evidence_context()
+            assert "owned-run" in projection and "unknown" in projection
+            assert not engine._session_persistence.evidence_detail("foreign", message_ids=[row.message_id])["ok"]
+            assert engine._usage_tracker.summary().api_calls == 0
+        finally:
+            await engine._event_bus.shutdown()
+            store.close()
+            memory.close()
+    asyncio.run(exercise())
+
+
 def test_admission_faults_are_per_record_and_never_retain_foreign_payload(tmp_path):
     import asyncio
     from dataclasses import asdict

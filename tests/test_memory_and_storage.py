@@ -195,6 +195,312 @@ def test_persisted_evidence_is_independent_of_prompt_result_budget(tmp_path) -> 
         memory.close()
 
 
+@pytest.mark.asyncio
+async def test_task_evidence_byte_budget_privacy_and_exact_attribution(tmp_path) -> None:
+    import json
+    from dataclasses import replace
+    from conftest import make_settings
+    from leapflow.domain.events import RecordScope
+    from leapflow.engine.context.evidence import admit_evidence, admitted_value, admission_parts, tool_envelope
+    from leapflow.privacy.policy import PrivacyManager
+
+    settings = make_settings(str(tmp_path))
+    scope = RecordScope("default", "workspace-a", "session-a")
+    immediate, working = EpisodicMemoryProvider(), WorkingMemoryProvider()
+    bus = EventBus(immediate, working, privacy_filter=PrivacyManager())
+    # Multi-byte text and quoting count toward the wire budget, not Python character count.
+    payload = {f"reading-{index}": "測定値" * 220 for index in range(10)}
+    payload.update(side_effect_state="unknown", image_base64="encoded-media", password="sensitive-value")
+    envelope = tool_envelope(scope, "capture", "source-a", {"device_id": "arm-a"}, payload)
+    parts = admission_parts(envelope)
+    assert len(parts) > 1
+    from leapflow.engine.context.evidence import envelope_payload
+    assert all(len(json.dumps(envelope_payload(part), ensure_ascii=False).encode("utf-8")) <= 16384 for part in parts)
+    receipt = await admit_evidence(bus, settings, envelope)
+    assert receipt["admitted"]
+    record = {"session_id": scope.session_id, "metadata": {"task_evidence": receipt}}
+    expanded = admitted_value(record, scope)
+    assert expanded["reading-9"] == payload["reading-9"]
+    assert expanded["side_effect_state"] == "unknown"
+    assert "sensitive-value" not in json.dumps(receipt)
+    assert "encoded-media" not in json.dumps(receipt)
+    assert not admitted_value(record, replace(scope, session_id="foreign"))
+    assert not (await admit_evidence(bus, settings, envelope))["admitted"]
+    assert (await admit_evidence(bus, settings, replace(envelope, scope=replace(scope, session_id="session-b"))))["admitted"]
+    # The private pipeline must never deliver another client's source to global memory.
+    assert not working.as_chat_messages()
+    assert not bus._event_buffer
+    protected = tool_envelope(scope, "capture", "protected", {}, {"text": "password: do-not-retain", "ok": True})
+    protected_receipt = await admit_evidence(bus, settings, protected)
+    assert "do-not-retain" not in json.dumps(protected_receipt)
+    assert "REDACTED" in json.dumps(protected_receipt)
+    await bus.shutdown()
+
+
+@pytest.mark.parametrize("encoded", [False, True])
+def test_native_wrapped_evidence_preserves_source_metadata(encoded) -> None:
+    import json
+    from leapflow.domain.events import RecordScope
+    from leapflow.engine.context.evidence import tool_envelope
+
+    source = {"observed_at": 123.0, "observation_timebase": "node_wall_clock",
+        "unit": "mm", "frame": "table", "evidence_refs": ["frame:owned"],
+        "source_dependence": ["camera-chain"], "calibration": {"digest": "calibration-owned"},
+        "uncertainty": {"width_mm": 2.0}, "side_effect_state": "partial",
+        "image_base64": "encoded-private-media", "password": "sensitive-value"}
+    result = {"ok": True, "side_effect_state": "none",
+        "result": json.dumps(source) if encoded else source}
+    envelope = tool_envelope(RecordScope("p", "w", "s"), "hw_skill_run", "execution-owned", {}, result)
+    assert envelope.observed_at == 123.0 and envelope.timebase == "node_wall_clock"
+    assert envelope.unit == "mm" and envelope.frame == "table"
+    assert envelope.evidence_refs == ("execution-owned", "frame:owned")
+    assert envelope.source_dependence == ("camera-chain",)
+    assert json.loads(envelope.calibration_json)["digest"] == "calibration-owned"
+    assert json.loads(envelope.uncertainty_json)["width_mm"] == 2.0
+    assert json.loads(envelope.value_json)["side_effect_state"] == "none"
+    assert "encoded-private-media" not in envelope.value_json and "sensitive-value" not in envelope.value_json
+    assert "$.result.image_base64" in envelope.omitted and "$.result.password" in envelope.omitted
+
+
+@pytest.mark.asyncio
+async def test_task_evidence_durable_expansion_and_archived_correction_resume(tmp_path) -> None:
+    import json
+    from dataclasses import replace
+    from test_session_factory import _build_base_engine, _EchoLLM
+    from leapflow.domain.events import RecordScope
+    from leapflow.engine.context.evidence import admit_evidence, tool_envelope
+    from leapflow.layout import workspace_id_for_path
+    from leapflow.storage.conversation_store import DuckDBConversationStore
+
+    engine, memory = _build_base_engine(str(tmp_path), _EchoLLM())
+    engine._settings = replace(engine._settings, workspace_root=tmp_path)
+    engine._current_session_id, engine._current_turn_id = "owned", "origin"
+    bus = EventBus(EpisodicMemoryProvider(), WorkingMemoryProvider())
+    store = DuckDBConversationStore(tmp_path / "corrections.duckdb")
+    engine.set_conversation_store(store)
+    try:
+        store.create_session("owned", cwd=str(tmp_path))
+        scope = RecordScope(engine._settings.profile, workspace_id_for_path(tmp_path), "owned")
+        envelope = tool_envelope(scope, "inspect", "exact-origin", {"entity": "item", "workcell": "node/cell"},
+            {"side_effect_state": "unknown", "text": "mention unrelated-origin without attributing it"})
+        receipt = await admit_evidence(bus, engine._settings, envelope)
+        assert receipt["admitted"]
+        engine._session_persistence._persist_message("owned", "tool", "compact", tool_name="inspect",
+            metadata={"task_evidence": receipt})
+        row = store.get_messages("owned")[0]
+        assert row.metadata["pinned_evidence"]
+        # Expansion authorizes exact IDs only, even when unrelated IDs appear in source text.
+        detail = engine._session_persistence.evidence_detail("owned", message_ids=[row.message_id],
+            source_refs=["unrelated-origin", "exact-origin"])
+        assert detail["matched_source_refs"] == ["exact-origin"]
+        engine._session_evidence.clear()
+        durable = engine._session_persistence.evidence_detail("owned", source_refs=["exact-origin"])
+        assert durable["matched_source_refs"] == ["exact-origin"]
+        assert json.loads(durable["messages"][0]["content"])["side_effect_state"] == "unknown"
+        store._conn.execute("UPDATE conversation_messages SET active = FALSE WHERE message_id = ?", [row.message_id])
+        assert engine.load_session("owned")
+        engine._current_turn_id = "new-turn"
+        projection = engine._session_persistence.task_evidence_context()
+        assert "exact-origin" in projection and "unknown" in projection
+        assert "current_physical_state_established" in projection
+        assert engine._session_persistence.evidence_detail("foreign", source_refs=["exact-origin"])["ok"] is False
+    finally:
+        await bus.shutdown()
+        store.close()
+        memory.close()
+
+
+@pytest.mark.asyncio
+async def test_operator_source_expansion_and_plugin_session_scoping(tmp_path) -> None:
+    from dataclasses import replace
+    from test_session_factory import _build_base_engine, _EchoLLM
+    from leapflow.memory.protocol import MemoryEntry
+    from leapflow.plugins.tool_plugins.memory_research import MemoryResearchPlugin
+    from leapflow.storage.conversation_store import DuckDBConversationStore
+    from leapflow.tools.execution_context import ToolExecutionContext, set_tool_context, reset_tool_context
+
+    engine, memory = _build_base_engine(str(tmp_path), _EchoLLM())
+    engine._settings = replace(engine._settings, workspace_root=tmp_path)
+    engine._current_session_id, engine._current_turn_id = "owned", "operator-turn"
+    bus = EventBus(EpisodicMemoryProvider(), WorkingMemoryProvider())
+    engine.set_event_bus(bus)
+    store = DuckDBConversationStore(tmp_path / "operator.duckdb")
+    engine.set_conversation_store(store)
+    text = "The earlier interpretation was wrong. " + "evidence " * 1400 + "operator-tail"
+    manager = MemoryManager()
+    await memory.initialize()
+    manager.add_provider(memory)
+    plugin = MemoryResearchPlugin()
+    plugin.bind_runtime(memory_manager=manager)
+    context = ToolExecutionContext.from_strings(workspace_root=str(tmp_path), session_id="owned",
+        evidence_detail=engine._session_persistence.evidence_detail)
+    token = set_tool_context(context)
+    try:
+        engine._session_persistence._ensure_session(text)
+        await engine._session_persistence.retain_user_report(text)
+        source = "user:operator-turn"
+        for clear_cache in (False, True):
+            if clear_cache:
+                engine._session_evidence.clear()
+            detail = engine._session_persistence.evidence_detail("owned", source_refs=[source])
+            original = next(row for row in detail["messages"] if row["role"] == "user")
+            assert original["content"] == text
+            assert detail["matched_source_refs"] == [source]
+        added = await plugin._memory_add_handler({"content": "Operator revised an earlier interpretation",
+            "evidence_refs": [source], "entity": "item", "workcell": "node/cell"})
+        assert added["ok"] and added["result"]["verified_fact"] is False
+        denied = await plugin._memory_add_handler({"content": "Unattributed interpretation",
+            "evidence_refs": ["unavailable-source"]})
+        assert denied["ok"] is False
+        private = MemoryEntry(content="Owned session evidence", metadata={"scope": "session"})
+        manager.tag_entry_workspace(private, str(tmp_path))
+        identity = await manager.insert(private, session_id="owned")
+        own = await plugin._memory_search_handler({"query": "", "entry_ids": [identity]})
+        assert own["ok"] and own["result"]["results"][0]["id"] == identity
+        reset_tool_context(token)
+        token = set_tool_context(replace(context, session_id="foreign"))
+        foreign = await plugin._memory_search_handler({"query": "", "entry_ids": [identity]})
+        assert foreign["ok"] and foreign["result"]["results"] == []
+    finally:
+        reset_tool_context(token)
+        await bus.shutdown()
+        store.close()
+        memory.close()
+
+
+@pytest.mark.asyncio
+async def test_evidence_incomplete_shards_metadata_budget_and_scoped_links(tmp_path) -> None:
+    import json
+    from dataclasses import replace
+    from conftest import make_settings
+    from leapflow.domain.events import RecordScope
+    from leapflow.engine.context.evidence import (
+        admit_evidence, admitted_value, admission_parts, project_evidence, tool_envelope,
+    )
+    from leapflow.layout import workspace_id_for_path
+
+    scope = RecordScope("default", workspace_id_for_path(tmp_path), "owned")
+    settings = make_settings(str(tmp_path))
+    bus = EventBus(EpisodicMemoryProvider(), WorkingMemoryProvider())
+    try:
+        payload = {f"reading-{index}": "測定値" * 220 for index in range(10)}
+        envelope = tool_envelope(scope, "capture", "large-source", {}, payload)
+        parts = admission_parts(envelope)
+        assert len(parts) > 2
+        assert (await admit_evidence(bus, settings, parts[2]))["admitted"]
+        receipt = await admit_evidence(bus, settings, envelope)
+        assert receipt["admitted"] and receipt["detail_incomplete"]
+        record = {"session_id": scope.session_id, "metadata": {"task_evidence": receipt}}
+        assert admitted_value(record, scope) != payload
+        oversized = replace(envelope, source_id="x" * 20000, evidence_refs=("x" * 20000,))
+        assert not (await admit_evidence(bus, settings, oversized))["admitted"]
+        rows = []
+        for identity, entity, links, turn in (
+            ("origin", "item", (), "old"),
+            ("other-entity", "other", (), "old"),
+            ("correction", "item", ("origin", "other-entity", "missing", "correction"), "current"),
+        ):
+            evidence = tool_envelope(scope, "inspect", identity, {"entity": entity, "workcell": "node/cell"},
+                {"text": "old-unpinned-source" if not links else "Correction interpretation"})
+            admitted = await admit_evidence(bus, settings, replace(evidence, supersedes=links))
+            rows.append({"session_id": "owned", "metadata": {"workspace_root": str(tmp_path),
+                "turn_id": turn, "task_evidence": admitted}})
+        projection = project_evidence(rows, session_id="owned", workspace_root=str(tmp_path),
+            turn_id="current", profile_id="default")
+        assert "old-unpinned-source" not in projection
+        assert "attributed_not_semantically_verified" in projection
+        assert "outside_entity_workcell_scope" in projection
+        assert "unresolved_expand_authorized_detail" in projection
+        assert "invalid_self_reference" in projection
+        assert "current_physical_state_established" in projection
+        malformed = json.loads(rows[-1]["metadata"]["task_evidence"]["payload_json"])
+        malformed["value"]["supersedes"] = 123
+        rows[-1]["metadata"]["task_evidence"]["payload_json"] = json.dumps(malformed)
+        assert not project_evidence(rows, session_id="owned", workspace_root=str(tmp_path),
+            turn_id="current", profile_id="default")
+    finally:
+        await bus.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_memory_corrections_scope_source_time_and_failed_insertion(tmp_path) -> None:
+    import json
+    from leapflow.memory.protocol import MemoryQuery
+
+    provider = SemanticMemoryProvider(source=tmp_path / "memory.duckdb")
+    await provider.initialize()
+    manager = MemoryManager()
+    manager.add_provider(provider)
+    own, foreign = str(tmp_path / "own"), str(tmp_path / "foreign")
+    try:
+        original = json.loads(await manager.handle_tool_call("memory_add", {
+            "content": "The object was inferred empty", "entity": "object", "workcell": "node/cell",
+            "observed_at": 100.0, "evidence_refs": ["user:source"],
+        }, workspace_root=own, authorized_source_refs=("user:source",)))
+        assert original["success"] and original["verified_fact"] is False
+        corrected = json.loads(await manager.handle_tool_call("memory_add", {
+            "content": "Operator corrected the earlier empty interpretation", "entity": "object",
+            "workcell": "node/cell", "supersedes": [original["id"]], "observed_at": 110.0,
+        }, workspace_root=own))
+        assert corrected["success"]
+        result = json.loads(await manager.handle_tool_call("memory_search", {"query": "", "entry_ids": [original["id"]]}, workspace_root=own))
+        entries = {row["id"]: row for row in result["results"]}
+        assert entries[original["id"]]["superseded_by"] == [corrected["id"]]
+        assert corrected["id"] in entries
+        assert entries[corrected["id"]]["metadata"]["evidence_kind"] == "inference"
+        assert await manager.search(MemoryQuery(entry_ids=[original["id"]], workspace_root=own, time_range=(95, 105)))
+        assert not await manager.search(MemoryQuery(entry_ids=[original["id"]], workspace_root=own, time_range=(105, 115)))
+        denied = json.loads(await manager.handle_tool_call("memory_add", {"content": "wrong scope",
+            "entity": "object", "workcell": "node/cell", "supersedes": [original["id"]]}, workspace_root=foreign))
+        assert "error" in denied
+        denied = json.loads(await manager.handle_tool_call("memory_add", {"content": "wrong identity",
+            "entity": "other", "workcell": "node/cell", "supersedes": [original["id"]]}, workspace_root=own))
+        assert "error" in denied
+        denied = json.loads(await manager.handle_tool_call("memory_add", {"content": "forged citation",
+            "evidence_refs": ["not-authorized"]}, workspace_root=own))
+        assert "error" in denied
+        empty = json.loads(await MemoryManager().handle_tool_call("memory_add", {"content": "not stored"}, workspace_root=own))
+        assert "error" in empty
+    finally:
+        provider.close()
+
+
+@pytest.mark.asyncio
+async def test_memory_search_bounds_candidate_metadata_and_discloses_omissions(tmp_path) -> None:
+    import json
+    from leapflow.memory.protocol import MemoryQuery
+
+    provider = SemanticMemoryProvider(source=tmp_path / "bounded-memory.duckdb")
+    await provider.initialize()
+    manager = MemoryManager()
+    manager.add_provider(provider)
+    identities = []
+    try:
+        for index in range(32):
+            entry = MemoryEntry(content="Candidate " + str(index) + "x" * 2200,
+                metadata={"entity": "item", "workcell": "node/cell", "source": "measurement",
+                    "evidence_refs": ["exact-source"], "verified_fact": False,
+                    "large_detail": "z" * 80000, "scope": "workspace"})
+            manager.tag_entry_workspace(entry, str(tmp_path))
+            identities.append(await manager.insert(entry))
+        text = await manager.handle_tool_call("memory_search",
+            {"query": "", "entry_ids": identities, "limit": 32}, workspace_root=str(tmp_path))
+        result = json.loads(text)
+        assert len(text) < 32768
+        assert result["related_search_complete"] is False
+        assert result["omitted_related"] > 0
+        assert len(result["results"]) + result["omitted_related"] == 32
+        row = result["results"][0]
+        assert row["metadata"]["evidence_refs"] == ["exact-source"]
+        assert row["metadata"]["entity"] == "item" and row["metadata"]["verified_fact"] is False
+        assert "large_detail" in row["omitted_metadata"] and "evidence_refs" not in row["omitted_metadata"]
+        assert row["truncated"] and row["expansion"]["arguments"]["entry_ids"] == [row["id"]]
+        stored = await manager.search(MemoryQuery(entry_ids=[row["id"]], workspace_root=str(tmp_path)))
+        assert len(stored[0].metadata["large_detail"]) == 80000  # Projection cannot mutate durable detail.
+    finally:
+        provider.close()
+
+
 def test_working_memory_pattern_counting() -> None:
     wm = WorkingMemoryProvider()
     assert wm.get_pattern_count("click_save") == 0

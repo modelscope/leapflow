@@ -760,3 +760,74 @@ class TestOutcomeReporting:
             assert base._active_frame is None
         finally:
             memory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["summarize", "archive", "drop"])
+@pytest.mark.parametrize("forced", [False, True])
+async def test_generated_projection_never_enters_summaries_or_archives(stage, forced):
+    import asyncio
+    from leapflow.engine.context.context_compressor import CompressorConfig, ContextCompressor
+    from leapflow.engine.context.evidence import EVIDENCE_PACKET
+
+    archived = []
+    async def retain(rows):
+        archived.extend(rows)
+
+    compressor = ContextCompressor(CompressorConfig(token_budget=400, enabled_stages=[stage], archive_fn=retain))
+    frozen = {"role": "user", "content": "Frozen source summary", "_compressed_summary": True}
+    messages = [{"role": "system", "content": "Stable static head"}, frozen,
+        *[{"role": "user" if index % 2 == 0 else "assistant", "content": "old context " * 100}
+          for index in range(60)]]
+    packet = {"role": "system", "content": "DYNAMIC SOURCE PROJECTION", "_volatile_context": True,
+              EVIDENCE_PACKET: True}
+    messages.insert(15, packet)
+    prepared = compressor.force_compress(messages) if forced else compressor.compress(messages)
+    await asyncio.sleep(0)
+    assert frozen in prepared and messages[0] == prepared[0]
+    assert "DYNAMIC SOURCE PROJECTION" not in str(prepared) + str(archived)
+    assert packet in messages  # Request-local retirement leaves the caller untouched.
+    if stage == "archive":
+        assert archived
+
+
+@pytest.mark.asyncio
+async def test_per_call_evidence_replacement_preserves_prefix_and_frozen_summary(tmp_path):
+    from test_session_factory import _build_base_engine, _EchoLLM
+    from leapflow.engine.context.evidence import EVIDENCE_PACKET
+    from leapflow.platform.event_bus import EventBus
+    from leapflow.memory import EpisodicMemoryProvider, WorkingMemoryProvider
+
+    engine, memory = _build_base_engine(str(tmp_path), _EchoLLM())
+    engine._settings = replace(engine._settings, workspace_root=tmp_path)
+    engine._current_session_id = "owned"
+    engine._prompt_assembler._begin_turn_context("Resolve the physical state")
+    bus = EventBus(EpisodicMemoryProvider(), WorkingMemoryProvider())
+    engine.set_event_bus(bus)
+    messages = [{"role": "system", "content": "Stable static head"},
+        {"role": "system", "content": "Frozen earlier summary", "_compressed_summary": True},
+        {"role": "user", "content": "Resolve the physical state"}]
+    try:
+        await engine._session_persistence.retain_user_report("Operator reports unbound contact")
+        first = engine._prompt_assembler._prepare_llm_messages(messages, tools=[])
+        assert sum(bool(row.get(EVIDENCE_PACKET)) for row in first) == 1
+        assert "unbound contact" in next(row["content"] for row in first if row.get(EVIDENCE_PACKET))
+        # A second observation in the same turn must replace the packet, not duplicate it.
+        from leapflow.domain.events import RecordScope
+        from leapflow.layout import workspace_id_for_path
+        from leapflow.engine.context.evidence import admit_evidence, tool_envelope
+        scope = RecordScope(engine._settings.profile, workspace_id_for_path(tmp_path), "owned")
+        receipt = await admit_evidence(bus, engine._settings, tool_envelope(scope, "inspect", "fresh-read", {},
+            {"side_effect_state": "unknown", "observed_at": 123.0, "timebase": "node_wall_clock"}))
+        engine._session_persistence._persist_message("owned", "tool", "short", metadata={"task_evidence": receipt})
+        second = engine._prompt_assembler._prepare_llm_messages(first, tools=[])
+        assert sum(bool(row.get(EVIDENCE_PACKET)) for row in second) == 1
+        assert "fresh-read" in next(row["content"] for row in second if row.get(EVIDENCE_PACKET))
+        def stable(rows):
+            return [row for row in rows if row.get("role") == "system" and not row.get("_volatile_context")]
+        assert stable(first) == stable(second)
+        assert next(row["content"] for row in second if row.get("_compressed_summary")) == "Frozen earlier summary"
+        assert not engine._usage_tracker.inference_records()
+    finally:
+        await bus.shutdown()
+        memory.close()

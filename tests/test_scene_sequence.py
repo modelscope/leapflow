@@ -481,13 +481,84 @@ async def test_closing_on_nothing_fails_the_held_guard_and_names_the_step(
     assert outcome.side_effect_state == SIDE_EFFECT_PARTIAL
     assert outcome.result["step"] == 2 and outcome.result["completed"] == 1
     assert outcome.result["guard"] == "held"
-    assert "nothing between them" in outcome.message
+    assert "contact continuity is not established" in outcome.message
+    assert "occupancy is unknown" in outcome.message
+    assert outcome.result["executed_actions"] == 2
+    assert outcome.result["action_observations"][-1]["check_completed"] is False
     assert len(_moves(_sim(runtime))) == 1  # the retreat never ran
     located = await _read(runtime, "perceive.locate", {"queries": ["cup"]})
     assert located.result["held"] is None
 
     advice = next_step(FAILURE_GUARD_FAILED, SIDE_EFFECT_PARTIAL)
     assert "result.step" in advice and "The arm may have moved" not in advice
+
+
+async def test_unbound_contact_survives_lift_and_next_program(tmp_path: Path) -> None:
+    runtime = _cell(tmp_path, CUP)
+    picked = await _execute(runtime, await _plan(runtime, [
+        {"op": "gripper", "grip": "close", "expect": "held"},
+        {"op": "move_linear", "relative": {"dx": 0, "dy": 0, "dz": 20}, "expect": "held"},
+    ]))
+    assert picked.ok and picked.result["held"] is None
+    evidence = picked.result["gripper_evidence"]
+    assert evidence["status"] == "contact_candidate" and evidence["valid"]
+    placed = await _execute(runtime, await _plan(runtime, PLACE))
+    assert placed.ok and placed.result["gripper_evidence"]["status"] == "released"
+
+
+async def test_unsupported_starting_held_guard_refuses_before_motion(tmp_path: Path) -> None:
+    runtime = _cell(tmp_path, CUP)
+    outcome = await _refusal(runtime, PLACE)
+    assert outcome.failure_code == "observation_insufficient"
+    assert outcome.result["requires_observation"] is True
+    assert "does not prove emptiness" in outcome.message
+    assert _sim(runtime).batches == []
+
+
+async def test_unbound_width_drift_invalidates_plan_without_claiming_empty(tmp_path: Path) -> None:
+    runtime = _cell(tmp_path, CUP)
+    await _execute(runtime, await _plan(runtime, [{"op": "gripper", "grip": "close"}]))
+    plan = await _plan(runtime, PLACE)
+    sim = _sim(runtime)
+    sim.object_width_mm = None
+    count = len(sim.batches)
+    outcome = await _execute(runtime, plan)
+    assert outcome.failure_code == FAILURE_PLAN_STALE
+    assert outcome.side_effect_state == SIDE_EFFECT_NONE
+    assert len(sim.batches) == count
+
+
+async def test_sequence_reports_unconfirmed_dispatched_action_with_zero_completed_checks(tmp_path: Path) -> None:
+    class InterruptedArm(SimArmTransport):
+        async def write_batch(self, commands):
+            await super().write_batch(commands)
+            raise RuntimeError("Dispatch ended without a verdict")
+
+    arm = InterruptedArm()
+    runtime = _cell(tmp_path, CUP, arm=arm)
+    outcome = await _execute(runtime, await _plan(runtime, [
+        {"op": "move_linear", "relative": {"dx": 0, "dy": 0, "dz": -20}, "expect": "reached"},
+    ]))
+    assert not outcome.ok and outcome.side_effect_state in ("partial", "unknown")
+    assert len(arm.batches) == 1
+    assert outcome.result["completed"] == 0
+    assert outcome.result["attempted_steps"] == 1
+    assert outcome.result["unconfirmed_actions"] == 1
+    observation = outcome.result["action_observations"][0]
+    assert observation["action_executed"] is None and observation["check_completed"] is False
+    assert "native_failure_observation" in observation
+    assert "observed_at" not in observation
+
+
+async def test_sequence_reports_command_dispatch_even_for_unchanged_target(tmp_path: Path) -> None:
+    runtime = _cell(tmp_path, CUP)
+    outcome = await _execute(runtime, await _plan(runtime, [
+        {"op": "move_linear", "relative": {"dx": 0, "dy": 0, "dz": 0}, "expect": "reached"},
+    ]))
+    assert outcome.ok and outcome.result["completed"] == 1
+    assert outcome.result["executed_actions"] == 1 and outcome.result["unconfirmed_actions"] == 0
+    assert outcome.result["action_observations"][0]["action_executed"] is True
+    assert len(_sim(runtime).batches) == 1
 
 
 # ── The learned grasp planner ────────────────────────────────────────────────

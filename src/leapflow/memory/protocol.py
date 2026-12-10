@@ -6,6 +6,8 @@ plus shared data types for entries, queries, signal domains, and memory kinds.
 """
 from __future__ import annotations
 
+import json
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -53,6 +55,45 @@ class MemoryEntry:
     ttl: Optional[float] = None  # None = never expires
 
     @property
+    def source_time(self) -> float:
+        """Applicable source timestamp, falling back to storage time without freshness claims."""
+        value = self.metadata.get("observed_at", self.timestamp)
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else self.timestamp
+
+    def references(self, key: str) -> Tuple[str, ...]:
+        """Read bounded citation metadata without treating malformed fields as links."""
+        values = self.metadata.get(key, ())
+        return tuple(dict.fromkeys(value for value in values if isinstance(value, str) and value))[:24] \
+            if isinstance(values, (list, tuple)) else ()
+
+    def search_projection(self, *, content_limit: int = 400) -> Dict[str, Any]:
+        """Bound candidate detail while retaining attribution and expansion handles."""
+        metadata = self.metadata
+        omitted: List[str] = []
+        if len(json.dumps(metadata, ensure_ascii=False, default=str)) > 4096:
+            metadata = {}
+            for key, value in self.metadata.items():
+                if key in {"source", "entity", "workcell", "scope", "privacy_class", "timebase",
+                           "evidence_kind", "observed_at", "verified_fact", "workspace_root"} and (
+                        value is None or isinstance(value, (bool, int, float)) or
+                        isinstance(value, str) and len(value) <= 256):
+                    metadata[key] = value
+                else:
+                    omitted.append(str(key)[:256])
+            for key in ("evidence_refs", "supersedes", "disagrees_with"):
+                refs = self.references(key)
+                if refs and all(len(ref) <= 256 for ref in refs):
+                    metadata[key] = list(refs)
+                    if list(refs) == self.metadata.get(key):
+                        omitted = [item for item in omitted if item != key]
+            omitted = omitted[:24] + ["metadata_budget; expand cited source detail"]
+        return {"id": self.entry_id, "timestamp": self.timestamp,
+            "content": self.content[:content_limit], "truncated": len(self.content) > content_limit,
+            "kind": self.kind.value, "domain": self.domain.value, "score": round(self.score, 3),
+            "metadata": metadata, "omitted_metadata": omitted,
+            "expansion": {"tool": "memory_search", "arguments": {"query": "", "entry_ids": [self.entry_id]}}}
+
+    @property
     def expired(self) -> bool:
         """Whether this entry has exceeded its TTL."""
         if self.ttl is None:
@@ -80,6 +121,9 @@ class MemoryQuery:
     task_id: str = ""
     scope_keywords: List[str] = field(default_factory=list)
     session_scope: str = ""  # When non-empty, restrict results to this session
+    entry_ids: List[str] = field(default_factory=list)
+    entity: str = ""
+    workcell: str = ""
 
 
 @dataclass

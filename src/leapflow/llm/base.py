@@ -7,6 +7,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Protocol, runtime_checkable
 
+from leapflow.llm.replay import ProviderReplay
+
 MessageDict = Dict[str, Any]
 ChunkCallback = Optional[Callable[[str], None]]
 
@@ -33,6 +35,7 @@ class LLMChatResponse:
     thinking_content: str | None = None
     tool_calls: List[ToolCallInfo] = field(default_factory=list)
     inference_call_id: str = ""
+    replay: ProviderReplay | None = None
 
 
 @runtime_checkable

@@ -23,6 +23,8 @@ from typing import Any, AsyncIterator, Dict, List
 
 import httpx
 
+from leapflow.llm.replay import make_replay, replay_scope, restore_replay
+from leapflow.llm.request_budget import PreparedRequest, admit_request
 from leapflow.llm.base import ChunkCallback, LLMChatResponse, LLMProvider, ToolCallInfo
 from leapflow.llm.services.telemetry import ProviderAttempt, new_call_id
 
@@ -292,6 +294,48 @@ class AnthropicChat(LLMProvider):
     def model(self) -> str:
         return self._model
 
+    def prepare_request(self, messages: List[Dict[str, Any]], options: Dict[str, Any]) -> PreparedRequest:
+        """Admit native content after system hoisting and tool conversion."""
+        from leapflow.llm.model_capabilities import ModelCapabilityRegistry
+
+        options = dict(options)
+        model = options.get("model", self._model)
+        caps = ModelCapabilityRegistry().resolve(model)
+        context = int(options.pop("_context_length", caps.context_length))
+        ratio = float(options.pop("_context_margin_ratio", 1.0))
+        restored = restore_replay(messages, replay_scope("anthropic", self._base_url, model))
+        body = self._build_create_kwargs(restored, **options)
+        self._limit_breakpoints(body)
+        conversation = body.pop("messages")
+        return admit_request(conversation, body, context_length=context,
+                             output_tokens=body["max_tokens"], tokens_per_image=caps.tokens_per_image,
+                             margin_ratio=ratio)
+
+    @staticmethod
+    def _limit_breakpoints(body: Dict[str, Any]) -> None:
+        """One native request owns the four-block explicit cache allowance."""
+        markers: list[dict[str, Any]] = []
+        def collect(value: Any) -> None:
+            if isinstance(value, dict):
+                if "cache_control" in value:
+                    markers.append(value)
+                for key, item in value.items():
+                    if key != "cache_control":
+                        collect(item)
+            elif isinstance(value, list):
+                for item in value:
+                    collect(item)
+        for key in ("tools", "system", "messages"):
+            collect(body.get(key))
+        for marker in markers[2:max(2, len(markers) - 2)]:
+            marker.pop("cache_control", None)
+
+    def _native_replay(self, blocks: Any, model: str) -> Any:
+        """Preserve signed native blocks exactly, not normalized visible prose."""
+        values = [block.model_dump(exclude_none=True) if hasattr(block, "model_dump")
+                  else dict(block) if isinstance(block, dict) else vars(block) for block in blocks]
+        return make_replay(replay_scope("anthropic", self._base_url, model), {"role": "assistant", "content": values})
+
     async def aclose(self) -> None:
         """Close both SDK clients once, even if the awaiting consumer is canceled."""
         if self._close_task is None:
@@ -363,6 +407,7 @@ class AnthropicChat(LLMProvider):
         enable_thinking: bool = False,
         **kwargs: Any,
     ) -> AsyncIterator[str]:
+        on_replay = kwargs.pop("_on_replay", None)
         create_kwargs = self._build_create_kwargs(
             messages, enable_thinking=enable_thinking, **kwargs,
         )
@@ -376,6 +421,9 @@ class AnthropicChat(LLMProvider):
                             _observe_stream_snapshot(stream, accounting)
                             yield text
                         await _observe_stream_final(stream, accounting)
+                        if on_replay is not None:
+                            final = await stream.get_final_message()
+                            on_replay(self._native_replay(final.content, create_kwargs["model"]))
                     return
             except _RETRYABLE_ERRORS as exc:
                 last_err = exc
@@ -414,6 +462,7 @@ class AnthropicChat(LLMProvider):
                         and all(isinstance(item, str) for item in stop)):
                     raise ValueError("stop must be text or a list of text")
                 kwargs["stop_sequences"] = [stop] if isinstance(stop, str) else list(stop)
+        messages = restore_replay(messages, replay_scope("anthropic", self._base_url, kwargs.get("model", self._model)))
         system_content, conversation = _convert_messages(messages)
 
         create_kwargs: Dict[str, Any] = {
@@ -441,6 +490,17 @@ class AnthropicChat(LLMProvider):
             if k not in create_kwargs:
                 create_kwargs[k] = v
 
+        context = kwargs.get("_context_length")
+        ratio = kwargs.get("_context_margin_ratio", 1.0)
+        create_kwargs.pop("_context_length", None)
+        create_kwargs.pop("_context_margin_ratio", None)
+        self._limit_breakpoints(create_kwargs)
+        if context is not None:
+            from leapflow.llm.model_capabilities import ModelCapabilityRegistry
+            caps = ModelCapabilityRegistry().resolve(create_kwargs["model"])
+            admit_request(conversation, {key: value for key, value in create_kwargs.items() if key != "messages"},
+                          context_length=int(context), output_tokens=create_kwargs["max_tokens"],
+                          tokens_per_image=caps.tokens_per_image, margin_ratio=float(ratio))
         return create_kwargs
 
     async def _achat_nonstream(
@@ -488,6 +548,7 @@ class AnthropicChat(LLMProvider):
             finish_reason=getattr(resp, "stop_reason", None),
             thinking_content="".join(thinking_parts) if thinking_parts else None,
             tool_calls=tool_calls,
+            replay=self._native_replay(resp.content, create_kwargs["model"]),
         )
 
     async def _achat_stream_collapsed(
@@ -584,6 +645,9 @@ class AnthropicChat(LLMProvider):
                         if accounting is not None:
                             accounting.observe(usage, model_name)
 
+            final_getter = getattr(stream, "get_final_message", None)
+            final = await final_getter() if callable(final_getter) else None
+
         dt_ms = int((time.monotonic() - t0) * 1000)
         usage.setdefault("latency_ms", dt_ms)
 
@@ -595,4 +659,5 @@ class AnthropicChat(LLMProvider):
             finish_reason=stop_reason,
             thinking_content="".join(thinking_parts) if thinking_parts else None,
             tool_calls=tool_calls,
+            replay=self._native_replay(final.content, create_kwargs["model"]) if final is not None else None,
         )

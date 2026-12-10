@@ -20,6 +20,7 @@ from prompt_toolkit.layout.screen import Char
 from prompt_toolkit.utils import get_cwidth
 
 from leapflow.cli.commands.registry import command_action_entries, resolve_command
+from leapflow.config import DEFAULT_LLM_MODEL
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -123,7 +124,7 @@ _CONFIG_SERVICE_ACTIONS: tuple[tuple[str, str], ...] = (
 )
 
 _CONFIG_LLM_SET_FLAGS: tuple[tuple[str, str], ...] = (
-    ("--model", "Model name (e.g. qwen3.7-plus)"),
+    ("--model", f"Model name (e.g. {DEFAULT_LLM_MODEL})"),
     ("--base-url", "OpenAI-compatible endpoint URL"),
     ("--api-key", "API key (stored in the local vault)"),
     ("--context-length", "Context window size (tokens)"),

@@ -1760,6 +1760,7 @@ class Context:
             hardware_approval_gate=self._approval_orchestrator,
             hardware_trust_gate=self._hardware_trust_gate,
             hardware_view_priors=priors,
+            hardware_topology_provider=self._hardware_topology_context,
         )
         report = registry.report
         logger.info(
@@ -1767,6 +1768,13 @@ class Context:
             len(report.admitted),
             len(report.rejected),
         )
+
+    def _hardware_topology_context(self, **kwargs: Any) -> dict[str, Any]:
+        """Resolve the live hardware owner after rebind/reload without sensor I/O."""
+        from leapflow.plugins import get_registry
+        plugin = get_registry().get_plugin("hardware_context")
+        projection = getattr(plugin, "topology_context", None)
+        return projection(**kwargs) if callable(projection) else {}
 
     @property
     def storage_volatile(self) -> bool:
@@ -2375,7 +2383,7 @@ class Context:
             from leapflow.hardware.volatile_context import HardwareVolatileContextProvider
 
             self.engine.register_volatile_context_provider(
-                HardwareVolatileContextProvider(hardware_registry)
+                HardwareVolatileContextProvider(hardware_registry, topology_provider=self._hardware_topology_context)
             )
 
         # ── Wire CompressorConfig with archive_fn into engine ──

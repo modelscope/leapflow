@@ -295,6 +295,36 @@ async def test_list_qualifies_workcells_by_node(tmp_path: Path, rigs: Any) -> No
     assert narrowed["availability_scope"] == cell["availability_scope"]
 
 
+async def test_cached_native_catalog_is_bounded_immutable_and_invalidated(tmp_path: Path, rigs: Any) -> None:
+    from dataclasses import replace
+
+    clients = []
+    def wrap(client):
+        wrapped = _Tampering(client)
+        clients.append(wrapped)
+        return wrapped
+
+    rig = rigs(tmp_path, wrap=wrap)
+    node = rig.nodes[0]
+    node.fleet_node = replace(node.fleet_node, status="online", declarations="first")
+    assert not rig.service.cached_workcells()
+    await rig.service.hw_skill_list()
+    calls = list(clients[0].calls)
+    cell, = rig.service.cached_workcells()
+    assert cell["catalog_current"] and cell["catalog_observed_at"] > 0
+    cell["roles"].clear()
+    assert rig.service.cached_workcells()[0]["roles"]
+    assert clients[0].calls == calls
+    assert len(rig.service._catalog[NODE_ID][3]) <= 8192
+    node.fleet_node = replace(node.fleet_node, declarations="changed")
+    assert rig.service.cached_workcells()[0]["catalog_current"] is False
+    clients[0]._fail = ("skill.list",)
+    await rig.service.hw_skill_list()
+    assert not rig.service.cached_workcells()
+    await rig.service.close()
+    assert not rig.service.cached_workcells()
+
+
 async def test_list_refuses_a_skill_no_workcell_offers(tmp_path: Path, rigs: Any) -> None:
     rig = rigs(tmp_path)
     result = await rig.service.hw_skill_list(skill="no.such_skill")

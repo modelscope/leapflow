@@ -17,7 +17,7 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 
 from leapflow.hardware.rgbd import RgbdFrame
 from leapflow.hardware.skills.geometry import Plane, Transform
-from leapflow.hardware.skills.protocol import GraspCandidate, HeldObject, LocatedObject
+from leapflow.hardware.skills.protocol import GraspCandidate, GripperEvidence, HeldObject, LocatedObject
 
 
 @dataclass(frozen=True)
@@ -125,6 +125,7 @@ class SceneMemory:
         self._frame_counter = 0
         self._view_counter = 0
         self._held: HeldObject | None = None
+        self._gripper_evidence: GripperEvidence | None = None
 
     def remember(
         self, objects: Sequence[LocatedObject], basis: Mapping[str, float]
@@ -324,6 +325,14 @@ class SceneMemory:
 
     def _valid(self, seen_at: float, basis: Mapping[str, float], ttl_s: float) -> bool:
         return dict(basis) == self._basis and self._clock() - seen_at <= ttl_s
+
+    @property
+    def gripper_evidence(self) -> GripperEvidence | None:
+        return self._gripper_evidence
+
+    def remember_gripper(self, evidence: GripperEvidence) -> None:
+        """Retain native evidence even without a located object or after failure."""
+        self._gripper_evidence = evidence
 
     @property
     def held(self) -> HeldObject | None:

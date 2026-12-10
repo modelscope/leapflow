@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import math
 import time
+import uuid
 from dataclasses import replace
 from typing import Any, Mapping, Sequence
 
@@ -46,6 +47,7 @@ from leapflow.hardware.skills.ports import PreparedPlanning
 from leapflow.hardware.skills.builtin._sequence_guards import (
     ReleaseRule,
     check_drift,
+    current_grip,
     current_hold,
 )
 from leapflow.hardware.skills.builtin._sequence_schema import (
@@ -72,12 +74,14 @@ from leapflow.hardware.skills.protocol import (
     FAILURE_PLAN_STALE,
     REQUIRE_CALIBRATION,
     REQUIRE_ROLE,
+    SIDE_EFFECT_NONE,
     SIDE_EFFECT_PARTIAL,
     STATUS_FAILED,
     STATUS_HALTED,
     ArmState,
     GraspCandidate,
     GripperResult,
+    GripperEvidence,
     HeldObject,
     LocatedObject,
     SkillError,
@@ -119,14 +123,15 @@ class _Run:
         self._min_hold = float(ctx.workcell.gripper_spec["min_hold_width_mm"])
         self.state = state
         self.jaw = state.gripper_mm
-        held = ctx.scene.held
-        self._grip = None if held is None else held.width_mm  # width the jaws closed at
+        evidence = current_grip(ctx, state)
+        self._grip = None if evidence is None else evidence.contact_mm
         self._target: Pose | None = state.tcp
         self._gripped: GripperResult | None = None
         self._released: bool | None = None
         self._release_from: float | None = None
         self._release_at: float | None = None
         self.log: list[dict[str, Any]] = []
+        self._action_executed = False
 
     async def step(self, index: int, step: Mapping[str, Any]) -> None:
         op = step["op"]
@@ -135,27 +140,33 @@ class _Run:
         self._released = None
         self._release_from = None
         self._release_at = None
+        self._action_executed = False
         if op in POSE_OPS:
             target = Pose.from_mapping(step["pose"])
             moved = await self._ctx.motion.move_tcp(
                 target, speed_pct=self._speed(step), path=step["path"],
                 carried_from=self._carried_from(target),
             )
+            self._action_executed = moved.commanded
             self._observed(moved.state)
             self._target = target
         elif op == OP_MOVE_JOINTS:
             moved = await self._ctx.motion.move_joints(step["joints"], speed_pct=self._speed(step))
+            self._action_executed = moved.commanded
             self._observed(moved.state)
             self._target = moved.state.tcp
         elif op == OP_GRIPPER:
             await self._gripper(step)
+            self._action_executed = True
         else:
             await self._ctx.motion.pause(float(step["seconds"]))
+            self._action_executed = True
             self._observed(await self._ctx.motion.state())
         if op == OP_GRIPPER and step["expect"] == EXPECT_REACHED:
             self._observed(await self._ctx.motion.state())
         self.log.append(self._entry(index, op))
         self._guard(index, step, before)
+        self.log[-1]["check_completed"] = True
 
     def _carried_from(self, target: Pose) -> Pose | None:
         """The previous target when this step keeps its attitude instead of stating one.
@@ -177,6 +188,10 @@ class _Run:
             "op": op,
             "tcp": self.state.tcp.to_dict(1),
             "gripper_mm": None if self.jaw is None else round(self.jaw, 1),
+            "observed_at": self.state.observed_at,
+            "observation_timebase": "node_wall_clock",
+            "action_executed": self._action_executed,
+            "check_completed": False,
         }
         gripped = self._gripped
         if gripped is not None:
@@ -198,15 +213,12 @@ class _Run:
         return float(own) if run is None else min(float(own), float(run))
 
     def _observed(self, state: ArmState) -> None:
-        """Take a fresh state; a held width that drifted means the object is gone."""
+        """Refresh measured continuity; drift does not prove an empty gripper."""
         self.state = state
-        if state.gripper_mm is not None:
-            self.jaw = state.gripper_mm
-        if self._grip is None or self.jaw is None:
-            return
-        if abs(self.jaw - self._grip) > self._tolerance:
-            self._grip = None
-            current_hold(self._ctx, state)
+        self.jaw = state.gripper_mm
+        evidence = current_grip(self._ctx, state)
+        self._grip = None if evidence is None else evidence.contact_mm
+        current_hold(self._ctx, state)
 
     async def _gripper(self, step: Mapping[str, Any]) -> None:
         effort = step.get("effort")
@@ -224,16 +236,36 @@ class _Run:
         released = self._release_at is not None and result.width_mm >= self._release_at
         self._released = released or (held_width is None and not result.blocked)
         scene = self._ctx.scene
-        if released:
+        now = time.time()
+        valid_reading = math.isfinite(result.width_mm) and result.width_mm >= 0
+        closing = before is None or result.target_mm < before - self._tolerance
+        candidate = valid_reading and closing and result.blocked and result.width_mm >= self._min_hold
+        previous = scene.gripper_evidence
+        continuous = held_width is not None and valid_reading and abs(result.width_mm - held_width) <= self._tolerance
+        obj = self._objects.get(step.get("object") or "")
+        status = ("released" if released and valid_reading else
+                  "identified_contact" if candidate and obj is not None else
+                  "contact_candidate" if candidate else
+                  previous.status if continuous and previous is not None else "unknown")
+        evidence = GripperEvidence(
+            uuid.uuid4().hex, now, result.width_mm, result.target_mm, result.blocked,
+            status, valid_reading and (released or candidate or continuous),
+            "Native jaw/contact observation; not qualified grasp proof" if valid_reading else
+            "Anomalous jaw reading; occupancy is unknown",
+            obj.object_id if candidate and obj is not None else
+            previous.object_id if continuous and previous is not None else "",
+            self.state.ctrl_mode, (f"sequence:{self._plan.digest}:step:{len(self.log) + 1}",), now,
+        )
+        scene.remember_gripper(evidence)
+        self.state = replace(self.state, gripper_mm=result.width_mm, observed_at=now)
+        if released and valid_reading:
             self._grip = None
             if scene.held is not None:
                 scene.release()
             return
-        closing = before is None or result.target_mm < before - self._tolerance
-        grasped = held_width is None and closing and result.blocked
-        if grasped and result.width_mm >= self._min_hold:
+        self._grip = evidence.contact_mm
+        if candidate:
             self._grip = result.width_mm
-            obj = self._objects.get(step.get("object") or "")
             if obj is not None:
                 grasp = self._grasps.get(step.get("grasp") or "")
                 scene.hold(HeldObject(obj, result.width_mm, time.time(), grasp))
@@ -263,10 +295,10 @@ class _Run:
     def _violation(self, expect: str, before: float | None) -> str | None:
         jaw = self.jaw
         if expect == EXPECT_HELD:
-            if jaw is None:
-                return "the gripper width is unreadable"
+            if jaw is None or not math.isfinite(jaw) or jaw < 0:
+                return "the gripper width is unreadable or anomalous; occupancy is unknown"
             if self._grip is None or jaw < self._min_hold:
-                return f"the jaws are at {jaw:.1f} mm with nothing between them"
+                return f"the jaws are at {jaw:.1f} mm but contact continuity is not established; occupancy is unknown"
             return None
         if expect == EXPECT_RELEASED:
             gripped = self._gripped
@@ -305,7 +337,7 @@ class MotionSequence:
 
     spec = SkillSpec(
         skill_id="motion.sequence",
-        version="1.5.0",
+        version="1.6.0",
         card=CARD,
         args_schema={
             "type": "object",
@@ -408,17 +440,40 @@ class MotionSequence:
         held = current_hold(ctx, state)
         if ("" if held is None else held.obj.object_id) != plan.basis["held"]:
             raise SkillError(FAILURE_PLAN_STALE, "what the gripper holds changed since planning")
+        grip = current_grip(ctx, state)
+        admitted = plan.basis.get("gripper_evidence")
+        if admitted and admitted.get("valid") and admitted.get("status") != "released":
+            if grip is None or grip.contact_mm is None or grip.observation_id != admitted["observation_id"]:
+                raise SkillError(FAILURE_PLAN_STALE,
+                                 "contact continuity changed since planning; observe and plan again")
         run = _Run(ctx, plan, objects, state)
         for index, step in enumerate(plan.basis["steps"], 1):
             try:
                 await run.step(index, step)
             except SkillError as error:
-                error.result = {**error.result, "step": index, "completed": index - 1}
+                if not run.log or run.log[-1]["step"] != index:
+                    run.log.append({"step": index, "op": step["op"], "check_completed": False,
+                        "action_executed": True if run._action_executed else
+                            False if error.side_effect_state == SIDE_EFFECT_NONE else None,
+                        "side_effect_state": error.side_effect_state, "failure_code": error.failure_code,
+                        "native_failure_observation": dict(error.result)})
+                error.result = {**error.result, "step": index, "completed": index - 1,
+                    "completed_semantics": "completed_action_check_pairs",
+                    "attempted_steps": len(run.log),
+                    "executed_actions": sum(row["action_executed"] is True for row in run.log),
+                    "unconfirmed_actions": sum(row["action_executed"] is None for row in run.log),
+                    "action_observations": run.log,
+                    "gripper_evidence": None if ctx.scene.gripper_evidence is None else ctx.scene.gripper_evidence.to_dict()}
                 raise
         held = ctx.scene.held
         return SkillOutcome.succeeded(
             {
                 "steps": run.log,
+                "completed": len(run.log), "completed_semantics": "completed_action_check_pairs",
+                "executed_actions": sum(row["action_executed"] is True for row in run.log),
+                "attempted_steps": len(run.log), "unconfirmed_actions": 0, "action_observations": run.log,
+                "gripper_evidence": None if ctx.scene.gripper_evidence is None else ctx.scene.gripper_evidence.to_dict(),
+                "guard_scope": "native_width_continuity_not_qualified_hold",
                 "tcp": run.state.tcp.to_dict(),
                 "gripper_mm": None if run.jaw is None else round(run.jaw, 1),
                 "held": None if held is None else held.to_dict(),

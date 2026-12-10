@@ -13,7 +13,7 @@ jaws against the same threshold the approval showed.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Mapping
 
 from leapflow.hardware.skills.geometry import wrap_axis_deg
@@ -22,6 +22,7 @@ from leapflow.hardware.skills.protocol import (
     FAILURE_INVALID_ARGS,
     FAILURE_PLAN_STALE,
     ArmState,
+    GripperEvidence,
     HeldObject,
     LocatedObject,
     SkillError,
@@ -85,13 +86,41 @@ class ReleaseRule:
         )
 
 
+def current_grip(ctx: SkillContext, state: ArmState) -> GripperEvidence | None:
+    """Validate continuity against a fresh reading without claiming occupancy."""
+    evidence = ctx.scene.gripper_evidence
+    held = ctx.scene.held
+    if evidence is None and held is not None:
+        evidence = GripperEvidence(
+            f"held:{held.obj.object_id}:{held.since}", held.since, held.width_mm,
+            status="identified_contact", valid=True, object_id=held.obj.object_id,
+            reason="Identified native hold; width continuity only", ctrl_mode=state.ctrl_mode,
+        )
+    if evidence is None:
+        return None
+    reason = ""
+    jaw = state.gripper_mm
+    if jaw is None or not math.isfinite(jaw) or jaw < 0:
+        reason = "Unreadable or anomalous jaw measurement"
+    elif evidence.ctrl_mode is not None and state.ctrl_mode != evidence.ctrl_mode:
+        reason = "Control mode changed or became unavailable"
+    elif evidence.contact_mm is not None and abs(jaw - evidence.contact_mm) > ctx.workcell.freshness["hold_tolerance_mm"]:
+        reason = "Jaw width drift invalidated contact continuity; occupancy is unknown"
+    evidence = replace(evidence, checked_at=state.observed_at,
+                       valid=False if reason else evidence.valid,
+                       reason=reason or evidence.reason)
+    ctx.scene.remember_gripper(evidence)
+    return evidence
+
+
 def current_hold(ctx: SkillContext, state: ArmState) -> HeldObject | None:
     """The held object, forgetting it when the jaws no longer report its width."""
     held = ctx.scene.held
     if held is None or state.gripper_mm is None:
         return held
-    if abs(state.gripper_mm - held.width_mm) <= ctx.workcell.freshness["hold_tolerance_mm"]:
+    if math.isfinite(state.gripper_mm) and state.gripper_mm >= 0 and abs(state.gripper_mm - held.width_mm) <= ctx.workcell.freshness["hold_tolerance_mm"]:
         return held
+    current_grip(ctx, state)
     ctx.scene.release()
     ctx.note(
         "hold_forgotten",
@@ -125,4 +154,4 @@ def check_drift(fresh: Mapping[str, float], planned: LocatedObject, seen: Locate
         )
 
 
-__all__ = ["ReleaseRule", "check_drift", "current_hold"]
+__all__ = ["ReleaseRule", "check_drift", "current_grip", "current_hold"]

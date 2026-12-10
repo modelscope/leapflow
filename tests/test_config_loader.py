@@ -6,6 +6,112 @@ from leapflow.layout import build_layout
 from leapflow.security.secrets import FernetSecretVault, secret_ref
 
 
+def test_shipped_llm_defaults_use_deepseek_endpoint_and_full_context(monkeypatch, tmp_path) -> None:
+    from leapflow.config import (
+        DEFAULT_LLM_BASE_URL,
+        DEFAULT_LLM_CONTEXT_LENGTH,
+        DEFAULT_LLM_MODEL,
+        load_config,
+    )
+    from leapflow.llm.openai_provider import detect_provider_from_base_url
+
+    for key in ("MODEL", "BASE_URL", "CONTEXT_LENGTH", "API_KEY"):
+        monkeypatch.delenv(f"LEAPFLOW_LLM_{key}", raising=False)
+    monkeypatch.setenv("LEAPFLOW_DATA_DIR", str(tmp_path / "home"))
+    monkeypatch.setenv("LEAPFLOW_WORKSPACE_ROOT", str(tmp_path / "workspace"))
+    monkeypatch.setenv("LEAPFLOW_PROFILE", "default")
+
+    settings = load_config()
+
+    assert settings.llm_model == DEFAULT_LLM_MODEL == "deepseek-flash"
+    assert settings.llm_base_url == DEFAULT_LLM_BASE_URL == "https://api.deepseek.com"
+    assert settings.llm_context_length == DEFAULT_LLM_CONTEXT_LENGTH == 1_000_000
+    assert settings.llm_api_key == ""
+    assert detect_provider_from_base_url(settings.llm_base_url) == "deepseek"
+
+
+def test_shipped_llm_defaults_preserve_explicit_profile_and_env(monkeypatch, tmp_path) -> None:
+    from leapflow.config import load_config
+
+    for key in ("MODEL", "BASE_URL", "CONTEXT_LENGTH", "API_KEY"):
+        monkeypatch.delenv(f"LEAPFLOW_LLM_{key}", raising=False)
+    monkeypatch.setenv("LEAPFLOW_DATA_DIR", str(tmp_path / "home"))
+    monkeypatch.setenv("LEAPFLOW_WORKSPACE_ROOT", str(tmp_path / "workspace"))
+    monkeypatch.setenv("LEAPFLOW_PROFILE", "default")
+    profile = build_layout(tmp_path / "home").ensure(profile_id="default")
+    original = (
+        "llm:\n  model: qwen3.7-plus\n"
+        "  base_url: https://dashscope.aliyuncs.com/compatible-mode/v1\n"
+        "  context_length: 500000\n"
+    )
+    profile.llm_config_path.write_text(original, encoding="utf-8")
+
+    settings = load_config()
+
+    assert settings.llm_model == "qwen3.7-plus"
+    assert settings.llm_base_url == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    assert settings.llm_context_length == 500_000
+    monkeypatch.setenv("LEAPFLOW_LLM_MODEL", "custom-model")
+    monkeypatch.setenv("LEAPFLOW_LLM_BASE_URL", "https://custom.example.invalid/v1")
+    monkeypatch.setenv("LEAPFLOW_LLM_CONTEXT_LENGTH", "750000")
+    overridden = load_config()
+    assert overridden.llm_model == "custom-model"
+    assert overridden.llm_base_url == "https://custom.example.invalid/v1"
+    assert overridden.llm_context_length == 750_000
+    assert profile.llm_config_path.read_text(encoding="utf-8") == original
+
+
+def test_deepseek_default_wire_and_usage_without_network(monkeypatch, tmp_path) -> None:
+    import asyncio
+    import json
+
+    import httpx
+
+    from leapflow.config import _build_settings_from_env
+    from leapflow.llm.openai_provider import OpenAIChat
+
+    for key in ("MODEL", "BASE_URL", "CONTEXT_LENGTH"):
+        monkeypatch.delenv(f"LEAPFLOW_LLM_{key}", raising=False)
+    monkeypatch.setenv("LEAPFLOW_DATA_DIR", str(tmp_path / "home"))
+    monkeypatch.setenv("LEAPFLOW_LLM_API_KEY", "test-key")
+    settings = _build_settings_from_env()
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={
+            "id": "test-completion", "object": "chat.completion", "created": 0,
+            "model": "deepseek-flash",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 2, "total_tokens": 102,
+                      "prompt_cache_hit_tokens": 80, "prompt_cache_miss_tokens": 20},
+        })
+
+    async def invoke() -> None:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        provider = OpenAIChat(settings.llm_api_key, settings.llm_base_url, settings.llm_model,
+                              async_http_client=client)
+        try:
+            response = await provider.achat(
+                [{"role": "user", "content": "Hello"}],
+                stream=False, enable_thinking=False,
+            )
+            assert response.content == "ok"
+            assert response.usage["prompt_tokens"] == 100
+            assert response.usage["cached_tokens"] == 80
+            assert len(requests) == 1
+            assert str(requests[0].url) == "https://api.deepseek.com/chat/completions"
+            wire = json.loads(requests[0].content)
+            assert wire["model"] == "deepseek-flash"
+            assert wire["thinking"] == {"type": "disabled"}
+        finally:
+            await provider.aclose()
+        assert client.is_closed
+
+    asyncio.run(invoke())
+
+
 def test_secret_vault_atomic_save_preserves_existing_file_on_replace_failure(
     monkeypatch, tmp_path
 ) -> None:

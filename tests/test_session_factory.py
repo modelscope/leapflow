@@ -201,6 +201,55 @@ async def test_concurrent_session_engines_are_isolated() -> None:
 
 
 @pytest.mark.asyncio
+async def test_concurrent_evidence_calls_preserve_workspace_session_and_call_count(tmp_path) -> None:
+    import json
+    from leapflow.engine.session.session_factory import build_session_engine
+    from leapflow.llm.services.telemetry import current_capture
+    from leapflow.memory import EpisodicMemoryProvider, WorkingMemoryProvider
+    from leapflow.platform.event_bus import EventBus
+    from leapflow.storage.conversation_store import DuckDBConversationStore
+
+    class CapturingLLM(_EchoLLM):
+        def __init__(self):
+            self.calls = []
+
+        async def achat(self, messages, **kwargs):
+            self.calls.append((current_capture().scope.session_id, json.dumps(messages, default=str)))
+            await asyncio.sleep(0)
+            return await super().achat(messages, **kwargs)
+
+    llm = CapturingLLM()
+    base, memory = _build_base_engine(str(tmp_path), llm)
+    bus = EventBus(EpisodicMemoryProvider(), WorkingMemoryProvider())
+    store = DuckDBConversationStore(tmp_path / "shared.duckdb")
+    base.set_event_bus(bus)
+    base.set_conversation_store(store)
+    a, b = [build_session_engine(base, session_id=identity,
+        working_memory=WorkingMemoryProvider(max_tokens=4096), workspace_root=tmp_path / identity)
+        for identity in ("a", "b")]
+    try:
+        await asyncio.gather(a.run("operator-a reports unbound contact"), b.run("operator-b reports contact unknown"))
+        calls = dict(llm.calls)
+        assert len(llm.calls) == 2  # Evidence retention/reconciliation adds no mandatory model call.
+        assert "operator-a" in calls["a"] and "operator-b" not in calls["a"]
+        assert "operator-b" in calls["b"] and "operator-a" not in calls["b"]
+        for engine, other in ((a, b), (b, a)):
+            assert engine._session_evidence and engine._session_evidence is not other._session_evidence
+            assert engine._prompt_assembler is not other._prompt_assembler
+            assert all(row["session_id"] == engine._current_session_id for row in engine._session_evidence.values())
+            assert not engine._session_persistence.evidence_detail(other._current_session_id)["ok"]
+            assert engine._usage_tracker.combined_usage()["primary"]["calls"] == 1
+        assert not base._session_evidence and not base._usage_tracker.inference_records()
+        assert not bus._event_buffer
+    finally:
+        await a._session_persistence.drain_background()
+        await b._session_persistence.drain_background()
+        await bus.shutdown()
+        store.close()
+        memory.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("custom_guard", [False, True])
 async def test_concurrent_session_guardrail_baselines_are_independent(custom_guard) -> None:
     """Starting B in another workspace cannot reset A's active-turn call budget."""

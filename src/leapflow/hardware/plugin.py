@@ -550,6 +550,16 @@ class HardwareContextPlugin:
 
         return list(self._tools)
 
+    def topology_context(self, *, resource_ids: tuple[str, ...] = (), workcells: tuple[str, ...] = (),
+                         max_devices: int = 8) -> dict[str, Any]:
+        """Shared no-I/O projection for context discovery, self-description and prompts."""
+        from leapflow.hardware.topology import topology_view
+        if self._registry is None:
+            return {}
+        return topology_view(self._registry, fleet=self._fleet_manager,
+            skill_catalog=self._skill_service.cached_workcells() if self._skill_service is not None else (),
+            resource_ids=resource_ids, workcells=workcells, max_devices=max_devices)
+
     def _build_context_snapshot_tool(self) -> ToolMetadata:
         """Build the hw_context_snapshot tool backed by LHPGateway."""
 
@@ -563,6 +573,8 @@ class HardwareContextPlugin:
                     "ok": True,
                     "text": snapshot.to_prompt_text(),
                     "data": snapshot.to_dict(),
+                    "topology": self.topology_context(),
+                    "side_effect_state": "none", "observation": True,
                     "token_estimate": snapshot.token_estimate,
                     # A snapshot of changed device state is new evidence for the
                     # agent loop; an unchanged one is a repeat.

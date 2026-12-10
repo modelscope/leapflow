@@ -1148,8 +1148,9 @@ def test_selected_workcell_projection_preserves_contracts_without_broad_disclosu
     assert len(compact["skills"]) == 2 and "declarations" not in compact
     for card in compact["skills"]:
         assert "args" in card
-        assert not set(card) & {"args_schema", "requires", "provides", "provides_when", "leased",
-                               "motion_allowed", "region", "bounded_planning"}
+        for key in ("requires", "provides", "provides_when", "motion_allowed"):
+            assert card[key] == entry[key]  # Discover task-equivalent chains without broad schemas.
+        assert not set(card) & {"args_schema", "leased", "region", "bounded_planning"}
 
 
 @pytest.mark.parametrize("missing", ["args_schema", "requires", "provides", "provides_when", "leased", "motion_allowed"])

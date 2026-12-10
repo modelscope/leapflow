@@ -7,6 +7,7 @@ ResearchLedger) injected via bind_runtime().
 
 from __future__ import annotations
 
+import json
 from typing import Any, Dict
 
 from leapflow.plugins.protocol import ToolMetadata
@@ -64,10 +65,14 @@ class MemoryResearchPlugin:
         if self._memory_manager is None:
             return {"ok": False, "error": "Memory system not initialized"}
         try:
+            from leapflow.tools.execution_context import current_tool_context
+            context = current_tool_context()
             result = await self._memory_manager.handle_tool_call(
-                "memory_search", params, workspace_root=_active_workspace_root()
+                "memory_search", params, workspace_root=_active_workspace_root(),
+                session_scope=context.session_id if context is not None else ""
             )
-            return {"ok": True, "result": result}
+            parsed = json.loads(result)
+            return {"ok": "error" not in parsed, "result": parsed, "historical": True}
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
@@ -91,10 +96,21 @@ class MemoryResearchPlugin:
             except ImportError:
                 pass
         try:
+            from leapflow.tools.execution_context import current_tool_context
+            context = current_tool_context()
+            refs = params.get("evidence_refs", [])
+            authorized: tuple[str, ...] = ()
+            if isinstance(refs, list) and refs and context is not None and context.evidence_detail is not None:
+                detail = context.evidence_detail(context.session_id, source_refs=refs, limit=32)
+                exact = context.evidence_detail(context.session_id, message_ids=refs, limit=32)
+                authorized = tuple(dict.fromkeys([*detail.get("matched_source_refs", []),
+                    *(row["message_id"] for row in exact.get("messages", []))]))
             result = await self._memory_manager.handle_tool_call(
-                "memory_add", params, workspace_root=_active_workspace_root()
+                "memory_add", params, workspace_root=_active_workspace_root(), authorized_source_refs=authorized,
+                session_scope=context.session_id if context is not None else ""
             )
-            return {"ok": True, "result": result}
+            parsed = json.loads(result)
+            return {"ok": "error" not in parsed, "result": parsed}
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
@@ -125,18 +141,15 @@ class MemoryResearchPlugin:
 
     @property
     def tools(self) -> list[ToolMetadata]:
+        from leapflow.memory.manager import MemoryManager
+
+        # One schema owner for both plugin dispatch and the engine memory path.
+        schemas = {schema.name: schema.parameters for schema in MemoryManager().get_tool_schemas()}
         return [
             ToolMetadata(
                 name="memory_search",
                 description="Search agent memory for relevant past experiences, observations, and facts.",
-                parameters_schema={
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string", "description": "Search keywords"},
-                        "limit": {"type": "integer", "description": "Max results (default: 10)"},
-                    },
-                    "required": ["query"],
-                },
+                parameters_schema=schemas["memory_search"],
                 handler=self._memory_search_handler,
                 x_leapflow={
                     "category": "memory",
@@ -149,18 +162,7 @@ class MemoryResearchPlugin:
             ToolMetadata(
                 name="memory_add",
                 description="Store a new observation or insight in memory for future reference.",
-                parameters_schema={
-                    "type": "object",
-                    "properties": {
-                        "content": {"type": "string", "description": "What to remember"},
-                        "kind": {
-                            "type": "string",
-                            "enum": ["observation", "insight", "fact"],
-                            "description": "Memory type (default: observation)",
-                        },
-                    },
-                    "required": ["content"],
-                },
+                parameters_schema=schemas["memory_add"],
                 handler=self._memory_add_handler,
                 x_leapflow={
                     "category": "write",

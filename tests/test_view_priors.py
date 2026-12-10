@@ -285,7 +285,8 @@ async def test_shared_holder_resolves_connection_on_serialized_worker_and_migrat
     holder.close()
 
 
-async def test_production_binding_replaces_registry_without_stale_publisher(learning, monkeypatch):
+async def test_production_binding_replaces_registry_without_stale_publisher(learning, monkeypatch, tmp_path):
+    from conftest import make_settings
     from leapflow.cli.context import Context
     import leapflow.plugins as plugins
     class Registry:
@@ -297,28 +298,35 @@ async def test_production_binding_replaces_registry_without_stale_publisher(lear
         def publish_event(self, event):
             self.events.append(event)
             self.emit(event)
-    class Wiring:
-        _bind_hardware_plugin = Context._bind_hardware_plugin
-        _hardware_event_emitter = Context._hardware_event_emitter
-        _publish_hardware_observation = Context._publish_hardware_observation
-        def _process_trust_ledger(self):
-            return None
-    wired = Wiring()
+    wired = Context(make_settings(str(tmp_path)), mock_host=True)
+    await wired.event_bus.shutdown()
     wired.event_bus = learning.bus
-    wired.settings = SimpleNamespace(hardware_view_priors='{}')
-    wired._approval_orchestrator = None
     wired._hardware_view_priors = learning.learner
     first, second = Registry(), Registry()
     bindings = []
-    monkeypatch.setattr(plugins, 'get_registry', lambda: SimpleNamespace(bind_runtime=lambda **kw: bindings.append(kw)))
-    wired._hardware_registry = first
-    wired._bind_hardware_plugin()
-    learning.learner._publish = wired._publish_hardware_observation
-    learning.learner.expect_scope('node/cell', 'a'*64)
-    wired._hardware_registry = second
-    wired._bind_hardware_plugin()
-    learning.learner.record_run('node', report())
-    await settle()
-    assert not first.events and len(second.events) == 1
-    assert learning.learner.stats['accepted'] == 1
-    assert bindings[-1]['hardware_view_priors'] is learning.learner
+    projection = {"nodes": [{"node_id": "initial"}]}
+    tool_registry = SimpleNamespace(bind_runtime=lambda **kw: bindings.append(kw),
+        get_plugin=lambda name: SimpleNamespace(topology_context=lambda **kw: projection)
+            if name == "hardware_context" else None)
+    monkeypatch.setattr(plugins, 'get_registry', lambda: tool_registry)
+    try:
+        wired._hardware_registry = first
+        wired._bind_hardware_plugin()
+        provider = bindings[-1]['hardware_topology_provider']
+        assert provider() == projection
+        projection = {"nodes": [{"node_id": "reloaded"}]}
+        assert provider() == projection  # Resolve the current plugin, not a captured publisher.
+        learning.learner._publish = wired._publish_hardware_observation
+        learning.learner.expect_scope('node/cell', 'a'*64)
+        wired._hardware_registry = second
+        wired._bind_hardware_plugin()
+        learning.learner.record_run('node', report())
+        await settle()
+        assert not first.events and len(second.events) == 1
+        assert learning.learner.stats['accepted'] == 1
+        assert bindings[-1]['hardware_view_priors'] is learning.learner
+        assert len(bindings) == 2
+    finally:
+        await wired._llm_client_scope.async_dispose()
+        await wired._model_service_scope.async_dispose()
+        wired._db_holder.close()

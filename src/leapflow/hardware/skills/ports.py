@@ -37,6 +37,7 @@ from leapflow.hardware.skills.protocol import (
     CloudObservation,
     GraspCandidate,
     GripperResult,
+    GripperEvidence,
     HeldObject,
     LocatedObject,
     MotionResult,
@@ -339,6 +340,11 @@ class ScenePort(Protocol):
     def hold(self, held: HeldObject) -> None: ...
 
     def release(self) -> HeldObject | None: ...
+
+    @property
+    def gripper_evidence(self) -> "GripperEvidence | None": ...
+
+    def remember_gripper(self, evidence: "GripperEvidence") -> None: ...
 
 
 @runtime_checkable
