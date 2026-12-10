@@ -29,7 +29,9 @@ its score: perception never matches labels, merges look-alikes, or breaks ties
 ``SceneMemory`` (``scene_memory``) keeps the ids across runs and turns.
 
 Pure Python: a mask or box subsampled to a few thousand points lifts in
-milliseconds on the board without numpy.
+milliseconds on the board without numpy. This module slightly exceeds 800 lines
+because the scene facade and its shared lifting primitives form one contract;
+view rendering and observation fitting remain delegated to focused modules.
 """
 
 from __future__ import annotations
@@ -536,7 +538,8 @@ class WorkcellScene:
     def object(self, object_id: str) -> LocatedObject:
         obj = self._memory.recall(object_id, self._basis, self._settings.memory_ttl_s)
         if obj is None:
-            raise SkillError(FAILURE_TARGET_NOT_FOUND, self._forgotten(object_id))
+            raise SkillError(FAILURE_TARGET_NOT_FOUND, self._forgotten(object_id),
+                             result=self._observations.freshness(object_id))
         return obj
 
     def remember_grasps(
@@ -550,7 +553,8 @@ class WorkcellScene:
     def grasp(self, grasp_id: str) -> GraspCandidate:
         found = self._memory.recall_grasp(grasp_id, self._basis, self._settings.memory_ttl_s)
         if found is None:
-            raise SkillError(FAILURE_TARGET_NOT_FOUND, self._forgotten(grasp_id))
+            raise SkillError(FAILURE_TARGET_NOT_FOUND, self._forgotten(grasp_id),
+                             result=self._observations.freshness(grasp_id, kind="grasp"))
         return found
 
     def grasps(self, object_id: str) -> tuple[GraspCandidate, ...]:
@@ -591,19 +595,23 @@ class WorkcellScene:
             return f"{role} is not calibrated"
         return f"{role}'s calibration does not hold ({diagnosis.status.value}: {diagnosis.reason})"
 
-    async def relocate(self, obj: LocatedObject, *, commit: bool = True) -> LocatedObject:
+    async def relocate(self, obj: LocatedObject, *, commit: bool = True, camera: str | None = None) -> LocatedObject:
         """Measure only *obj* where its approved geometry projects in a fresh frame.
 
         Freshness must never run grounding again: another same-label detection is
         not the candidate the operator approved. The caller's drift check catches
         movement within the projected region; missing depth is an uncertain view.
         """
-        return await self._observations.relocate(obj, commit=commit)
+        return await self._observations.relocate(obj, commit=commit, camera=camera)
 
     def observation(self, obj: LocatedObject, grasp: GraspCandidate | None = None) -> Mapping[str, Any]:
         report = self._observations.report(obj)
         settings = self._observations.settings
-        return report.to_dict(settings) if grasp is None else report.for_grasp(obj, grasp, settings)
+        selected = replace(report, views=tuple(v for v in report.views if v.camera == obj.camera))
+        return {**(selected.to_dict(settings) if grasp is None else report.for_grasp(obj, grasp, settings)),
+                'measured_camera': obj.camera,
+                'corroboration': [v.to_dict() for v in report.views if v.camera != obj.camera],
+                **self._observations.freshness(obj.object_id)}
 
     @property
     def held(self) -> HeldObject | None:

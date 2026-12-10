@@ -12,6 +12,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Mapping, cast
 
+from leapflow.domain.skill_types import PostconditionEvidence, SkillInvocation
+
 ExecutionPolicy = Literal["read_only", "mutating_idempotent", "mutating_once", "external_side_effect"]
 ExecutionStatus = Literal["reserved", "running", "completed", "failed_retryable", "failed_final"]
 
@@ -266,6 +268,9 @@ class ToolExecutionRecord:
     result: Any = None
     created_at: float = 0.0
     completed_at: float = 0.0
+    skill_invocation: SkillInvocation | None = None
+    postcondition_evidence: tuple[PostconditionEvidence, ...] = ()
+    task_subtask_id: str = ""
 
     @classmethod
     def create(
@@ -279,6 +284,7 @@ class ToolExecutionRecord:
         idempotency_key: str,
         arguments: Mapping[str, Any] | None,
         policy: ExecutionPolicy,
+        skill_invocation: SkillInvocation | None = None,
     ) -> "ToolExecutionRecord":
         return cls(
             execution_id=uuid.uuid4().hex,
@@ -292,18 +298,36 @@ class ToolExecutionRecord:
             policy=policy,
             status="running",
             created_at=time.time(),
+            skill_invocation=skill_invocation,
+            task_subtask_id=validated_subtask(skill_invocation, arguments or {}),
         )
 
     def mark_completed(self, result: Any) -> "ToolExecutionRecord":
-        return replace(self, status="completed", result=result, completed_at=time.time())
+        # A run may name the task stage it acted on when its caller left that open.
+        named = validated_subtask(self.skill_invocation, {"task_subtask_id": result.get("task_subtask_id")}) \
+            if isinstance(result, dict) else ""
+        return replace(self, status="completed", result=result, completed_at=time.time(),
+                       task_subtask_id=self.task_subtask_id or named)
 
     def mark_failed(self, result: Any, *, retryable: bool) -> "ToolExecutionRecord":
+        named = validated_subtask(self.skill_invocation, result) if isinstance(result, dict) else ""
         return replace(
             self,
             status="failed_retryable" if retryable else "failed_final",
             result=result,
             completed_at=time.time(),
+            task_subtask_id=self.task_subtask_id or named,
         )
+
+
+def validated_subtask(invocation: SkillInvocation | None, arguments: Mapping[str, Any]) -> str:
+    if invocation is None or not invocation.task_contract_json:
+        return ""
+    from leapflow.domain.task import TaskSpec
+
+    selected = arguments.get("task_subtask_id", "")
+    return selected if isinstance(selected, str) and selected in {
+        node.subtask_id for node in TaskSpec.parse(invocation.task_contract_json).subtasks} else ""
 
 
 @dataclass(frozen=True)
@@ -492,18 +516,20 @@ class ToolExecutionLedger:
 
     def __init__(self, *, store: Any | None = None) -> None:
         self._records: dict[str, ToolExecutionRecord] = {}
+        self._history: dict[str, ToolExecutionRecord] = {}
         self._inflight: dict[str, asyncio.Future[ToolExecutionRecord]] = {}
         self._store = store
 
-    def snapshot(self, *, turn_id: str) -> tuple[ToolExecutionRecord, ...]:
-        """Detach current-turn records before deferred consumers can observe resets."""
+    def snapshot(self, *, turn_id: str, invocation: SkillInvocation | None = None) -> tuple[ToolExecutionRecord, ...]:
+        """Detach records, retaining repeated checks and explicitly related children."""
         from copy import deepcopy
 
-        return tuple(deepcopy(record) for record in self._records.values()
-                     if record.turn_id == turn_id)
+        return tuple(deepcopy(record) for record in self._history.values()
+                     if record.turn_id == turn_id or invocation is not None and record.skill_invocation == invocation)
 
     def reset(self, *, store: Any | None = None) -> None:
         self._records.clear()
+        self._history.clear()
         self._inflight.clear()
         self._store = store
 
@@ -517,6 +543,7 @@ class ToolExecutionLedger:
         tool_name: str,
         arguments: Mapping[str, Any] | None,
         policy: ExecutionPolicy,
+        skill_invocation: SkillInvocation | None = None,
     ) -> tuple[ToolExecutionRecord, ToolExecutionRecord | None]:
         """Reserve an execution or return the original record for duplicates.
 
@@ -548,8 +575,10 @@ class ToolExecutionLedger:
             idempotency_key=key,
             arguments=arguments,
             policy=policy,
+            skill_invocation=skill_invocation,
         )
         self._records[key] = record
+        self._history[record.execution_id] = record
         if policy != "read_only":
             self._inflight[key] = asyncio.get_running_loop().create_future()
         self._reserve_durable(record)
@@ -594,10 +623,21 @@ class ToolExecutionLedger:
             )
 
     def complete(self, record: ToolExecutionRecord, result: Any) -> ToolExecutionRecord:
+        # Only typed producer observations carry native authority. An echoed JSON
+        # payload or executing model's prose cannot manufacture a measured check.
+        if isinstance(result, dict):
+            from dataclasses import asdict
+
+            declared = result.get("skill_postconditions", ())
+            observations = tuple(item for item in declared if isinstance(item, PostconditionEvidence)) if isinstance(declared, (list, tuple)) else ()
+            record = replace(record, postcondition_evidence=observations)
+            if observations:
+                result = {**result, "skill_postconditions": [asdict(item) for item in observations]}
         retryable = bool(result.get("retryable")) if isinstance(result, dict) else False
         ok = bool(result.get("ok", True)) if isinstance(result, dict) else True
         updated = record.mark_completed(result) if ok else record.mark_failed(result, retryable=retryable)
         self._records[record.idempotency_key] = updated
+        self._history[record.execution_id] = updated
         future = self._inflight.pop(record.idempotency_key, None)
         if future is not None and not future.done():
             future.set_result(updated)

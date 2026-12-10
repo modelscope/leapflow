@@ -198,7 +198,8 @@ async def test_detached_turn_is_cancelled_once_its_grace_runs_out() -> None:
 
             await asyncio.wait_for(engine.first_turn_closed.wait(), 5.0)
             for _ in range(50):
-                if not session.lock.locked() and not service._active_engines:
+                if (not session.lock.locked() and not service._active_engines
+                        and not server.has_keepalive_work()):
                     break
                 await asyncio.sleep(0.02)
             _assert_released(service, session)
@@ -312,20 +313,52 @@ async def test_attach_refuses_a_turn_this_daemon_never_ran() -> None:
 
 
 @pytest.mark.asyncio
-async def test_turn_closed_from_a_foreign_context_still_releases_ownership() -> None:
-    """Defense in depth: even a finalizer outside the turn's Context frees lock and slot."""
+@pytest.mark.parametrize("caller_observes", [False, True])
+async def test_turn_closed_from_a_foreign_context_still_releases_ownership(caller_observes) -> None:
+    """Defense in depth: a foreign finalizer frees ownership without changing its caller."""
+    from leapflow.daemon.user_observation import outcome_response_enabled
+
     engine = _StreamingEngine()
     service, session = _service_for(engine)
-    stream = service.engine_chat("one", request_id="r1", session_id="S")
+    stream = service.engine_chat("one", request_id="r1", session_id="S",
+                                 observe_outcomes=not caller_observes)
     turn_ctx = contextvars.copy_context()
-    for _ in range(3):
-        await asyncio.create_task(anext(stream), context=turn_ctx)
-    assert session.lock.locked() and "r1" in service._active_engines
+    token = outcome_response_enabled.set(caller_observes)
+    try:
+        for _ in range(3):
+            await asyncio.create_task(anext(stream), context=turn_ctx)
+        assert session.lock.locked() and "r1" in service._active_engines
+        assert turn_ctx.get(outcome_response_enabled) is not caller_observes
 
-    await stream.aclose()  # this task's Context, not ``turn_ctx``
+        await stream.aclose()  # this task's Context, not ``turn_ctx``
 
-    assert engine.first_turn_closed.is_set(), "engine stream must be closed, not abandoned"
-    _assert_released(service, session)
+        assert outcome_response_enabled.get() is caller_observes
+        assert engine.first_turn_closed.is_set(), "engine stream must be closed, not abandoned"
+        _assert_released(service, session)
+        tail = [chunk async for chunk in service.engine_attach("r1")]
+        assert tail[-1].metadata["turn_ended"] == "cancelled"
+    finally:
+        await stream.aclose()
+        outcome_response_enabled.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_completed_turn_restores_its_outcome_transport_capability() -> None:
+    from leapflow.daemon.user_observation import outcome_response_enabled
+
+    engine = _StreamingEngine()
+    engine.turns = 1
+    service, session = _service_for(engine)
+    token = outcome_response_enabled.set(True)
+    try:
+        chunks = [chunk async for chunk in service.engine_chat(
+            "two", request_id="r2", session_id="S", observe_outcomes=False)]
+        assert any(chunk.content == "turn2-done" for chunk in chunks)
+        assert outcome_response_enabled.get() is True
+        assert service._engine_request_ledger["r2"]["status"] == "completed"
+        _assert_released(service, session)
+    finally:
+        outcome_response_enabled.reset(token)
 
 
 @pytest.mark.asyncio

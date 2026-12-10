@@ -394,6 +394,11 @@ def inspect_evidence(
     report: dict[str, Any] = {
         "metadata_only": True,
         "execution_ready": False,
+        "execution_ready_scope": PROCEDURE,
+        "readiness_note": (
+            "Qualification-dependent operations only, not whole-task or other skills' readiness. "
+            "Use live declarations and native admission for alternatives; metadata proves no grasp or lift."
+        ),
         "measured_task_outcome": "unverified",
         "installed_version": record.recorded_at if record else None,
         **_stored_versions(store, ctx.workcell.workcell_id, history_limit),

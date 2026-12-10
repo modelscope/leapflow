@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from leapflow.skills.discovery import skill_file_read, skill_list_files, skill_view, skills_list
+from leapflow.skills.discovery import skill_activate, skill_file_read, skill_list_files, skill_view, skills_list
 from leapflow.plugins.protocol import ToolMetadata
 
 
@@ -21,6 +21,20 @@ class SkillDiscoveryPlugin:
     @property
     def tools(self) -> list[ToolMetadata]:
         return [
+            ToolMetadata(
+                name="skill_activate",
+                description="Activate a saved skill for an explicit execution request. Continue its instructions in the current tool loop; viewing or summarizing a skill is not activation or execution permission.",
+                parameters_schema={
+                    "type": "object", "properties": {
+                        "name": {"type": "string", "description": "Saved skill name"},
+                        "instruction": {"type": "string", "description": "User's execution instruction"},
+                        "parameters": {"type": "object", "description": "User-selected skill parameters"},
+                    }, "required": ["name"],
+                },
+                handler=skill_activate,
+                x_leapflow={"category": "skills", "risk_level": "none", "plane": "task"},
+                provides_capabilities=("skill.activate",),
+            ),
             ToolMetadata(
                 name="skills_list",
                 description="List available learned skills. Use when user asks about capabilities or you need a specific skill.",

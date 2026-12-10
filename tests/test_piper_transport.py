@@ -508,6 +508,31 @@ def test_idle_enable_never_resets(monkeypatch: pytest.MonkeyPatch) -> None:
     assert arm.clear_calls == []
 
 
+@pytest.mark.parametrize("refuse_mode", [False, True])
+def test_enabled_motors_in_teach_still_attempt_bounded_can_entry(
+        monkeypatch: pytest.MonkeyPatch, refuse_mode: bool) -> None:
+    """Motor flags do not prove CAN readiness or preclude software recovery."""
+    transport, arm, _ = _open_transport(monkeypatch)
+    arm.flags = [True] * 6
+    arm.ctrl_mode = 2
+    arm.ignore_mode = refuse_mode
+    arm.events.clear()
+    assert asyncio.run(transport.read("arm.enabled")).value is True
+    assert asyncio.run(transport.read("arm.ctrl_mode")).value == "teach"
+    result = _write(transport, "arm.enable", 1)
+    assert result.side_effect_state == SIDE_EFFECT_COMMITTED
+    assert arm.events[0] == "enable" and "speed" in arm.events
+    assert not arm.reset_calls and not arm.disable_calls
+    assert not arm.joint_calls and not arm.pose_calls and not arm.gripper.calls
+    if refuse_mode:
+        assert not result.ok and result.failure_code == "piper_mode_switch_refused"
+        assert "reports teach" in (result.error or "")
+        assert arm.ctrl_mode == 2
+    else:
+        assert result.ok, result.error
+        assert arm.ctrl_mode == 1
+
+
 def test_a_latched_drive_is_cleared_once_inside_the_governed_enable(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """A drive that tripped its own protection is cleared by the enable that needs it.

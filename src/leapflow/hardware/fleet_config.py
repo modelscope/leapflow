@@ -154,13 +154,18 @@ async def confirm_node_device(
     Raises ``FleetError`` when the node is unreachable or does not declare
     ``device_id``.
     """
-    _, contexts, _ = await fetch_node_declarations(node.endpoint, token=node.token)
-    declared = {context.device_id: context for context in contexts}
+    declared = {}
+    reported, contexts, _ = await fetch_node_declarations(
+        node.endpoint, token=node.token, declarations_out=declared)
+    if reported != node.node_id:
+        raise FleetError('node identity changed during declaration review', failure_code='fleet_node_mismatch')
+    if device_id not in {c.device_id for c in contexts}:
+        raise FleetError(f'node declares no device {device_id!r}', failure_code='fleet_unknown_device')
     context = declared.get(device_id)
     if context is None:
         raise FleetError(
-            f"node {node.node_id!r} declares no device {device_id!r}",
-            failure_code="fleet_unknown_device",
+            f"node {node.node_id!r} provides no canonical review evidence for {device_id!r}",
+            failure_code="fleet_declaration_non_reviewable",
         )
     digest = declaration_digest(context)
     host_device_id = node.host_device_id(device_id)

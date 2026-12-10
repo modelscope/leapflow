@@ -13,7 +13,7 @@ from leapflow.hardware.skills.ports import (
 )
 from leapflow.hardware.skills.protocol import (
     FAILURE_CALIBRATION_MISSING, FAILURE_GRASP_INFEASIBLE, FAILURE_INTERNAL_DEFECT,
-        FAILURE_INVALID_ARGS, FAILURE_STOPPED,
+    FAILURE_INVALID_ARGS, FAILURE_STOPPED,
     FAILURE_OUT_OF_WORKSPACE, FAILURE_PLAN_STALE, FAILURE_TIMEOUT, FAILURE_UNREACHABLE,
     FAILURE_OBSERVATION_INSUFFICIENT,
     EFFECT_READ, SIDE_EFFECT_NONE, ArmState, GraspCandidate, SkillError, SkillOutcome, SkillPlan,
@@ -66,6 +66,29 @@ async def propose(ctx: SkillContext, plan: SkillPlan) -> SkillOutcome:
         raise SkillError(FAILURE_TIMEOUT, "grasp planning deadline exceeded; no handles published") from error
 
 
+async def _candidates(ctx: SkillContext, plan: SkillPlan, obj: Any, table: Any,
+                      state: ArmState) -> tuple[GraspCandidate, ...]:
+    assumption = str(plan.args.get("accept_measurement") or "")
+    if assumption and assumption != obj.camera:
+        raise SkillError(FAILURE_INVALID_ARGS, "accept_measurement must name the object's current measured camera")
+    try:
+        candidates = await ctx.grasp_planner.candidates(obj, table=table, current=state.tcp)
+    except SkillError as error:
+        if (error.failure_code != FAILURE_GRASP_INFEASIBLE
+                or error.result.get("fit", {}).get("cause") != "object_width"):
+            raise
+        report = dict(ctx.scene.observation(obj))
+        certified = report.get("verdict") == "sufficient" and report.get("extent_is_lower_bound") is False
+        code = error.failure_code if certified else FAILURE_OBSERVATION_INSUFFICIENT
+        raise SkillError(code, error.message + " This refusal applies to the supplied geometry and planner, "
+                         "not every grasp route or the object's independently measured physical size.",
+                         result={**error.result, "object": obj.to_dict(), "observation": report,
+                                 "geometry_failure_code": error.failure_code,
+                                 "next": [{"skill": "perceive.remeasure", "object": obj.object_id,
+                                           "camera": "choose from live camera bindings and source evidence"}]}) from error
+    return tuple(replace(c, measurement_assumption=assumption) for c in candidates)
+
+
 async def _propose(ctx: SkillContext, plan: SkillPlan, deadline: float) -> SkillOutcome:
     basis = await ctx.planning_basis()
     obj = ctx.scene.object(plan.args["object"])
@@ -78,7 +101,7 @@ async def _propose(ctx: SkillContext, plan: SkillPlan, deadline: float) -> Skill
     held = ctx.scene.held
     geometry = ctx.motion.geometry_snapshot()
     planner = ctx.grasp_planner
-    proposed = await planner.candidates(obj, table=table, current=state.tcp)
+    proposed = await _candidates(ctx, plan, obj, table, state)
     settings = ctx.planning_settings
     settings.check_size([candidate.to_dict() for candidate in proposed])
     if len(proposed) > settings.max_jobs:
@@ -101,9 +124,9 @@ async def _propose(ctx: SkillContext, plan: SkillPlan, deadline: float) -> Skill
         if evaluation.value.failure_code in {FAILURE_INTERNAL_DEFECT, FAILURE_TIMEOUT, FAILURE_STOPPED}:
             raise SkillError(evaluation.value.failure_code, evaluation.value.message)
         if evaluation.value.ok:
-            if observation_enabled:
+            if observation_enabled or candidate.measurement_assumption:
                 report = dict(ctx.scene.observation(obj, candidate))
-                if not report.get('sufficient', False):
+                if not report.get('sufficient', False) and not report.get('assumption_usable', False):
                     observation_refusals.append(report)
                     continue
             feasible.append(candidate)
@@ -142,7 +165,7 @@ async def _propose(ctx: SkillContext, plan: SkillPlan, deadline: float) -> Skill
         outcome = replace(SkillOutcome.succeeded(
             {"object": obj.to_dict(), "grasps": [g.to_dict() for g in named],
              "planner": planner.name, "reach": reach_basis, "problems": refused,
-             "observation": [dict(ctx.scene.observation(obj, g)) for g in named] if observation_enabled else []},
+             "observation": [dict(ctx.scene.observation(obj, g)) for g in named]},
             side_effect_state=SIDE_EFFECT_NONE,
             message=f"{len(named)} grasp(s) for {obj.object_id}: {listed}"),
             evidence=dict(ctx.evidence), effect=EFFECT_READ)

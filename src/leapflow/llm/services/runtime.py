@@ -3,31 +3,37 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
+import json
 import logging
 import time
 import uuid
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Callable, Mapping
 
 import httpx
 
 from leapflow.llm.base import AsyncCloseableProvider, LLMChatResponse, LLMProvider
-from leapflow.llm.provider_registry import LLMProviderRegistry
+from leapflow.llm.provider_registry import LLMProviderPlugin, LLMProviderRegistry
+from leapflow.security.redact import redact_sensitive_text
 from leapflow.domain.effect_scope import EffectScope
-from leapflow.llm.services.codec import JsonCodec, strict_wire_schema
+from leapflow.llm.services.codec import JsonCodec, ResultRefused, estimate_wire_tokens, strict_wire_schema
 from leapflow.llm.services.contracts import RegisteredContract, TaskContract, TaskContractRegistry
 from leapflow.llm.services.http_client import build_client
 from leapflow.llm.services.telemetry import (
     InferenceAttempt, capture_inference, current_capture, freeze_usage, record_attempt, record_phase,
 )
 from leapflow.llm.services.protocol import (
-    ServiceCodec, ServiceError, ServiceSpec, StructuredResult, Validator, canonical,
+    PrimaryOperation, ServiceCodec, ServiceError, ServiceSpec, StructuredResult, Validator, canonical,
 )
 
 logger = logging.getLogger(__name__)
 SecretResolver = Callable[[str], str | None]
 ClientFactory = Callable[[ServiceSpec], httpx.AsyncClient]
+_wire_refusal: contextvars.ContextVar[Exception | None] = contextvars.ContextVar("model_wire_refusal", default=None)
+# Below this a squeezed structured answer would truncate; refuse the request instead.
+MIN_OUTPUT_TOKENS = 4096
 
 
 def _provider_failure(exc: Exception, service_id: str) -> ServiceError | None:
@@ -45,9 +51,27 @@ def _provider_failure(exc: Exception, service_id: str) -> ServiceError | None:
         retryable = status in {408, 429, 500, 502, 503, 504} or type(exc).__name__ in {
             "APIConnectionError", "APITimeoutError",
         }
+        # SDK error bodies may contain request data. Retain only the bounded,
+        # redacted diagnostic message, never headers, URLs or the complete body.
+        body = getattr(exc, "body", None)
+        error = body.get("error", body) if isinstance(body, dict) else None
+        message = error.get("message", "") if isinstance(error, dict) else ""
+        reason = " ".join(redact_sensitive_text(message, force=True).split())[:240] if isinstance(message, str) else ""
+        logger.warning("Model provider failure service=%s status=%s error_type=%s reason=%s",
+                       service_id, status, type(exc).__name__, reason)
         return ServiceError("Model provider refused or could not complete the request; check configuration",
-                            service_id=service_id, code="model_provider_failed", recoverable=retryable)
+                            service_id=service_id, code="model_provider_failed", recoverable=retryable,
+                            reason=reason)
     return None
+
+
+@dataclass(frozen=True)
+class _Construction:
+    plugin: LLMProviderPlugin
+    provider_revision: int
+    codec: ServiceCodec
+    codec_revision: int
+    contract: RegisteredContract
 
 
 @dataclass
@@ -66,6 +90,9 @@ class _Generation:
     admitted: int = 0
     revoked: str = ""
     closed: bool = False
+    primary_epoch: int | None = None
+    primary_credential: str = field(default="", repr=False)
+    primary_credential_epoch: int = 0
 
     async def close(self) -> None:
         if self.closed:
@@ -100,7 +127,7 @@ class ModelServiceRuntime:
         self._registry_version = registry.version
         self._number = 1
         self._codecs: dict[str, ServiceCodec] = {"json.v1": JsonCodec()}
-        self._codec_revisions = {"json.v1": 1}
+        self._codec_revisions = {"json.v1": JsonCodec.revision}
         self._contract_scope = EffectScope("model-task-contracts")
         if contracts is None:
             from leapflow.llm.services.composition import compose_task_contracts
@@ -113,19 +140,25 @@ class ModelServiceRuntime:
         self._handles: set[ModelServiceHandle] = set()
         self._closed = False
         self._close_task: asyncio.Task[None] | None = None
+        self._primary: Any = None
+        self._primary_epoch = 0
+        self._primary_credential_revocations: dict[str, int] = {}
 
     @classmethod
-    def from_settings(cls, settings: Any) -> ModelServiceRuntime:
+    def from_settings(cls, settings: Any, **primary_dependencies: Any) -> ModelServiceRuntime:
         """Compose a profile owner without endpoint I/O or credential materialization."""
         from leapflow.llm.provider_registry import get_default_registry, get_scoped_default_registry
         from leapflow.security.secrets import ScopedSecretResolver
 
         # Discover once at composition and adopt provider fibers. Never rediscover
         # from acquire(): a deliberately removed capability must stay unavailable.
+        primary = cls.prepare_primary(settings, **primary_dependencies)
         get_scoped_default_registry()
         resolver = ScopedSecretResolver(settings.layout, settings.profile_layout)
-        return cls(get_default_registry(), settings.llm_services, resolve_secret=resolver.get,
-                   revision=cls.secret_revision(settings))
+        owner = cls(get_default_registry(), settings.llm_services, resolve_secret=resolver.get,
+                    revision=cls.secret_revision(settings))
+        owner.publish_primary(primary)
+        return owner
 
     @staticmethod
     def secret_revision(settings: Any) -> object:
@@ -133,6 +166,74 @@ class ModelServiceRuntime:
 
         profile, shared = settings.profile_layout.secrets, settings.layout.global_secrets
         return config_signature((profile.vault_path, profile.key_path, shared.vault_path, shared.key_path))
+
+    @staticmethod
+    def prepare_primary(settings: Any, **dependencies: Any) -> Any:
+        """Prepare an optional primary snapshot; explicit configurations remain validated."""
+        from leapflow.llm.services.primary import PrimaryConfiguration
+
+        if not any(value.strip() for value in (settings.llm_base_url, settings.llm_model, settings.llm_api_key)):
+            return None
+        return PrimaryConfiguration.from_settings(settings, **dependencies)
+
+    def publish_primary(self, config: Any) -> None:
+        if self._closed:
+            raise RuntimeError("Model service owner is closed")
+        if config == self._primary:
+            # Public identity equality deliberately excludes private dependencies.
+            # Future imports must still receive a newly prepared credential pool.
+            self._primary = config
+            return
+        old_keys = set(self._primary.credentials) if self._primary is not None else set()
+        new_keys = set(config.credentials) if config is not None else set()
+        for credential in old_keys - new_keys:
+            self._primary_credential_revocations[credential] = self._primary_credential_revocations.get(credential, 0) + 1
+        if config is None or not new_keys or config.binding.vision_mode == "false":
+            self._primary_epoch += 1
+        self._primary = config
+
+    async def acquire_primary_operation(self, tasks: tuple[str, ...], *, limits: Any,
+                                        charge_request: Callable[[int], None]) -> PrimaryOperation:
+        """Pin every task before construction yields; no service discovery or failover."""
+        from leapflow.llm.services.primary import PrimaryModelOperation
+
+        self._refresh_registry()
+        config, epoch = self._primary, self._primary_epoch
+        if self._closed or config is None:
+            raise ServiceError("Primary multimodal model is unavailable; configure the primary LLM before visual learning")
+        if config.binding.vision_mode == "false":
+            raise ServiceError("Primary multimodal model is unavailable; qualify its image capability")
+        credential = config.select_credential()
+        credential_epoch = self._primary_credential_revocations.get(credential, 0)
+        specs = tuple(config.spec(task, limits) for task in tasks)
+        contracts = tuple(self.contracts.get(task) for task in tasks)
+        if any(contract is None or contract.classification != "read_only" for contract in contracts):
+            raise ServiceError("A primary learning task contract is unavailable")
+        if not tasks or len(set(tasks)) != len(tasks):
+            raise ServiceError("Primary acquisition requires distinct registered tasks")
+        bases = tuple(self._construction(spec, contract) for spec, contract in zip(specs, contracts))
+        self._number += 1
+        number = self._number
+        handles: dict[str, ModelServiceHandle] = {}
+        try:
+            for spec, basis in zip(specs, bases):
+                generation = await self._construct(spec, credential=credential, basis=basis,
+                                                   number=number, wire_profile=config.binding.wire_profile)
+                generation.primary_epoch = epoch
+                generation.primary_credential = credential
+                generation.primary_credential_epoch = credential_epoch
+                self._generations[(spec.service_id, number)] = generation
+                generation.references += 1
+                handle = ModelServiceHandle(self, generation)
+                handle.charge_request = charge_request
+                generation.client.event_hooks.setdefault("request", []).append(handle._charge_wire_request)
+                handles[spec.task] = handle
+                self._handles.add(handle)
+                handle.check_admission()
+            return PrimaryModelOperation(config, handles)
+        except BaseException:
+            await PrimaryModelOperation(config, handles).aclose()
+            raise
 
     def register_codec(self, name: str, codec: ServiceCodec) -> Callable[[], None]:
         """Return undo for the registering plugin's existing EffectScope."""
@@ -190,6 +291,8 @@ class ModelServiceRuntime:
                 self._revocations[name] = (epoch + 1, "model_service_disabled" if current is not None
                                           else "model_capability_removed")
         for generation in self._generations.values():
+            if generation.primary_epoch is not None:
+                continue
             current = updated.get(generation.spec.service_id)
             if not generation.revoked and (current is None or not current.enabled):
                 generation.revoked = "model_service_disabled" if current is not None else "model_capability_removed"
@@ -259,22 +362,30 @@ class ModelServiceRuntime:
         self._handles.add(handle)
         return handle
 
-    async def _construct(self, spec: ServiceSpec) -> _Generation:
-        api_key = "no-auth"
-        if spec.auth_ref:
+    def _construction(self, spec: ServiceSpec, contract: RegisteredContract | None = None) -> _Construction:
+        problem = self.admission_problem(spec)
+        if problem:
+            raise ServiceError(f"Service admission refused ({problem})", service_id=spec.service_id)
+        return _Construction(self._registry.get_plugin(spec.provider),
+                             self._registry.provider_revision(spec.provider), self._codecs[spec.codec],
+                             self._codec_revisions[spec.codec], contract or self.contracts.get(spec.task))
+
+    async def _construct(self, spec: ServiceSpec, *, credential: str | None = None,
+                         basis: _Construction | None = None, number: int | None = None,
+                         wire_profile: str = "generic") -> _Generation:
+        basis = basis or self._construction(spec)
+        api_key = credential or "no-auth"
+        if credential is None and spec.auth_ref:
             api_key = self._resolve_secret(spec.auth_ref) if self._resolve_secret else None
             if not api_key:
                 raise ServiceError("Service credential unavailable; repair its vault reference",
                                    service_id=spec.service_id, code="model_auth_unavailable")
-        contract = self.contracts.get(spec.task)
-        if contract is None:
-            raise ServiceError("Task contract withdrawn before construction", service_id=spec.service_id)
         client = self._client_factory(spec)
         try:
-            provider = self._registry.create_isolated(spec.provider, {
+            provider = basis.plugin.create_provider({
                 "api_key": api_key, "base_url": spec.base_url, "model": spec.model,
                 "max_retries": 1, "timeout_s": spec.limits.deadline_s,
-                "max_tokens": spec.limits.max_output_tokens, "wire_profile": "generic",
+                "max_tokens": spec.limits.max_output_tokens, "wire_profile": wire_profile,
                 "async_http_client": client,
             })
             if not isinstance(provider, AsyncCloseableProvider):
@@ -287,10 +398,9 @@ class ModelServiceRuntime:
         except Exception:
             await client.aclose()
             raise
-        return _Generation(spec, self._number, self._codecs[spec.codec], provider, client,
+        return _Generation(spec, self._number if number is None else number, basis.codec, provider, client,
                            asyncio.Semaphore(spec.limits.max_inflight),
-                           self._registry.provider_revision(spec.provider),
-                           contract, self._codec_revisions[spec.codec],
+                           basis.provider_revision, basis.contract, basis.codec_revision,
                            self._revocations.get(spec.service_id, (0, ""))[0])
 
     async def _release(self, handle: ModelServiceHandle) -> None:
@@ -323,6 +433,7 @@ class ModelServiceHandle:
     def __init__(self, owner: ModelServiceRuntime, generation: _Generation) -> None:
         self._owner = owner
         self._generation = generation
+        self.charge_request: Callable[[int], None] | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
         self._close_task: asyncio.Task[None] | None = None
@@ -346,12 +457,31 @@ class ModelServiceHandle:
     async def invoke(self, request: Mapping[str, Any], schema: Mapping[str, Any], *,
                      validate: Validator | None = None) -> StructuredResult:
         call_id = uuid.uuid4().hex
+        request, feedback, passes, last_reason = dict(request), "", 0, ""
         with capture_inference(provider_accounting=False) as capture:
-            result = await self._invoke_bounded(request, schema, validate=validate, call_id=call_id)
+            # A refused answer is shown its reason and validated again like the first. A repair that
+            # comes back as broken JSON says nothing about the content, so it earns one more
+            # pass; so does one that trips a different rule, because that is progress. The same
+            # semantic refusal twice is the model's considered answer and stands.
+            while True:
+                try:
+                    result = await self._invoke_bounded(request, schema, validate=validate, call_id=call_id,
+                                                        attempt_offset=self.spec.limits.attempts * passes)
+                    break
+                except ServiceError as exc:
+                    if (validate is None or exc.failure.code != "model_invalid_output"
+                            or not exc.failure.recoverable or passes >= 3
+                            or passes and exc.reason == last_reason):
+                        raise
+                    last_reason = exc.reason
+                    passes += 1
+                    feedback = f"{feedback} | {exc.reason}" if feedback else exc.reason
+                    request = {**request, "_result_feedback": feedback,
+                               "_refused_result": exc.refused_result if isinstance(exc.refused_result, Mapping) else None}
         return replace(result, call_id=call_id, attempts=tuple(capture.attempts))
 
     async def _invoke_bounded(self, request: Mapping[str, Any], schema: Mapping[str, Any], *,
-                              validate: Validator | None, call_id: str) -> StructuredResult:
+                              validate: Validator | None, call_id: str, attempt_offset: int = 0) -> StructuredResult:
         start = time.monotonic()
         gen = self._generation
         if self._closed or gen.closed:
@@ -361,7 +491,7 @@ class ModelServiceHandle:
             raise ServiceError("Service busy; wait for the admitted request to finish",
                                service_id=self.spec.service_id, code="model_busy", recoverable=True)
         gen.admitted += 1
-        task = asyncio.create_task(self._invoke(request, schema, validate, start, call_id))
+        task = asyncio.create_task(self._invoke(request, schema, validate, start, call_id, attempt_offset))
         self._tasks.add(task)
         try:
             result = await asyncio.wait_for(task, timeout=self.spec.limits.deadline_s)
@@ -382,6 +512,12 @@ class ModelServiceHandle:
 
     def check_result_eligibility(self) -> None:
         """Check delivery after owned cleanup, without reopening a closed handle."""
+        if (self._generation.primary_epoch is not None
+                and (self._generation.primary_epoch != self._owner._primary_epoch
+                     or self._generation.primary_credential_epoch != self._owner._primary_credential_revocations.get(
+                         self._generation.primary_credential, 0))):
+            raise ServiceError("Primary image or credential admission was revoked; retry with a fresh configuration",
+                               service_id=self.spec.service_id, code="model_capability_removed")
         epoch, reason = self._owner._revocations.get(self.spec.service_id, (0, ""))
         revoked = self._generation.revoked or (reason if epoch != self._generation.revocation_epoch else "")
         if revoked:
@@ -398,7 +534,7 @@ class ModelServiceHandle:
                                service_id=self.spec.service_id, code="model_capability_removed")
 
     async def _invoke(self, request: Mapping[str, Any], schema: Mapping[str, Any],
-                      validate: Validator | None, start: float, call_id: str) -> StructuredResult:
+                      validate: Validator | None, start: float, call_id: str, attempt_offset: int = 0) -> StructuredResult:
         spec, gen = self.spec, self._generation
         async with gen.semaphore:
             queue_ms = (time.monotonic() - start) * 1000
@@ -418,12 +554,14 @@ class ModelServiceHandle:
                 encoding_ms = (time.monotonic() - encoding_started) * 1000
                 record_phase("encoding_ms", encoding_ms)
             self.check_admission()
-            response = await self._call(messages, options, call_id)
+            response = await self._call(messages, options, call_id, attempt_offset)
             self.check_admission()
             validation_started = time.monotonic()
+            refused: Mapping[str, Any] | None = None
             try:
                 payload = await asyncio.to_thread(gen.codec.decode, spec, response, schema)
                 self.check_admission()
+                refused = payload
                 if validate is not None:
                     await asyncio.to_thread(validate, payload)
                     self.check_admission()
@@ -431,8 +569,28 @@ class ModelServiceHandle:
                 if len(encoded.encode()) > spec.limits.max_response_bytes:
                     raise ValueError("decoded result exceeds byte budget")
             except ValueError as exc:
-                raise ServiceError("Invalid model result; check the task codec and serving adapter",
-                                   service_id=spec.service_id, code="model_invalid_output") from exc
+                # The validator's own reason is fixed contract text or a schema path,
+                # never private response text; truncation cannot be repaired by feedback.
+                refused = exc.result if isinstance(exc, ResultRefused) else refused
+                reason = f"{type(exc).__name__}: {exc}"[:240]
+                if isinstance(exc, json.JSONDecodeError) and exc.msg == "Extra data":
+                    # Classify, never quote: prose after the object is commentary, a second
+                    # value is an ambiguous answer. Either way the log says which occurred.
+                    trailing = response.content[exc.pos:].lstrip()
+                    reason += f"; trailing content: {len(trailing)} chars, " \
+                              f"{'another JSON value' if trailing[:1] in '{[' else 'non-JSON text'}"
+                truncated = response.finish_reason in {"length", "max_tokens"}
+                # Describe bounded transport status, never log private response text.
+                logger.warning("Model result rejected service=%s finish=%s error_type=%s text_chars=%d reasoning_chars=%d reason=%s",
+                               spec.service_id, response.finish_reason, type(exc).__name__,
+                               len(response.content), len(response.thinking_content or ""), reason)
+                detail = ("Model output was truncated; narrow the selected lesson or configure an admitted output allowance"
+                          if truncated else
+                          "Model output was filtered; use an allowed source or clarify the requested lesson"
+                          if response.finish_reason == "content_filter" else
+                          "Model result was refused by its task contract")
+                raise ServiceError(f"{detail} ({reason})", service_id=spec.service_id, code="model_invalid_output",
+                                   recoverable=not truncated, refused_result=refused, reason=reason) from exc
             finally:
                 validation_ms = (time.monotonic() - validation_started) * 1000
                 record_phase("validation_ms", validation_ms)
@@ -445,18 +603,110 @@ class ModelServiceHandle:
                                     timing_json=canonical({"queue_ms": queue_ms, "encoding_ms": encoding_ms,
                                         "validation_ms": validation_ms}))
 
+    async def probe(self, messages: list[dict[str, Any]], options: dict[str, Any]) -> LLMChatResponse:
+        """Owned synthetic capability request; caller authorizes the pinned endpoint."""
+        self.check_admission()
+        if self._generation.primary_epoch is None:
+            raise ServiceError("Only an owned primary operation may probe image capability")
+        gen = self._generation
+        if gen.admitted >= self.spec.limits.max_inflight + self.spec.limits.max_queue:
+            raise ServiceError("Primary probe queue is full", code="model_busy", recoverable=True)
+        gen.admitted += 1
+
+        async def queued_probe() -> LLMChatResponse:
+            async with gen.semaphore:
+                with capture_inference(provider_accounting=False):
+                    return await self._call(messages, options, uuid.uuid4().hex)
+
+        task = asyncio.create_task(queued_probe())
+        self._tasks.add(task)
+        try:
+            result = await asyncio.wait_for(task, timeout=self.spec.limits.deadline_s)
+            self.check_admission()
+            return result
+        finally:
+            gen.admitted -= 1
+            self._tasks.discard(task)
+
+    def _admit_wire(self, messages: list[dict[str, Any]], options: dict[str, Any]) -> None:
+        """Admit the wire request; the output allowance may shrink to fit the context."""
+        if self._generation.primary_epoch is None:
+            return
+        declaration = self.spec.declaration()["primary_binding"]
+        size = len(canonical({"model": self.spec.model, "messages": messages, **options}).encode())
+        if size > self.spec.limits.max_request_bytes:
+            raise ServiceError("Encoded primary request exceeds its byte limit", code="model_invalid_request")
+        input_tokens, images = estimate_wire_tokens(messages, options, declaration["tokens_per_image"])
+        # Use the shared text estimate and declared image cost, never base64 length.
+        output = options.get("max_tokens", self.spec.limits.max_output_tokens)
+        if type(output) is not int or not 0 < output <= self.spec.limits.max_output_tokens:
+            raise ServiceError("Primary output allowance exceeds its admitted limit", code="model_invalid_request")
+        if images > self.spec.media.max_images:
+            raise ServiceError("Primary request exceeds its image-slot limit", code="model_invalid_request")
+        estimated = input_tokens + output
+        context = declaration["context_length"]
+        if estimated > context:
+            # The output allowance yields to the context before the request is refused: whatever
+            # room remains is still a usable answer, while a refusal here is not user-fixable.
+            room = context - (estimated - output)
+            if room >= MIN_OUTPUT_TOKENS:
+                logger.info("Primary output allowance reduced to fit the context task=%s output_tokens=%d",
+                            self.spec.task, room)
+                options["max_tokens"] = room
+                return
+            logger.warning("Primary context refused task=%s text_tokens=%d image_tokens=%d output_tokens=%d",
+                           self.spec.task, input_tokens - images * declaration["tokens_per_image"],
+                           images * declaration["tokens_per_image"], output)
+            for message in messages:
+                content = message.get("content")
+                if message.get("role") == "user" and isinstance(content, list):
+                    for part in content:
+                        if part.get("type") == "text":
+                            try:
+                                body = json.loads(part["text"])
+                            except (ValueError, TypeError):
+                                continue
+                            if isinstance(body, dict):
+                                logger.warning("Primary context field sizes task=%s bytes=%s", self.spec.task,
+                                               {name: len(canonical(value).encode()) for name, value in body.items()})
+            raise ServiceError(
+                f"Primary request plus output reserve exceeds its context budget "
+                f"(task {self.spec.task}, estimated {estimated}, limit {declaration['context_length']}); "
+                f"narrow the supplied context",
+                code="model_invalid_request")
+
+    async def _charge_wire_request(self, request: httpx.Request) -> None:
+        """Charge the actual SDK-shaped bytes for every transmission before transport."""
+        try:
+            self.check_admission()
+            content = await request.aread()
+            if len(content) > self.spec.limits.max_request_bytes:
+                raise ServiceError("Encoded primary request exceeds its byte limit", code="model_invalid_request")
+            if self.charge_request is not None:
+                self.charge_request(len(content))
+        except Exception as exc:
+            # SDKs may wrap request-hook refusals as connection failures. Preserve
+            # this call's local authority/defect without enabling provider recovery.
+            _wire_refusal.set(exc)
+            raise
+
     async def _call(self, messages: list[dict[str, Any]], options: dict[str, Any],
-                    call_id: str) -> LLMChatResponse:
+                    call_id: str, attempt_offset: int = 0) -> LLMChatResponse:
         for attempt in range(self.spec.limits.attempts):
             self.check_admission()
+            self._admit_wire(messages, options)
             started = time.monotonic()
+            refusal_token = _wire_refusal.set(None)
             try:
                 response = await self._generation.provider.achat(messages, stream=False, **options)
             except asyncio.CancelledError:
-                self._record_attempt(call_id, attempt, started, status="cancelled")
+                self._record_attempt(call_id, attempt + attempt_offset, started, status="cancelled")
                 raise
             except Exception as exc:
-                self._record_attempt(call_id, attempt, started, status="failed", error_type=type(exc).__name__)
+                self._record_attempt(call_id, attempt + attempt_offset, started, status="failed", error_type=type(exc).__name__)
+                refusal = _wire_refusal.get()
+                if refusal is not None:
+                    raise refusal from exc
                 self.check_admission()
                 failure = _provider_failure(exc, self.spec.service_id)
                 if failure is None:
@@ -465,9 +715,13 @@ class ModelServiceHandle:
                     raise failure from exc
                 await asyncio.sleep(min(0.1 * 2 ** min(attempt, 6), 1.0))
             else:
-                self._record_attempt(call_id, attempt, started, status="returned", response=response)
+                self._record_attempt(call_id, attempt + attempt_offset, started, status="returned", response=response)
                 self.check_admission()
+                if len(canonical(asdict(response)).encode()) > self.spec.limits.max_response_bytes:
+                    raise ServiceError("Model response exceeds its admitted byte bound", code="model_invalid_output")
                 return response
+            finally:
+                _wire_refusal.reset(refusal_token)
         raise AssertionError("positive attempt budget exhausted without a result")
 
     def _record_attempt(self, call_id: str, attempt: int, started: float, *,

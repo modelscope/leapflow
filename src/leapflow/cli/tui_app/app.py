@@ -35,6 +35,7 @@ from typing import (
     Optional,
     Sequence,
     Union,
+    cast,
 )
 
 from prompt_toolkit import Application
@@ -66,6 +67,7 @@ from leapflow.cli.tui_app.paste import (
 from leapflow.cli.tui_app.render_guard import install_render_guard, uses_apple_terminal
 from leapflow.cli.tui_app.status import StatusBar
 from leapflow.cli.tui_app.theme import Theme
+from leapflow.domain.skill_types import PostconditionStatus, UserObservationRequest, UserObservationResponse
 from leapflow.security.approval import ApprovalDecision, ApprovalRequest
 
 if TYPE_CHECKING:
@@ -227,6 +229,8 @@ class LeapApp:
         self._pending_input = _CommandQueue()
         self._side_tasks: set[asyncio.Task[Any]] = set()
         self._approval_modal: Optional[ApprovalModal] = None
+        self._observation_input: asyncio.Future[str | None] | None = None
+        self._observation_hint = ""
 
         if history_path is None:
             raise ValueError("LeapApp requires an explicit layout-derived history_path")
@@ -282,7 +286,7 @@ class LeapApp:
         answered, the turn is cancelled, or the client goes away — stepping away
         from the keyboard must not silently deny the action.
         """
-        if self._approval_modal is not None:
+        if self._approval_modal is not None or self._observation_input is not None:
             return ApprovalDecision.DENY
 
         modal = ApprovalModal.create(request)
@@ -297,6 +301,59 @@ class LeapApp:
                 self._approval_modal = None
             self._invalidate()
 
+    async def _request_observation_input(self, message: str) -> str | None:
+        """Use the existing input viewport, without queuing a human answer as a task."""
+        if self._observation_input is not None or self._approval_modal is not None:
+            return None
+        future = asyncio.get_running_loop().create_future()
+        buffer = self._input_area.buffer
+        draft = buffer.document
+        paste_store = self._paste_store
+        self._paste_store = PasteStore(self._paste_heuristics)
+        self._paste_blocks = self._paste_store.blocks
+        buffer.reset()
+        self._reset_paste_fragment_window()
+        self._observation_input = future
+        self._observation_hint = message
+        self._console.system(message)
+        self._invalidate()
+        try:
+            return await future
+        finally:
+            if self._observation_input is future:
+                self._observation_input = None
+                self._observation_hint = ""
+            self._paste_store = paste_store
+            self._paste_blocks = paste_store.blocks
+            buffer.document = draft
+            self._reset_paste_fragment_window()
+            self._invalidate()
+
+    async def observe_outcome(self, request: UserObservationRequest) -> UserObservationResponse | None:
+        """Ask about current conditions, with no approval vocabulary or model interpretation."""
+        invocation = request.invocation
+        self._console.system(f"Observe /{invocation.name} revision {invocation.revision}: {request.condition}")
+        if request.subject:
+            self._console.system(f"Observed subject: {request.subject}")
+        answer = await self._request_observation_input(
+            "Current condition: reply satisfied, violated or unknown, optionally followed by the subject you observed "
+            "(e.g. 'satisfied box-1'). Escape skips; /cancel stops the task.")
+        if answer is None:
+            return None
+        # This is a fixed response-form vocabulary, not natural-language intent fitting.
+        parts = answer.split(" ", 1)
+        status = parts[0]
+        if status not in ("satisfied", "violated", "unknown"):
+            self._console.system("Observation not recorded: choose satisfied, violated, or unknown.")
+            return None
+        subject = (parts[1].strip() if len(parts) > 1 else "") or request.subject
+        if status != "unknown" and not subject:
+            subject = await self._request_observation_input("Identify the actual subject you just observed:")
+            if not subject:
+                return None
+        return UserObservationResponse(request.request_id, invocation.invocation_id, invocation.scope,
+            request.condition, subject or "", cast(PostconditionStatus, status))
+
     def submit_text(self, text: str) -> TuiCommand:
         """Submit user text into the serial TUI command queue."""
         normalized = self._resolve_paste_blocks(text).strip()
@@ -304,6 +361,10 @@ class LeapApp:
             raise ValueError("Cannot submit an empty TUI command")
         if self._dispatch_control_text(normalized):
             return TuiCommand.create(command_id=0, text=normalized).mark_done()
+        if self._observation_input is not None:
+            if not self._observation_input.done():
+                self._observation_input.set_result(normalized)
+            return TuiCommand.create(command_id=0, text="Human observation response").mark_done()
         # Side commands (e.g. /btw) bypass the serial queue when a task is active
         if self._active_command is not None and self._is_side_command(normalized):
             return self._dispatch_side_command(normalized)
@@ -1039,12 +1100,17 @@ class LeapApp:
             if not text:
                 return
             has_compacted_paste = ref._paste_store.has_blocks
+            is_observation = ref._observation_input is not None
             ref.submit_text(text)
-            buffer.reset(append_to_history=not has_compacted_paste)
+            buffer.reset(append_to_history=not has_compacted_paste and not is_observation)
             ref._reset_paste_fragment_window()
 
         @kb.add(Keys.Escape)
         def _(event):
+            if ref._observation_input is not None:
+                if not ref._observation_input.done():
+                    ref._observation_input.set_result(None)
+                return
             if ref._approval_modal is not None:
                 ref._approval_modal.deny()
                 ref._invalidate()
@@ -1192,6 +1258,8 @@ class LeapApp:
 
     def _placeholder_text(self) -> str:
         """Return contextual input guidance for an empty buffer."""
+        if self._observation_input is not None:
+            return self._observation_hint
         if self._prompt_mode == "learning":
             return "/teach stop · /teach status · /teach pause · /teach skip · /annotate <text>"
         if self._queue_paused:

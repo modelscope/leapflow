@@ -22,6 +22,8 @@ from leapflow.learning.document import (
     SkillDocRenderer,
     SkillDocument,
     title_to_kebab,
+    canonical_metadata,
+    leapflow_metadata,
 )
 from leapflow.learning.doc_generator import CompositeSkillDocGenerator, DocGenContext
 from leapflow.platform.adapters.darwin import DarwinExecutionAdapter
@@ -231,7 +233,8 @@ async def test_composite_doc_generator_template() -> None:
     assert doc is not None
     assert "organize" in doc.name
     assert len(doc.instructions) > 0
-    assert doc.metadata.get("pattern") == "file_organize"
+    assert leapflow_metadata(doc.metadata).get("pattern") == "file_organize"
+    assert doc.allowed_tools == ""
 
 
 @pytest.mark.asyncio
@@ -351,3 +354,74 @@ def test_fallback_registration_adds_undocced_skill_under_kebab_name() -> None:
 
     assert registered == 1
     assert registry.names() == [title_to_kebab(title)]
+
+
+def test_document_canonical_metadata_and_hot_discovery(tmp_path: Path) -> None:
+    from leapflow.skills.index import SkillIndex
+
+    store = SkillDocStore(tmp_path / "skills")
+    index = SkillIndex(store.skills_dir)
+    index.get_entries()  # Exercise already-populated memory and disk caches.
+    doc = SkillDocument(name="evidence-skill", description="A supported lesson",
+        instructions=["Observe and verify the requested relation"],
+        postconditions=["The requested relation is observed"],
+        source_trajectory_id="historical-1", source_episode_id="lesson-1",
+        metadata={"source": "learned", "version": 4, "confidence": .7,
+                  "hermes": {"requires_tools": ["file_read"]}})
+    store.save(doc)
+    loaded = store.load(doc.name)
+    assert loaded is not None
+    owned = leapflow_metadata(loaded.metadata)
+    assert owned["source"] == "learned" and owned["revision"] == 4
+    assert owned["requires_tools"] == ["file_read"]
+    assert "source" not in loaded.metadata and "version" not in loaded.metadata
+    assert loaded.source_trajectory_id == "historical-1"
+    assert loaded.source_episode_id == "lesson-1"
+    assert loaded.postconditions == doc.postconditions
+    entry = index.get_entry(doc.name)
+    assert entry is not None and entry.requires_tools == ("file_read",)
+    assert entry.skill_id == owned["skill_id"] and entry.revision == 4
+    identity = entry.skill_id
+    store.save(loaded)
+    assert index.get_entry(doc.name).skill_id == identity
+    assert canonical_metadata(loaded.metadata) == loaded.metadata
+    # Missing dependencies are inspectable in the unfiltered inventory.
+    assert index.get_entry(doc.name) is not None
+    assert all(item.name != doc.name for item in index.get_entries(available_tools=set()))
+    assert SkillIndex(store.skills_dir).get_entry(doc.name).skill_id == identity
+
+
+def test_document_snapshot_survives_replacement(tmp_path: Path) -> None:
+    from leapflow.skills.injector import SkillInjector
+
+    store = SkillDocStore(tmp_path / "skills")
+    doc = SkillDocument(name="revision-test", description="First revision", instructions=["Original"])
+    store.save(doc)
+    injector = SkillInjector(store.skills_dir)
+    original = injector.resolve(doc.name)
+    doc.instructions = ["Replacement"]
+    doc.metadata = canonical_metadata(doc.metadata, revision=2)
+    store.save(doc)
+    message = injector.build_injection_message(doc.name, resolved=original)
+    assert "Original" in message and "Replacement" not in message
+    current = injector.resolve(doc.name)
+    assert original.skill_id == current.skill_id
+    assert original.document_digest != current.document_digest
+    assert original.revision == 1 and current.revision == 2
+    assert injector.find_skill_dir("../revision-test") is None
+    with pytest.raises(ValueError):
+        store.load("../revision-test")
+    with pytest.raises(RuntimeError, match="unified engine"):
+        store.load_as_skill(doc.name, object(), execution=object())
+
+
+@pytest.mark.asyncio
+async def test_no_external_goal_only_or_guessed_tools_fallback() -> None:
+    gen = CompositeSkillDocGenerator()
+    candidate = make_candidate(title="Observe a useful relation", steps=["Observe relation"])
+    assert await gen.generate(candidate, DocGenContext(external_media=True)) is None
+    doc = await gen.generate(candidate, DocGenContext())
+    assert doc is not None and doc.allowed_tools == ""
+    assert leapflow_metadata(doc.metadata)["dependencies_assessed"] is False
+    with pytest.raises(ValueError, match="live top-level tools"):
+        DocGenContext(requires_tools=("invented_node_skill",), available_tools=()).allowed_tools()

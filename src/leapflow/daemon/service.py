@@ -44,6 +44,7 @@ from leapflow.daemon.protocol import StreamChunk
 from leapflow.daemon.reentry_coordinator import ReentryCoordinator
 from leapflow.daemon.session_coordinator import SessionCoordinator
 from leapflow.daemon.turn_admission import TurnAdmission
+from leapflow.daemon.user_observation import DaemonUserOutcomeObserver, outcome_response_enabled
 from leapflow.engine import StreamEvent
 from leapflow.memory.protocol import MemoryQuery
 from leapflow.utils.build_info import StalenessMonitor, capture_build_info, is_stale
@@ -464,6 +465,7 @@ class RuntimeLeapService:
         # Pending approvals have no TTL: they are released when their owning
         # turn/command ends, not after an elapsed deadline.
         self._approval_coordinator = ApprovalCoordinator()
+        self._user_outcome_observer = DaemonUserOutcomeObserver()
         self._active_engine_request_id: str = ""
         self._active_engines: dict[str, Any] = {}
         self._observation: Any | None = None
@@ -496,6 +498,8 @@ class RuntimeLeapService:
         ctx = Context(self._settings, self._mock_host)
         await ctx.initialize_critical()
         self._approval_coordinator.install_gate(ctx, self)
+        if ctx.engine is not None:
+            ctx.engine.set_user_outcome_observer(self._user_outcome_observer)
         install_learn_notifications(ctx, self.notification_bus)
         self._ctx = ctx
         ctx._runtime_config_reload_callback = self._on_runtime_config_reloaded
@@ -896,11 +900,14 @@ class RuntimeLeapService:
                 approval_queue: asyncio.Queue[StreamChunk] = asyncio.Queue()
                 previous_request_id = self._active_engine_request_id
                 route_token: Any = None
+                outcome_token = outcome_response_enabled.set(kwargs.get("observe_outcomes") is True)
                 try:
                     route_token = _approval_route.set((approval_queue, request_id))
                     self._approval_coordinator.register_route(request_id)
                     self._active_engine_request_id = request_id
                     self._active_engines[request_id] = engine
+                    if hasattr(engine, "set_user_outcome_observer"):
+                        engine.set_user_outcome_observer(self._user_outcome_observer)
                     sig = inspect.signature(engine.run_stream)
                     if "request_id" in sig.parameters:
                         stream = engine.run_stream(message, enable_thinking=enable_thinking, request_id=request_id)
@@ -923,6 +930,15 @@ class RuntimeLeapService:
                     self._active_engines.pop(request_id, None)
                     self._active_engine_request_id = previous_request_id
                     self._end_engine_turn_route(request_id, route_token)
+                    try:
+                        outcome_response_enabled.reset(outcome_token)
+                    except ValueError:
+                        # A foreign finalizer cannot reset the turn's token. Leave
+                        # its own caller capability intact and finish cancellation.
+                        logger.warning(
+                            "daemon: turn %s finalized outside its Context; outcome capability not reset",
+                            request_id,
+                        )
             except (asyncio.CancelledError, GeneratorExit):
                 # The daemon ended the turn itself (detach grace over, grace off, or
                 # leapd stopping; GeneratorExit is the generator being closed at a
@@ -950,6 +966,7 @@ class RuntimeLeapService:
                 request_id,
             )
         try:
+            self._user_outcome_observer.cancel_for_request(request_id)
             self._approval_coordinator.unregister_route(request_id)
             self._approval_coordinator.deny_for_request(request_id, reason="turn_ended")
         except Exception:
@@ -1058,6 +1075,7 @@ class RuntimeLeapService:
                 task.cancel()
             if children:
                 await asyncio.gather(*children, return_exceptions=True)
+            self._user_outcome_observer.cancel_for_queue(approval_queue)
             self._approval_coordinator.deny_for_queue(approval_queue, reason="stream_closed")
             if hasattr(stream, "aclose"):
                 try:
@@ -1104,6 +1122,12 @@ class RuntimeLeapService:
             metadata.setdefault("session_id", str(session_id))
         if engine is not None:
             metadata.update(engine_context_metadata(engine, getattr(ctx, "settings", self._settings)))
+            outcome = getattr(engine, "_last_turn_outcome", None)
+            if event.type == "final" and outcome is not None and outcome.turn_id == engine._current_turn_id:
+                metadata["terminal_status"] = outcome.status
+                if outcome.skill_outcome is not None:
+                    metadata["task_status"] = outcome.skill_outcome.task_status
+                    metadata["verified_success"] = outcome.skill_outcome.verified_success
         return StreamChunk(
             request_id=request_id, content=event.content,
             done=False, event_type=event.type, metadata=metadata,
@@ -1334,6 +1358,10 @@ class RuntimeLeapService:
         return await self._monitor_coordinator.findings(watch_id, limit, offset)
 
     # ── Delegate: approval ───────────────────────────────────────────
+
+    async def outcome_respond(self, request_id: str, response: dict[str, Any]) -> dict[str, Any]:
+        """Accept a human's exact pending response, never an approval decision."""
+        return await self._user_outcome_observer.resolve(request_id, response)
 
     async def approval_status(self) -> dict[str, Any]:
         return self._approval_coordinator.get_status()
@@ -1857,13 +1885,40 @@ class RuntimeLeapService:
         from leapflow.cli.commands.slash_handlers import build_app_payload
         return await build_app_payload(self.context, args)
 
-    async def command_execute(self, name: str, args: str = "", session_id: str = "") -> dict[str, Any]:
-        from leapflow.cli.commands.slash_handlers import command_execute
-        if name == "config":
-            # A relative fixture belongs to the named caller's workspace, never
-            # the daemon template or whichever client was most recently active.
+    async def command_execute(
+        self, name: str, args: str = "", session_id: str = "", workspace_root: str = "",
+    ) -> dict[str, Any]:
+        from leapflow.cli.commands.slash_handlers import build_status_payload, command_execute
+        if name == "status":
+            engine = self._active_engine(session_id) if session_id else None
+            if engine is not None and str(getattr(engine, "_current_session_id", "") or "") != session_id:
+                engine = None
+            registry = self._session_registry
+            owned = registry.get(session_id) if registry is not None and session_id else None
+            root = str(owned.workspace_root) if owned is not None else ""
+            session = getattr(engine, "_session", None) if engine is not None else None
+            if str(getattr(session, "session_id", "") or "") != session_id:
+                session = None
+            payload = build_status_payload(self.context, engine=engine, session=session, workspace_root=root)
+            metadata = engine_context_metadata(engine, self.context.settings)
+            return {**payload, **metadata, "context_length": metadata["llm_context_length"]}
+        if name == "config" or name == "skill" or name.startswith("skill "):
+            # Relative fixtures and private suggestions belong to the named
+            # caller, never the daemon template or the most recently active client.
             registry = self._session_registry
             session = registry.get(session_id) if registry is not None and session_id else None
+            if session_id and workspace_root:
+                base = self.context.engine
+                owned_root = (str(session.workspace_root) if session is not None
+                              else persisted_session_workspace(base, session_id))
+                if not owned_root or Path(owned_root).resolve() != Path(workspace_root).resolve():
+                    return {"ok": False, "error": "Resume this session from its original workspace; "
+                            "no skill state was read or changed."}
+                if session is None:
+                    resumed = await self.session_resume(session_id)
+                    if not resumed.get("found"):
+                        return {"ok": False, "error": "The named session could not be resumed."}
+                    session = self._session_registry.get(session_id)
             root = str(session.workspace_root) if session is not None else ""
             return await command_execute(self.context, name, args, session_id=session_id, workspace_root=root)
         return await command_execute(self.context, name, args, session_id=session_id)

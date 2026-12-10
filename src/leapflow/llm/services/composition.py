@@ -18,9 +18,14 @@ def compose_task_contracts(scope: EffectScope) -> TaskContractRegistry:
     """Compose domain contracts once; plugin withdrawal uses the existing scope."""
     from leapflow.hardware.model_contract import MODEL_TASKS
     from leapflow.hardware.service_contracts import HardwareTaskContract
+    from leapflow.learning.flow_alignment import DemonstrationAlignmentContract
+    from leapflow.learning.media_contract import DemonstrationCompositionContract, DemonstrationUnderstandingContract
     from leapflow.world_model.specialist_contract import INPUT_SCHEMAS, AdvisoryTaskContract
 
     registry = TaskContractRegistry()
+    scope.effect(registry.register(DemonstrationUnderstandingContract()))
+    scope.effect(registry.register(DemonstrationCompositionContract()))
+    scope.effect(registry.register(DemonstrationAlignmentContract()))
     for task in sorted(INPUT_SCHEMAS):
         scope.effect(registry.register(AdvisoryTaskContract(task)))
     for task in sorted(MODEL_TASKS):

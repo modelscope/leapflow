@@ -102,6 +102,29 @@ class Settings:
         settings.validate()
         return settings
 
+    def resolve_token(self) -> str:
+        """Use an explicit token file, or the exact configured fleet node's credential."""
+        from .evidence import Refusal
+
+        try:
+            token = self.token_file.read_text().strip()
+        except FileNotFoundError as exc:
+            if self.token_file != Settings().token_file:
+                raise Refusal("existing node token is unavailable; supply --token-file") from exc
+            from leapflow.config import get_settings
+            from leapflow.hardware.fleet_config import configured_nodes_from_settings
+
+            nodes = configured_nodes_from_settings(get_settings().hardware_fleet_nodes)
+            matches = [node for node in nodes if node.node_id == self.node_id and node.endpoint == self.endpoint]
+            if len(matches) != 1 or not matches[0].token:
+                raise Refusal("no unique authenticated fleet binding; supply --token-file") from exc
+            return matches[0].token
+        except OSError as exc:
+            raise Refusal("existing node token is unreadable; supply --token-file") from exc
+        if not token:
+            raise Refusal("token file is empty")
+        return token
+
     def validate(self) -> None:
         """Fail closed on malformed budgets, ranges or maximum-opening evidence."""
         for field in fields(self):

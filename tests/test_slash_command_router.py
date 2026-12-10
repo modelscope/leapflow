@@ -282,6 +282,33 @@ def test_host_completes_declared_actions_and_stops_after_the_action() -> None:
     assert _offered(completer, "/host restart ") == []
 
 
+def test_status_projection_uses_explicit_owner_and_preserves_inprocess(tmp_path) -> None:
+    from conftest import make_settings
+    from leapflow.cli.commands.slash_handlers import build_status_payload, command_execute
+    from leapflow.engine.session.session import SessionMode
+
+    settings = make_settings(str(tmp_path))
+    template = SimpleNamespace(context_token_count=999, turn_count=9, _current_session_id="template")
+    session = SimpleNamespace(session_id="local", mode=SessionMode.LEARNING)
+    local = SimpleNamespace(context_token_count=123, turn_count=2, _current_session_id="local")
+    ctx = SimpleNamespace(settings=settings, rpc=SimpleNamespace(connected=False),
+                          engine=local, session=session)
+    payload = asyncio.run(command_execute(ctx, "status"))
+    assert payload["context_used"] == 123 and payload["turn_count"] == 2
+    assert payload["session_id"] == "local" and payload["mode"] == "learning"
+    ctx.engine = template
+    ctx.session = SimpleNamespace(session_id="template", mode=SessionMode.EXECUTING)
+    root = str(tmp_path / "caller")
+    owned = build_status_payload(ctx, engine=local, session=session, workspace_root=root)
+    assert owned["context_used"] == 123 and owned["session_id"] == "local"
+    assert owned["cwd"] == root
+    assert owned["workspace_config_path"] == str(settings.layout.workspace_config_path(tmp_path / "caller"))
+    anonymous = build_status_payload(ctx, engine=None, session=None, workspace_root="")
+    assert anonymous["context_used"] == 0 and anonymous["turn_count"] == 0
+    assert anonymous["session_id"] == anonymous["cwd"] == anonymous["workspace_config_path"] == ""
+    assert anonymous["mode"] == "idle"
+
+
 def test_host_execution_and_rendering_preserve_failure_evidence() -> None:
     from rich.console import Console
 
@@ -697,3 +724,32 @@ def test_the_unknown_verb_message_mentions_the_device_verbs() -> None:
     assert result["ok"] is False
     for verb in ("devices", "device", "preview", "rescan"):
         assert verb in result["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runtime", ["in_process", "daemon"])
+@pytest.mark.parametrize("prefix", ["/teach", "/teach import"])
+@pytest.mark.parametrize("explicit", ["", " --trajectory media-" + "a" * 64])
+async def test_media_command_control_plane_returns_identical_stream_request(runtime, prefix, explicit):
+    from leapflow.cli.commands.slash_handlers import command_execute
+    from leapflow.learning.media_source import parse_media_command
+
+    raw = prefix + ' "my source.mp4" --goal "Readiness condition" --workcell node/cell' + explicit
+    invocation = CommandRouter(runtime).parse(raw)
+    assert invocation is not None
+    assert invocation.command.name == prefix[1:]
+    assert invocation.args.startswith('"my source.mp4"')
+    payload = await command_execute(SimpleNamespace(session=None), invocation.command.name, invocation.args)
+    assert payload["ok"] and payload["stream"] and "session_mode" not in payload
+    assert parse_media_command(payload["prompt"]) == parse_media_command(raw)
+    assert parse_media_command(payload["prompt"]).trajectory_ids == (("media-" + "a" * 64,) if explicit else ())
+    assert "--trajectory" in invocation.command.args_hint
+    assert CommandRouter(runtime).parse("/teach start condition").command.name == "teach start"
+    assert CommandRouter(runtime).parse("/teach").command.name == "teach"
+
+
+def test_router_slices_alias_and_whitespace_without_losing_arguments():
+    invocation = CommandRouter("daemon").parse('/aside "question with spaces"')
+    assert invocation.command.name == "btw" and invocation.args == '"question with spaces"'
+    invocation = CommandRouter("daemon").parse('/teach   import  "my file.mp4"')
+    assert invocation.command.name == "teach import" and invocation.args == '"my file.mp4"'

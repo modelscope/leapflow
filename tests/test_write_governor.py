@@ -355,3 +355,19 @@ class TestRequestFactories:
         req = _request()
         with pytest.raises(AttributeError):
             req.device_id = "other"  # type: ignore[misc]
+
+
+@pytest.mark.parametrize('consent', [None, False, 1, True])
+async def test_explicit_review_requires_literal_human_consent_and_never_trust_skip(consent):
+    from dataclasses import replace
+    seen = []
+    async def evaluate(descriptor):
+        seen.append(descriptor)
+        return SimpleNamespace(approved=True, user_consent=consent)
+    descriptor = replace(_descriptor(), metadata={**_descriptor().metadata,
+        'human_review': True, 'approval_binding': {'digest': 'exact'}})
+    governor = WriteGovernor(gate=SimpleNamespace(evaluate=evaluate),
+        trust_gate=_FakeTrust(), trust_skip_enabled=True)
+    decision = await governor.evaluate(_request(descriptor=descriptor))
+    assert decision.allowed is (consent is True)
+    assert not decision.trust_skipped and len(seen) == 1

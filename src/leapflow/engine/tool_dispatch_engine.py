@@ -22,6 +22,12 @@ Demand-driven activation and callable enforcement share this dispatch boundary;
 returned schemas cannot grant access outside the frame's catalog snapshot.
 Composite tools reuse it too: their caller-bound child invoker re-enters the
 same ledgered dispatch, so a child cannot bypass validation or governance.
+Cancelled-call run identities settle here alongside notes, preserving task/episode
+joins without treating a confirmed start or stop as successful task verification.
+Governed installation extends only the installing turn's allowed catalog with new
+handlers; recovery feedback and audit remain on this single dispatch boundary.
+Video-task presentation captures exact returned producer metadata here before
+attachment retirement; acquisition and reasoning remain outside dispatch.
 """
 
 from __future__ import annotations
@@ -56,7 +62,7 @@ from leapflow.engine.tools.tool_attachments import (
     take_attachments,
 )
 from leapflow.engine.recovery.recovery_audit import create_audit_entry
-from leapflow.engine.recovery.recovery_decision import RecoveryAction, RecoveryDecision
+from leapflow.engine.recovery.recovery_decision import RecoveryAction
 from leapflow.engine.recovery.failure_envelope import Recoverability
 from leapflow.tools.name_resolver import ToolResolution
 from leapflow.engine._tool_helpers import _default_tool_registry, _normalize_tool_call
@@ -176,12 +182,10 @@ class ToolDispatchEngine:
         going; a genuinely stuck failure loop is bounded by the iteration budget,
         progress-based stall detection, and the progress-aware guardrail.
 
-        Each failure is classified into a FailureEnvelope. The turn halts ONLY
-        for a non-recoverable failure (e.g. permission denied), routed through
-        the coordinator for the terminal decision + audit. Recoverable failures
-        are fed back and audited as a zero-cost decision so they never spend the
-        system recovery budget (reserved for infrastructure recovery). Returns a
-        halt reason when the turn must stop, else None.
+        Every classified failure enters the coordinator, including zero-cost
+        tool feedback. Uncertain effects and denials retain their terminal
+        decisions; clean recoverable failures continue with evidence, not blind
+        replay. Returns the actionable terminal description or None.
         """
         coordinator = self._engine._recovery_coordinator
         if coordinator is None:
@@ -197,35 +201,13 @@ class ToolDispatchEngine:
             )
             if envelope is None:
                 continue
-            if envelope.recoverability == Recoverability.NON_RECOVERABLE:
-                decision = coordinator.evaluate(envelope)
-                self._engine._audit_sink.record(
-                    create_audit_entry(
-                        envelope,
-                        decision,
-                        coordinator.budget,
-                        session_id=session_id,
-                        turn_id=turn_id,
-                    )
-                )
-                return decision.reason or f"Non-recoverable tool failure ({envelope.category})"
-            # Recoverable: fed back to the agent (zero-cost, no recovery budget spent).
-            feedback = RecoveryDecision.create(
-                envelope=envelope,
-                action=RecoveryAction.SKIP_AND_CONTINUE,
-                reason="Tool failure fed back to the agent for autonomous diagnosis and retry",
-                strategy_key="tool_feedback",
-                budget_cost=0,
-            )
-            self._engine._audit_sink.record(
-                create_audit_entry(
-                    feedback.envelope,
-                    feedback,
-                    coordinator.budget,
-                    session_id=session_id,
-                    turn_id=turn_id,
-                )
-            )
+            decision = coordinator.evaluate(envelope)
+            self._engine._audit_sink.record(create_audit_entry(envelope, decision, coordinator.budget,
+                session_id=session_id, turn_id=turn_id))
+            if decision.is_terminal:
+                return decision.interaction.description if decision.interaction else decision.reason
+            if decision.action == RecoveryAction.SKIP_AND_CONTINUE:
+                coordinator.on_strategy_outcome(decision.decision_id, success=True)
         return None
     def _annotate_argument_repair_repeat(
         self, tool_name: str, result: Dict[str, Any]
@@ -387,25 +369,29 @@ class ToolDispatchEngine:
         )
 
         known = name in self._turn_catalog
+        frame = self._engine._active_frame
+        restricted = frame is not None and not frame.allows_tool(name)
         discovery = ({"tool": "tool_describe", "arguments": {"tool_name": name}} if known
                      else {"tool": "tool_search", "arguments": {"query": name}})
-        hint = (f"Call tool_describe(tool_name={name!r}) before invoking this tool." if known
-                else "This name is unavailable in this frame; discover an allowed capability with tool_search.")
+        hint = ("This caller's allowed_tools excludes the dependency; do not acquire a replacement." if restricted
+                else f"Call tool_describe(tool_name={name!r}) before invoking this tool." if known
+                else "This name is absent from the live catalog; resolve its requirement before governed acquisition.")
         envelope = FailureEnvelope.create(
             source=FailureSource.TOOL, category="capability_unavailable",
-            failure_class="invalid_request", failure_code="capability_unloaded" if known else "capability_unavailable",
+            failure_class="invalid_request", failure_code=("dependency_restricted" if restricted
+                else "capability_unloaded" if known else "capability_unavailable"),
             message=f"Tool '{name}' is not loaded in this frame.",
-            recoverability=Recoverability.AUTO_RECOVER,
+            recoverability=Recoverability.NON_RECOVERABLE if restricted else Recoverability.AUTO_RECOVER,
             context=FailureContext(tool_name=name, session_id=str(self._engine._current_session_id or "")),
             provider_hint=RecoveryHint(hint_text=hint),
         )
         return {
             # Preserve the existing structured gap signal only for absent names;
             # a registered, unloaded capability is not an acquisition requirement.
-            "ok": False, "error_type": "capability_unavailable" if known else "unknown_tool",
+            "ok": False, "error_type": "capability_unavailable" if known or restricted else "unknown_tool",
             "original_tool_name": name, "failure_envelope": asdict(envelope),
             "failure_code": envelope.failure_code, "failure_class": envelope.failure_class,
-            "error": envelope.message, "recoverable": True, "counts_as_failure": False,
+            "error": envelope.message, "recoverable": not restricted, "counts_as_failure": restricted,
             "side_effect_state": "none", "discovery": discovery, "hint": hint,
             "recovery_hint": hint,
         }
@@ -414,6 +400,7 @@ class ToolDispatchEngine:
         self,
         tools_kwarg: Dict[str, Any],
         results: List[Dict[str, Any]],
+        handlers: Dict[str, Any] | None = None,
     ) -> Dict[str, Any]:
         """Merge capability_expand results into this turn's native tool schema.
 
@@ -427,6 +414,16 @@ class ToolDispatchEngine:
             producer = str(item.get("name") or "")
             if not isinstance(result, dict) or result.get("ok") is not True:
                 continue
+            if producer == "plugin_install" and handlers is not None:
+                installed = set(result.get("installed_tools") or ())
+                frame = self._engine._active_frame
+                live = self._unified_tool_handlers()
+                for definition in self._unified_tool_catalog():
+                    name = definition["function"]["name"]
+                    if name in installed and name not in handlers and (frame is None or frame.allows_tool(name)):
+                        handlers[name] = live[name]
+                        self._turn_catalog[name] = definition
+                # New tools are discoverable here, never substituted for retained handlers.
             if producer == "tool_describe":
                 requested.update(str(n) for n in result.get("activate_tools", ()))
             elif producer == "capability_expand":
@@ -568,10 +565,9 @@ class ToolDispatchEngine:
     def _unified_tool_catalog(self) -> List[Dict[str, Any]]:
         """Per-turn tool catalog: static registry plus live semantic schemas.
 
-        Cached on (desktop plugin identity+version, static-registry size): the
-        registry is append-only (session_search, platform schemas land after
-        engine construction), so a length change invalidates exactly like a
-        plugin disable or reload does.
+        Cached on desktop identity/version and registry generation/size. Same-size
+        disable, reload, or replacement invalidates the catalog too; retained turn
+        handlers remain frozen except for newly governed installations.
         """
         from leapflow.plugins import get_registry
 
@@ -579,7 +575,7 @@ class ToolDispatchEngine:
 
         dp = _plugin_registry.get_desktop_semantic_plugin()
         dp_key = (id(dp), dp.version) if dp is not None else None
-        cache_key = (dp_key, len(_plugin_registry.tool_definitions))
+        cache_key = (dp_key, _plugin_registry.version, len(_plugin_registry.tool_definitions))
         if self._engine._unified_catalog_key != cache_key:
             self._engine._unified_catalog = (
                 list(_plugin_registry.tool_definitions) + self._semantic_tool_schemas()
@@ -1133,12 +1129,14 @@ class ToolDispatchEngine:
             parent_call_id=tool_call_id, session_id=str(self._engine._current_session_id or ""),
         )
 
-    def _tool_execution_context(self, *, tool_invoker: Any = None) -> Any | None:
+    def _tool_execution_context(self, *, tool_invoker: Any = None, task_subtask_id: str = "",
+                                tool_call_id: str = "") -> Any | None:
         """Build the tool context from the current task contract, if any."""
         contract = self._engine._current_task_contract
         if contract is None:
             return None
-        from leapflow.tools.execution_context import ToolExecutionContext
+        from functools import partial
+        from leapflow.tools.execution_context import ToolExecutionContext, user_named_paths
 
         try:
             from leapflow.tools.shell_tools import _approval_gate
@@ -1160,6 +1158,14 @@ class ToolDispatchEngine:
             research_ledger=self._engine._research_ledger,
             capability_knowledge=self._engine._prompt_assembler.targeted_capability_knowledge,
             tool_invoker=tool_invoker,
+            activate_skill=self._engine._skill_dispatcher.prepare_document,
+            skill_invocation=getattr(self._engine._active_frame, "skill_invocation", None),
+            task_subtask_id=task_subtask_id,
+            task_effect_guard=partial(self._engine._skill_dispatcher.guard_task_effect,
+                subtask_id=task_subtask_id, tool_call_id=tool_call_id),
+            user_named_paths=user_named_paths(contract.original_request),
+            report_progress=(self._engine._active_frame.output_sink.emit_thinking
+                             if self._engine._active_frame is not None and self._engine._active_frame.output_sink is not None else None),
         )
     async def _execute_tool_scoped(
         self,
@@ -1179,7 +1185,9 @@ class ToolDispatchEngine:
         from leapflow.tools.execution_context import reset_tool_context, set_tool_context
 
         invoker = self._child_invoker(tool_call, handlers, tool_call_id)
-        context = self._tool_execution_context(tool_invoker=invoker)
+        context = self._tool_execution_context(tool_invoker=invoker,
+            task_subtask_id=str((tool_call.get("arguments") or {}).get("task_subtask_id") or ""),
+            tool_call_id=tool_call_id)
         scope = RecordScope(str(getattr(self._engine._settings, "profile", "") or ""),
             workspace_id_for_path(context.workspace_root) if context else "",
             context.session_id if context else "")
@@ -1187,6 +1195,7 @@ class ToolDispatchEngine:
         result: Dict[str, Any] = {"ok": False, "failure_code": "tool_failed"}
         completed = False
         capture: InferenceCapture | None = None
+        started_mono = time.monotonic()
         try:
             with capture_inference(scope=scope, task_id=context.task_id if context else "",
                 tool_call_id=tool_call_id, sink=self._engine._usage_tracker) as capture:
@@ -1212,6 +1221,9 @@ class ToolDispatchEngine:
         attachments = take_attachments(
             result, tool_call_id=tool_call_id, tool_name=str(tool_call.get("name", ""))
         )
+        self._engine._skill_dispatcher.capture_execution_images(context=context, scope=scope,
+            call=tool_call, result=result, attachments=attachments,
+            started_mono=started_mono, tool_call_id=tool_call_id)
         if attachments:
             self._attachments[tool_call_id] = attachments
         return result
@@ -1308,6 +1320,7 @@ class ToolDispatchEngine:
             tool_name=tool_name,
             arguments=args,
             policy=policy,
+            skill_invocation=getattr(self._engine._active_frame, "skill_invocation", None),
         )
         if existing is not None:
             if existing.status == "running":
@@ -1347,10 +1360,13 @@ class ToolDispatchEngine:
                 }
                 # What the tool saw while unwinding: the cancelled call returns no
                 # result, so this is the only account of the state it left behind.
-                from leapflow.tools.execution_context import take_cancellation_notes
+                from leapflow.tools.execution_context import take_cancellation_evidence
 
-                if notes := take_cancellation_notes():
-                    cancelled["cancellation_notes"] = list(notes)
+                evidence = take_cancellation_evidence()
+                if notes := [item.note for item in evidence if item.note]:
+                    cancelled["cancellation_notes"] = notes
+                if run_ids := list(dict.fromkeys(item.run_id for item in evidence if item.run_id)):
+                    cancelled["run_ids"] = run_ids
                 _annotate_uncertain_effect(cancelled, policy)
                 self._engine._tool_execution_ledger.complete(record, cancelled)
                 self._persist_cancelled_record(tool_name, tool_call_id, cancelled)
@@ -1396,8 +1412,9 @@ class ToolDispatchEngine:
                 result=result_for_ledger,
             )
             completed = self._engine._tool_execution_ledger.complete(record, result_for_ledger)
-            result_for_ledger["execution_status"] = completed.status
-            return result_for_ledger
+            delivered = dict(completed.result)
+            delivered["execution_status"] = completed.status
+            return delivered
 
         try:
             return await self._engine._skill_dispatcher._execute_action_boundary(

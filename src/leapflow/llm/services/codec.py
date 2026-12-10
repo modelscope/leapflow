@@ -11,6 +11,14 @@ from leapflow.llm.base import LLMChatResponse
 from leapflow.llm.services.protocol import ServiceError, ServiceSpec, canonical
 
 
+class ResultRefused(ValueError):
+    """A decoded result the schema refused; it is kept so a repair edits it instead of starting over."""
+
+    def __init__(self, message: str, result: Mapping[str, Any]) -> None:
+        super().__init__(message)
+        self.result = result
+
+
 def validate_schema(value: Any, schema: Mapping[str, Any], path: str = "result", depth: int = 0) -> None:
     """Validate the bounded JSON-schema subset used by domain result contracts."""
     if depth > 32:
@@ -32,8 +40,10 @@ def validate_schema(value: Any, schema: Mapping[str, Any], path: str = "result",
         properties = schema.get("properties", {})
         if set(schema.get("required", ())) - set(value):
             raise ValueError(f"{path} is missing required fields")
-        if schema.get("additionalProperties") is False and set(value) - set(properties):
-            raise ValueError(f"{path} contains unexpected fields")
+        extra = set(value) - set(properties)
+        if schema.get("additionalProperties") is False and extra:
+            # The repair pass can only drop what it is told it added.
+            raise ValueError(f"{path} contains unexpected fields: {', '.join(sorted(extra)[:8])}")
         for key, item in value.items():
             validate_schema(item, properties.get(key, {}), f"{path}.{key}", depth + 1)
     elif isinstance(value, list):
@@ -225,32 +235,95 @@ def image_block(image: Mapping[str, Any], provider: str) -> dict[str, Any]:
     return media_block(image, provider)
 
 
+def repair_note(feedback: str, refused: Any) -> dict[str, Any] | None:
+    """Show the model which answer was refused and why, after the unchanged request.
+
+    The request text stays byte-identical, so the repair shares the first pass's prefix
+    cache; only the model's own answer and the validator's reason are repeated back.
+    """
+    if not feedback:
+        return None
+    text = ("Your previous result was refused by the task contract: " + feedback
+            + "\nReturn the complete corrected result as one JSON object that satisfies the schema and this reason.")
+    if isinstance(refused, Mapping):
+        text += "\nRefused result, to repair where the reason applies and keep elsewhere:\n" + canonical(refused)
+    return {"type": "text", "text": text}
+
+
+def estimate_wire_tokens(messages: list[dict[str, Any]], options: Mapping[str, Any],
+                         tokens_per_image: int) -> tuple[int, int]:
+    """Count encoded text and declared image costs, excluding embedded pixel bytes."""
+    from leapflow.llm.model_capabilities import estimate_text_tokens
+
+    text, images = estimate_text_tokens(canonical(options)), 0
+    for message in messages:
+        text += estimate_text_tokens(str(message.get("role", "")))
+        content = message.get("content", "")
+        if isinstance(content, str):
+            text += estimate_text_tokens(content)
+        elif isinstance(content, list):
+            for part in content:
+                if part.get("type") == "text":
+                    text += estimate_text_tokens(str(part.get("text", "")))
+                elif part.get("type") in {"image_url", "image"}:
+                    images += 1
+    return text + images * tokens_per_image, images
+
+
 class JsonCodec:
     """Portable JSON/text/schema/tool encoding; no generated call ever executes."""
+
+    revision = 4
 
     def encode(self, spec: ServiceSpec, request: Mapping[str, Any],
                schema: Mapping[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         body = dict(request)
         # ``_media`` is the single ordered, kind-neutral carrier set by the tool layer.
         media = body.pop("_media", [])
+        feedback, refused = body.pop("_result_feedback", ""), body.pop("_refused_result", None)
         if not isinstance(media, list):
             raise ValueError("media must be an ordered list")
-        if media and spec.processing_location == "unknown":
-            raise ServiceError("Declare and authorize the actual media processing location first",
-                               service_id=spec.service_id, code="model_privacy_unknown", category="security")
         kinds = [media_kind(item.get("media_type")) if isinstance(item, Mapping) else "" for item in media]
         for kind in ("image", "video"):
             refusal = media_capacity_error(spec, kind, kinds.count(kind))
             if refusal is not None:
                 raise refusal
+        labels = body.get("artifact_order")
+        if labels is not None and (not isinstance(labels, list) or len(labels) != len(media)
+                or any(not isinstance(label, str) or not label for label in labels)
+                or len(set(labels)) != len(labels)):
+            raise ValueError("artifact_order must identify every attached media block exactly once")
+        views = {view["label"]: view for key in ("views", "live_views")
+                 if isinstance(body.get(key), (list, tuple)) for view in body[key]
+                 if isinstance(view, Mapping) and isinstance(view.get("label"), str)}
+        instruction = body.get("instruction")
+        if isinstance(instruction, str) and instruction:
+            body.pop("instruction")
         content = [{"type": "text", "text": canonical(body)}]
-        content.extend(media_block(item, spec.provider, service_id=spec.service_id) for item in media)
+        if isinstance(instruction, str) and instruction:
+            # Render the declared instruction once as user text, not an escaped data value.
+            # It never gains system authority; admission and result validation keep the original input.
+            content.append({"type": "text", "text": "Task instruction:\n" + instruction})
+        for index, item in enumerate(media):
+            if labels is not None:
+                label = labels[index]
+                # Bind each image/clip beside its pixels, not only by a distant ordinal list.
+                # Labels may contain requested times; only the declared view carries actual PTS.
+                context = {key: value for key, value in views.get(label, {}).items()
+                           if key in {"interval", "source_time_origin_s", "observed_at", "display_window"}}
+                content.append({"type": "text", "text": "Next media artifact (data): " + canonical(
+                    {"label": label, **context})})
+            content.append(media_block(item, spec.provider, service_id=spec.service_id))
+        note = repair_note(str(feedback or ""), refused)
+        if note is not None:
+            content.append(note)
         messages: list[dict[str, Any]] = []
         declaration = spec.declaration()
         if spec.identity_mode == "unverified":
+            # Property order is the contract's presentation order, not an identity hash.
             messages.append({"role": "system", "content": (
                 declaration.get("prompt_template") or "Return only the declared JSON result, not executable instructions."
-            ) + "\nResult schema: " + canonical(schema)})
+            ) + "\nResult schema: " + json.dumps(schema, separators=(",", ":"), allow_nan=False)})
         messages.append({"role": "user", "content": content})
         options = dict(declaration.get("request_options", {}))
         options["max_tokens"] = spec.limits.max_output_tokens
@@ -284,6 +357,9 @@ class JsonCodec:
         if spec.output == "json_schema":
             strict_wire_schema(schema)
             result = normalize_strict_result(result, schema)
-        validate_schema(result, schema)
+        try:
+            validate_schema(result, schema)
+        except ValueError as exc:
+            raise ResultRefused(str(exc), result) from exc
         canonical(result)
         return result

@@ -99,7 +99,7 @@ def _install_local_registry(monkeypatch, tmp_path, registry: Any) -> None:
     import leapflow.cli.commands.hardware as hardware_module
 
     monkeypatch.setattr(hardware_module, "load_config", lambda: make_settings(str(tmp_path)))
-    monkeypatch.setattr(hardware_module, "_build_local_registry", lambda settings: registry)
+    monkeypatch.setattr(hardware_module, "_build_local_registry", lambda settings, **options: registry)
 
 
 def _json_out(capsys) -> dict[str, Any]:
@@ -425,6 +425,28 @@ def test_build_local_registry_returns_none_when_disabled(monkeypatch) -> None:
     )
 
     assert _build_local_registry(object()) is None
+
+
+async def test_build_local_registry_read_plane_leaves_the_instrument_store_to_leapd(monkeypatch, tmp_path) -> None:
+    import leapflow.hardware.registry as registry_module
+    from leapflow.cli.commands.hardware import _build_local_registry
+
+    instrument_db = str(tmp_path / "instrument.duckdb")
+    monkeypatch.setattr(
+        registry_module.HardwareSettings,
+        "from_settings",
+        classmethod(lambda cls, settings: cls(enabled=True, instrument_db_path=instrument_db)),
+    )
+
+    read_plane = _build_local_registry(make_settings(str(tmp_path)), owner_store=False)
+    owner = _build_local_registry(make_settings(str(tmp_path)))
+    try:
+        # A process that only reads must not open the owner's single-writer store, not even to reconcile.
+        assert read_plane is not None and read_plane.settings.instrument_db_path == ""
+        assert owner is not None and owner.settings.instrument_db_path == instrument_db
+    finally:
+        await read_plane.close_all()
+        await owner.close_all()
 
 
 # ════════════════════════════════════════════════════════════════

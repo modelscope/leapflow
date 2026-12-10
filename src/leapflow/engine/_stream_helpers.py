@@ -45,6 +45,7 @@ class StreamEvent:
         "error",
         "approval_request",
         "approval_response",
+        "outcome_request",
     ]
     content: str
     metadata: Optional[Dict[str, Any]] = None

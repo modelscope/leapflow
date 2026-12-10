@@ -123,7 +123,39 @@
       }
     }
   ],
-  "chunk_shapes": [],
+  "chunk_shapes": [
+    {
+      "choices": [
+        {
+          "delta": {
+            "content": "str"
+          },
+          "finish_reason": "NoneType",
+          "index": "int"
+        }
+      ],
+      "id": "str",
+      "model": "str",
+      "object": "str"
+    },
+    {
+      "choices": [
+        {
+          "delta": {},
+          "finish_reason": "str",
+          "index": "int"
+        }
+      ],
+      "id": "str",
+      "model": "str",
+      "object": "str",
+      "usage": {
+        "completion_tokens": "int",
+        "prompt_tokens": "int",
+        "total_tokens": "int"
+      }
+    }
+  ],
   "error_shapes": [
     {
       "error": {

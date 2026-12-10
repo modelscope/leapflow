@@ -13,7 +13,10 @@ this orchestrator only routes the existing calls through that delegate. Child
 frames use the session factory before disclosure; tracked child tasks propagate
 cancellation, and only inference costs merge back, never consultation authority.
 Canonical turn finalization lives in SessionPersistence; this module adds only
-entry/exit adapters and retains a single OutputSink loop."""
+entry/exit adapters and retains a single OutputSink loop. Video evidence preparation
+is awaited at that loop's existing continuation boundary and retired on exit;
+projection, acquisition and presentation remain in focused helpers. Task-work
+convergence is a thin delegation to the existing invocation-local projection."""
 
 from __future__ import annotations
 
@@ -151,6 +154,8 @@ from leapflow.engine.tool_dispatch_engine import ToolDispatchEngine
 
 if TYPE_CHECKING:
     from leapflow.engine.subagent import SubagentResult
+    from leapflow.learning.task_artifact import TaskEvidenceReader
+    from leapflow.learning.skill_outcome import UserOutcomeObserver
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +187,7 @@ class AgentEngine:
         skill_index: Optional[Any] = None,
         concurrency_policy: Optional[ToolConcurrencyPolicy] = None,
         action_executor: Optional[ActionExecutor] = None,
+        task_evidence_reader: Optional[TaskEvidenceReader] = None,
     ) -> None:
         self._settings = settings
         self._rpc = rpc
@@ -215,6 +221,8 @@ class AgentEngine:
 
         # Skill discovery (SkillInjector for slash commands)
         self._skill_injector = skill_injector
+        self._task_evidence_reader = task_evidence_reader
+        self._active_skill_invocation = None
 
         # Tool concurrency policy (None = sequential fallback)
         self._concurrency_policy: Optional[ToolConcurrencyPolicy] = (
@@ -435,6 +443,7 @@ class AgentEngine:
         # Extracted method-group components (Phase 3 refactor). Each holds a
         # back-reference to this engine so it reads live mutable state; place
         # after all engine attributes above are initialized.
+        self._user_outcome_observer: UserOutcomeObserver | None = None
         self._session_persistence = SessionPersistence(self)
         self._calibration_manager = CalibrationManager(self)
         self._learning_bridge = LearningBridge(self)
@@ -794,6 +803,10 @@ class AgentEngine:
 
     def set_stale_stream_timeout(self, timeout_s: float) -> None:
         self._stale_stream_timeout_s = max(30.0, timeout_s)
+
+    def set_user_outcome_observer(self, observer: UserOutcomeObserver | None) -> None:
+        """Bind a caller's human observation surface, separate from approval."""
+        self._user_outcome_observer = observer
 
     def set_evolution_store(self, store: Any) -> None:
         """Inject evolution store for incremental episode persistence."""
@@ -1163,6 +1176,10 @@ class AgentEngine:
         ledger = self._research_ledger
         return None if ledger.is_empty else ledger.open_question_count
 
+    def _task_progress(self) -> Any:
+        """Frozen task-work signal, separate from research-ledger convergence."""
+        return self._skill_dispatcher.task_progress()
+
     def orientation_view(self, *, now: Optional[float] = None) -> Any:
         """Read-only unified orientation across immediate/working/long-term layers (S4-D1).
 
@@ -1378,7 +1395,7 @@ class AgentEngine:
                                    turn_id=self._current_turn_id, kind="request")
 
             # 1. Slash command (skill injection — zero-ambiguity activation)
-            if user_text.startswith("/") and self._skill_injector:
+            if user_text.lstrip().startswith("/"):
                 logger.debug("route.slash command=%s", user_text.split()[0])
                 return await self._unified_tool_loop(user_text, enable_thinking=enable_thinking)
 
@@ -1420,7 +1437,7 @@ class AgentEngine:
                                    turn_id=self._current_turn_id, kind="request")
 
             # 1. Slash command (skill injection)
-            if user_text.startswith("/") and self._skill_injector:
+            if user_text.lstrip().startswith("/"):
                 logger.debug("route.slash command=%s", user_text.split()[0])
                 async with aclosing(self._stream_via_sink(
                     user_text, enable_thinking=enable_thinking
@@ -1683,6 +1700,8 @@ class AgentEngine:
             tool_filter=tool_filter,
             enable_thinking=enable_thinking,
             parent_session_id=parent_session_id,
+            skill_invocation=getattr(self._active_frame, "skill_invocation", None),
+            skill_document=getattr(self._active_frame, "skill_document", None),
         )
 
     def _install_frame(self, frame: AgentLoopFrame) -> None:
@@ -1697,6 +1716,7 @@ class AgentEngine:
         self._last_context_snapshot = frame.last_context_snapshot
         self._last_turn_tool_categories = frame.last_turn_tool_categories
         self._active_frame = frame
+        self._active_skill_invocation = frame.skill_invocation
 
     async def _run_child_frame(self, frame: AgentLoopFrame) -> str:
         """Run the same loop on child-owned session state, including concurrent children."""
@@ -1821,12 +1841,14 @@ class AgentEngine:
             cancelled = isinstance(exc, asyncio.CancelledError)
             # The stopped turn's last word goes into history too: the text the stream
             # carries is what a resumed session and the next turn read back.
-            self._session_persistence.finalize_turn(
+            await self._session_persistence.finalize_owned_turn(
                 frame.user_text,
                 cancelled_turn_notice(self._tool_execution_ledger, self._current_turn_id)[0] if cancelled else "",
                 status="cancelled" if cancelled else "failed",
             )
             raise
+        finally:
+            self._skill_dispatcher.retire_execution_context(frame)
 
     async def _run_agent_loop_body(
         self, frame: AgentLoopFrame, *, sink: Optional[OutputSink] = None
@@ -1845,6 +1867,7 @@ class AgentEngine:
         """
         if sink is None:
             sink = BufferSink()
+        frame.output_sink = sink
         user_text = frame.user_text
         enable_thinking = frame.enable_thinking
         budget = frame.budget
@@ -1853,16 +1876,16 @@ class AgentEngine:
         self._usage_tracker.reset()
         self._cancel_requested = False
         session_id = self._session_persistence._ensure_session_for_frame(frame, frame.user_text)
-
-        # Detect slash command → inject skill context
-        if user_text.startswith("/"):
-            slash_name = user_text.split()[0][1:]  # Remove leading /
-            remaining = user_text[len(slash_name) + 1 :].strip()
-            if self._skill_injector:
-                injection = self._skill_injector.build_injection_message(slash_name, remaining)
-                if injection:
-                    user_text = injection  # Replace user_text with skill injection
-                    self._skill_dispatcher._bind_skill_disclosure(slash_name)
+        recovery_budget = RecoveryBudget(
+            turn_deadline_s=self._settings.recovery_turn_deadline_s,
+            total_recovery_actions=self._settings.recovery_total_actions,
+            max_retry_per_category=self._settings.recovery_max_retry_per_category,
+        )
+        recovery_budget.start_deadline()
+        self._recovery_coordinator = RecoveryCoordinator(
+            strategies=default_strategies(credential_availability=self._llm
+                if hasattr(self._llm, "has_rotatable_credentials") else None), budget=recovery_budget)
+        self._recovery_coordinator.new_turn(turn_id=budget.used)
 
         # A restricted frame (e.g. a subagent) is offered only its permitted
         # tools; the root frame (tool_filter=None) sees the full registry,
@@ -1879,12 +1902,34 @@ class AgentEngine:
                 name: fn for name, fn in tool_handlers.items() if name in frame.tool_filter
             }
 
+        if user_text.lstrip().startswith("/"):
+            command_answer = await self._skill_dispatcher.dispatch_media_command(
+                user_text, catalog=tool_defs, handlers=tool_handlers, sink=sink,
+            )
+            if command_answer is not None:
+                return command_answer
+            # Slash and model-selected activation share one frozen preparation.
+            slash_text = user_text.lstrip()
+            slash_name = slash_text.split()[0][1:]
+            remaining = slash_text[len(slash_name) + 1:].strip()
+            activation = await self._skill_dispatcher.prepare_document(slash_name, remaining)
+            if activation.get("ok"):
+                user_text = activation["content"]
+            elif activation.get("recovery_content") and not self._tool_dispatch._evaluate_tool_failures(
+                    [("skill_activate", activation)], turn_id=budget.used):
+                user_text = activation["recovery_content"]
+            else:
+                answer = str(activation.get("error", "Skill activation unavailable."))
+                self._session_persistence.finalize_turn(frame.user_text, answer, status="refused")
+                await sink.emit_final(answer)
+                return answer
+
         trace = ExecutionTrace()
         assembly = await self._prompt_assembler._assemble_unified_prompt(
             user_text,
             tool_definitions=tool_defs,
             enable_thinking=enable_thinking,
-            slash_command=user_text.startswith("/"),
+            slash_command=frame.user_text.startswith("/"),
         )
         planned_enable_thinking = self._prompt_assembler._planned_enable_thinking(assembly.plan, enable_thinking)
         # Reset the Tier 1 continuity state now that this turn's plan has been
@@ -1905,21 +1950,6 @@ class AgentEngine:
         content = ""
         fatal_error: Optional[str] = None
         terminal_refusal = ""
-        # P3: Initialize recovery coordinator for this turn
-        recovery_budget = RecoveryBudget(
-            turn_deadline_s=self._settings.recovery_turn_deadline_s,
-            total_recovery_actions=self._settings.recovery_total_actions,
-            max_retry_per_category=self._settings.recovery_max_retry_per_category,
-        )
-        recovery_budget.start_deadline()
-        self._recovery_coordinator = RecoveryCoordinator(
-            strategies=default_strategies(
-                credential_availability=self._llm
-                if hasattr(self._llm, "has_rotatable_credentials") else None,
-            ),
-            budget=recovery_budget,
-        )
-        self._recovery_coordinator.new_turn(turn_id=budget.used)
         use_native_tools = assembly.plan.native_tools
         result_budget = self._effective_tool_result_budget()
         unknown_tool_retry_used = False
@@ -1968,6 +1998,9 @@ class AgentEngine:
                 status = budget.status()
 
             self._inject_live_signals(messages, _signal_watermark)
+            await self._skill_dispatcher.prepare_execution_context(
+                self._skill_dispatcher.execution_catalog(), suppressed=bool(terminal_refusal or fatal_error),
+            )
 
             healed = self._healer.heal(messages)
             compressed = self._prompt_assembler._prepare_llm_messages(
@@ -2092,7 +2125,7 @@ class AgentEngine:
                     )
                     self._prompt_assembler._record_tool_call_categories(native_calls)
                     self._learning_bridge._observe_capability_results(results)
-                    tools_kwarg = self._tool_dispatch._merge_expanded_tool_schemas(tools_kwarg, results)
+                    tools_kwarg = self._tool_dispatch._merge_expanded_tool_schemas(tools_kwarg, results, tool_handlers)
 
                     # Emit tool_complete events
                     result_by_id = {str(item.get("id")): item for item in results}
@@ -2445,7 +2478,7 @@ class AgentEngine:
             self._learning_bridge._record_tool_focus(tool_name, tool_arguments, result)
             self._learning_bridge._observe_capability_result(result)
             tools_kwarg = self._tool_dispatch._merge_expanded_tool_schemas(
-                tools_kwarg, [{"name": tool_name, "result": result}]
+                tools_kwarg, [{"name": tool_name, "result": result}], tool_handlers
             )
             result_payload = self._tool_dispatch._compact_tool_result(tool_name, tool_arguments, result)
             result_text = _truncate_result_for_budget(result_payload, result_budget)
@@ -2522,10 +2555,10 @@ class AgentEngine:
         permission_override = terminal_refusal or _permission_override_message(messages)
         if content:
             final = permission_override or content
-            self._session_persistence.finalize_turn(
+            final = (await self._session_persistence.finalize_owned_turn(
                 frame.user_text, final,
                 status="refused" if permission_override else "failed" if fatal_error else "completed",
-            )
+            )).final_answer
             self._learning_bridge._emit_chat_event("response", {"content": final[:500]})
             await sink.emit_final(final)
             return final
@@ -2561,11 +2594,11 @@ class AgentEngine:
                 or fatal_error
                 or self._budget_exhausted_response(messages)
             )
-        self._session_persistence.finalize_turn(
+        fallback = (await self._session_persistence.finalize_owned_turn(
             frame.user_text, fallback,
             status="refused" if permission_override else "failed"
             if fatal_error or empty_response_retry_used or not frame.metadata.get("task_completion_ready") else "completed",
-        )
+        )).final_answer
         self._learning_bridge._emit_chat_event("response", {"content": fallback[:500]})
         await sink.emit_final(fallback)
         return fallback

@@ -222,6 +222,53 @@ async def test_all_providers_exhausted_raises(monkeypatch):
     assert chain.has_rotatable_credentials() is False
 
 
+@pytest.mark.asyncio
+async def test_chain_shutdown_closes_live_and_retired_real_clients():
+    configs = [ProviderConfig(name="primary", api_key="k1,k2", base_url="https://example.invalid/v1", model="model")]
+    pools = pc.parse_credential_pools(configs)
+    chain = FailoverChain(configs, credential_pools=pools)
+    try:
+        retired = chain._get_or_create(0)
+        assert chain._handle_credential_error(0, _FakeError("rate limit", status_code=429))
+        live = chain._get_or_create(0)
+        assert live is not retired
+        assert not retired._async.is_closed() and not live._async.is_closed()
+    finally:
+        await chain.aclose()
+    await chain.aclose()
+    assert all(client._async.is_closed() and client._sync.is_closed() for client in (retired, live))
+    with pytest.raises(RuntimeError, match="closed"):
+        chain._get_or_create(0)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_chain_cleanup_remains_owned_and_joinable(monkeypatch):
+    import asyncio
+
+    chain = FailoverChain([ProviderConfig(name="primary", api_key="k", base_url="https://example.invalid/v1", model="model")])
+    client = chain._get_or_create(0)
+    started, release = asyncio.Event(), asyncio.Event()
+    close = client._async.close
+
+    async def delayed_close():
+        started.set()
+        await release.wait()
+        await close()
+
+    monkeypatch.setattr(client._async, "close", delayed_close)
+    task = asyncio.create_task(chain.aclose())
+    try:
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not client._async.is_closed()
+    finally:
+        release.set()
+        await chain.aclose()
+    assert client._async.is_closed() and client._sync.is_closed()
+
+
 # ---------------------------------------------------------------------------
 # Recovery-layer wiring
 # ---------------------------------------------------------------------------

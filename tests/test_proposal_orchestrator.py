@@ -1,8 +1,10 @@
 # Copyright (c) Alibaba, Inc. and its affiliates.
-"""Contracts for the durable proposal policy and double-approval boundary."""
+"""Contracts for durable proposals and artifact-bound installation approval."""
+
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -67,9 +69,9 @@ def _queue(tmp_path: Path) -> tuple[EvolutionCapabilityProposalStore, str]:
 
 
 @pytest.mark.asyncio
-async def test_generated_proposal_requires_two_distinct_approvals(tmp_path: Path) -> None:
+async def test_generated_proposal_requires_one_frozen_installation_approval(tmp_path: Path) -> None:
     queue, proposal_id = _queue(tmp_path)
-    gate = _Gate([True, True])
+    gate = _Gate([True])
     orchestrator = ProposalOrchestrator(
         queue=queue,
         artifact_store=ContentAddressedArtifactStore(tmp_path / "artifacts"),
@@ -82,20 +84,18 @@ async def test_generated_proposal_requires_two_distinct_approvals(tmp_path: Path
         "plugin = object()\n",
         validation={"ok": True, "stage": "passed", "compatibility_ok": True},
     )
-    content = await orchestrator.approve_content(proposal_id)
     mutation = await orchestrator.authorize_mutation(proposal_id)
+    repeated = await orchestrator.authorize_mutation(proposal_id)
     installed = orchestrator.record_installed(proposal_id, {"ok": True})
 
     assert generated.status == "GENERATED"
-    assert content.approved and mutation.approved
-    assert content.approval_id != mutation.approval_id
+    assert mutation.approved and repeated.approved
+    assert repeated.approval_id == mutation.approval_id
     assert installed.status == "INSTALLED"
-    assert installed.proposal_approval_id == content.approval_id
+    assert installed.proposal_approval_id == mutation.approval_id
     assert installed.mutation_approval_id == mutation.approval_id
-    assert [action.metadata["approval_stage"] for action in gate.actions] == [
-        "proposal_content",
-        "plugin_mutation",
-    ]
+    assert [action.metadata["approval_stage"] for action in gate.actions] == ["plugin_mutation"]
+    assert json.loads(gate.actions[0].detail)["artifact_id"] == generated.generated_code_ref
     assert orchestrator.generated_code(proposal_id) == "plugin = object()\n"
 
 
@@ -129,12 +129,10 @@ async def test_content_denial_is_terminal_and_blocks_mutation(tmp_path: Path) ->
         policy=AdaptiveEvolutionPolicy(autonomy_level="generate_only"),
     )
     orchestrator.register_generated(
-        proposal_id,
-        "plugin = object()\n",
-        validation={"ok": True, "compatibility_ok": True}
+        proposal_id, "plugin = object()\n", validation={"ok": True, "compatibility_ok": True}
     )
 
-    approval = await orchestrator.approve_content(proposal_id)
+    approval = await orchestrator.authorize_mutation(proposal_id)
 
     assert approval.approved is False
     assert queue.get(proposal_id).status == "REJECTED"
@@ -152,12 +150,10 @@ async def test_missing_gate_fails_closed_with_terminal_rejection(tmp_path: Path)
         policy=AdaptiveEvolutionPolicy(autonomy_level="generate_only"),
     )
     orchestrator.register_generated(
-        proposal_id,
-        "plugin = object()\n",
-        validation={"ok": True, "compatibility_ok": True}
+        proposal_id, "plugin = object()\n", validation={"ok": True, "compatibility_ok": True}
     )
 
-    approval = await orchestrator.approve_content(proposal_id)
+    approval = await orchestrator.authorize_mutation(proposal_id)
 
     assert approval.approved is False
     rejected = queue.get(proposal_id)
@@ -171,12 +167,12 @@ async def test_mutation_denial_is_terminal(tmp_path: Path) -> None:
     orchestrator = ProposalOrchestrator(
         queue=queue,
         artifact_store=ContentAddressedArtifactStore(tmp_path / "artifacts"),
-        approval_gate=_Gate([True, False]),
+        approval_gate=_Gate([False]),
         policy=AdaptiveEvolutionPolicy(autonomy_level="generate_only"),
     )
-    orchestrator.register_generated(proposal_id, "plugin = object()\n", validation={"ok": True, "compatibility_ok": True})
-    await orchestrator.approve_content(proposal_id)
-
+    orchestrator.register_generated(
+        proposal_id, "plugin = object()\n", validation={"ok": True, "compatibility_ok": True}
+    )
     approval = await orchestrator.authorize_mutation(proposal_id)
 
     assert approval.approved is False
@@ -195,9 +191,11 @@ async def test_gate_exception_fails_closed_and_records_reason(tmp_path: Path) ->
         approval_gate=_Gate([RuntimeError("route unavailable")]),
         policy=AdaptiveEvolutionPolicy(autonomy_level="generate_only"),
     )
-    orchestrator.register_generated(proposal_id, "plugin = object()\n", validation={"ok": True, "compatibility_ok": True})
+    orchestrator.register_generated(
+        proposal_id, "plugin = object()\n", validation={"ok": True, "compatibility_ok": True}
+    )
 
-    approval = await orchestrator.approve_content(proposal_id)
+    approval = await orchestrator.authorize_mutation(proposal_id)
 
     assert approval.approved is False
     rejected = queue.get(proposal_id)
@@ -206,29 +204,31 @@ async def test_gate_exception_fails_closed_and_records_reason(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_production_approval_orchestrator_supports_both_stages(tmp_path: Path) -> None:
+async def test_production_approval_orchestrator_reviews_frozen_installation(tmp_path: Path) -> None:
     queue, proposal_id = _queue(tmp_path)
-    request_gate = _RequestGate([ApprovalDecision.ALLOW_ONCE, ApprovalDecision.ALLOW_ONCE])
+    request_gate = _RequestGate([ApprovalDecision.ALLOW_ONCE])
     orchestrator = ProposalOrchestrator(
         queue=queue,
         artifact_store=ContentAddressedArtifactStore(tmp_path / "artifacts"),
         approval_gate=ApprovalOrchestrator(request_gate),
         policy=AdaptiveEvolutionPolicy(autonomy_level="generate_only"),
     )
-    orchestrator.register_generated(proposal_id, "plugin = object()\n", validation={"ok": True, "compatibility_ok": True})
+    orchestrator.register_generated(
+        proposal_id, "plugin = object()\n", validation={"ok": True, "compatibility_ok": True}
+    )
 
-    content = await orchestrator.approve_content(proposal_id)
     mutation = await orchestrator.authorize_mutation(proposal_id)
+    repeated = await orchestrator.authorize_mutation(proposal_id)
 
-    assert content.approved and mutation.approved
-    assert content.approval_id != mutation.approval_id
-    assert [
-        request.action.metadata["approval_stage"] for request in request_gate.requests
-    ] == ["proposal_content", "plugin_mutation"]
+    assert mutation.approved and repeated.approved
+    assert repeated.approval_id == mutation.approval_id
+    assert [request.action.metadata["approval_stage"] for request in request_gate.requests] == [
+        "plugin_mutation"
+    ]
 
 
 @pytest.mark.asyncio
-async def test_daemon_route_emits_two_separate_approval_requests(tmp_path: Path) -> None:
+async def test_daemon_route_emits_one_frozen_change_review(tmp_path: Path) -> None:
     queue, proposal_id = _queue(tmp_path)
     coordinator = ApprovalCoordinator()
     chunks: asyncio.Queue = asyncio.Queue()
@@ -248,10 +248,7 @@ async def test_daemon_route_emits_two_separate_approval_requests(tmp_path: Path)
     coordinator.register_route("request-1")
     stages: list[str] = []
     try:
-        for operation in (
-            orchestrator.approve_content(proposal_id),
-            orchestrator.authorize_mutation(proposal_id),
-        ):
+        for operation in (orchestrator.authorize_mutation(proposal_id),):
             pending = asyncio.create_task(operation)
             chunk = await asyncio.wait_for(chunks.get(), timeout=1.0)
             approval = chunk.metadata["approval"]
@@ -265,12 +262,12 @@ async def test_daemon_route_emits_two_separate_approval_requests(tmp_path: Path)
         coordinator.unregister_route("request-1")
         approval_route.reset(token)
 
-    assert stages == ["proposal_content", "plugin_mutation"]
+    assert stages == ["plugin_mutation"]
     item = queue.get(proposal_id)
     assert item is not None
     assert item.proposal_approval_id
     assert item.mutation_approval_id
-    assert item.proposal_approval_id != item.mutation_approval_id
+    assert item.proposal_approval_id == item.mutation_approval_id
 
 
 def test_terminal_resolution_states_record_reasons(tmp_path: Path) -> None:
@@ -328,7 +325,9 @@ def test_supersede_records_reason_in_metadata(tmp_path: Path) -> None:
         policy=AdaptiveEvolutionPolicy(autonomy_level="generate_only"),
     )
 
-    item = orchestrator.supersede(proposal_id, replacement_id="prop-new", reason="newer_proposal_exists")
+    item = orchestrator.supersede(
+        proposal_id, replacement_id="prop-new", reason="newer_proposal_exists"
+    )
 
     assert item.status == "SUPERSEDED"
     assert item.metadata["terminal_reason"] == "newer_proposal_exists"

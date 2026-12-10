@@ -6,6 +6,8 @@ from __future__ import annotations
 import logging
 import re
 import sys
+import uuid
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from leapflow.cli.helpers import require_initialized
@@ -14,6 +16,7 @@ from leapflow.engine.situational_assessor import AssessmentVerdict
 if TYPE_CHECKING:
     from leapflow.cli.context import Context
     from leapflow.skills.registry import Skill
+    from leapflow.daemon.client import DaemonClient
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +178,69 @@ def _print_execution_result(result: Any) -> None:
     print(_json.dumps(payload, indent=2, ensure_ascii=False, default=str))
 
 
+def document_run_prompt(skill_dir: str, prompt: str) -> str:
+    """Use the document's discovery alias without interpreting its parameters."""
+    return f"/{Path(skill_dir).name}" + (f" {prompt}" if prompt else "")
+
+
+def _document_step_refusal() -> int:
+    print("--step applies to code-backed skills. Invoke learned documents without --step; "
+          "the grounded engine plan and downstream approvals remain mandatory.")
+    return 1
+
+
+async def cmd_run_daemon(
+    client: "DaemonClient", prompt: str, skill_name: Optional[str], step: bool, auto: bool = False,
+    *, session_id: str = "", profile_id: str = "",
+) -> Optional[int]:
+    """Route documents and ordinary reasoning to the profile's authoritative engine.
+
+    Code-backed explicit/step execution retains its existing local session route;
+    no document callable or second reasoning loop is registered.
+    """
+    from leapflow.cli.commands.chat import cmd_chat_daemon
+
+    if skill_name:
+        detail = await client.command_execute("skill show", skill_name, session_id=session_id,
+            workspace_root=str(Path.cwd().resolve()))
+        if not detail.get("ok"):
+            print(detail.get("error") or detail.get("message") or "Skill unavailable.")
+            return 1
+        if "content" not in detail:
+            return None
+        if step:
+            return _document_step_refusal()
+        return await _document_session(client, Path(detail["skill_dir"]).name,
+                                       document_run_prompt(detail["skill_dir"], prompt),
+                                       session_id=session_id, profile_id=profile_id)
+    if step:
+        return None
+    return await cmd_chat_daemon(client, prompt, False, session_id=session_id, profile_id=profile_id)
+
+
+async def _document_session(client: "DaemonClient", name: str, first: str, *, session_id: str,
+                            profile_id: str) -> int:
+    """One supervised session for a learned document.
+
+    The operator answers the document's questions in the same session instead of
+    having to know the session id and resume by hand.
+    """
+    from leapflow.cli.commands.chat import cmd_chat_daemon
+
+    session_id = session_id or uuid.uuid4().hex
+    code = await cmd_chat_daemon(client, first, False, session_id=session_id, profile_id=profile_id)
+    while code == 0 and sys.stdin.isatty():
+        try:
+            reply = input("Reply to continue this session (Enter to finish): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not reply:
+            break
+        code = await cmd_chat_daemon(client, f"/{name} {reply}", False, session_id=session_id, profile_id=profile_id)
+    print(f"Session {session_id}; continue later with: leap --resume {session_id} run --skill {name} \"<reply>\"")
+    return code
+
+
 async def cmd_run(ctx: "Context", prompt: str, skill_name: Optional[str], step: bool, auto: bool = False) -> int:
     require_initialized(ctx)
     from leapflow.utils.terminal_io import TerminalIOProvider
@@ -187,6 +253,14 @@ async def cmd_run(ctx: "Context", prompt: str, skill_name: Optional[str], step: 
         confirm_override = ConfirmLevel.AUTO
 
     if skill_name:
+        index = getattr(ctx, "skill_index", None)
+        entry = index.get_entry(skill_name) if index else None
+        if entry is not None:
+            if step:
+                return _document_step_refusal()
+            from leapflow.cli.commands.chat import cmd_chat
+
+            return await cmd_chat(ctx, document_run_prompt(entry.skill_dir, prompt), False)
         sys.stderr.write(f"\033[2m→ Executing skill: {skill_name}\033[0m\n")
         sys.stderr.flush()
         skill = ctx.registry.get(skill_name)
@@ -206,25 +280,11 @@ async def cmd_run(ctx: "Context", prompt: str, skill_name: Optional[str], step: 
     match = ctx.session.find_skill_match(prompt, threshold=0.3)
 
     if match is None:
-        intent_label = "unknown"
-        if ctx.intent_classifier is not None:
-            try:
-                intent = await ctx.intent_classifier.classify(prompt)
-                intent_label = (
-                    getattr(intent, "label", None)
-                    or getattr(intent, "intent", None)
-                    or str(intent)
-                )
-            except Exception as e:
-                logger.debug("Intent classification failed: %s", e)
-        sys.stderr.write(
-            f"\033[2m→ No skill matched (intent: {intent_label})\n"
-            f"  Falling back to LLM agent...\033[0m\n"
-        )
+        sys.stderr.write("\033[2m→ Selecting capabilities through the LLM agent...\033[0m\n")
         sys.stderr.flush()
-        result = await ctx.engine.run(prompt)
-        print(result)
-        return 0
+        from leapflow.cli.commands.chat import cmd_chat
+
+        return await cmd_chat(ctx, prompt, False)
 
     skill = match.skill
     m = skill.metadata

@@ -308,7 +308,8 @@ class ScenePort(Protocol):
         """A remembered object; raises ``target_not_found`` when unknown or aged out."""
         ...
 
-    async def relocate(self, obj: LocatedObject, *, commit: bool = True) -> LocatedObject:
+    async def relocate(self, obj: LocatedObject, *, commit: bool = True,
+                       camera: str | None = None) -> LocatedObject:
         """Measure *obj* again only where its approved geometry projects.
 
         This never grounds by label or selects another candidate; it raises when
@@ -484,11 +485,16 @@ class GraspVerificationPort(Protocol):
 
     def qualification(self) -> Mapping[str, Any]: ...
 
-    async def inspect(self) -> Mapping[str, Any]: ...
+    async def inspect(self, *, require_qualified: bool = False) -> Mapping[str, Any]:
+        """Report metadata if qualification is unavailable; capture failures still refuse."""
+        ...
 
     async def verify(
-        self, stage: str, *, samples: int, grasp: Mapping[str, Any] | None = None
-    ) -> Mapping[str, Any]: ...
+        self, stage: str, *, samples: int, grasp: Mapping[str, Any] | None = None,
+        require_qualified: bool = True,
+    ) -> Mapping[str, Any]:
+        """Physical callers require proof; advisory callers can receive an unverified report."""
+        ...
 
 
 @runtime_checkable

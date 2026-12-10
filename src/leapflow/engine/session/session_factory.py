@@ -476,6 +476,7 @@ def _reset_session_context(engine: Any) -> None:
     engine._prev_context_posture = "baseline"
     engine._last_context_tokens = 0
     engine._active_capability_plan = None
+    engine._active_skill_invocation = None
     engine._capability_observation_buffer = CapabilityObservationBuffer()
     # Copy resolved configuration without rerunning legacy alias/adaptive
     # initialization, which can overwrite live thresholds and their base values.

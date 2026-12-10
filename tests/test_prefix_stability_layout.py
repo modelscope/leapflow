@@ -346,6 +346,33 @@ class TestEndToEndPrefixStability:
         assert len(volatile2) == 1
         assert volatile2[0]["content"] == vol2
 
+    def test_outcome_reporting_is_static_under_both_split_anchors(self) -> None:
+        """The reporting contract remains cached even when the terminal anchor is absent."""
+        from leapflow.engine.prompt_cache import _KNOWN_STATIC_HEADERS, _STATIC_TERMINAL_ANCHOR
+
+        assert "## Outcome Reporting" in _KNOWN_STATIC_HEADERS
+        stable = _format_stable_system()
+        static, dynamic = AnthropicCacheStrategy._split_system_prompt(stable + "\n## Task Contract\nCURRENT_TASK_SENTINEL")
+        assert "## Outcome Reporting" in static and "CURRENT_TASK_SENTINEL" not in static
+        assert "CURRENT_TASK_SENTINEL" in dynamic
+        without_terminal = "\n".join(line for line in stable.splitlines() if not line.startswith(_STATIC_TERMINAL_ANCHOR))
+        static, dynamic = AnthropicCacheStrategy._split_system_prompt(without_terminal + "\n## Task Contract\ncurrent")
+        assert "## Outcome Reporting" in static and "## Presentation Style" in static
+        assert "## Task Contract" in dynamic
+
+    @pytest.mark.parametrize("boundary", list(CacheBoundary))
+    def test_reporting_evidence_never_enters_cached_prefix(self, boundary) -> None:
+        stable = _format_stable_system()
+        outputs = [AnthropicCacheStrategy().optimize(
+            _build_messages_with_volatile(stable, evidence), cache_boundary=boundary,
+        ) for evidence in ("task blocked; partial effects", "task postconditions verified")]
+        prefixes = [[m for m in output if m.get("role") == "system" and not m.get("_volatile_context")]
+                    for output in outputs]
+        assert prefixes[0] == prefixes[1]
+        for output in outputs:
+            volatile, = [m for m in output if m.get("_volatile_context")]
+            assert "cache_control" not in volatile
+
     def test_different_tools_different_prefix(self) -> None:
         """When tool catalog changes (disclosure level shift), prefix naturally differs."""
         turn1 = self._simulate_turn("- tool_a: A", "mem", CacheBoundary.SOFT)

@@ -24,6 +24,23 @@ if TYPE_CHECKING:
 _VALID_LEVELS = frozenset({"full", "structural", "opaque", "deny"})
 
 
+def media_prompt_from_args(args: Any) -> str:
+    """Serialize CLI source options into the same quote-preserving slash protocol."""
+    from leapflow.learning.media_source import MediaLearningCommand, MediaSource, MediaSourceError
+
+    sources = tuple(getattr(args, "from_video", ()) or ())
+    trajectories = tuple(getattr(args, "trajectory", ()) or ())
+    if not sources and not trajectories:
+        raise MediaSourceError("invalid_source", "Supply at least one --from-video or --trajectory source")
+    for source in sources:
+        MediaSource.parse(source)
+    for trajectory in trajectories:
+        MediaSource.parse({"trajectory_id": trajectory})
+    return MediaLearningCommand(sources, goal=getattr(args, "goal", "") or "",
+        skill_name=getattr(args, "skill", "") or "", workcell=getattr(args, "workcell", "") or "",
+        trajectory_ids=trajectories).slash_text()
+
+
 def parse_field_args(field_args: List[str]) -> "List[Any]":
     """Parse --field CLI arguments into FieldRule objects.
 

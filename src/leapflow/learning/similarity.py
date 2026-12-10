@@ -16,7 +16,10 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol, Sequence, Tuple
+
+if TYPE_CHECKING:
+    from leapflow.learning.document import SkillDocument
 
 from leapflow.domain.skill_types import DistillationCandidate
 from leapflow.storage.skill_library import StoredSkill
@@ -203,6 +206,21 @@ class LLMSimilarityScorer(HeuristicSimilarityScorer):
             }
         except (json.JSONDecodeError, ValueError):
             return {"score": 0.5, "rationale": ""}
+
+
+def rank_skill_documents(query: str, documents: Sequence["SkillDocument"]) -> list["SkillDocument"]:
+    """Bounded-recall ordering, not a semantic duplication verdict.
+
+    Reuse lexical recall across task meaning, complete procedures and conditions.
+    The visual assessor still decides whether ordering/outcome differences matter;
+    matching words or an empty query never establish that a lesson is covered.
+    """
+    def relevance(document: "SkillDocument") -> float:
+        channels = (document.goal, document.description, " ".join(document.instructions),
+                    " ".join((*document.preconditions, *document.postconditions)))
+        return max((_token_jaccard(query, channel) for channel in channels if channel.strip()), default=0.0) if query.strip() else 0.0
+
+    return sorted(documents, key=lambda document: (-relevance(document), document.name))
 
 
 # ── String similarity primitives ──

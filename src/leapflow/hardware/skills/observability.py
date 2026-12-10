@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from typing import Any, Mapping
 
 from leapflow.hardware.skills.protocol import GraspCandidate, LocatedObject
@@ -106,6 +106,13 @@ class ViewEvidence:
     occluder: str = "unknown"
     reason: str = ""
     extent_supported: bool = False
+    boundary_observed: bool | None = None
+    calibration_status: str = ""
+    calibration_version: float | None = None
+    translation_error_mm: float | None = None
+    rotation_error_deg: float | None = None
+    depth_error_mm: float | None = None
+    pixel_error_mm: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -127,10 +134,18 @@ class ObservationReport:
         complete = self.complete_views(settings)
         error = min((v.error_mm for v in complete), default=None)
         verdict = "sufficient" if complete and not self.conflict else "partial" if self.views else "insufficient"
+        supported = any(v.state == "visible" and not v.truncated
+                        and v.support >= settings.min_support and v.nearer == 0 and v.missing == 0
+                        and (v.boundary_observed is True or v.extent_supported) for v in self.views)
+        lower_bound = False if supported else True if any(v.truncated for v in self.views) else None
         return {"object": self.object_id, "verdict": verdict, "views": [v.to_dict() for v in self.views],
                 "conflict": self.conflict, "attempts": [v.to_dict() for v in self.attempts],
-                                "position_bound_mm": error,
-                "extent_is_lower_bound": not bool(complete),
+                "position_bound_mm": error,
+                "extent_is_lower_bound": lower_bound,
+                "precision": "bounded" if error is not None else "unknown",
+                "purpose": {"localization": any(v.state == "visible" for v in self.views),
+                            "dimensions": bool(complete) and not self.conflict},
+                "interpretation": "Unknown precision is not proof of clipping or physical infeasibility.",
                 "brief": f"{self.object_id}: {verdict}; " + "; ".join(
                     f"{v.camera} {v.state} support {v.support:.0%}" for v in self.views)}
 
@@ -142,7 +157,10 @@ class ObservationReport:
         bound covers translation, pixel resolution and declared depth error;
         truncated extents cannot be certified by opening the jaws wider.
         """
-        report = self.to_dict(settings)
+        selected = replace(self, views=tuple(v for v in self.views if v.camera == obj.camera))
+        report = selected.to_dict(settings)
+        report["corroboration"] = [v.to_dict() for v in self.views if v.camera != obj.camera]
+        report["measured_camera"] = obj.camera
         error = report["position_bound_mm"]
         slack = (grasp.open_mm - grasp.width_mm) / 2 - settings.clearance_mm
         vertical = min(grasp.approach_mm, grasp.retreat_mm or grasp.approach_mm) - settings.clearance_mm
@@ -157,14 +175,34 @@ class ObservationReport:
         reasons = []
         if self.conflict:
             reasons.append("contradictory camera measurements")
-        if report["extent_is_lower_bound"]:
-            reasons.append("extent is truncated, unsupported, or has unknown metric accuracy")
+        if report["extent_is_lower_bound"] is True:
+            reasons.append("extent is visibly truncated")
+        if not selected.complete_views(settings):
+            reasons.append("extent support or metric accuracy is not established")
         if obj.geometry == "point":
             reasons.append("a point does not establish closing width or height")
         if closing_bound is None or slack <= closing_bound:
             reasons.append("jaw slack does not exceed position and yaw displacement bounds")
         if error is None or vertical <= error:
             reasons.append("vertical clearance does not exceed the observation bound")
-        return {**report, "sufficient": not reasons, "jaw_slack_mm": round(slack, 3),
+        assumption = grasp.measurement_assumption
+        usable = bool(selected.views) and all(
+            v.camera == assumption == obj.camera and v.state == "visible"
+            and v.support >= settings.min_support and not v.truncated and v.nearer == 0
+            and v.missing == 0 and v.calibration_status == "valid" and _positive(v.calibration_version)
+            and all(value is None or (type(value) in (int, float) and math.isfinite(value) and value >= 0)
+                    for value in (v.translation_error_mm, v.rotation_error_deg, v.depth_error_mm, v.pixel_error_mm))
+            and (v.boundary_observed is True or v.extent_supported) and v.error_mm is None
+            and sum(value for value in (v.translation_error_mm, v.depth_error_mm, v.pixel_error_mm)
+                    if value is not None) < min(slack, vertical)
+            and (v.rotation_error_deg is None or
+                 math.hypot(obj.length, obj.width) * 2 * math.sin(math.radians(min(180, v.rotation_error_deg)) / 2) < slack)
+            for v in selected.views)
+        accepted_unknown = bool(assumption and usable and not self.conflict and obj.geometry != "point"
+                                and all(_positive(d) for d in (obj.length, obj.width, obj.height))
+                                and slack > 0 and vertical > 0)
+        return {**report, "sufficient": not reasons, "assumption_usable": accepted_unknown,
+                "measurement_assumption": assumption or None,
+                "jaw_slack_mm": round(slack, 3),
                 "vertical_clearance_mm": round(vertical, 3), "yaw_bound_deg": yaw_bound,
-                                "closing_bound_mm": closing_bound, "reasons": reasons}
+                "closing_bound_mm": closing_bound, "reasons": reasons}

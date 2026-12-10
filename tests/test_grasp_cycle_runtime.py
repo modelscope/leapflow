@@ -75,7 +75,7 @@ class SyntheticVerifier:
     def qualification(self):
         return {"qualification_digest": "synthetic-only", "planar_p95_mm": 1, "command_force_n": 1}
 
-    async def inspect(self):
+    async def inspect(self, *, require_qualified=False):
         return {
             "qualification": self.qualification(),
             "depth_quality": {

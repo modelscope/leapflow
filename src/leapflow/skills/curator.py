@@ -326,8 +326,7 @@ class SkillCurator:
 
     def get_state(self, skill_name: str) -> CurationState:
         """Get curation state for a skill. Returns ACTIVE for unknown skills."""
-        cache = self._ensure_cache()
-        entry = cache.get(skill_name)
+        entry = self._store.load(skill_name)
         return entry.state if entry is not None else CurationState.ACTIVE
 
     def get_entry(self, skill_name: str) -> Optional[SkillCurationEntry]:
@@ -342,8 +341,8 @@ class SkillCurator:
 
     def get_archived_names(self) -> set[str]:
         """Return the set of archived skill names (for SkillIndex filtering)."""
-        cache = self._ensure_cache()
-        return {e.skill_name for e in cache.values() if e.state == CurationState.ARCHIVED}
+        return {e.skill_name for e in self._store.load_all()
+                if e.state == CurationState.ARCHIVED}
 
     def get_stale_names(self) -> set[str]:
         """Return the set of stale skill names (for SkillIndex priority lowering)."""

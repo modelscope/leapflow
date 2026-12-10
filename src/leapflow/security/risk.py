@@ -283,13 +283,16 @@ class DefaultRiskClassifier:
                             f"declared processing location: {location}. Only temporary consent is available.",
                 allow_permanent=False,
             )
+        # An undeclared locality keeps the generic assessment: sensitive payloads stay
+        # HIGH and session-only there, and text to a public endpoint stays unprompted.
         if location not in {"local", "remote"}:
             return None
         qualified_local = location == "local" and categories == {"loopback"} and not action.metadata.get("allow_remote")
         scope = action.metadata["approval_binding"].get("evidence_scope", "text")
         explanation = (f"Query configured model service {service_id} at {origin} ({category}); "
                        f"declared processing location: {location}. Consent covers {scope.replace('_', ' ')} "
-                       "for this exact declaration and resolved destination. "
+                       "for this service at this destination; model or credential changes behind it "
+                       "reuse the same consent. "
                        "Loopback may be forwarded; it does not establish local processing.")
         medium = qualified_local or category == "public" and scope == "text"
         return RiskAssessment(

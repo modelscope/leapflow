@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Literal, Optional, Set
 
 from leapflow.domain.events import RecordScope
+from leapflow.domain.skill_types import ResolvedSkillDocument, SkillInvocation, SkillOutcomeEvidence
 
 if TYPE_CHECKING:  # imported lazily; never required at runtime for the value object
     from leapflow.engine.budget import IterationBudget
@@ -46,6 +47,8 @@ class TurnOutcome:
     executions: tuple[ToolExecutionRecord, ...] = ()
     usage_json: str = "{}"
     context_json: str = "{}"
+    skill_invocation: Optional[SkillInvocation] = None
+    skill_outcome: Optional[SkillOutcomeEvidence] = None
 
 
 @dataclass
@@ -60,6 +63,7 @@ class AgentLoopFrame:
 
     user_text: str
     depth: int = 0
+    output_sink: Any = None
     # Per-frame subsystems. Optional so the value object and its pure helpers are
     # testable in isolation; the engine constructs frames with all populated.
     budget: "Optional[IterationBudget]" = None
@@ -101,6 +105,8 @@ class AgentLoopFrame:
     turn_id: str = ""
     command_id: str = ""
     metadata: Dict[str, Any] = field(default_factory=dict)
+    skill_invocation: Optional[SkillInvocation] = None
+    skill_document: Optional[ResolvedSkillDocument] = None
 
     @property
     def is_root(self) -> bool:

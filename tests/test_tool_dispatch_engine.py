@@ -360,7 +360,8 @@ class TestCountConsecutiveToolFailures:
 class TestMergeExpandedToolSchemas:
     def _dispatch(self):
         disruptions = []
-        engine = _stub_engine()
+        from leapflow.engine.agent_loop import AgentLoopFrame
+        engine = _stub_engine(active_frame=AgentLoopFrame(user_text="Inspect capability disclosure"))
         engine._current_session_id = "own"
         engine._calibration_manager = SimpleNamespace(
             _maybe_break_commitment=lambda **flags: disruptions.append(flags))
@@ -473,7 +474,9 @@ class TestFailureAndCompletionEvidence:
             def record(self, entry: Any) -> None:
                 self.entries.append(entry)
 
-        coordinator = RecoveryCoordinator()
+        from leapflow.engine.recovery.strategies import default_strategies
+
+        coordinator = RecoveryCoordinator(strategies=default_strategies())
         audit = AuditSink()
         engine = SimpleNamespace(
             _active_frame=SimpleNamespace(metadata={}),
@@ -490,6 +493,7 @@ class TestFailureAndCompletionEvidence:
             "error": "grep found no match",
             "retryable": False,
             "returncode": 1,
+            "side_effect_state": "none",
         }
 
         reason = dispatch._evaluate_tool_failures([("shell_run", failure)], turn_id=1)

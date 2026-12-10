@@ -26,6 +26,7 @@ import duckdb
 from leapflow.cache.manager import CacheEntry, CacheManager
 from leapflow.domain.effect_scope import EffectScope
 from leapflow.domain.events import RecordScope, RecordSignalPort
+from leapflow.domain.skill_types import PostconditionEvidence
 from leapflow.hardware.stream import HardwareEvent, EventKind
 from leapflow.layout import workspace_id_for_path
 from leapflow.monitor.signal_noise import SignalNoiseConfig, SignalNoiseGate
@@ -337,7 +338,7 @@ class SnapshotEvidenceService:
             session_id=scope.session_id, turn_id=context.task_id,
             metadata={"platform": "hardware_snapshot", "sensitivity_category": "cache_sensitive",
                       "bytes": size, "ttl_s": settings.ttl_s, "kind": kind, "duration_s": duration,
-                      "syncable": False},
+                      "syncable": False, "retention_only": True},
         )
         try:
             decision = await evaluate(action)
@@ -406,6 +407,63 @@ class SnapshotEvidenceService:
 
     async def aclose(self) -> None:
         await self._scope.async_dispose()
+
+
+def native_postconditions(
+    outcome: Mapping[str, Any], *, workcell: str, started_at: float,
+) -> tuple[PostconditionEvidence, ...]:
+    """Bind authentic READ node measurements to the exact active invocation.
+
+    Called only on the original node reply, never model/tool argument JSON. The
+    node owns condition meaning and subject; exact condition equality is required.
+    Native remaining validity is conservatively reduced by whole host call time.
+    Incompatible wall clocks leave evidence unattributed, never re-stamped.
+    """
+    context = current_tool_context()
+    invocation = context.skill_invocation if context is not None else None
+    if (invocation is None or invocation.scope.session_id != context.session_id
+            or invocation.task_id != context.task_id
+            or invocation.scope.workspace_id != workspace_id_for_path(context.workspace_root)
+            or outcome.get("effect") != "read" or outcome.get("side_effect_state") != "none"
+            or outcome.get("status") not in {"succeeded", "failed"}):
+        return ()
+    evidence = outcome.get("evidence", {})
+    declared = evidence.get("measured_conditions", ()) if isinstance(evidence, Mapping) else ()
+    # A producer can expose more conditions than this document requests.
+    if not isinstance(declared, (list, tuple)) or len(declared) > 64:
+        return ()
+    now, mono = time.time(), time.monotonic()
+    if type(started_at) not in (int, float) or not math.isfinite(started_at) or started_at > mono:
+        return ()
+    earliest = max(invocation.started_at, now - (mono - started_at))
+    checks = []
+    for item in declared:
+        try:
+            if not isinstance(item, Mapping) or item.get("condition") not in invocation.observation_conditions:
+                continue
+            observed, remaining = item["observed_at"], item["valid_for_s"]
+            if (item.get("validity_timebase") != "node_remaining_duration"
+                    or any(type(stamp) not in (int, float) or not math.isfinite(stamp)
+                           for stamp in (observed, remaining))
+                    or not earliest <= observed <= now or remaining <= 0):
+                continue
+            expires = now + (started_at + remaining - mono)
+            if expires <= now:
+                continue
+            subject = _text(item.get("subject"), "native subject")
+            refs = item.get("evidence_refs", ())
+            if (not isinstance(refs, (list, tuple)) or not refs or len(refs) > 64
+                    or any(not isinstance(ref, str) or not ref or len(ref) > 256 for ref in refs)
+                    or set(refs).intersection(invocation.evidence_refs)):
+                continue
+            checks.append(PostconditionEvidence(invocation.invocation_id, invocation.scope,
+                item["condition"], f"{workcell}/{subject}", item["status"], "native_measured",
+                tuple(refs), observed, expires, reason=str(item.get("reason", ""))[:4096]))
+        except (KeyError, ValueError, TypeError, EvidenceError):
+            logger.warning("Native condition evidence is malformed; attribution remains unverified")
+    if len({item.condition for item in checks}) != len(checks):
+        return ()
+    return tuple(checks)
 
 
 async def export_snapshot_result(

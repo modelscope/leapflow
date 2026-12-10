@@ -123,7 +123,7 @@ async def service(session: Session, approved: dict[str, Any] | None = None,
     if approved is not None and not isinstance(approved.get("skill_plan"), dict):
         raise Refusal("approved execution requires a complete cached skill plan; preview again")
     settings = session.settings
-    token = settings.token_file.read_text().strip()
+    token = settings.resolve_token()
     issuer = PermitIssuer.from_key_file(settings.issuer_key, auto_generate=False) if approved else None
     fleet = _Fleet(FleetNode(settings.node_id, settings.node_id, settings.endpoint, token=token), issuer)
     consent = _Consent(approved, session.evidence)

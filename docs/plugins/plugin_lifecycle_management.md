@@ -198,8 +198,8 @@ outcomes; refused, failed, and cancelled work is auditable, not completed work.
 **Trigger**: User or agent decides a new capability is needed.
 
 **Sequence**:
-1. **Generate**: `plugin_generate(proposal_id="...")` → LLM produces code → `PluginValidator` multi-stage check → profile CAS write → explicit proposal-content approval. No live registry mutation occurs.
-2. **Install request**: `plugin_install(proposal_id="...")` resolves the approved CAS artifact and requests a separate mutation approval. Direct code/marketplace installs still use the mutation gate.
+1. **Generate**: `plugin_generate(proposal_id="...")` → LLM produces code → `PluginValidator` multi-stage check → profile CAS write. No live registry mutation or separate content-review gate occurs.
+2. **Install request**: `plugin_install(proposal_id="...")` resolves the exact validated CAS artifact and requests one centralized approval for that artifact, plugin identity, requirements, and concrete installation. Changed code or identity is refused. Direct code/marketplace installs still use the mutation gate.
    - **Compatibility pre-gate (marketplace path only)**: the resolved manifest is run through `assess_plugin()` (the Compatibility Assessment Engine) *before* anything else. An `INCOMPATIBLE` verdict is **rejected here with a structured error, before any file write**; an `ADAPTABLE` verdict proceeds and its adaptation notes are attached to the install result.
 3. **Approval gate**: `ActionDescriptor.platform_action("plugin_management", "install", {...})` → `gate.evaluate()` → user prompted (HIGH risk, one-time).
 4. **Duplicate check**: If `plugin_id` already exists in registry → immediate rejection with error.
@@ -397,12 +397,30 @@ outcomes; refused, failed, and cancelled work is auditable, not completed work.
 
 ---
 
+### Task-reference lifecycle
+
+The existing `media_learning` plugin publishes read-only `skill_reference` alongside
+`learn_from_media`. It requires an active frozen `task.json` digest, one subtask, and
+one to four logical reference handles. `settings`, `artifact_store`, `trajectory_store`,
+`event_bus`, and `doc_store` supply owned evidence/revision access through
+`TaskEvidenceReader`; missing dependencies refuse access without constructing an importer.
+References remain historical and caller-profile/workspace/session bound. Admission,
+retention, transformations and digests are checked before bounded cache materialization;
+consultation revalidates retention and still requires ordinary model-egress consent.
+The existing acquisition deadline bounds reads. EffectScope cleanup cancels owned reads
+and settles cache cleanup before asynchronous disposal returns. Synchronous reload
+schedules that cleanup under the existing scope semantics; it is not a synchronous drain.
+
 ### Specialist service lifecycle
 
 `model_collaboration` is an ordinary ToolPlugin, with `model_services`, `settings`,
 `model_approval_gate`, and `effect_scope` injected through `bind_runtime`. An empty catalog
 publishes no specialist tools. Cached descriptions perform no endpoint probe; tool results
 and volatile specialist context do not become part of the stable system prompt prefix.
+`artifact_store`, `trajectory_store`, `event_bus`, and `doc_store` additionally supply
+owned historical task-reference validation. Source removal or lost retention refuses
+cached historical attachments before consultation; local reference access does not
+replace endpoint consent or verify current physical state.
 
 `ModelServiceRuntime` belongs to one profile owner, not the primary LLM cache. Each acquired
 consumer holds a `ServiceHandle` pinned to immutable service/provider/codec/contract revisions and an

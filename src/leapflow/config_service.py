@@ -472,6 +472,15 @@ _FIELD_DESCRIPTIONS = {
         "has separate transient-retention approval and returns specialist-only artifact IDs. "
         "Read when the skill tools are built, so a change needs a daemon restart."
     ),
+    "learning.media_import": (
+        "JSON bounds for finite private video learning: max_sources (4), max_bytes (536870912), "
+        "max_duration_s (600), acquisition_timeout_s (120 maximum), probe_timeout_s (15), "
+        "max_page_bytes (1048576), max_media_refs (16), max_pixels (16777216), max_frames (16), "
+        "max_frame_bytes (1048576), max_clip_bytes (8388608), max_clip_s (60), max_output_tokens (16384; the model capability caps it), "
+        "analysis_timeout_s (300), max_model_calls (9 including probes and retries), temporary_ttl_s (1800), "
+        "max_manifest_bytes (524288). Positive finite values only. Read at operation start; "
+        "in-flight learning keeps its admitted budget. Does not grant retention, egress, or motion."
+    ),
     "hardware.snapshot_evidence": (
         "JSON bounds for explicit passive snapshot retention: ttl_s (default/max 300), "
         "quota_bytes (default/max 67108864), max_frame_bytes (default/max 1048576), "
@@ -486,9 +495,10 @@ _FIELD_DESCRIPTIONS = {
     "llm.model": "Primary LLM model used by chat, planning, and tool reasoning.",
     "llm.context_length": "Runtime context budget in tokens shown in the TUI status bar.",
     "llm.supports_vision": (
-        "Whether the primary model reads images: auto uses the built-in model table, "
-        "true or false overrides it (for a multimodal model the table does not know yet)."
+        "Whether the primary model reads images: auto uses endpoint/model verdicts and a bounded synthetic probe, "
+        "true or false overrides detection. This setting does not grant private-evidence egress consent."
     ),
+    "llm.processing_location": "Declared primary-model processing locality; an undeclared locality is disclosed in each evidence consent, and loopback alone does not prove local processing.",
     "llm.max_retries": "Retry attempts for transient LLM provider failures.",
     "vlm.api_key": "VLM API key stored in the local secret vault.",
     "runtime.mock_host": "Use the in-process mock host when native OS control is unavailable.",
@@ -664,6 +674,7 @@ _SECTION_CATEGORIES = {
     "video": "Recording",
     "plugins": "Plugins",
     "learnability": "Learning",
+    "learning": "Learning",
     "learn": "Learning",
     "skill": "Skills",
     "hub": "Hub",
@@ -709,6 +720,8 @@ _VALUE_HINTS = {
     "hardware.host_exclude": "comma-separated channel-id prefixes, or empty for none",
     "hardware.skills_enabled": "comma-separated skill-id patterns, or empty for all",
     "recording.mode": "video|default|vision_only",
+    "llm.processing_location": "local|remote|unknown",
+    "learning.media_import": "JSON bounds object; {} uses defaults",
     "signal.channels": "all or comma-separated channel names",
     "signal.noise_path_fragments": "comma-separated path fragments",
     "signal.noise_dir_names": "comma-separated directory names",
@@ -790,6 +803,7 @@ _PERCEPTION_SECTIONS = frozenset(
         "surprise",
         "video",
         "learnability",
+        "learning",
         "signal",
     }
 )
@@ -977,6 +991,11 @@ class ConfigService:
                     raise ValueError(f"{normalized} must be within 0..1")
             elif coerced <= 0:
                 raise ValueError(f"{normalized} must be positive")
+        if normalized == "llm.processing_location" and coerced not in {"local", "remote", "unknown"}:
+            raise ValueError("llm.processing_location must be local, remote or unknown")
+        if normalized == "learning.media_import":
+            from leapflow.learning.media_source import MediaImportLimits
+            MediaImportLimits.from_json(coerced)
         if normalized == "hardware.snapshot_evidence":
             from leapflow.hardware.snapshot_evidence import SnapshotEvidenceSettings
             SnapshotEvidenceSettings.from_json(coerced)
@@ -1049,16 +1068,17 @@ class ConfigService:
         store = JsonApprovalGrantStore(self._settings.profile_layout.approval.grants_path)
         grants = [grant for grant in store.list() if self._model_grant_matches(grant, service_id)]
         return {"ok": True, "mode": "permissions", "endpoint_probed": False,
-                "permissions": [{"service_id": grant.binding["service_id"], "scope": grant.scope,
-                                 "decision": grant.decision, "binding": grant.binding,
+                "permissions": [{"service_id": grant.binding.get("service_id", ""), "origin": grant.binding.get("origin", ""),
+                                 "scope": grant.scope, "decision": grant.decision, "binding": grant.binding,
                                  "created_at": grant.created_at, "expires_at": grant.expires_at} for grant in grants]}
 
     @staticmethod
     def _model_grant_matches(grant: Any, service_id: str) -> bool:
+        binding = grant.binding
         return (grant.action_kind == "network.fetch" and grant.effect == "read"
-                and grant.binding.get("platform") == "model_services"
-                and bool(grant.binding.get("service_id"))
-                and (not service_id or grant.binding.get("service_id") == service_id))
+                and binding.get("platform") == "model_services"
+                and bool(binding.get("service_id"))
+                and (not service_id or binding.get("service_id") == service_id))
 
     def revoke_model_service_permissions(self, service_id: str) -> dict[str, Any]:
         """Revoke consent only; this operator command never stops or disables a service."""

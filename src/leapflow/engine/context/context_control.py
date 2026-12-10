@@ -10,7 +10,8 @@ accounting, overflow prevention, exploration-ledger tracking, and
 tool-result compaction (including bounded recovery guidance and atomic
 tool-owned evidence views) share the same
 budget ledger; separating them would duplicate accounting state the
-governance depends on.
+governance depends on. Task-work counts are supplied by the owning session;
+this controller only suppresses the low-end heuristic, never task admission.
 """
 from __future__ import annotations
 
@@ -1049,7 +1050,8 @@ class ContextGovernanceController:
             self._difficulty_ema_round = round_number
         return self._difficulty_prev
 
-    def snapshot(self, *, context_ratio: float = 0.0, round_number: int = 0, open_questions: int | None = None) -> ExplorationSnapshot:
+    def snapshot(self, *, context_ratio: float = 0.0, round_number: int = 0,
+                 open_questions: int | None = None, unresolved_task_work: int = 0) -> ExplorationSnapshot:
         """Return the current adaptive-governance posture without exposing a mode.
 
         The posture ladder is bidirectional and difficulty-aware. Priority order,
@@ -1133,6 +1135,7 @@ class ContextGovernanceController:
             and difficulty < cfg.expand_difficulty_threshold
             and round_number >= cfg.answer_ready_min_round
             and (open_questions is None or open_questions == 0)
+            and unresolved_task_work == 0
         ):
             should_converge = True
             convergence_reason = "answer-ready"
@@ -1151,7 +1154,8 @@ class ContextGovernanceController:
             difficulty=round(difficulty, 4),
         )
 
-    def convergence_notice(self, round_number: int, *, open_questions: int | None = None) -> str:
+    def convergence_notice(self, round_number: int, *, open_questions: int | None = None,
+                           unresolved_task_work: int = 0) -> str:
         """Return a notice that nudges synthesis after excessive exploration.
 
         The text names the signal that fired and leaves the next step to the
@@ -1160,7 +1164,8 @@ class ContextGovernanceController:
         cutoff and told the user the budget was exhausted. Each signal is
         delivered once per turn; a repeat is not new information.
         """
-        snapshot = self.snapshot(round_number=round_number, open_questions=open_questions)
+        snapshot = self.snapshot(round_number=round_number, open_questions=open_questions,
+                                 unresolved_task_work=unresolved_task_work)
         if not snapshot.should_converge:
             return ""
         signal = snapshot.dominant_signal or snapshot.convergence_reason or "context pressure"

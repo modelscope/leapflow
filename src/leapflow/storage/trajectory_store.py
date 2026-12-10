@@ -295,6 +295,54 @@ class TrajectoryStore:
             for r in rows
         ]
 
+    def reserve_media_trajectory(self, trajectory: Trajectory) -> Trajectory:
+        """Durably reserve a deterministic import identity without replacing evidence.
+
+        Media checkpoints never use the in-memory write buffer: the caller must
+        know whether publication committed before returning a retained reference.
+        """
+        if trajectory.steps or set(trajectory.metadata) != {"demonstration_import"}:
+            raise ValueError("Media checkpoints require a zero-step historical trajectory")
+        execute_with_retry(self._con,
+            "INSERT INTO leap_trajectory VALUES (?, ?, ?, ?, 0, ?, ?) ON CONFLICT DO NOTHING",
+            [trajectory.trajectory_id, trajectory.user_id, trajectory.start_time, trajectory.end_time,
+             json.dumps(trajectory.metadata, ensure_ascii=False, sort_keys=True, allow_nan=False), time.time()])
+        result = self.load_trajectory(trajectory.trajectory_id)
+        if result is None:
+            raise RuntimeError("Media checkpoint reservation did not persist")
+        return result
+
+    def checkpoint_media_trajectory(self, trajectory_id: str, *, expected: dict[str, Any],
+                                    checkpoint: dict[str, Any], episodes: Sequence[Episode] = ()) -> bool:
+        """Compare-and-swap one owned import checkpoint; late writes cannot win.
+
+        Immutable manifests are written first. Only this conditional header write
+        publishes a new reference. No live steps or other metadata are replaced.
+        """
+        def encode(value: dict[str, Any]) -> str:
+            return json.dumps({"demonstration_import": value}, ensure_ascii=False,
+                              sort_keys=True, allow_nan=False)
+
+        if any(item.trajectory_id != trajectory_id or item.start_idx != 0 or item.end_idx != 0
+               for item in episodes):
+            raise ValueError("Historical semantic episodes cannot invent raw-step indices")
+        connection = self._con
+        connection.execute("BEGIN TRANSACTION")
+        try:
+            row = connection.execute(
+                "UPDATE leap_trajectory SET metadata = ?, end_time = ? "
+                "WHERE id = ? AND step_count = 0 AND metadata = ? RETURNING id",
+                [encode(checkpoint), time.time(), trajectory_id, encode(expected)],
+            ).fetchone()
+            if row is not None:
+                for episode in episodes:
+                    self.save_episode(episode)
+            connection.execute("COMMIT")
+        except Exception:
+            connection.execute("ROLLBACK")
+            raise
+        return row is not None
+
     # ── Episode CRUD ──
 
     def save_episode(self, episode: Episode) -> None:

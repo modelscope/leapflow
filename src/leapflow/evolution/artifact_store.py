@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -68,7 +69,9 @@ class ContentAddressedArtifactStore:
         digest = hashlib.sha256(payload).hexdigest()
         relative = Path(digest[:2]) / digest
         target = self._root / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if target.parent.is_symlink() or target.is_symlink():
+            raise ValueError("Artifact storage refuses symlink addresses")
         if target.exists():
             self._verify_path(target, digest)
         else:
@@ -135,10 +138,35 @@ class ContentAddressedArtifactStore:
             raise ValueError("artifact reference must be a SHA-256 digest")
         return self._root / digest[:2] / digest
 
-    def get_bytes(self, ref: ArtifactRef | str) -> bytes:
-        """Read an artifact and verify that its immutable address is still valid."""
+    def get_bytes(self, ref: ArtifactRef | str, *, max_bytes: int | None = None) -> bytes:
+        """Read an integrity-checked bounded address, not an access grant.
+
+        Private callers must check owned manifest/retention before calling this
+        primitive. Pin directories so a replaced address cannot follow a symlink.
+        """
         path = self.resolve(ref)
-        payload = path.read_bytes()
+        if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 1):
+            raise ValueError("Artifact reads require a positive byte limit")
+        if isinstance(ref, ArtifactRef) and max_bytes is not None and ref.size_bytes > max_bytes:
+            raise ValueError("Artifact exceeds read budget")
+        directory = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for component in path.parts[1:-1]:
+                child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, "rb") as handle:
+                info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode) or (max_bytes is not None and info.st_size > max_bytes):
+                    raise ValueError("Artifact is not a bounded regular file")
+                payload = handle.read() if max_bytes is None else handle.read(max_bytes + 1)
+                if max_bytes is not None and len(payload) > max_bytes:
+                    raise ValueError("Artifact exceeds read budget")
+        finally:
+            os.close(directory)
+        if isinstance(ref, ArtifactRef) and len(payload) != ref.size_bytes:
+            raise ArtifactIntegrityError("Artifact size differs from its retained reference")
         expected = ref.digest if isinstance(ref, ArtifactRef) else str(ref).removeprefix("sha256:")
         actual = hashlib.sha256(payload).hexdigest()
         if actual != expected.lower():

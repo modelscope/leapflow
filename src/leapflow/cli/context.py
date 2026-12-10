@@ -10,7 +10,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional
 
 
 from leapflow.platform.cua_client import CuaDriverClient
@@ -63,6 +63,7 @@ from leapflow.engine.audit import AuditLogger
 from leapflow.learning.similarity import HeuristicSimilarityScorer, LLMSimilarityScorer
 from leapflow.platform.adapters.darwin import DarwinExecutionAdapter, DarwinPerceptionAdapter
 from leapflow.domain.platform import PlatformManifest
+from leapflow.domain.events import RecordScope
 from leapflow.engine.situational_assessor import LLMSituationalAssessor
 from leapflow.platform.facade import VirtualSystemInterface
 from leapflow.platform.normalizer import EventNormalizer
@@ -424,12 +425,14 @@ def _register_stored_skill_fallbacks(
     skill_lib: SkillLibraryStore,
     registry: SkillRegistry,
     llm: Any,
+    *, document_names: Iterable[str] = (),
 ) -> int:
-    """Register StoredSkills that lack a parameterized or doc counterpart."""
+    """Register only stored skills without a document or code counterpart."""
     from leapflow.learning.document import title_to_kebab
     from leapflow.skills.registry import Skill, SkillMetadata
 
     registered_names = set(registry.names()) if hasattr(registry, 'names') else {s.name for s in registry.list_all()}
+    registered_names.update(document_names)
     stored = skill_lib.load_all_active()
     count = 0
 
@@ -573,12 +576,17 @@ class Context:
                 )
             self.rpc = CuaDriverClient()
 
+        from leapflow.domain.effect_scope import EffectScope
+        self._llm_client_scope = EffectScope("profile-chat-clients")
         self._config_signature = self._runtime_config_signature(settings)
         self._configure_llm_clients(settings)
-        from leapflow.domain.effect_scope import EffectScope
         from leapflow.llm.services.runtime import ModelServiceRuntime
+        from leapflow.learning.media_source import MediaResolverRegistry
 
-        self.model_services = ModelServiceRuntime.from_settings(settings)
+        self.media_source_resolvers = MediaResolverRegistry()
+        self.model_services = ModelServiceRuntime.from_settings(
+            settings, pool=self._llm_credential_pools.get("primary"),
+            vision=self._vision_capability_for(settings))
         self._model_service_scope = EffectScope("profile-model-services")
         self._model_service_scope.async_effect(self.model_services.aclose)
 
@@ -687,8 +695,10 @@ class Context:
         from leapflow.plugins import get_registry, get_scoped_registry
 
         registry = get_registry()
-        registry.bind_runtime(model_services=self.model_services, settings=self.settings,
-                              model_approval_gate=self._approval_orchestrator)
+        registry.bind_runtime(model_services=self.model_services, primary_models=self.model_services,
+                              settings=self.settings,
+                              model_approval_gate=self._approval_orchestrator,
+                              media_source_resolvers=self.media_source_resolvers)
         get_scoped_registry().adopt_existing_plugins()
         # Catalog access assembles every plugin. During construction hardware
         # and other optional dependencies are not yet bound; defer publication
@@ -777,7 +787,11 @@ class Context:
         await self._ensure_deferred()
 
     def _configure_llm_clients(self, settings: Settings) -> None:
-        """Build LLM/VLM clients from a settings snapshot."""
+        """Publish completely prepared chat clients without endpoint I/O."""
+        self.__dict__.update(self._prepare_llm_clients(settings))
+
+    def _prepare_llm_clients(self, settings: Settings) -> dict[str, Any]:
+        """Construct a detached dependency bundle; failure leaves the current bundle intact."""
         provider_configs = parse_provider_configs(
             settings.llm_api_key or "missing",
             settings.llm_base_url,
@@ -789,51 +803,64 @@ class Context:
             provider_configs,
             cooldown_s=settings.llm_credential_cooldown_s,
         )
-        if len(provider_configs) > 1 or credential_pools:
-            self.llm_chain = FailoverChain(
-                provider_configs,
-                credential_pools=credential_pools,
-                circuit_failure_threshold=settings.circuit_breaker_threshold,
-                circuit_cooldown_s=settings.circuit_breaker_cooldown_s,
-            )
-            self.llm = self.llm_chain
-            logger.info(
-                "LLM chain: %d providers, %d credential pools",
-                len(provider_configs), len(credential_pools),
-            )
-        else:
-            self.llm_chain = None
-            self.llm = OpenAIChat(
-                api_key=settings.llm_api_key or "missing",
-                base_url=settings.llm_base_url,
-                model=settings.llm_model,
-                max_retries=settings.llm_max_retries,
-            )
+        previous = getattr(self, "settings", None)
+        if (previous is not None and previous.llm_api_key == settings.llm_api_key
+                and previous.llm_credential_cooldown_s == settings.llm_credential_cooldown_s):
+            old_primary = getattr(self, "_llm_credential_pools", {}).get("primary")
+            if old_primary is not None:
+                credential_pools["primary"] = old_primary
+        scope = self._llm_client_scope.child("prepared-chat-clients")
 
-        self.auxiliary: Optional[AuxiliaryClient] = None
-        if settings.llm_aux_model:
-            aux_llm = OpenAIChat(
-                api_key=settings.llm_aux_api_key or settings.llm_api_key or "missing",
-                base_url=settings.llm_aux_base_url or settings.llm_base_url,
-                model=settings.llm_aux_model,
-                max_retries=2,
-            )
-            self.auxiliary = AuxiliaryClient(aux_llm)
-            logger.info("Auxiliary LLM configured: %s", settings.llm_aux_model)
-        elif settings.has_llm_credentials:
-            self.auxiliary = AuxiliaryClient(self.llm)
+        def create_chat(**options: Any) -> OpenAIChat:
+            client = OpenAIChat(**options)
+            close = getattr(client, "aclose", None)
+            if callable(close):
+                scope.async_effect(close)
+            return client
 
-        self.vlm: Optional[OpenAIChat] = None
-        if (
-            settings.vlm_model
-            and settings.vlm_model != settings.llm_model
-            and settings.has_vlm_credentials
-        ):
-            self.vlm = OpenAIChat(
-                api_key=settings.vlm_api_key or settings.llm_api_key,
-                base_url=settings.vlm_base_url or settings.llm_base_url,
-                model=settings.vlm_model,
-            )
+        try:
+            if len(provider_configs) > 1 or credential_pools:
+                llm_chain = FailoverChain(
+                    provider_configs,
+                    credential_pools=credential_pools,
+                    circuit_failure_threshold=settings.circuit_breaker_threshold,
+                    circuit_cooldown_s=settings.circuit_breaker_cooldown_s,
+                )
+                scope.async_effect(llm_chain.aclose)
+                llm = llm_chain
+                logger.info("LLM chain: %d providers, %d credential pools", len(provider_configs), len(credential_pools))
+            else:
+                llm_chain = None
+                llm = create_chat(api_key=settings.llm_api_key or "missing", base_url=settings.llm_base_url,
+                    model=settings.llm_model, max_retries=settings.llm_max_retries)
+
+            auxiliary: Optional[AuxiliaryClient] = None
+            if settings.llm_aux_model:
+                aux_llm = create_chat(api_key=settings.llm_aux_api_key or settings.llm_api_key or "missing",
+                    base_url=settings.llm_aux_base_url or settings.llm_base_url,
+                    model=settings.llm_aux_model, max_retries=2)
+                auxiliary = AuxiliaryClient(aux_llm)
+                logger.info("Auxiliary LLM configured: %s", settings.llm_aux_model)
+            elif settings.has_llm_credentials:
+                auxiliary = AuxiliaryClient(llm)
+
+            vlm: Optional[OpenAIChat] = None
+            if settings.vlm_model and settings.vlm_model != settings.llm_model and settings.has_vlm_credentials:
+                vlm = create_chat(api_key=settings.vlm_api_key or settings.llm_api_key,
+                    base_url=settings.vlm_base_url or settings.llm_base_url, model=settings.vlm_model)
+            return {"llm": llm, "llm_chain": llm_chain, "auxiliary": auxiliary, "vlm": vlm,
+                    "_llm_credential_pools": credential_pools}
+        except Exception:
+            # A synchronous reload cannot await teardown. Track its cleanup on the
+            # parent scope so shutdown joins it even when the caller is canceled.
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                scope.dispose()
+            else:
+                cleanup = loop.create_task(scope.async_dispose())
+                self._llm_client_scope.async_effect(lambda: asyncio.shield(cleanup))
+            raise
 
     def _effective_llm_context_length(self, settings: Settings) -> int:
         """Return the configured runtime context budget for the active provider."""
@@ -1185,7 +1212,6 @@ class Context:
                 from dataclasses import replace
                 logger.warning("Invalid hardware observation reload; retaining last valid policy", exc_info=True)
                 updated = replace(updated, hardware_observation=previous.hardware_observation)
-        self._config_signature = self._runtime_config_signature(updated)
         llm_changed = (
             previous.llm_api_key != updated.llm_api_key
             or previous.llm_base_url != updated.llm_base_url
@@ -1196,15 +1222,40 @@ class Context:
             or previous.vlm_base_url != updated.vlm_base_url
             or previous.vlm_model != updated.vlm_model
             or previous.visual_track_enabled != updated.visual_track_enabled
+            or previous.llm_fallback_providers != updated.llm_fallback_providers
+            or previous.llm_credential_cooldown_s != updated.llm_credential_cooldown_s
+            or previous.llm_aux_model != updated.llm_aux_model
+            or previous.llm_aux_api_key != updated.llm_aux_api_key
+            or previous.llm_aux_base_url != updated.llm_aux_base_url
+            or previous.circuit_breaker_threshold != updated.circuit_breaker_threshold
+            or previous.circuit_breaker_cooldown_s != updated.circuit_breaker_cooldown_s
         )
         if updated.llm_services_error:
             from dataclasses import replace
             updated = replace(updated, llm_services=previous.llm_services)
             logger.warning("Invalid service catalog; retaining its last admitted generation")
-        self.settings = updated
         owner = getattr(self, "model_services", None)
+        try:
+            # Validate the primary snapshot before allocating any replacement chat clients.
+            primary = owner.prepare_primary(updated, vision=getattr(self, "_vision_capability", None)) if owner else None
+            service_revision = owner.secret_revision(updated) if owner else None
+            clients = self._prepare_llm_clients(updated) if llm_changed else {}
+            pools = clients.get("_llm_credential_pools", getattr(self, "_llm_credential_pools", {}))
+            if primary is not None:
+                from dataclasses import replace
+                primary = replace(primary, pool=pools.get("primary"))
+        except Exception:
+            logger.warning("Runtime dependency preparation failed; retaining last valid binding", exc_info=True)
+            self._config_signature = signature
+            return False
+        # No yielding work occurs between these publications. Both runtime modes
+        # observe either the previous dependency bundle or the fully prepared one.
+        self.__dict__.update(clients)
+        self.settings = updated
+        self._config_signature = self._runtime_config_signature(updated)
         if owner is not None:
-            owner.publish(updated.llm_services, revision=owner.secret_revision(updated))
+            owner.publish(updated.llm_services, revision=service_revision)
+            owner.publish_primary(primary)
             self._bind_model_services()
         self._configure_mcp_manager(updated)
         if not llm_changed:
@@ -1215,11 +1266,11 @@ class Context:
                     vlm=self.vlm,
                     classifier=self.intent_classifier,
                 )
+                self._sync_engine_runtime_budget(updated)
             self._notify_runtime_config_reloaded()
             logger.info("Runtime configuration reloaded")
             return True
 
-        self._configure_llm_clients(updated)
         classifier: IntentClassifier = (
             LLMIntentClassifier(self.llm)
             if updated.has_llm_credentials
@@ -1510,23 +1561,14 @@ class Context:
         await self._start_hardware_streams()
 
     async def _maybe_start_hardware_fleet(self) -> None:
-        """Register configured fleet nodes when the daemon owns the runtime.
+        """Make declared fleet capabilities usable in both agent runtime modes.
 
-        Fabric connections belong to leapd for the same single-owner reason as
-        sampling: it serves agent turns, the board, fleet tools and heartbeat
-        supervision. The in-process read plane (``leap hw list/read``) registers
-        its own nodes on demand instead; a client or one-shot process opening
-        edge connections would only duplicate leapd's job.
-
-        Failures are contained: an unreachable board is logged and skipped, and
-        never prevents the host's own devices from starting.
+        In-process agent tools need the same admitted node catalog as leapd.
+        Registration is a bounded declaration read, as on the CLI read plane;
+        only leapd starts heartbeat/health supervision. Sampling and reading-store
+        persistence remain daemon-owned. No device action or lease is acquired.
+        Unreachable nodes never prevent the host's own devices from starting.
         """
-        if not self._daemon_mode:
-            logger.debug(
-                "In-process CLI mode: skipping fleet node registration; "
-                "leapd owns fabric connections and the read plane registers its own."
-            )
-            return
         from leapflow.plugins import get_registry as _get_tool_registry
 
         plugin = _get_tool_registry().get_plugin("hardware_context")
@@ -1534,7 +1576,7 @@ class Context:
         if start_fleet is None:
             return
         try:
-            await start_fleet()
+            await start_fleet(supervise=self._daemon_mode)
         except Exception:
             logger.warning("Fleet: startup registration failed", exc_info=True)
 
@@ -1953,6 +1995,10 @@ class Context:
         # NOTE: ImitationPipeline, Video components are assembled in initialize_deferred()
 
         self.skill_lib = SkillLibraryStore(self._db_holder, audit_logger=self.audit)
+        from leapflow.skills.curator import SkillCurator
+        from leapflow.storage.skill_curation_store import DuckDBSkillCurationStore
+
+        self.skill_curator = SkillCurator(DuckDBSkillCurationStore(self._db_holder))
         scorer = HeuristicSimilarityScorer()
         llm_scorer = LLMSimilarityScorer(self.llm) if settings.has_llm_credentials else None
         feedback_evaluator = FeedbackEvaluator(
@@ -1983,15 +2029,32 @@ class Context:
 
         # Initialize skill discovery (SkillIndex + SkillInjector)
         skills_dir = Path(settings.skills_dir).expanduser()
-        skill_index = SkillIndex(skills_dir, min_quality=settings.skill_min_quality)
+        skill_index = SkillIndex(skills_dir, min_quality=settings.skill_min_quality,
+                                 curator=self.skill_curator)
         self.skill_index = skill_index
-        skill_injector = SkillInjector(skills_dir)
+        skill_injector = SkillInjector(skills_dir, index=skill_index)
         configure_skill_discovery(
             skill_index, skill_injector,
             registry=self.registry,
+            library=self.skill_lib,
             skill_view_max_chars=settings.skill_view_max_chars,
         )
         logger.info("Skill discovery initialized: %s", skills_dir)
+        self.doc_store = SkillDocStore(settings.skills_dir)
+        if self._evolution_artifact_store is not None:
+            self.doc_store.bind_revisions(self.skill_lib, self._evolution_artifact_store)
+            await asyncio.to_thread(self.doc_store.revisions.reconcile)
+        task_evidence_reader = None
+        if self._evolution_artifact_store is not None and traj_store is not None:
+            from leapflow.learning.media_evidence import OwnedMediaEvidence
+            from leapflow.learning.media_source import MediaImportLimits
+
+            task_evidence_reader = OwnedMediaEvidence(self._evolution_artifact_store, traj_store,
+                self.event_bus, settings, max_manifest_bytes=MediaImportLimits.from_settings(settings).max_manifest_bytes,
+                revisions=self.doc_store.revisions)
+        _get_tool_registry().bind_runtime(event_bus=self.event_bus, trajectory_store=traj_store,
+            artifact_store=self._evolution_artifact_store, doc_store=self.doc_store, skill_index=skill_index,
+            task_evidence_reader=task_evidence_reader)
 
         self.session_store = LearningSessionStore(self._db_holder)
 
@@ -2304,6 +2367,7 @@ class Context:
             skill_injector=skill_injector,
             skill_index=skill_index,
             action_executor=self._action_executor,
+            task_evidence_reader=task_evidence_reader,
         )
         self.engine.set_distilled_knowledge_store(self._evolution_knowledge_store)
         hardware_registry = getattr(self, "_hardware_registry", None)
@@ -3044,6 +3108,7 @@ class Context:
                         else None
                     ),
                     knowledge_projection=self._evolution_knowledge_store,
+                    skill_feedback=self.doc_store.revisions if self.doc_store is not None else None,
                 )
                 self._teacher_worker.start()
             self.registry.set_prediction_loop(self.prediction_loop)
@@ -3088,7 +3153,6 @@ class Context:
         from leapflow.analysis.consensus import MultiTrajectoryDistiller
         consensus_distiller = MultiTrajectoryDistiller(self.imitation)
 
-        self.doc_store = SkillDocStore(settings.skills_dir)
         doc_generator: Optional[CompositeSkillDocGenerator] = None
         if settings.has_llm_credentials:
             doc_generator = CompositeSkillDocGenerator(
@@ -3173,23 +3237,12 @@ class Context:
 
             self.prediction_loop._on_outcome = _on_prediction_outcome
 
-        # ── Doc skills + stored fallbacks ──
-        n_doc_skills = 0
-        # SKILL.md loading is blocking file/DB IO: run off the event loop
-        doc_skills = await self._run_deferred_db(
-            lambda: list(self.doc_store.load_all_as_skills(
-                self.llm, execution=execution_adapter, perception=perception,
-            ))
-        )
-        for skill in doc_skills:
-            self.registry.register(skill)
-            n_doc_skills += 1
-        if n_doc_skills:
-            logger.info("Registered %d SKILL.md skills", n_doc_skills)
+        # Documents use index/injector activation, never a registry executor.
+        document_names = await self._run_deferred_db(self.doc_store.list_names)
 
         n_fallback = await self._run_deferred_db(
             lambda: _register_stored_skill_fallbacks(
-                self.skill_lib, self.registry, self.llm,
+                self.skill_lib, self.registry, self.llm, document_names=document_names,
             )
         )
         if n_fallback:
@@ -3441,6 +3494,7 @@ class Context:
         # LearningEffectivenessTracker: metrics observability
         from leapflow.learning.effectiveness import LearningEffectivenessTracker
         self._effectiveness_tracker = LearningEffectivenessTracker()
+        await self._project_learning_effectiveness()
 
         # Event-loop yield point before the observer/miner tail phase
         await asyncio.sleep(0)
@@ -3994,6 +4048,20 @@ class Context:
             )
         return {"ok": True, "projection": projection}
 
+    async def _project_learning_effectiveness(self, scope: RecordScope | None = None) -> dict[str, Any]:
+        """Best-effort durable metrics; None explicitly means the profile aggregate."""
+        tracker = getattr(self, "_effectiveness_tracker", None)
+        if (tracker is None or self.skill_lib is None
+                or scope is not None and (not scope.workspace_id or not scope.session_id)):
+            return {"available": False}
+        try:
+            result = await tracker.project_runtime_outcomes(self.skill_lib,
+                profile_id=self.settings.profile_layout.profile_id, scope=scope)
+            return result.summary()
+        except Exception:  # noqa: BLE001 - observability cannot fail learning or shutdown
+            logger.warning("Learning effectiveness projection unavailable", exc_info=True)
+            return {"available": False}
+
     async def run_learning_boundary(
         self,
         *,
@@ -4046,6 +4114,8 @@ class Context:
         if wait and jobs and worker is not None:
             job_state = await worker.wait_for_job(jobs[0], timeout_s=timeout_s)
         sweep = await self._run_coevolution_sweep()
+        effectiveness = await self._project_learning_effectiveness(
+            RecordScope(profile_id, workspace_id, session_id) if session_id else None)
         return {
             "ok": True,
             "reason": reason,
@@ -4056,6 +4126,7 @@ class Context:
             "trajectory_steps": sum(item.evidence_count for item in finalizations),
             "job": job_state,
             "sweep": sweep.to_dict() if sweep is not None else None,
+            "effectiveness": effectiveness,
             "duration_s": round(time.perf_counter() - started, 3),
         }
 
@@ -4230,6 +4301,7 @@ class Context:
         # Emit final effectiveness metrics
         tracker = getattr(self, "_effectiveness_tracker", None)
         if tracker is not None:
+            await self._project_learning_effectiveness()
             tracker.maybe_emit()
         # Persist L1 Markov state before shutdown
         self._persist_l1_markov()
@@ -4272,4 +4344,7 @@ class Context:
         db_holder = getattr(self, "_db_holder", None)
         if db_holder is not None:
             db_holder.close()
+        chat_scope = getattr(self, "_llm_client_scope", None)
+        if chat_scope is not None:
+            await chat_scope.async_dispose()
         self.audit.close()

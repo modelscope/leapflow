@@ -253,6 +253,12 @@ class DeclaredMatchScorer:
         candidate: CapabilityCandidate,
         context: ResolverContext,
     ) -> ScoreComponent:
+        required_tool = dict(requirement.metadata).get("required_tool", "")
+        if required_tool:
+            matched = candidate.tool_name == required_tool
+            return ScoreComponent(self.name, 1.0 if matched else 0.0, context.weights.declared_match,
+                f"exact declared tool dependency {required_tool!r}: {'matched' if matched else 'different tool'}",
+                excluded=not matched)
         if requirement.capability in candidate.provides_capabilities:
             return ScoreComponent(
                 self.name,

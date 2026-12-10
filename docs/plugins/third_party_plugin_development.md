@@ -327,6 +327,23 @@ TTL/quota/media/cleanup and is read per export; frame-sharing switch changes sti
 The Context owns the sink's EffectScope and closes it in both runtime modes. Cancellation
 suppresses references and schedules cleanup for disk work that cannot be preempted.
 
+Task-aware learned skills declare `metadata.leapflow.task_contract` with `path: task.json`
+and its exact SHA-256. The companion is a bounded descriptive `leapflow.task.v1`
+contract, not an executable TaskGraph. Activation freezes the validated Markdown/JSON
+pair under the existing revision lock; legacy documents without the declaration remain
+unassessed, and a missing or mismatched declared companion fails closed.
+`media_learning.skill_reference(task_digest, subtask_id, reference_ids, max_bytes)` reads
+one to four caller-owned historical handles through the runtime-checkable
+`learning.task_artifact.TaskEvidenceReader` Protocol. The plugin obtains owned-store
+services through `bind_runtime`, uses the existing acquisition deadline, and registers
+cancellation/cache cleanup with `effect_scope`. No private locator, current-state proof,
+sharing permission, or model-egress grant is supplied by a logical handle or digest.
+Cancelled tools may retain a confirmed native run through
+`tools.execution_context.note_cancellation(note, run_id=...)`; the ordinary dispatcher
+consumes this evidence once into the existing ledger's `run_ids` and readable notes.
+Task outcomes join only caller-bound, eligible subtask records. A confirmed run or
+controlled stop never supplies a successful-task label or checkpoint verification.
+
 `ServiceSpec`, `ServiceLimits`, and `StructuredResult` are immutable. Expected refusals
 use mutable `ServiceError` carrying a frozen `ServiceFailure`; tool adapters convert them
 into the existing typed failure/recovery boundary. Never execute generated tool calls.
@@ -345,6 +362,11 @@ in `dependencies` and accepts them through `bind_runtime`, without capturing glo
 settings or opening clients at import time. Use the existing wrapper in
 `plugins/tool_plugins/model_services.py` as a reference: domain behavior lives in
 `tools/model_tools.py`; publication and cleanup belong to the plugin wrapper.
+The built-in wrapper also accepts `artifact_store`, `trajectory_store`, `event_bus`,
+and `doc_store` to revalidate caller-owned historical task references before model
+consultation. Such references require the active frozen task, admitted retained sources,
+and ordinary endpoint consent; a cached digest or local retention never grants egress.
+Missing evidence dependencies refuse historical references without affecting live evidence.
 Acquire a handle for one consumer and release it in `finally`; register longer-lived
 cleanup with `effect_scope.async_effect(...)`. Register a codec using
 `ModelServiceRuntime.register_codec(name, codec)` and attach its returned undo callback
@@ -354,7 +376,11 @@ same way. `TaskContract.schemas()` returns object input/output schemas;
 `validate_input(request)` and `validate_result(request, result)` enforce domain semantics;
 `evidence_references(request)` maps labels to caller-owned session cache IDs.
 The contract declares `task`, `revision`, `description`, and `classification`
-(`read_only` or `governed_actuation`). Built-in advisory contracts are domain-owned by
+(`read_only` or `governed_actuation`). An optional boolean `sensitive_input` declaration
+(default `false`) marks embedded private evidence as sensitive even without cache
+attachments. Registration freezes this declaration; model queries require qualified
+processing locality and evidence-scoped consent for such inputs. It does not grant
+access to any referenced artifact. Built-in advisory contracts are domain-owned by
 `world_model`, geometry/actuation contracts by `hardware`, and composed with EffectScope
 cleanup. A new text contract can arrive through an ordinary dependency-bound plugin;
 new physical/tensor semantics still need qualified adapters.
@@ -375,6 +401,16 @@ Anthropic seed is refused at admission; portable stop strings/lists become nativ
 `stop_sequences`. Images are shaped for the chosen provider. Unknown eligible candidate IDs refuse;
 predictions remain hypothetical and evaluations remain teacher assessments. Scores are
 uncalibrated unless separately qualified. `action_chunk` cannot execute via `model_query`.
+
+The `evaluation` contract (`advisory.v2`) optionally accepts `postcondition` with
+`condition` and `subject`. Its rubric must equal that single condition in the active,
+exact-revision skill invocation. Evaluation evidence IDs name attached view labels.
+Only selected, fresh, caller-owned, admitted hardware snapshots can produce typed
+`model_assessed` postcondition evidence; historical media, expired views, text assertions,
+and unbound teacher evaluations cannot. The ledger retains these checks separately from
+native measurements and user observations. Model-only judgments never promote document
+maturity or grant physical authority. Batch queries aggregate typed checks at the top
+level before ordinary execution-ledger serialization.
 
 Artifact IDs resolve only within the caller's profile/workspace/session. Evidence must
 be sensitive, nonsyncable, checksum-bound, TTL-limited, and inside the owned session cache.
@@ -578,8 +614,47 @@ def bind_runtime(self, **deps: Any) -> None:
         self._gate = deps["file_read_gate"]
 ```
 
+Finite source learning uses `MediaSourceResolver` in `learning/media_source.py`.
+The profile-runtime `media_source_resolvers` dependency is a `MediaResolverRegistry`
+bound in both in-process and daemon contexts. An installed trusted adapter plugin
+can declare `media_source_resolvers`, `settings`, and `effect_scope`, then register
+an explicit `local` or `http` resolver after all three arrive:
+
+```python
+undo = deps["media_source_resolvers"].register("http", configured_resolver)
+deps["effect_scope"].effect(undo)
+```
+
+Register once per plugin scope; competing overrides are rejected, not silently
+ordered. Default local/neutral-HTTP adapters remain when no override is installed.
+Each import snapshots resolver identities. Withdrawal/reload refuses pending or
+late acquisition results; a refused resolver never triggers another adapter.
+Adapters return exact caller-owned `AcquiredMedia` with original source interval,
+content digest, and bounded redacted acquisition facts. `acquisition_bytes` counts
+all received page, redirect, and media bodies, not only retained video bytes.
+Zero preserves direct/legacy adapters and charges their returned content length;
+chained adapters must report the complete total. The governed HTTP seam reduces
+the remaining byte cap at every hop and derived media target. The importer validates
+ownership, acquisition totals, bytes, digest, interval, provenance, and decoding before private
+admission. Total active-work deadlines bound even adapters that ignore their
+supplied budget; actual human approval waits remain excluded.
+
+An HTTP site adapter can reuse `HttpMediaResolver` and its governed `_fetch` seam
+for bounded declarative resolution. Every redirect and derived target still passes
+network policy and the caller's `ApprovalOrchestrator`; credentials, JavaScript,
+DRM bypass, recursive crawling, browser fallback, and automatic adapter installation
+are not authorized. Retention and model evidence egress remain separate consent.
+Source adapters must not create tools, recording loops, jobs, or execution authority.
+Only installed, lifecycle-governed adapters extend site support.
+
 Available dependency names (wired by the daemon):
-`plugin_approval_gate`, `llm_provider`, `plugin_generation_enabled`, `plugin_install_dir`, `marketplace_client`, `marketplace_trusted_pubkeys`, `memory_manager`, `gateway_server`, `research_ledger`, `reentry_scheduler`, `file_read_gate`, `file_write_gate`, `desktop_gate`, `capability_catalog_provider`, `subagent_manager`, `model_services`, `model_approval_gate`, `settings`, `effect_scope`.
+`plugin_approval_gate`, `llm_provider`, `plugin_generation_enabled`, `plugin_install_dir`, `marketplace_client`, `marketplace_trusted_pubkeys`, `memory_manager`, `gateway_server`, `research_ledger`, `reentry_scheduler`, `file_read_gate`, `file_write_gate`, `desktop_gate`, `capability_catalog_provider`, `subagent_manager`, `model_services`, `model_approval_gate`, `settings`, `effect_scope`, `event_bus`, `trajectory_store`, `artifact_store`, `doc_store`, `skill_index`, `media_source_resolvers`.
+
+The learning stores are profile-owned services bound during critical initialization in both runtime modes. They do not grant evidence access: finite media learning resolves ownership, consent, capabilities and progress through the active `ToolExecutionContext`, never the template engine. `report_progress` is a caller-bound async stage callback to that frame's ordinary output sink. The media-learning plugin snapshots settings/dependencies per invocation and disposes active operations through its existing effect scope; no recorder or hardware motion is started.
+
+`learn_from_media` composes local/HTTP(S)/retained inputs through the same bounded operation. Configure read-only `demonstration_understanding` and `demonstration_alignment` services with declared image/video capacity. Multiple distinct sources additionally use a configured read-only `demonstration_composition` service: it receives already validated structured meanings, not raw media, and still uses ordinary endpoint/egress consent. It selects exact source/lesson references in justified procedure order before any capability inspection; source clocks and roles remain separate. Ambiguous, skipped, unavailable, or evidence-only assessments do not publish a procedural artifact. Selected existing skills receive an owned, exact-base contribution receipt and a pending entry in the existing skill review queue, without an automatic content rewrite. Explicit acceptance of a supported supplemental procedure uses `DocumentRevisionService` archival/recovery, not desktop step-sequence merging. Reinforcement approves evidence without changing content revision, confidence, or runtime maturity. A changed base document leaves the stale suggestion pending for reassessment; accepted replacements remain reversible through existing rollback surfaces.
+
+`FlowAligner.align` accepts optional `lesson_ids` limited to the historical assessment's supported selection, plus `refinement_labels`, `refinement_questions`, and separately owned `live_views`. Only those lessons' transitions/evidence may be matched or drafted. The version-2 alignment contract can propose immutable `HistoricalRefinement` and `ObservationRefinement` requests for unresolved selected transitions. Historical requests materialize the exact contained source interval; they never rewrite macro understanding. `AlignmentCatalog.observe(topology, refinement, budget=...)` resolves only complete, available, selected-workcell image contracts declaring read effect, non-leased execution, and no motion. It invokes the existing caller-bound child-tool port and consumes an admitted `SnapshotEvidenceService` export, retaining synchronization/visibility diagnostics separately from historical evidence. Denied or unavailable optional reads preserve portable meaning and explicit gaps; they never trigger calibration, provider fallback, or alternate access. Owned immutable understanding, joint assessment, and recoverable publication receipts live in the existing media manifest/trajectory checkpoint; no new job queue or evidence store is introduced. Repeated imports compare the complete content/interval set, goal, caller scope, and model revision, not URL spelling or an overlapping source. Topology changes refresh selected correspondence without revising portable content. `learning.media_import` configures the shared byte/duration/deadline/call bounds; the default nine model attempts cover four source assessments, one joint selection, and four alignment passes. Retries and refinement consume that same budget, including shared catalog-read, materialized-frame, and media-byte limits across all sources. `ActiveCallBudget.run` suspends only the actual human wait inside `ApprovalOrchestrator`; policy, model, transport, and validation work remain charged. Suspension is task-local, so cancellation and other callers' deadlines remain effective. Background tasks cannot inherit authority to pause an originating turn's timer.
 
 The shared `subagent_manager` does not own a caller's session. Production tool dispatch
 supplies `ToolExecutionContext` through `current_tool_context()`; unified delegation uses
@@ -782,7 +857,7 @@ description:
 - **`--id <plugin_id>`** — override the auto-derived plugin id (a slug of the
   description). A colliding id is rejected cleanly.
 
-Generation is controlled by `plugin.generation_enabled` and requires an LLM provider. Proposal-backed generation stores validated source in profile CAS and requires explicit content approval. Installation remains a separate mutation approval.
+Generation is controlled by `plugin.generation_enabled` and requires an LLM provider. Proposal-backed generation stores validated source in profile CAS without a separate content-review gate. Installation requires one centralized approval bound to the exact artifact, plugin identity, requirements, and concrete mutation; changed code or identity cannot reuse it.
 
 **Difference from the `plugin_generate` agent tool**: `/plugin generate` is a
 *user-initiated* control-plane command — the user's invocation is the consent, so it

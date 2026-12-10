@@ -24,6 +24,14 @@ logger = logging.getLogger(__name__)
 _IMAGE_TOKEN_ESTIMATE = 1600
 
 
+def estimate_text_tokens(text: str) -> int:
+    """Shared CJK-aware estimate; wire-byte admission remains independent."""
+    if not text:
+        return 0
+    cjk = sum(1 for char in text if "\u4e00" <= char <= "\u9fff" or "\u3000" <= char <= "\u303f")
+    return max(1, cjk + (len(text) - cjk) // 4)
+
+
 @dataclass(frozen=True)
 class ModelCapabilities:
     """Capability descriptor for a specific model."""

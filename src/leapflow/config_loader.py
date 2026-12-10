@@ -8,6 +8,7 @@ split into typed nested settings.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -164,7 +165,11 @@ def _deep_merge(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> dict[str
 def _flatten_yaml(node: Any, *, prefix: str, env_vars: dict[str, str]) -> None:
     if prefix == "LEAPFLOW_LLM_SERVICES":
         return
-    if isinstance(node, Mapping):
+    # Typed object settings cross the existing environment boundary as one JSON
+    # value, not as unused per-member variables. Scalar JSON remains compatible.
+    if prefix == "LEAPFLOW_LEARNING_MEDIA_IMPORT" and isinstance(node, Mapping):
+        env_vars[prefix] = json.dumps(dict(node), separators=(",", ":"))
+    elif isinstance(node, Mapping):
         for key, value in node.items():
             child_prefix = f"{prefix}_{key}".upper()
             _flatten_yaml(value, prefix=child_prefix, env_vars=env_vars)
@@ -249,7 +254,7 @@ def _validate_known_sections(
         "memory", "pattern", "snapshot", "codegen", "dag", "intent",
         "learn", "confirm", "skill",
         "perception", "visual", "text", "clipboard", "perceptual", "attention",
-        "recording", "video", "learnability",
+        "recording", "video", "learnability", "learning",
         "causal", "heuristic", "prediction", "curiosity", "replay", "semantic",
         "budget", "ast", "mhms", "surprise", "signal",
         "react", "tool", "native", "stream", "verbose", "compress", "max",
@@ -270,7 +275,7 @@ _COMPOUND_KEYS: frozenset[str] = frozenset({
     "api_key", "base_url", "max_retries", "context_length",
     "max_tokens", "timeout_s", "idle_ttl_s", "max_live_sessions",
     "track_enabled", "hard_limit_ratio", "warning_ratio",
-    "result_budget", "tool_budget", "supports_vision",
+    "result_budget", "tool_budget", "supports_vision", "processing_location", "media_import",
 })
 
 

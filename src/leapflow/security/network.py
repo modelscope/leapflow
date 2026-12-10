@@ -152,7 +152,8 @@ async def classify_url(url: str, *, resolve: bool = True) -> NetworkTarget:
     """
     host, scheme, port, has_credentials = _split_url(url)
     default_port = _DEFAULT_PORTS[scheme]
-    origin = f"{scheme}://{host}" if port == default_port else f"{scheme}://{host}:{port}"
+    authority = f"[{host}]" if ":" in host else host
+    origin = f"{scheme}://{authority}" if port == default_port else f"{scheme}://{authority}:{port}"
 
     literal = host.strip("[]")
     try:

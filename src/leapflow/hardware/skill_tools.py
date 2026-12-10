@@ -106,12 +106,12 @@ from leapflow.hardware.skills.protocol import (
     SIDE_EFFECT_NONE,
     SIDE_EFFECT_UNKNOWN,
 )
-from leapflow.hardware.snapshot_evidence import SessionEvidenceSink, export_snapshot_result
+from leapflow.hardware.snapshot_evidence import SessionEvidenceSink, export_snapshot_result, native_postconditions
 from leapflow.hardware.view_priors import ViewPriorPort
 from leapflow.hardware.write_governor import WriteGovernanceRequest, WriteGovernor
 from leapflow.security.actions import ActionDescriptor
 from leapflow.llm.services.telemetry import GovernedPlanRecord, record_governed_outcome, record_governed_plan
-from leapflow.tools.execution_context import note_cancellation
+from leapflow.tools.execution_context import current_tool_context, note_cancellation
 
 logger = logging.getLogger(__name__)
 
@@ -322,6 +322,12 @@ class SkillService:
         except SkillRefusal as refusal:
             return refusal_result(refusal.failure_code, refusal.message, skill=skill)
         result = await self._run(target, request, planned, started_at=started_at)
+        context = current_tool_context()
+        if context is not None and context.skill_invocation is not None and context.skill_invocation.task_digest:
+            result["task_association"] = {"invocation_id": context.skill_invocation.invocation_id,
+                "task_digest": context.skill_invocation.task_digest,
+                "task_subtask_id": str(result.get("task_subtask_id") or context.task_subtask_id),
+                "run_id": str(result.get("run_id") or "")}
         declare_task_progress(result, program_identity(target.qualified, skill, planned, request))
         if "batch" in planned:
             result["batch"] = dict(as_mapping(planned["batch"]))
@@ -408,7 +414,11 @@ class SkillService:
                 self._view_priors.record_decision(target.node_id, target.workcell,
                     str(as_mapping(outcome.get('result')).get('observation_scope', '')),
                     'planning', outcome, uuid.uuid4().hex)
-            result = outcome_result(target.qualified, skill, as_mapping(planned["outcome"]))
+            result = outcome_result(target.qualified, skill, outcome)
+            checks = native_postconditions(outcome, workcell=target.qualified,
+                started_at=started_at if started_at is not None else time.monotonic())
+            if checks:
+                result["skill_postconditions"] = checks
             if request.export_evidence:
                 exported = await export_snapshot_result(
                     self._evidence_sink, result, workcell=target.qualified,
@@ -435,9 +445,13 @@ class SkillService:
                 FAILURE_PLAN_UNVERIFIED, problem, workcell=target.qualified, skill=skill
             )
         result: dict[str, Any] = {"status": "interrupted", "side_effect_state": SIDE_EFFECT_UNKNOWN}
+        progress = result  # the guard may name the stage a caller left open; it rides out on the result
         try:
-            result = await self._run_verified(target, request, plan, permit_digest, planned, result)
-            return result
+            result = await self._run_verified(target, request, plan, permit_digest, planned, progress)
+        except asyncio.CancelledError:
+            if run_id := str(result.get("run_id") or ""):
+                note_cancellation("", run_id=run_id)
+            raise
         finally:
             lineage = record_governed_plan(workcell=target.qualified, skill_id=skill,
                 plan_digest=str(plan["digest"]), permit_digest=permit_digest,
@@ -447,6 +461,9 @@ class SkillService:
                 self._lineage[run_id] = lineage
                 while len(self._lineage) > _MAX_TRACKED_RUNS:
                     self._lineage.pop(next(iter(self._lineage)))
+        if progress.get("task_subtask_id"):
+            result["task_subtask_id"] = progress["task_subtask_id"]
+        return result
 
     async def _run_verified(self, target: _Target, request: RunRequest, plan: Mapping[str, Any],
                             permit_digest: str, planned: Mapping[str, Any],
@@ -460,6 +477,33 @@ class SkillService:
             "skill": skill,
             "plan": plan_view(plan, str(planned.get("consent") or "")),
         }
+        # The task guard settles what only a human can: its open items ride into the approval
+        # as disclosure, so one prompt is both the plan consent and the task's structured review.
+        review: tuple[str, ...] = ()
+        context = current_tool_context()
+        if context is not None and context.skill_invocation is not None and context.skill_invocation.task_digest:
+            if context.task_effect_guard is None:
+                return refusal_result(FAILURE_INVALID_REQUEST, "Task-aware physical execution requires the owning host checkpoint guard", skill=skill)
+            guarded = context.task_effect_guard(plan)
+            if guarded is not None and guarded.get("ok") is False:
+                return guarded
+            review = tuple(guarded.get("review") or ()) if guarded else ()
+            if guarded and not context.task_subtask_id:
+                progress["task_subtask_id"] = guarded["task_subtask_id"]
+        basis = as_mapping(plan.get("basis"))
+        grasps = list(as_mapping(basis.get("grasps")).values())
+        if basis.get("grasp"):
+            grasps.append(basis["grasp"])
+        assumptions = tuple(dict.fromkeys(
+            f"Use {g['measurement_assumption']} measurement for object {g.get('object_id', '')} "
+            "as a task-local operating assumption despite unknown precision. This does not certify "
+            "calibration or remove clipping, conflict, freshness, jaw or IK limits."
+            for g in grasps if isinstance(g, Mapping) and g.get("measurement_assumption")))
+        if assumptions:
+            base["measurement_review"] = True
+            review += assumptions
+        if review:
+            base["task_review"] = list(review)
         if request.dry_run:
             return {
                 "ok": True,
@@ -596,6 +640,8 @@ class SkillService:
                 "permit issuer key",
                 **base,
             )
+        # The task review is what the human is actually confirming; it rides as its own
+        # visible section, never inside the truncated plan detail.
         descriptor = ActionDescriptor.device_skill(
             node_id=target.node_id,
             workcell=target.workcell,
@@ -605,6 +651,13 @@ class SkillService:
             plan_digest=str(plan.get("digest") or ""),
             consent=str(base["plan"]["consent"]),
             limits={str(k): float(v) for k, v in as_mapping(plan.get("limits")).items()},
+            metadata={
+                **({"task_review": list(base["task_review"])} if base.get("task_review") else {}),
+                **({"human_review": True, "approval_binding": {
+                    "purpose": "measurement_assumption", "target": target.qualified,
+                    "plan_digest": str(plan["digest"]),
+                }} if base.get("measurement_review") else {}),
+            },
         )
         decision = await self._governor.evaluate(
             WriteGovernanceRequest(

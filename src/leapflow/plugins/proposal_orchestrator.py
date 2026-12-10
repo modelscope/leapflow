@@ -1,5 +1,6 @@
 # Copyright (c) Alibaba, Inc. and its affiliates.
 """Durable orchestration for governed capability acquisition proposals."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -30,7 +31,7 @@ class ProposalApproval:
 
 
 class ProposalOrchestrator:
-    """Apply policy and two explicit approvals to one acquisition lifecycle."""
+    """Apply policy and one artifact-bound installation approval to acquisition."""
 
     def __init__(
         self,
@@ -64,9 +65,10 @@ class ProposalOrchestrator:
         if not decision.allowed or decision.action != "generate":
             raise PermissionError(decision.reason)
         validation_payload = dict(validation)
-        if not bool(validation_payload.get("ok", False)) or validation_payload.get(
-            "compatibility_ok"
-        ) is not True:
+        if (
+            not bool(validation_payload.get("ok", False))
+            or validation_payload.get("compatibility_ok") is not True
+        ):
             return self._queue.transition(
                 proposal_id,
                 "FAILED",
@@ -89,88 +91,25 @@ class ProposalOrchestrator:
             metadata={"validation": validation_payload, "artifact": artifact.to_dict()},
         )
 
-    async def approve_content(self, proposal_id: str) -> ProposalApproval:
-        """Ask whether the generated implementation is acceptable in principle."""
-        proposal = self._required(proposal_id)
-        if proposal.status == "APPROVED" and proposal.proposal_approval_id:
-            return ProposalApproval(
-                True, proposal_id, "content", approval_id=proposal.proposal_approval_id
-            )
-        if proposal.status != "GENERATED":
-            raise ValueError(f"proposal {proposal_id} has no generated artifact to approve")
-        descriptor = ActionDescriptor.platform_action(
-            "plugin_management",
-            "approve_proposal_content",
-            {
-                "proposal_id": proposal_id,
-                "artifact_id": proposal.generated_code_ref,
-                "requirements": [dict(item) for item in proposal.requirements],
-            },
-            metadata={
-                "effect": "write",
-                "risk_level": "high",
-                "category": "self_modification",
-                "approval_stage": "proposal_content",
-                "proposal_id": proposal_id,
-            },
-        )
-        gate = self._approval_gate
-        if gate is None:
-            return self._reject(
-                proposal_id,
-                stage="content",
-                approval_id=descriptor.action_id,
-                reason="approval_gate_missing",
-                denial_message="proposal approval blocked: no approval gate configured",
-            )
-        try:
-            result = await gate.evaluate(descriptor)
-        except Exception as exc:  # noqa: BLE001 - an unavailable gate must fail closed
-            return self._reject(
-                proposal_id,
-                stage="content",
-                approval_id=descriptor.action_id,
-                reason=f"approval_gate_error:{type(exc).__name__}",
-                denial_message="proposal approval failed closed",
-            )
-        approval_id = str(
-            getattr(getattr(result, "action", None), "action_id", "")
-            or descriptor.action_id
-        )
-        if not bool(getattr(result, "approved", False)):
-            return self._reject(
-                proposal_id,
-                stage="content",
-                approval_id=approval_id,
-                reason=str(getattr(result, "reason", "") or "user_denied"),
-                denial_message=str(getattr(result, "denial_message", "") or "approval denied"),
-            )
-        self._queue.transition(
-            proposal_id,
-            "APPROVED",
-            proposal_approval_id=approval_id,
-            policy_decision={
-                "action": "request_approval",
-                "reason": "generated proposal content approved",
-                "approval_stage": "proposal_content",
-            },
-        )
-        return ProposalApproval(True, proposal_id, "content", approval_id=approval_id)
-
     async def authorize_mutation(self, proposal_id: str) -> ProposalApproval:
-        """Ask separately for the process-global install mutation."""
+        """Review the frozen artifact and its process-global install in one decision."""
         proposal = self._required(proposal_id)
         if proposal.status == "APPROVED" and proposal.mutation_approval_id:
             return ProposalApproval(
                 True, proposal_id, "mutation", approval_id=proposal.mutation_approval_id
             )
-        if proposal.status != "APPROVED" or not proposal.proposal_approval_id:
-            raise PermissionError("proposal content must be approved before installation")
+        if proposal.status not in {"GENERATED", "APPROVED"} or not proposal.generated_code_ref:
+            raise PermissionError("a validated generated artifact is required before installation")
         plugin_id = str(dict(proposal.metadata).get("plugin_id") or proposal_id)
         descriptor = ActionDescriptor.platform_action(
             "plugin_management",
             "install",
-            {"proposal_id": proposal_id, "plugin_id": plugin_id},
+            {
+                "proposal_id": proposal_id,
+                "plugin_id": plugin_id,
+                "artifact_id": proposal.generated_code_ref,
+                "requirements": [dict(item) for item in proposal.requirements],
+            },
             metadata={
                 "effect": "write",
                 "risk_level": "high",
@@ -199,8 +138,7 @@ class ProposalOrchestrator:
                 denial_message="plugin mutation approval failed closed",
             )
         approval_id = str(
-            getattr(getattr(result, "action", None), "action_id", "")
-            or descriptor.action_id
+            getattr(getattr(result, "action", None), "action_id", "") or descriptor.action_id
         )
         if not bool(getattr(result, "approved", False)):
             return self._reject(
@@ -210,7 +148,31 @@ class ProposalOrchestrator:
                 reason=str(getattr(result, "reason", "") or "user_denied"),
                 denial_message=str(getattr(result, "denial_message", "") or "approval denied"),
             )
-        self._queue.update(proposal_id, mutation_approval_id=approval_id)
+        current = self._required(proposal_id)
+        if (
+            current.status not in {"GENERATED", "APPROVED"}
+            or current.generated_code_ref != proposal.generated_code_ref
+            or current.requirements != proposal.requirements
+        ):
+            raise PermissionError(
+                "proposal changed while awaiting approval; reload the frozen change"
+            )
+        if current.status == "GENERATED":
+            self._queue.transition(
+                proposal_id,
+                "APPROVED",
+                proposal_approval_id=approval_id,
+                mutation_approval_id=approval_id,
+                policy_decision={
+                    "action": "request_approval",
+                    "reason": "validated artifact and concrete installation approved",
+                    "approval_stage": "plugin_mutation",
+                },
+            )
+        else:
+            self._queue.update(
+                proposal_id, proposal_approval_id=approval_id, mutation_approval_id=approval_id
+            )
         return ProposalApproval(True, proposal_id, "mutation", approval_id=approval_id)
 
     def generated_code(self, proposal_id: str) -> str:
@@ -230,8 +192,10 @@ class ProposalOrchestrator:
         if proposal.status != "APPROVED" or not proposal.mutation_approval_id:
             raise PermissionError("plugin mutation approval is required before installation")
         target = "INSTALLED" if bool(install_result.get("ok")) else "FAILED"
-        reason = "plugin installed" if target == "INSTALLED" else str(
-            install_result.get("error") or "plugin installation failed"
+        reason = (
+            "plugin installed"
+            if target == "INSTALLED"
+            else str(install_result.get("error") or "plugin installation failed")
         )
         return self._queue.transition(
             proposal_id,
@@ -240,7 +204,9 @@ class ProposalOrchestrator:
             metadata={"terminal_reason": reason} if target == "FAILED" else {},
         )
 
-    def supersede(self, proposal_id: str, *, replacement_id: str, reason: str = "") -> CapabilityProposalItem:
+    def supersede(
+        self, proposal_id: str, *, replacement_id: str, reason: str = ""
+    ) -> CapabilityProposalItem:
         """Close an uninstalled proposal in favor of a newer durable proposal."""
         return self._queue.transition(
             proposal_id,

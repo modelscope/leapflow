@@ -12,6 +12,7 @@ SkillIndex and SkillInjector instances without coupling to DI framework.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 from pathlib import Path, PurePosixPath
@@ -23,20 +24,23 @@ logger = logging.getLogger(__name__)
 _skill_index: Optional[Any] = None
 _skill_injector: Optional[Any] = None
 _skill_registry: Optional[Any] = None
+_skill_library: Optional[Any] = None
 _skill_view_max_chars: int = 5000  # Configurable cap for skill_view content
 
 
-def configure(index: Any, injector: Any, *, registry: Any = None, skill_view_max_chars: int = 5000) -> None:
+def configure(index: Any, injector: Any, *, registry: Any = None, library: Any = None,
+              skill_view_max_chars: int = 5000) -> None:
     """Configure module with SkillIndex and SkillInjector instances.
 
     Called once during CLI context initialization. Both arguments must
     implement the public APIs defined in leapflow.skills.index and
     leapflow.skills.injector respectively.
     """
-    global _skill_index, _skill_injector, _skill_registry, _skill_view_max_chars
+    global _skill_index, _skill_injector, _skill_registry, _skill_library, _skill_view_max_chars
     _skill_index = index
     _skill_injector = injector
     _skill_registry = registry
+    _skill_library = library
     _skill_view_max_chars = skill_view_max_chars
     logger.debug("skill_discovery.configured index=%s injector=%s registry=%s max_chars=%d", type(index).__name__, type(injector).__name__, type(registry).__name__ if registry else 'None', skill_view_max_chars)
 
@@ -57,7 +61,7 @@ def _collect_skills(
     skills: List[Dict[str, Any]] = []
 
     if _skill_index is not None:
-        entries = _skill_index.get_entries()
+        entries = _skill_index.get_entries(include_archived=True)
         if query:
             ql = query.lower()
             entries = [e for e in entries if ql in e.name.lower() or ql in e.description.lower()]
@@ -74,6 +78,14 @@ def _collect_skills(
                 "tags": list(e.tags),
                 "category": e.category,
                 "source": e.source,
+                "skill_id": e.skill_id,
+                "revision": e.revision,
+                "version": e.revision,
+                "confidence": e.confidence,
+                "requires_tools": list(e.requires_tools),
+                "readiness": e.readiness_error or ("dependencies_declared" if e.dependencies_assessed else "unassessed"),
+                "curation_state": e.curation_state,
+                "maturity": _entry_maturity(e),
             }
             for e in entries
         )
@@ -97,6 +109,16 @@ def _collect_skills(
             skills.append(reg_entry)
 
     return skills
+
+
+def _entry_maturity(entry: Any) -> Dict[str, Any]:
+    from leapflow.learning.skill_outcome import document_evidence_status
+
+    try:
+        content = (Path(entry.skill_dir) / "SKILL.md").read_bytes()
+        return document_evidence_status(_skill_library, entry.skill_id, hashlib.sha256(content).hexdigest())
+    except OSError:
+        return {"tier": "UNASSESSED", "reason": "Document evidence is unavailable", "approval_exemption": False}
 
 
 async def skills_list(params: Dict[str, Any]) -> Dict[str, Any]:
@@ -179,11 +201,34 @@ async def skill_view(params: Dict[str, Any]) -> Dict[str, Any]:
         "content": content_out,
         "path": str(skill_dir),
     }
+    from leapflow.learning.document import SkillDocParser, leapflow_metadata
+    from leapflow.learning.skill_outcome import document_evidence_status
+
+    metadata = leapflow_metadata(SkillDocParser().parse(content).metadata)
+    result["revision"] = metadata.get("revision", 1)
+    result["maturity"] = document_evidence_status(_skill_library, str(metadata.get("skill_id", "")),
+                                                  hashlib.sha256(content.encode()).hexdigest())
     if truncated:
         result["truncated"] = True
         result["total_chars"] = len(content)
 
     return result
+
+
+async def skill_activate(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Prepare a document in the calling task; never recursively execute an engine."""
+    from leapflow.tools.execution_context import current_tool_context
+
+    context = current_tool_context()
+    if context is None or context.activate_skill is None:
+        return {"ok": False, "error": "Skill activation requires an active caller task.",
+                "side_effect_state": "none"}
+    name = params.get("name")
+    parameters = params.get("parameters", {})
+    if not isinstance(name, str) or not name.strip() or not isinstance(parameters, dict):
+        return {"ok": False, "error": "A skill name and parameter mapping are required.",
+                "side_effect_state": "none"}
+    return await context.activate_skill(name.strip(), str(params.get("instruction", "")), parameters=parameters)
 
 
 def _validate_relative_path(file_path: str) -> Optional[str]:

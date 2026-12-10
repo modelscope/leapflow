@@ -81,7 +81,13 @@ class CommandRouter:
         command = resolve_command(text)
         if command is None:
             return None
-        args = text[len(command.name):].strip()
+        words = text.split()
+        matched_words = max(
+            len(name.split()) for name in (command.name, *command.aliases)
+            if [word.lower() for word in words[:len(name.split())]] == name.split()
+        )
+        parts = text.split(maxsplit=matched_words)
+        args = parts[-1].strip() if len(parts) > matched_words else ""
         return CommandInvocation(
             raw_text=raw_text,
             text=text,

@@ -98,6 +98,13 @@ async def test_r2_two_workspaces_stay_isolated(journeys: JourneyFactory) -> None
         assert status_a["session_id"] == SESSION_A
         assert status_b["session_id"] == SESSION_B
         assert status_a["session_id"] != status_b["session_id"]
+        for client, session, workspace, status in (
+                (client_a, SESSION_A, workspace_a, status_a), (client_b, SESSION_B, workspace_b, status_b)):
+            payload = await client.command_execute("status", session_id=session)
+            assert payload["session_id"] == session and payload["cwd"] == str(workspace)
+            assert payload["context_used"] == status["context_used"]
+            assert payload["context_length"] == status["llm_context_length"]
+            assert payload["turn_count"] == status["session_turn_count"]
 
     with journey.phase("anonymous status still reveals nobody after both are live"):
         anonymous = await client_a.status()
@@ -109,6 +116,11 @@ async def test_r2_two_workspaces_stay_isolated(journeys: JourneyFactory) -> None
             "unscoped status reported per-session context usage that belongs to "
             "some other client"
         )
+        payload = await client_a.command_execute("status")
+        assert payload["session_id"] == payload["cwd"] == ""
+        assert payload["context_used"] == payload["turn_count"] == 0
+        missing = await client_a.command_execute("status", session_id="never-opened")
+        assert missing["session_id"] == "" and missing["context_used"] == 0
 
     with journey.phase("history: neither client can read the other's conversation"):
         history_a = await client_a.session_history(session_id=SESSION_A)
@@ -143,6 +155,8 @@ async def test_r2_two_workspaces_stay_isolated(journeys: JourneyFactory) -> None
         with journey.phase("specialist fixtures: caller workspace, approvals and catalog churn stay isolated"):
             script.turns.append(answer('{"selected_id":"a","rationale":"workspace A fixture"}'))
             await _specialist_isolation(journey, client_a, client_b, workspace_a, workspace_b)
+        script.model_turns["cassette-model"] = [answer("Inspection finished; human evidence determines the outcome.")]
+        await _human_outcome_isolation(journey, client_a, client_b, workspace_a, workspace_b)
 
     with journey.phase("workspace binding: reuse from another workspace is refused"):
         events = await _turn(
@@ -163,7 +177,346 @@ async def test_r2_two_workspaces_stay_isolated(journeys: JourneyFactory) -> None
             "an explicit --resume into another workspace is the only legitimate cause"
         )
 
+    if not journey.is_live:
+        suggestion_id = await _runtime_refinement_isolation(
+            journey, script, client_a, client_b, workspace_a, workspace_b)
+        await _outcome_restart(journey, client_a, client_b, workspace_a, workspace_b,
+                               suggestion_id=suggestion_id)
     journey.finish()
+
+
+async def _human_outcome_isolation(journey: Any, client_a: Any, client_b: Any,
+                                   workspace_a: Path, workspace_b: Path) -> None:
+    """Real session engines ask the owning human before persisting exact outcomes."""
+    from leapflow.learning.document import SkillDocument, canonical_metadata
+    from leapflow.storage.skill_docs import SkillDocStore
+
+    # A hand-authored input artifact; no outcome, engine or observer wiring is fabricated.
+    store = SkillDocStore(journey.daemon.profile_layout.skills_dir)
+    store.save(SkillDocument(name="inspect-relation", description="Inspect without changing anything",
+        instructions=["Observe only. Do not actuate hardware or change files."],
+        postconditions=["Desired relation holds"], metadata=canonical_metadata({}, revision=3,
+            skill_id="r2-relation-doc", source="learned")))
+    pending, release = asyncio.Event(), asyncio.Event()
+    count = journey.proxy.stats.call_count
+    with journey.phase("human outcomes: A's unanswered observation does not block B"):
+        task = asyncio.create_task(_observe_relation(client_a, SESSION_A, workspace_a, "satisfied", pending, release))
+        wait_pending = asyncio.create_task(pending.wait())
+        try:
+            done, _ = await asyncio.wait((task, wait_pending), timeout=15, return_when=asyncio.FIRST_COMPLETED)
+            assert wait_pending in done and not task.done(), "A never waited for an actual human observation"
+            detail = await client_a.session_detail(SESSION_A, workspace_root=str(workspace_a))
+            assert not [m for m in detail["messages"] if (m.get("metadata") or {}).get("skill_outcome")]
+            events_b = await _turn(client_b, "B proceeds while A observes.", session_id=SESSION_B, workspace=str(workspace_b))
+            assert not [e for e in events_b if e.type in ("error", "outcome_request")]
+            assert not task.done(), "B accidentally answered A's observation"
+            status_a, status_b = await asyncio.gather(client_a.status(SESSION_A), client_b.status(SESSION_B))
+            assert status_a["session_id"] == SESSION_A and status_b["session_id"] == SESSION_B
+            release.set()
+            first = await asyncio.wait_for(task, 15)
+        finally:
+            release.set()
+            task.cancel()
+            wait_pending.cancel()
+            await asyncio.gather(task, wait_pending, return_exceptions=True)
+    with journey.phase("human outcomes: violated and unknown remain distinct across callers"):
+        second = await _observe_relation(client_a, SESSION_A, workspace_a, "violated")
+        third = await _observe_relation(client_b, SESSION_B, workspace_b, "unknown")
+        assert len({o["invocation"]["invocation_id"] for o in (first, second, third)}) == 3
+        assert len({o["invocation"]["document_digest"] for o in (first, second, third)}) == 1
+        from leapflow.cli.commands.router import CommandRouter
+
+        invocation = CommandRouter("daemon").parse("/skill show inspect-relation")
+        assert invocation is not None
+        shown = await client_a.command_execute(invocation.command.name, invocation.args, session_id=SESSION_A)
+        assert shown.get("ok"), shown
+        maturity = shown["maturity"]
+        assert maturity["verified_successes"] == 1 and maturity["verified_failures"] == 1
+        assert maturity["unverified_outcomes"] == 1 and not maturity["approval_exemption"]
+        assert shown["version"] == 3 and journey.proxy.stats.call_count == count + 4
+        histories = await asyncio.gather(client_a.session_detail(SESSION_A, workspace_root=str(workspace_a)),
+            client_b.session_detail(SESSION_B, workspace_root=str(workspace_b)))
+        for detail, session, expected in zip(histories, (SESSION_A, SESSION_B), (2, 1)):
+            envelopes = [(m.get("metadata") or {}).get("skill_outcome") for m in detail["messages"]]
+            envelopes = [o for o in envelopes if o]
+            assert len(envelopes) == expected
+            assert all(o["invocation"]["scope"]["session_id"] == session for o in envelopes)
+    await _unattended_and_cancelled_outcomes(journey, client_a, client_b, workspace_a, workspace_b)
+
+
+async def _unattended_and_cancelled_outcomes(
+    journey: Any, client_a: Any, client_b: Any, workspace_a: Path, workspace_b: Path,
+) -> None:
+    with journey.phase("human outcomes: unattended caller completes unverified without a prompt"):
+        events = await asyncio.wait_for(_turn(client_b, "/inspect-relation unattended",
+            session_id=SESSION_B, workspace=str(workspace_b)), 15)
+        assert not [e for e in events if e.type in ("outcome_request", "error")]
+        detail = await client_b.session_detail(SESSION_B, workspace_root=str(workspace_b))
+        outcomes = [m["metadata"]["skill_outcome"] for m in detail["messages"]
+            if (m.get("metadata") or {}).get("skill_outcome")]
+        assert len(outcomes) == 2
+        unattended = outcomes[-1]
+        assert unattended["terminal_status"] == "completed" and unattended["task_status"] == "unknown"
+        assert not unattended["verified_success"]
+        assert unattended["postconditions"][0]["basis"] == "unverified"
+    with journey.phase("human outcomes: cancel pending observation without a late positive result"):
+        from leapflow.domain.skill_types import UserObservationRequest, UserObservationResponse
+
+        owner, question = await _cancel_from_two_tuis(journey, client_a, client_b, workspace_a, workspace_b)
+        assert isinstance(question, UserObservationRequest)
+        late = UserObservationResponse(question.request_id, question.invocation.invocation_id,
+            question.invocation.scope, question.condition, "observed subject", "satisfied")
+        assert not (await client_a.outcome_respond(owner, late.to_dict()))["ok"]
+        detail = await client_a.session_detail(SESSION_A, workspace_root=str(workspace_a))
+        outcomes = [m["metadata"]["skill_outcome"] for m in detail["messages"]
+            if (m.get("metadata") or {}).get("skill_outcome")]
+        matching = [o for o in outcomes if o["invocation"]["invocation_id"] == question.invocation.invocation_id]
+        assert len(outcomes) == 3 and len(matching) == 1
+        assert matching[0]["terminal_status"] == "cancelled"
+        assert matching[0]["task_status"] == "unknown" and not matching[0]["verified_success"]
+        assert matching[0]["side_effect_state"] == "none"
+        assert (await client_b.status(SESSION_B))["session_id"] == SESSION_B
+
+
+async def _cancel_from_two_tuis(journey: Any, client_a: Any, client_b: Any,
+                                workspace_a: Path, workspace_b: Path) -> tuple[str, Any]:
+    """Real terminal clients share leapd while only A's observation is cancelled."""
+    from leapflow.domain.skill_types import UserObservationRequest
+    from tests._harness.leapd import TuiTerminal, await_for
+
+    terminals: list[TuiTerminal] = []
+    async def ready() -> bool:
+        return all("Ask LeapFlow" in terminal.drain() for terminal in terminals)
+    try:
+        for workspace, session in ((workspace_a, SESSION_A), (workspace_b, SESSION_B)):
+            terminals.append(TuiTerminal(journey.daemon, workspace, session))
+        a, b = terminals
+        await await_for(ready, timeout_s=15, what="both real TUI input prompts")
+        status = await client_a.status()
+        for terminal, workspace, session in zip(terminals, (workspace_a, workspace_b), (SESSION_A, SESSION_B)):
+            matching = [item for item in status.get("clients", []) if item.get("pid") == terminal.process.pid]
+            assert len(matching) == 1 and matching[0]["kind"] == "tui"
+            assert matching[0]["session_id"] == session
+            assert matching[0]["workspace_root"] == str(workspace)
+        a.send("/inspect-relation cancel pending observation\r")
+        async def active() -> str:
+            a.drain()
+            b.drain()
+            ids = (await client_a.status()).get("turn_admission", {}).get("active_request_ids", [])
+            return ids[0] if len(ids) == 1 else ""
+        request = await await_for(active, timeout_s=15, what="A's terminal-owned request")
+        # A live attach transfers the pump's single subscriber. Keep A's original
+        # stream attached until its terminal cancels; inspect the ledger afterward.
+        async def observation_ready() -> bool:
+            text = a.drain()
+            return "Current condition:" in text and "/cancel stops the task" in text
+        try:
+            await await_for(observation_ready, timeout_s=10, what="A's human observation prompt")
+        except AssertionError as exc:
+            raise AssertionError(a.drain()) from exc
+        before = await client_b.status(SESSION_B)
+        offset = len(b.drain())
+        b.send("/status\r")
+        async def rendered() -> bool:
+            import re
+
+            text = b.drain()[offset:]
+            return (bool(re.search(r"CWD:\s+" + re.escape(str(workspace_b)), text))
+                and bool(re.search(r"Context:\s+" + re.escape(f"{before['context_used']:,} /"), text))
+                and bool(re.search(r"Session:\s+" + re.escape(SESSION_B), text)))
+        try:
+            await await_for(rendered, timeout_s=10, what="B's own live status while A waits")
+        except AssertionError as exc:
+            raise AssertionError(b.drain()[offset:]) from exc
+        assert str(workspace_a) not in b.drain()[offset:]
+        a.send("/cancel\r")
+        async def terminal() -> bool:
+            import re
+
+            return bool(re.search(r"\|--\s+LEAP\b.*cancelled", a.drain()))
+        try:
+            await await_for(terminal, timeout_s=10, what="A's terminal cancellation")
+        except AssertionError as exc:
+            raise AssertionError(a.drain()) from exc
+        questions = [UserObservationRequest.from_mapping(event.metadata["observation"])
+                     async for event in client_a.engine_attach(request) if event.type == "outcome_request"]
+        assert len(questions) == 1
+        question = questions[0]
+        assert question.invocation.scope.session_id == SESSION_A
+        after_a, after_b = await asyncio.gather(client_a.status(SESSION_A), client_b.status(SESSION_B))
+        assert after_a["session_id"] == SESSION_A and after_b["session_id"] == SESSION_B
+        assert after_b["context_used"] == before["context_used"]
+        assert not after_a["turn_admission"]["active_request_ids"]
+        assert not (await client_a.approval_status()).get("pending")
+        return request, question
+    finally:
+        await asyncio.gather(*(asyncio.to_thread(terminal.close) for terminal in terminals))
+
+
+async def _runtime_refinement_isolation(
+    journey: Any, script: Any, client_a: Any, client_b: Any, workspace_a: Path, workspace_b: Path,
+) -> str:
+    """The real teacher projects exact outcomes into the existing scoped command surface."""
+    from tests._harness.media_replay import bind_media_response
+
+    instruction = "Verify the intended relation for the observed subject; retain unknown when evidence is inconclusive."
+    script.model_turns["cassette-model"] = [answer(json.dumps({
+        "grades": [], "adaptation_verdicts": [], "skill_refinements": [{
+            "invocation_id": "$request:/skill_outcomes/0/invocation/invocation_id",
+            "condition": "$request:/skill_outcomes/0/postconditions/0/condition",
+            "evidence_refs": "$request:/skill_outcomes/0/postconditions/0/evidence_refs",
+            "transition_refs": [], "layer": "postcondition", "change_kind": "portable_procedure",
+            "explanation": "Subject-specific observation keeps verification distinct from turn completion.",
+            "instruction": instruction}]}))]
+    raw = []
+    bind_media_response(journey.proxy, raw)
+    with journey.phase("runtime refinement: finalized callers share no private suggestions"):
+        calls = journey.proxy.stats.call_count
+        jobs = await asyncio.gather(client_a.evolution_run(session_id=SESSION_A, wait=True, timeout_s=15),
+                                    client_b.evolution_run(session_id=SESSION_B, wait=True, timeout_s=15))
+        for result in jobs:
+            assert result.get("ok") and result["job"]["status"] == "COMPLETED", result
+        assert journey.proxy.stats.call_count == calls + 2
+        assert len([body for body in raw if "Host-owned skill_outcome:" in json.dumps(body)]) == 2
+        reviews = await asyncio.gather(client_a.command_execute("skill review", "", session_id=SESSION_A),
+                                       client_b.command_execute("skill review", "", session_id=SESSION_B))
+        assert all(item.get("ok") and len(item["suggestion_ids"]) == 1 for item in reviews), reviews
+        id_a, id_b = (item["suggestion_ids"][0] for item in reviews)
+        assert id_a != id_b
+        for client, session, foreign in ((client_a, SESSION_A, id_b), (client_b, SESSION_B, id_a)):
+            hidden = await client.command_execute("skill review", foreign, session_id=session)
+            assert hidden["suggestion_ids"] == [] and instruction not in hidden["message"]
+            assert not (await client.command_execute("skill approve", foreign, session_id=session))["ok"]
+            assert not (await client.command_execute("skill reject", foreign, session_id=session))["ok"]
+        anonymous = await client_a.command_execute("skill review", "")
+        assert anonymous.get("ok") and anonymous["suggestion_ids"] == []
+        rejected = await client_b.command_execute("skill reject", id_b, session_id=SESSION_B)
+        assert rejected.get("ok"), rejected
+        assert (await client_b.command_execute("skill review", "", session_id=SESSION_B))["suggestion_ids"] == []
+        unchanged = await client_a.command_execute("skill show", "inspect-relation", session_id=SESSION_A)
+        assert unchanged["version"] == 3 and instruction not in unchanged["content"]
+        for client, session in ((client_a, SESSION_A), (client_b, SESSION_B)):
+            repeated = await client.evolution_run(session_id=session, wait=True, timeout_s=15)
+            assert not repeated["queued"]
+        assert journey.proxy.stats.call_count == calls + 2
+        return id_a
+
+
+async def _outcome_restart(
+    journey: Any, client_a: Any, client_b: Any, workspace_a: Path, workspace_b: Path,
+    *, suggestion_id: str,
+) -> None:
+    with journey.phase("human outcomes: exact revision history and caller scopes survive daemon restart"):
+        before = await asyncio.gather(client_a.session_detail(SESSION_A, workspace_root=str(workspace_a)),
+            client_b.session_detail(SESSION_B, workspace_root=str(workspace_b)))
+        previous = [[m["metadata"]["skill_outcome"] for m in detail["messages"]
+            if (m.get("metadata") or {}).get("skill_outcome")] for detail in before]
+        assert [len(items) for items in previous] == [3, 2]
+        fresh = await _restart_outcome_daemon(journey)
+        for session, workspace, expected in zip((SESSION_A, SESSION_B), (workspace_a, workspace_b), previous):
+            resumed = await fresh.session_resume(session)
+            assert resumed.get("found") and resumed["session_id"] == session, resumed
+            detail = await fresh.session_detail(session, workspace_root=str(workspace))
+            actual = [m["metadata"]["skill_outcome"] for m in detail["messages"]
+                if (m.get("metadata") or {}).get("skill_outcome")]
+            assert actual == expected
+            assert (await fresh.status(session))["session_id"] == session
+        shown = await fresh.command_execute("skill show", "inspect-relation", session_id=SESSION_A)
+        assert shown.get("ok") and shown["version"] == 3, shown
+        maturity = shown["maturity"]
+        assert maturity["verified_successes"] == 1 and maturity["verified_failures"] == 1
+        assert maturity["unverified_outcomes"] == 3 and not maturity["approval_exemption"]
+    with journey.phase("runtime refinement: explicit acceptance, idempotent revision and immutable rollback"):
+        pending = await fresh.command_execute("skill review", "", session_id=SESSION_A)
+        assert pending["suggestion_ids"] == [suggestion_id], pending
+        assert (await fresh.command_execute("skill review", "", session_id=SESSION_B))["suggestion_ids"] == []
+        calls = journey.proxy.stats.call_count
+        accepted = await fresh.command_execute("skill approve", suggestion_id, session_id=SESSION_A)
+        assert accepted.get("ok") and accepted["revision"] == 4, accepted
+        repeated = await fresh.command_execute("skill approve", suggestion_id, session_id=SESSION_A)
+        assert repeated.get("ok") and repeated["revision"] == 4, repeated
+        revised = await fresh.command_execute("skill show", "inspect-relation", session_id=SESSION_A)
+        assert revised["version"] == 4 and "retain unknown when evidence is inconclusive" in revised["content"]
+        assert revised["maturity"]["verified_successes"] == 0
+        assert revised["maturity"]["unverified_outcomes"] == 0 and not revised["maturity"]["approval_exemption"]
+    with journey.phase("accepted revision restart: exact new prose and old outcome attribution remain durable"):
+        fresh = await _restart_outcome_daemon(journey)
+        for session, workspace, expected in zip((SESSION_A, SESSION_B), (workspace_a, workspace_b), previous):
+            resumed = await fresh.session_resume(session)
+            assert resumed.get("found") and resumed["session_id"] == session, resumed
+            detail = await fresh.session_detail(session, workspace_root=str(workspace))
+            outcomes = [m["metadata"]["skill_outcome"] for m in detail["messages"]
+                if (m.get("metadata") or {}).get("skill_outcome")]
+            assert outcomes == expected, "Accepted prose reattributed previous terminal outcomes"
+            repeated_job = await fresh.evolution_run(session_id=session, wait=True, timeout_s=15)
+            assert repeated_job.get("ok") and not repeated_job["queued"], repeated_job
+        persisted = await fresh.command_execute("skill show", "inspect-relation", session_id=SESSION_A)
+        assert persisted["content"] == revised["content"] and persisted["version"] == 4, persisted
+        assert persisted["maturity"] == revised["maturity"]
+        assert persisted["revision_history"] == revised["revision_history"]
+        repeated = await fresh.command_execute("skill approve", suggestion_id, session_id=SESSION_A)
+        assert repeated.get("ok") and repeated["revision"] == 4, repeated
+        assert (await fresh.command_execute("skill review", "", session_id=SESSION_B))["suggestion_ids"] == []
+        assert journey.proxy.stats.call_count == calls, "Restart repeated completed grading or acceptance"
+    with journey.phase("immutable rollback: restored exact revision retains its original evidence history"):
+        restored = await fresh.command_execute("skill rollback", "inspect-relation 3", session_id=SESSION_A)
+        assert restored.get("ok") and restored["revision"] == 3, restored
+        rolled_back = await fresh.command_execute("skill show", "inspect-relation", session_id=SESSION_A)
+        assert rolled_back["content"] == shown["content"] and rolled_back["maturity"] == shown["maturity"]
+        assert len(rolled_back["revision_history"]) == 2 and journey.proxy.stats.call_count == calls
+
+
+async def _restart_outcome_daemon(journey: Any) -> Any:
+    """Restart the real process with the same isolated profile and capability declarations."""
+    from tests._harness.leapd import start_leapd
+
+    old_pid = journey.daemon.info().pid
+    await asyncio.to_thread(journey.daemon.stop)
+    restarted = await asyncio.to_thread(start_leapd, root=journey.daemon.data_dir.parent,
+        llm_base_url=journey.proxy.base_url, profile=journey.daemon.profile,
+        llm_model=journey.daemon.env["LEAPFLOW_LLM_MODEL"], extra_env={"LEAPFLOW_HARDWARE_ENABLED": "0"})
+    journey.daemon.process = restarted.process
+    assert restarted.info().is_healthy and restarted.info().pid != old_pid
+    return restarted.client()
+
+
+async def _observe_relation(client: Any, session: str, workspace: Path, status: str,
+                            pending: asyncio.Event | None = None, release: asyncio.Event | None = None) -> dict:
+    from dataclasses import replace
+    from leapflow.domain.events import RecordScope
+    from leapflow.domain.skill_types import UserObservationRequest, UserObservationResponse
+    from leapflow.layout import workspace_id_for_path
+
+    questions, events = [], []
+    async for event in client.engine_chat("/inspect-relation " + workspace.name, session_id=session,
+            workspace_root=str(workspace), observe_outcomes=True):
+        events.append(event)
+        if event.type != "outcome_request":
+            continue
+        question = UserObservationRequest.from_mapping(event.metadata["observation"])
+        questions.append(question)
+        assert question.invocation.scope == RecordScope("default", workspace_id_for_path(workspace), session)
+        assert question.invocation.revision == 3 and workspace.name in question.invocation.parameters_json
+        if pending is not None:
+            pending.set()
+        if release is not None:
+            await release.wait()
+        response = UserObservationResponse(question.request_id, question.invocation.invocation_id,
+            question.invocation.scope, question.condition, workspace.name + "/observed-subject", status)
+        foreign = replace(response, scope=RecordScope("default", "foreign-workspace", "foreign-session"))
+        assert not (await client.outcome_respond(event.metadata["request_id"], foreign.to_dict()))["ok"]
+        assert (await client.outcome_respond(event.metadata["request_id"], response.to_dict()))["ok"]
+        assert not (await client.outcome_respond(event.metadata["request_id"], response.to_dict()))["ok"]
+    assert len(questions) == 1 and not [e for e in events if e.type == "error"]
+    detail = await client.session_detail(session, workspace_root=str(workspace))
+    outcomes = [(m.get("metadata") or {}).get("skill_outcome") for m in detail["messages"]]
+    matching = [o for o in outcomes if o and o["invocation"]["invocation_id"] == questions[0].invocation.invocation_id]
+    assert len(matching) == 1
+    outcome = matching[0]
+    assert outcome["task_status"] == status and outcome["verified_success"] == (status == "satisfied")
+    assert outcome["postconditions"][0]["basis"] == "user_observed"
+    assert outcome["invocation"]["scope"]["session_id"] == session
+    return outcome
 
 
 async def _specialist_isolation(journey: Any, client_a: Any, client_b: Any,

@@ -35,6 +35,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Mapping, Optional
 
+from leapflow.llm.services.protocol import ServiceError
+
 logger = logging.getLogger(__name__)
 
 VERDICTS_FILE = "vision_verdicts.json"
@@ -194,9 +196,9 @@ class VisionCapability:
         base_url = getattr(llm, "base_url", None) or getattr(llm, "_base_url", "") or ""
         return f"{str(base_url).rstrip('/')}|{model}"
 
-    def remembered(self, llm: Any, model: str) -> Optional[VisionVerdict]:
-        """The fresh stored verdict for *model* behind *llm*, if any."""
-        verdict = self._store.get(self.key(llm, model))
+    def remembered(self, llm: Any, model: str, *, qualification_key: str = "") -> Optional[VisionVerdict]:
+        """The fresh stored verdict for the selected capability generation, if any."""
+        verdict = self._store.get(qualification_key or self.key(llm, model))
         if verdict is None:
             return None
         ttl = self._positive_ttl_s if verdict.vision else self._negative_ttl_s
@@ -205,22 +207,25 @@ class VisionCapability:
     async def sees_images(
         self, llm: Any, model: str, *, hint: bool, registry: Any = None,
         call_provider: Callable[..., Awaitable[Any]] | None = None,
+        mode: str | None = None,
+        qualification_key: str = "",
     ) -> bool:
         """Whether *model* (served by *llm*) can see images; *hint* is the static guess.
 
         A conclusive verdict is also written into *registry* so every other
         reader of the model's capabilities agrees with what was observed.
         """
-        if self._mode in {"true", "false"}:
-            return self._mode == "true"
+        selected_mode = self._mode if mode is None else mode
+        if selected_mode in {"true", "false"}:
+            return selected_mode == "true"
         if not model or llm is None or not callable(getattr(llm, "achat", None)):
             return hint
-        key = self.key(llm, model)
-        verdict = self.remembered(llm, model)
+        key = qualification_key or self.key(llm, model)
+        verdict = self.remembered(llm, model, qualification_key=key)
         if verdict is None and self._clock() >= self._retry_at.get(key, 0.0):
             lock = self._locks.setdefault(key, asyncio.Lock())
             async with lock:
-                verdict = self.remembered(llm, model) or await self._probe(
+                verdict = self.remembered(llm, model, qualification_key=key) or await self._probe(
                     llm, model, key, call_provider=call_provider
                 )
         if verdict is None:
@@ -261,7 +266,10 @@ class VisionCapability:
                 if call_provider is not None else llm.achat([message], **options),
                 timeout=self._probe_timeout_s,
             )
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, ServiceError, AttributeError, TypeError, NameError,
+                KeyError, IndexError, ImportError, AssertionError, NotImplementedError):
+            # Governed refusals and local defects say nothing about image support.
+            # Their owner decides recovery; neither may become a cached vision verdict.
             raise
         except Exception as exc:  # noqa: BLE001 - every failure is classified below
             return self._settle(key, model, _refusal(exc), f"{type(exc).__name__}: {exc}"[:240])

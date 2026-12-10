@@ -23,6 +23,7 @@ class _Console:
     def __init__(self) -> None:
         self.markdown_calls: list[dict[str, object]] = []
         self.thinking_calls: list[str] = []
+        self.progress_calls: list[str] = []
         self.labels: list[tuple[float, int, object | None]] = []
         self.answer_labels = 0
         self.lines = 0
@@ -44,6 +45,9 @@ class _Console:
 
     def thinking(self, text: str) -> None:
         self.thinking_calls.append(text)
+
+    def tool_progress(self, text: str) -> None:
+        self.progress_calls.append(text)
 
     def answer_label(self) -> None:
         self.answer_labels += 1
@@ -202,6 +206,25 @@ def test_stream_renderer_keeps_meaningful_thinking_lines() -> None:
     renderer.finish()
 
     assert console.thinking_calls == ["Reading relevant files\nSynthesizing findings"]
+
+
+def test_stream_renderer_shows_running_tool_stage_at_once() -> None:
+    console = _Console()
+    renderer = StreamRenderer(console)
+    renderer.start()
+    renderer.tool_started("learn_from_media", {"tool_call_id": "c1"})
+
+    renderer.feed_thinking("Validating the demonstration video")
+    renderer.feed_thinking("Validating the demonstration video")
+    renderer.feed_thinking("Understanding task meaning")
+    assert console.progress_calls == ["Validating the demonstration video", "Understanding task meaning"]
+
+    renderer.tool_finished("learn_from_media", metadata={"tool_call_id": "c1", "ok": True})
+    renderer.feed("final answer")
+    renderer.finish()
+
+    assert console.thinking_calls == []
+    assert console.markdown_calls[0]["text"] == "final answer"
 
 
 def test_stream_renderer_sanitizes_tool_protocol_from_final_answer() -> None:

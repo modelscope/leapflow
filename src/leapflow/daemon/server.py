@@ -626,11 +626,15 @@ class UnixRpcServer:
             return
 
         method = getattr(self._service, attr)
+        observe_outcomes = params.pop("observe_outcomes", False) is True
 
         result = method(**params)
         if hasattr(result, "__await__"):
             approval_queue: asyncio.Queue[StreamChunk] | None = None
             route_token: contextvars.Token[Any] | None = None
+            from leapflow.daemon.user_observation import outcome_response_enabled
+
+            outcome_token = outcome_response_enabled.set(observe_outcomes)
             if request.method in _APPROVAL_ROUTED_METHODS:
                 from leapflow.daemon.approval_route import approval_route as _approval_route
 
@@ -648,8 +652,12 @@ class UnixRpcServer:
                     approval_queue=approval_queue,
                 )
             finally:
+                outcome_response_enabled.reset(outcome_token)
                 if route_token is not None:
                     _approval_route.reset(route_token)
+                    observer = getattr(self._service, "_user_outcome_observer", None)
+                    if observer is not None:
+                        observer.cancel_for_request(request.id)
                     try:
                         self._service._approval_coordinator.unregister_route(request.id)
                         self._service._approval_coordinator.deny_for_request(request.id, reason="command_ended")

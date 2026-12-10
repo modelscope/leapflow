@@ -44,6 +44,18 @@ async def _async_main(args: argparse.Namespace) -> int:
 
     try:
         cmd = args.command
+        resume_id = getattr(args, "resume", None)
+        if resume_id and cmd in {"skills", "run"}:
+            from pathlib import Path
+
+            store = ctx._conversation_store
+            saved = store.get_session(resume_id) if store else None
+            if (saved is None or not saved.cwd
+                    or Path(saved.cwd).resolve() != Path.cwd().resolve()
+                    or not ctx.engine.load_session(resume_id)):
+                sys.stderr.write("Resume this session from its original workspace; no skill state was changed.\n")
+                return 1
+            ctx.session_id = resume_id
 
         if cmd == "interactive":
             from leapflow.cli.commands.interactive import cmd_interactive
@@ -52,6 +64,11 @@ async def _async_main(args: argparse.Namespace) -> int:
             from leapflow.cli.commands.chat import cmd_chat
             return await cmd_chat(ctx, args.prompt, getattr(args, "thinking", False))
         elif cmd == "teach":
+            if getattr(args, "from_video", None) or getattr(args, "trajectory", None):
+                from leapflow.cli.commands.chat import cmd_chat
+                from leapflow.cli.commands.teach import media_prompt_from_args
+
+                return await cmd_chat(ctx, media_prompt_from_args(args), getattr(args, "thinking", False))
             resume_id = getattr(args, "resume", None)
             if resume_id:
                 from leapflow.cli.commands.teach import cmd_teach_resume
@@ -81,6 +98,7 @@ async def _async_main(args: argparse.Namespace) -> int:
                 getattr(args, "output", None),
                 getattr(args, "limit", 20),
                 include_suggestions=getattr(args, "include_suggestions", False),
+                revision=getattr(args, "revision", None),
             )
         else:
             print("Unknown command. Use 'leap --help' for usage.")
@@ -147,6 +165,9 @@ async def _async_daemon_main(args: argparse.Namespace) -> int:
                 status_callback=_status,
             )
     except DaemonUnavailableError as exc:
+        if args.command in {"skills", "run"}:
+            sys.stderr.write(f"Cannot reach daemon-owned skill storage: {exc}. Retry, or stop this profile's daemon before using --no-daemon.\n")
+            return 1
         sys.stderr.write(
             "\033[33m→ leapd unavailable; falling back to local volatile-capable mode.\033[0m\n"
         )
@@ -167,7 +188,32 @@ async def _async_daemon_main(args: argparse.Namespace) -> int:
     if cmd == "chat":
         from leapflow.cli.commands.chat import cmd_chat_daemon
 
-        return await cmd_chat_daemon(client, args.prompt, getattr(args, "thinking", False))
+        return await cmd_chat_daemon(client, args.prompt, getattr(args, "thinking", False),
+            session_id=getattr(args, "resume", None) or "", profile_id=settings.profile)
+
+    if cmd == "teach" and (getattr(args, "from_video", None) or getattr(args, "trajectory", None)):
+        from leapflow.cli.commands.chat import cmd_chat_daemon
+        from leapflow.cli.commands.teach import media_prompt_from_args
+
+        return await cmd_chat_daemon(client, media_prompt_from_args(args), getattr(args, "thinking", False),
+            profile_id=settings.profile)
+
+    if cmd == "run":
+        from leapflow.cli.commands.run import cmd_run_daemon
+
+        result = await cmd_run_daemon(client, args.prompt, getattr(args, "skill", None),
+            step=getattr(args, "step", False), auto=getattr(args, "auto", False),
+            session_id=getattr(args, "resume", None) or "", profile_id=settings.profile)
+        if result is not None:
+            return result
+
+    if cmd == "skills":
+        from leapflow.cli.commands.skills import cmd_skills_daemon
+
+        return await cmd_skills_daemon(client, args.action, args.name or "",
+            revision=getattr(args, "revision", None),
+            include_suggestions=getattr(args, "include_suggestions", False),
+            session_id=getattr(args, "resume", None) or "")
 
     return await _async_main(args)
 
@@ -201,12 +247,12 @@ def main(argv: list[str] | None = None) -> int:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
         "--mock-host",
-        action="store_true",
+        action="store_true", default=argparse.SUPPRESS,
         help="Force in-process mock platform (overrides LEAPFLOW_MOCK_HOST).",
     )
     common.add_argument(
         "--no-daemon",
-        action="store_true",
+        action="store_true", default=argparse.SUPPRESS,
         help="Run chat/interactive in this process instead of leapd.",
     )
 
@@ -226,6 +272,12 @@ def main(argv: list[str] | None = None) -> int:
     teach_parser.add_argument("goal", nargs="?", default="", help="Goal description")
     teach_parser.add_argument("--prompt", dest="goal_flag", help="Goal description (alternative)")
     teach_parser.add_argument("--goal", dest="goal_opt", default="", help="Goal description (alternative)")
+    teach_parser.add_argument("--from-video", action="append", default=[], metavar="PATH_OR_URL",
+                              help="Learn from finite media (repeatable); does not start a recorder")
+    teach_parser.add_argument("--skill", help="Explicit existing skill or new draft name")
+    teach_parser.add_argument("--workcell", help="Explicit node/workcell for advisory alignment")
+    teach_parser.add_argument("--trajectory", action="append", default=[], metavar="ID",
+                              help="Learn from an exact owned retained trajectory (repeatable)")
     teach_parser.add_argument("--timeout", type=float, help="Idle timeout in seconds")
     teach_parser.add_argument("--resume", metavar="ID", help="Resume a previous teaching session")
     teach_parser.add_argument(
@@ -242,10 +294,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # leap skills
     skills_parser = subparsers.add_parser("skills", parents=[common], help="Skill management")
-    skills_parser.add_argument("action", nargs="?", default="list", choices=["list", "show", "export", "import", "disable", "delete", "audit", "sessions"])
+    skills_parser.add_argument("action", nargs="?", default="list", choices=["list", "show", "export", "import", "disable", "delete", "audit", "sessions", "review", "approve", "reject", "rollback"])
     skills_parser.add_argument("name", nargs="?", help="Skill name (for 'show'/'export'/'audit') or file path (for 'import')")
     skills_parser.add_argument("-o", "--output", help="Output file path (for 'export')")
     skills_parser.add_argument("--limit", type=int, default=20, help="Limit rows (for 'audit')")
+    skills_parser.add_argument("--revision", type=int, help="Owned archived revision to restore (for 'rollback')")
     skills_parser.add_argument(
         "--include-suggestions",
         action="store_true",
@@ -514,7 +567,9 @@ def main(argv: list[str] | None = None) -> int:
                 prompt_words.append(tok)
         effective_argv = flags
 
-    args = parser.parse_args(effective_argv)
+    # Shared options can occur before or after the subcommand. Suppressed
+    # child defaults must not erase an explicitly selected runtime boundary.
+    args = parser.parse_args(effective_argv, namespace=argparse.Namespace(mock_host=False, no_daemon=False))
 
     # Resolve teach goal from positional, --prompt, or --goal
     if args.command == "teach":
@@ -522,6 +577,21 @@ def main(argv: list[str] | None = None) -> int:
         if not goal:
             goal = getattr(args, "goal_flag", "") or getattr(args, "goal_opt", "") or ""
         args.goal = goal
+        if args.from_video or args.trajectory:
+            if args.resume or args.timeout is not None or args.field:
+                parser.error("Media sources cannot be combined with live --resume, --timeout or --field")
+            from leapflow.cli.commands.teach import media_prompt_from_args
+            from leapflow.learning.media_source import MediaSourceError
+
+            try:
+                media_prompt_from_args(args)
+            except MediaSourceError as exc:
+                parser.error(str(exc))
+        elif args.skill or args.workcell:
+            parser.error("--skill and --workcell require --from-video or --trajectory")
+
+    if args.command == "run" and not args.prompt and not args.skill:
+        parser.error("run requires a prompt or --skill")
 
     # ── Route ──
     if not args.command:
@@ -572,8 +642,12 @@ def main(argv: list[str] | None = None) -> int:
         from leapflow.cli.commands.hardware import cmd_hardware
         return cmd_hardware(args)
 
+    from leapflow.cli.commands.skills import DAEMON_SKILL_ACTIONS
+
     try:
-        if args.command in {"interactive", "chat"} and _daemon_enabled(args):
+        if (args.command in {"interactive", "chat", "run"} or
+                (args.command == "teach" and (getattr(args, "from_video", None) or getattr(args, "trajectory", None))) or
+                (args.command == "skills" and args.action in DAEMON_SKILL_ACTIONS)) and _daemon_enabled(args):
             return asyncio.run(_async_daemon_main(args))
         return asyncio.run(_async_main(args))
     except KeyboardInterrupt:

@@ -175,6 +175,20 @@ async def test_orchestrator_reuses_turn_grant(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_task_review_reaches_the_prompt_as_its_own_visible_section() -> None:
+    # What only a human can settle is shown where the human reads, not inside the truncated plan detail.
+    gate = _Gate(ApprovalDecision.ALLOW_ONCE)
+    action = ActionDescriptor.device_skill(node_id="jetson", workcell="cell", skill_id="motion.sequence",
+        version="1.5.0", summary="Run 8 step(s)", plan_digest="abc", consent="each_run",
+        limits={"speed_pct_max": 30}, metadata={"task_review": ["Stage s1 declares no verification checkpoint"]})
+
+    assert (await ApprovalOrchestrator(gate).evaluate(action)).approved
+    display = gate.requests[0].display
+    assert display["task_review"] == ["Stage s1 declares no verification checkpoint"]
+    assert "task_review" not in display["summary"] and "task_review" not in gate.requests[0].detail
+
+
+@pytest.mark.asyncio
 async def test_prompt_approval_waits_without_a_deadline(monkeypatch) -> None:
     """The prompt has no expiry, so a slow user is not auto-denied.
 
@@ -688,3 +702,55 @@ def test_policy_blocks_critical_action_before_session_bypass() -> None:
     )
 
     assert decision.verdict is PolicyVerdict.DENY
+
+
+def test_device_skill_approvals_offer_once_session_deny_only() -> None:
+    """A physical program is reviewed per run or per session; no bypass mode and no persistent grant."""
+    from leapflow.security.actions import ActionKind
+
+    for allow_permanent in (False, True):
+        choices = ApprovalOrchestrator._choices(allow_permanent=allow_permanent, kind=ActionKind.DEVICE_SKILL.value)
+        assert set(choices) == {"allow_once", "allow_session", "deny", "show_details"}
+    assert "allow_all_session" in ApprovalOrchestrator._choices(allow_permanent=True)
+
+
+@pytest.mark.parametrize('shortcut', ['policy', 'grant', 'session', 'category', 'guardian'])
+async def test_explicit_human_review_cannot_be_satisfied_by_shortcuts(shortcut):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from leapflow.security.policy import ApprovalPolicyEngine
+    from leapflow.security.guardian import GuardianConfig
+    human = _Gate(ApprovalDecision.ALLOW_ONCE)
+    wrapper = SessionAwareGate(human)
+    action = replace(ActionDescriptor.shell("python << 'EOF'\nprint('review')\nEOF",
+        metadata={'human_review': True, 'approval_binding': {'purpose': 'test', 'digest': 'a'},
+                  'task_review': ['Review exact scope']}), session_id='session-a')
+    guardian = SimpleNamespace(evaluate=AsyncMock(return_value=SimpleNamespace(
+        recommendation='approve', risk_score=.01)))
+    orchestrator = ApprovalOrchestrator(wrapper, policy=ApprovalPolicyEngine(bypass=shortcut == 'policy'),
+        guardian=guardian, guardian_config=GuardianConfig(mode='hybrid'))
+    if shortcut == 'grant':
+        orchestrator.grants.put(ApprovalGrant(key=grant_key(action, ApprovalScope.SESSION),
+            scope=ApprovalScope.SESSION.value, decision='allow', action_kind=action.kind,
+            effect=action.effect, resource=action.resource, binding=action.metadata['approval_binding']))
+    if shortcut == 'session':
+        wrapper._session_bypasses.add('session-a')
+    if shortcut == 'category':
+        wrapper._approved_categories.add('session-a:shell.command')
+    for _ in range(2):
+        result = await orchestrator.evaluate(action)
+        assert result.approved and result.user_consent and result.scope == ApprovalScope.ONCE.value
+    assert len(human.requests) == 2 and guardian.evaluate.await_count == 0
+    assert human.requests[0].display['task_review'] == ['Review exact scope']
+
+
+@pytest.mark.parametrize('decision', [ApprovalDecision.ALLOW, ApprovalDecision.ALLOW_SESSION,
+    ApprovalDecision.ALLOW_ALWAYS, ApprovalDecision.ALLOW_ALL_SESSION])
+async def test_explicit_review_rejects_out_of_contract_choices_even_without_wrapper(decision):
+    from leapflow.security.policy import ApprovalPolicyEngine
+    gate = _Gate(decision)
+    orchestrator = ApprovalOrchestrator(gate, policy=ApprovalPolicyEngine(bypass=True))
+    action = ActionDescriptor.shell('echo review', metadata={'human_review': True,
+        'approval_binding': {'purpose': 'test', 'digest': 'a'}})
+    assert not (await orchestrator.evaluate(action)).approved
+    assert len(gate.requests) == 1

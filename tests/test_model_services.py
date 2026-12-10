@@ -34,8 +34,8 @@ def declaration(**changes):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["valid", "invalid", "missing_usage", "cancelled"])
-async def test_attempt_usage_survives_validation_failure_and_cancellation(mode):
+@pytest.mark.parametrize("mode", ["valid", "invalid", "missing_usage", "cancelled", "provider_error"])
+async def test_attempt_usage_survives_validation_failure_and_cancellation(mode, caplog):
     registry = LLMProviderRegistry()
     registry.discover_builtin()
     entered = asyncio.Event()
@@ -44,6 +44,9 @@ async def test_attempt_usage_survives_validation_failure_and_cancellation(mode):
         entered.set()
         if mode == "cancelled":
             await asyncio.Event().wait()
+        if mode == "provider_error":
+            return httpx.Response(400, json={"error": {"message": "Invalid image geometry\n"
+                "sk-privatecredential123456789 " + "detail " * 100}, "private_body": "not-for-logs"})
         body = recorded_response({"selected_id": "a"} if mode != "invalid" else {"extra": 1})
         if mode == "missing_usage":
             body.pop("usage", None)
@@ -62,10 +65,16 @@ async def test_attempt_usage_survives_validation_failure_and_cancellation(mode):
                 running.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await running
-            elif mode == "invalid":
+            elif mode in {"invalid", "provider_error"}:
                 with pytest.raises(ServiceError) as error:
                     await running
-                assert error.value.failure.code == "model_invalid_output"
+                assert error.value.failure.code == ("model_provider_failed" if mode == "provider_error" else "model_invalid_output")
+                if mode == "provider_error":
+                    assert not error.value.failure.recoverable
+                    assert error.value.reason.startswith("Invalid image geometry ") and len(error.value.reason) == 240
+                    assert "status=400" in caplog.text
+                    assert "not-for-logs" not in caplog.text and "sk-privatecredential123456789" not in caplog.text
+                    assert "\n" not in error.value.reason
             else:
                 result = await running
                 assert result.attempts == tuple(capture.attempts)
@@ -77,14 +86,14 @@ async def test_attempt_usage_survives_validation_failure_and_cancellation(mode):
         assert attempt.service_id == "a" and attempt.generation == handle.generation
         assert attempt.contract_revision == handle.contract.revision
         assert len(attempt.declaration_digest) == 64
-        assert attempt.status == ("cancelled" if mode == "cancelled" else "returned")
+        assert attempt.status == ("cancelled" if mode == "cancelled" else "failed" if mode == "provider_error" else "returned")
         assert {"queue_ms", "encoding_ms", "network_inference_ms"} <= capture.phase_timings.keys()
         assert capture.phase_timings["network_inference_ms"] == attempt.elapsed_ms
-        assert ("validation_ms" in capture.phase_timings) is (mode != "cancelled")
+        assert ("validation_ms" in capture.phase_timings) is (mode not in {"cancelled", "provider_error"})
         combined = tracker.combined_usage()
         assert combined["specialist"]["attempts"] == combined["combined"]["attempts"] == 1
         assert combined["primary"]["attempts"] == tracker.summary().api_calls == 0
-        assert combined["specialist"]["unknown_usage_attempts"] == (1 if mode in {"missing_usage", "cancelled"} else 0)
+        assert combined["specialist"]["unknown_usage_attempts"] == (1 if mode in {"missing_usage", "cancelled", "provider_error"} else 0)
         tracker.record_inference(attempt)
         assert tracker.combined_usage() == combined
     finally:
@@ -141,6 +150,7 @@ def recorded_response(payload):
     {"auth": {"mode": "secret", "ref": "inline-token"}}, {"auth": {"mode": "secret", "ref": "secret://profile/"}},
     {"limits": {"deadline_s": float("nan")}}, {"limits": {"max_queue": -1}},
     {"limits": {"attempts": True}}, {"request_options": {"temperature": True}},
+    {"request_options": {"enable_thinking": True}},
     {"request_options": {"top_p": 2}}, {"output": "json_schema", "provider": "anthropic"},
     {"identity": {"mode": "server_reported"}}, {"api_key": "plaintext"},
     *({"enabled": value} for value in ("true", "false", 0, 1, None, [], {})),
@@ -201,6 +211,62 @@ def test_media_codec_and_capacity():
     assert str(encoded.value) == str(oversized.value)
 
 
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+def test_media_blocks_keep_request_local_labels_and_exact_view_times(provider):
+    import base64
+    from dataclasses import replace
+
+    spec = replace(parse_services({"test": declaration()})[0], provider=provider)
+    media = [{"media_type": "image/png", "data": base64.b64encode(raw).decode()}
+             for raw in (b"first", b"second")]
+    views = [{"label": "dense_2083", "interval": {"start_s": 2.1, "end_s": 2.1}, "source_time_origin_s": 2.1},
+             {"label": "frame_7", "interval": {"start_s": 29.0, "end_s": 29.0}, "source_time_origin_s": 29.0}]
+    request = {"_media": media, "artifact_order": [view["label"] for view in views], "views": views}
+    schema = {"type": "object", "properties": {
+        "before": {"type": "string"}, "after": {"type": "string"}, "action": {"type": "string"}},
+        "required": ["before", "after", "action"], "additionalProperties": False}
+    from leapflow.learning.media_contract import DemonstrationUnderstandingContract
+    from leapflow.llm.services.contracts import TaskContractRegistry
+
+    class OrderedContract(DemonstrationUnderstandingContract):
+        def schemas(self):
+            return schema, schema
+
+    contracts = TaskContractRegistry()
+    contract = OrderedContract()
+    contracts.register(contract)
+    pinned = contracts.get(contract.task)
+    detached = pinned.schemas()[1]
+    assert list(detached["properties"]) == ["before", "after", "action"]
+    detached["properties"].clear()
+    assert pinned.schemas()[1] == schema
+    messages, _ = JsonCodec().encode(spec, request, pinned.schemas()[1])
+    shown_schema = json.loads(messages[0]["content"].split("\nResult schema: ", 1)[1])
+    assert list(shown_schema["properties"]) == ["before", "after", "action"]
+    assert JsonCodec().encode(spec, request, schema)[0] == messages
+    from leapflow.llm.services.protocol import canonical
+    assert canonical(schema) == canonical({**schema, "properties": dict(reversed(list(schema["properties"].items())))})
+    content = messages[-1]["content"]
+    assert len(content) == 5
+    instruction = "Compare each visible endpoint.\nDo not infer physical measurements."
+    instructed, _ = JsonCodec().encode(spec, {**request, "instruction": instruction}, schema)
+    instructed_content = instructed[-1]["content"]
+    assert instructed_content[0] == content[0]
+    assert instructed_content[1] == {"type": "text", "text": "Task instruction:\n" + instruction}
+    assert instructed_content[2:] == content[1:]
+    assert "instruction" not in request
+    for index, view in enumerate(views):
+        caption = content[1 + 2 * index]["text"]
+        assert json.loads(caption.removeprefix("Next media artifact (data): ")) == view
+        block = content[2 + 2 * index]
+        encoded = block["source"]["data"] if provider == "anthropic" else block["image_url"]["url"].split(",")[1]
+        assert encoded == media[index]["data"]
+    assert request["_media"] == media and request["views"] == views
+    for labels in (["frame_7"], ["frame_7", "frame_7"], ["frame_7", {}]):
+        with pytest.raises(ValueError, match="artifact_order"):
+            JsonCodec().encode(spec, {**request, "artifact_order": labels}, SCHEMA)
+
+
 def test_v2_state_and_score_identity_bounds():
     from leapflow.world_model.specialist_contract import AdvisoryTaskContract
     contract = AdvisoryTaskContract("decision")
@@ -259,8 +325,9 @@ def test_raw_tool_arguments_and_images():
     image = {"media_type": "image/png", "data": "eA=="}
     assert image_block(image, "anthropic")["source"]["type"] == "base64"
     assert image_block(image, "openai")["image_url"]["url"].startswith("data:image/png")
-    with pytest.raises(ServiceError):
-        JsonCodec().encode(spec, {"_media": [image]}, SCHEMA)
+    # An undeclared locality is a consent question, never a codec refusal (see test_model_consent).
+    messages, _ = JsonCodec().encode(spec, {"_media": [image]}, SCHEMA)
+    assert messages[-1]["content"][1]["type"] == "image_url"
 
 
 @pytest.mark.asyncio
@@ -809,3 +876,420 @@ def test_anthropic_seed_is_rejected_before_provider_admission():
     with pytest.raises(ValueError, match="Anthropic"):
         parse_services({"a": declaration(provider="anthropic", request_options={"seed": 3})})
     assert parse_services({"a": declaration(request_options={"seed": 3})})[0].provider == "openai"
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "false", [], {}])
+def test_contract_privacy_declaration_rejects_non_boolean_values(value):
+    from leapflow.llm.services.contracts import TaskContractRegistry
+    from leapflow.learning.media_contract import DemonstrationCompositionContract
+
+    contracts = TaskContractRegistry()
+    contract = DemonstrationCompositionContract()
+    contract.sensitive_input = value
+    with pytest.raises(ValueError, match="sensitive_input"):
+        contracts.register(contract)
+    assert contracts.version == 0 and contracts.get(contract.task) is None
+
+
+def test_contract_privacy_declaration_is_optional_and_frozen_at_registration():
+    from leapflow.llm.services.contracts import TaskContractRegistry
+    from leapflow.learning.media_contract import DemonstrationCompositionContract
+    from leapflow.world_model.specialist_contract import AdvisoryTaskContract
+
+    contracts = TaskContractRegistry()
+    legacy = AdvisoryTaskContract("decision")
+    contracts.register(legacy)
+    assert contracts.get(legacy.task).sensitive_input is False
+    private = DemonstrationCompositionContract()
+    undo = contracts.register(private)
+    pinned = contracts.get(private.task)
+    private.sensitive_input = False
+    assert pinned.sensitive_input is True
+    undo()
+    assert contracts.get(private.task) is None
+    contracts.register(private)
+    assert contracts.get(private.task).sensitive_input is False
+    assert contracts.get(private.task).number != pinned.number
+
+
+@pytest.fixture
+async def primary_runtime(tmp_path, monkeypatch):
+    from dataclasses import replace
+    monkeypatch.setenv("LEAPFLOW_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("LEAPFLOW_WORKSPACE_ROOT", str(tmp_path))
+    settings = replace(load_config(), llm_api_key="test-primary-a,test-primary-b",
+        llm_base_url="http://127.0.0.1:8080/v1", llm_model="primary-multimodal",
+        llm_supports_vision="true", llm_processing_location="local")
+    registry = LLMProviderRegistry()
+    registry.discover_builtin()
+    configs, requests, clients = [], [], []
+    plugin = registry.get_plugin("openai")
+    factory = plugin.create_provider
+
+    def construct(config):
+        configs.append(dict(config))
+        return factory(config)
+
+    monkeypatch.setattr(plugin, "create_provider", construct)
+
+    async def respond(request):
+        requests.append(request)
+        payload = json.loads(request.content)
+        message = next(item for item in payload["messages"] if item["role"] == "user")
+        if message["content"][0]["text"].startswith("The image has a left half"):
+            from tests.test_media_analysis import primary_probe_response
+
+            return primary_probe_response(payload)
+        return httpx.Response(200, json=recorded_response({"selected_id": "a"}))
+
+    def client(spec):
+        value = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        clients.append(value)
+        return value
+
+    from leapflow.security.orchestrator import ApprovalOrchestrator
+    from leapflow.tools.execution_context import ToolExecutionContext, reset_tool_context, set_tool_context
+    from tests.test_media_analysis import Human
+
+    owner = ModelServiceRuntime(registry, client_factory=client)
+    owner.publish_primary(owner.prepare_primary(settings))
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path),
+        session_id="primary-test", task_id="qualification", orchestrator=ApprovalOrchestrator(Human())))
+    try:
+        yield owner, settings, configs, requests, clients
+    finally:
+        await owner.aclose()
+        reset_tool_context(token)
+
+
+def primary_tasks():
+    return ("demonstration_understanding", "demonstration_composition", "demonstration_alignment")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("primary", ["absent", "whitespace", "missing_credentials"])
+async def test_settings_factory_preserves_specialist_calls_without_primary_credentials(tmp_path, monkeypatch, primary):
+    from dataclasses import replace
+    from conftest import make_settings
+    from leapflow.learning.media_source import MediaImportLimits
+
+    settings = replace(make_settings(str(tmp_path)), llm_api_key="",
+        llm_base_url="http://127.0.0.1:8080/v1" if primary == "missing_credentials" else "",
+        llm_model="primary-multimodal" if primary == "missing_credentials" else "",
+        llm_services=parse_services({"a": declaration()}))
+    if primary == "whitespace":
+        settings = replace(settings, llm_api_key=" ", llm_base_url=" ", llm_model=" ")
+    requests = []
+
+    async def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json=recorded_response({"selected_id": "a"}))
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(respond))
+    owner = ModelServiceRuntime.from_settings(settings)
+    try:
+        assert (owner._primary is None) is (primary != "missing_credentials")
+        with pytest.raises(ServiceError) as refused:
+            await owner.acquire_primary_operation(primary_tasks(), limits=MediaImportLimits(), charge_request=lambda _: None)
+        assert refused.value.failure.code == ("model_auth_unavailable" if primary == "missing_credentials" else "model_unavailable")
+        assert not requests and not owner._handles and not owner._generations
+        status = owner.describe("a")["services"][0]
+        assert status["available"] and status["model"] == "specialist"
+        handle = await owner.acquire("a")
+        client = handle._generation.client
+        assert (await handle.invoke({}, SCHEMA)).payload() == {"selected_id": "a"}
+        assert len(requests) == 1 and json.loads(requests[0].content)["model"] == "specialist"
+    finally:
+        await owner.aclose()
+    assert client.is_closed and not owner._handles and not owner._generations
+
+
+@pytest.mark.parametrize("endpoint,model,credential", [
+    ("", "configured-model", ""), ("", "", "configured-key"),
+    ("not-an-endpoint", "", ""), ("http://user:password@localhost/v1", "", ""),
+    ("https://example.invalid/v1?token=private", "", ""),
+])
+def test_settings_factory_rejects_malformed_explicit_primary_before_http(tmp_path, monkeypatch, endpoint, model, credential):
+    from dataclasses import replace
+    from conftest import make_settings
+
+    settings = replace(make_settings(str(tmp_path)), llm_api_key=credential, llm_base_url=endpoint,
+        llm_model=model, llm_services=parse_services({"a": declaration()}))
+    clients = []
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: clients.append(kwargs))
+    with pytest.raises(ValueError, match="Primary endpoint"):
+        ModelServiceRuntime.from_settings(settings)
+    assert not clients
+
+
+@pytest.mark.asyncio
+async def test_primary_bundle_uses_one_credential_and_ignores_specialist_reload(primary_runtime):
+    from dataclasses import asdict, replace
+    from leapflow.learning.media_analysis import MediaAnalysisBudget
+    from leapflow.learning.media_source import MediaImportLimits
+    from leapflow.tools.model_tools import ModelTools
+    owner, settings, configs, requests, clients = primary_runtime
+    budget = MediaAnalysisBudget(MediaImportLimits())
+    operation = await owner.acquire_primary_operation(primary_tasks(), limits=MediaImportLimits(),
+                                                     charge_request=budget.charge_request)
+    assert await ModelTools().qualify_primary(operation, budget)
+    assert len(configs) == 3 and len({config["api_key"] for config in configs}) == 1
+    assert {config["model"] for config in configs} == {settings.llm_model}
+    assert all(config["max_retries"] == 1 and config["max_tokens"] == 16384 for config in configs)
+    declaration_text = json.dumps([asdict(handle.spec) for handle in operation.handles.values()])
+    assert "test-primary" not in declaration_text and "api_key" not in declaration_text
+    assert all(handle.spec.media.max_videos == 0 for handle in operation.handles.values())
+    owner.publish(parse_services({"decoy": declaration(model="unrelated-specialist")}))
+    updated = replace(settings, llm_base_url="http://127.0.0.1:8081/v1", llm_model="replacement-primary")
+    owner.publish_primary(owner.prepare_primary(updated))
+    handle = operation.handle(primary_tasks()[0])
+    result = await handle.invoke({}, SCHEMA)
+    assert result.payload() == {"selected_id": "a"} and requests[0].url.port == 8080
+    assert budget.remaining_wire_bytes < MediaImportLimits().max_bytes
+
+    # Inspect SDK-shaped HTTP content, not only the codec's intermediate messages.
+    import base64
+    from io import BytesIO
+    from PIL import Image
+    from leapflow.domain.demonstration import SourceInterval, evidence_json
+    from leapflow.learning.media_contract import (
+        HistoricalMediaView, ReinspectionContext, UnderstandingRequest, inspected_coverage,
+    )
+
+    bounds = SourceInterval(0.0, 3.0)
+    views = tuple(HistoricalMediaView(label, f"sha256:{index:064x}", "image",
+        SourceInterval(stamp, stamp), stamp, (.2, .3, .8, .9))
+        for index, (label, stamp) in enumerate((("later_label_99", .5), ("earlier_label_1", 2.5)), 1))
+    inspected, omitted = inspected_coverage(views, bounds)
+    data = UnderstandingRequest("a" * 64, bounds, "wire-test", "", views, inspected, omitted, (),
+        overview=(ReinspectionContext("a" * 64, bounds, "wire-test"),)).with_instruction()
+    source = BytesIO()
+    Image.new("RGB", (320, 240), "blue").save(source, format="PNG")
+    raw = source.getvalue()
+    structured = json.loads(evidence_json(data))
+    handle.contract.validate_input(structured)
+    request = {**structured, "artifact_order": [view.label for view in views],
+        "_media": [{"media_type": "image/png", "data": base64.b64encode(raw).decode()} for _ in views]}
+    schema = handle.contract.schemas()[1]
+    messages, options = JsonCodec().encode(handle.spec, request, schema)
+    await handle.probe(messages, options)
+    wire = json.loads(requests[-1].content)
+    assert wire["messages"] == messages
+    assert wire["model"] == settings.llm_model and wire["temperature"] == 0
+    assert wire["max_tokens"] == options["max_tokens"] == handle.spec.limits.max_output_tokens
+    rendered = json.loads(wire["messages"][0]["content"].split("\nResult schema: ", 1)[1])
+    assert list(rendered["properties"])[:6] == ["roles", "view_states", "transitions", "lessons", "task_intent", "summary"]
+    assert rendered["properties"]["view_states"]["maxItems"] == 16
+    required = rendered["properties"]["transitions"]["items"]["required"]
+    assert "before" not in required and "after" not in required and "evidence_refs" in required
+    transition_fields = list(rendered["properties"]["transitions"]["items"]["properties"])
+    assert transition_fields.index("before") < transition_fields.index("after") < transition_fields.index("action")
+    blocks = wire["messages"][-1]["content"]
+    assert json.loads(blocks[0]["text"]) == {key: value for key, value in request.items()
+        if key not in {"instruction", "_media"}}
+    assert blocks[1] == {"type": "text", "text": "Task instruction:\n" + data.instruction}
+    assert structured["instruction"] == data.instruction  # Rendering never edits admitted evidence.
+    assert len(blocks) == 2 * len(views) + 2
+    for view, caption, image in zip(views, blocks[2::2], blocks[3::2]):
+        assert json.loads(caption["text"].removeprefix("Next media artifact (data): ")) == {
+            "label": view.label, "interval": asdict(view.interval), "source_time_origin_s": view.source_time_origin_s,
+            "display_window": list(view.display_window)}
+        pixels = base64.b64decode(image["image_url"]["url"].split(",", 1)[1], validate=True)
+        assert pixels == raw
+        with Image.open(BytesIO(pixels)) as decoded:
+            assert decoded.size == (320, 240)
+    await operation.aclose()
+    assert all(client.is_closed for client in clients) and not owner._handles
+    handle.check_result_eligibility()  # Normal replacement applies to future operations.
+
+
+@pytest.mark.asyncio
+async def test_primary_structured_calls_do_not_inherit_chat_thinking_display(primary_runtime):
+    from dataclasses import replace
+    from leapflow.learning.media_source import MediaImportLimits
+    from leapflow.learning.media_analysis import MediaAnalysisBudget
+    from leapflow.tools.model_tools import ModelTools
+
+    owner, settings, configs, requests, clients = primary_runtime
+    settings = replace(settings, llm_base_url="https://api.deepseek.com/v1",
+        llm_model="deepseek-flash", show_thinking=True)
+    config = owner.prepare_primary(settings)
+    owner.publish_primary(config)
+    budget = MediaAnalysisBudget(MediaImportLimits())
+    operation = await owner.acquire_primary_operation(primary_tasks(), limits=budget.limits,
+        charge_request=budget.charge_request)
+    try:
+        assert await ModelTools().qualify_primary(operation, budget)
+        probe = json.loads(requests[-1].content)
+        assert probe["thinking"] == {"type": "disabled"} and probe["max_tokens"] == 400
+        for task in primary_tasks():
+            handle = operation.handle(task)
+            assert (await handle.invoke({}, SCHEMA)).payload() == {"selected_id": "a"}
+            wire = json.loads(requests[-1].content)
+            assert wire["thinking"] == {"type": "disabled"}
+            assert wire["max_tokens"] == handle.spec.limits.max_output_tokens == config.binding.max_output_tokens
+            assert wire["model"] == settings.llm_model
+        assert len(requests) == 4
+    finally:
+        await operation.aclose()
+    assert all(client.is_closed for client in clients) and not owner._handles
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revocation", ["credential", "pool_member", "images", "provider", "contract", "shutdown"])
+async def test_primary_bundle_revocation_survives_cleanup(primary_runtime, revocation):
+    from dataclasses import replace
+    from leapflow.learning.media_source import MediaImportLimits
+    owner, settings, configs, requests, clients = primary_runtime
+    operation = await owner.acquire_primary_operation(primary_tasks(), limits=MediaImportLimits(), charge_request=lambda _: None)
+    handle = operation.handle(primary_tasks()[0])
+    if revocation == "credential":
+        owner.publish_primary(owner.prepare_primary(replace(settings, llm_api_key="")))
+    elif revocation == "pool_member":
+        owner.publish_primary(owner.prepare_primary(replace(settings, llm_api_key="test-primary-b")))
+    elif revocation == "images":
+        owner.publish_primary(owner.prepare_primary(replace(settings, llm_supports_vision="false")))
+    elif revocation == "provider":
+        owner._registry.unregister("openai")
+    elif revocation == "contract":
+        owner._contract_scope.dispose()
+    else:
+        await owner.aclose()
+    with pytest.raises(ServiceError):
+        handle.check_admission()
+    await operation.aclose()
+    with pytest.raises(ServiceError):
+        handle.check_result_eligibility()
+    assert not requests and all(client.is_closed for client in clients)
+
+
+@pytest.mark.asyncio
+async def test_primary_partial_construction_releases_every_client(primary_runtime, monkeypatch):
+    from leapflow.learning.media_source import MediaImportLimits
+    owner, settings, configs, requests, clients = primary_runtime
+    original = owner._construct
+    count = 0
+
+    async def construct(*args, **kwargs):
+        nonlocal count
+        count += 1
+        if count == 2:
+            raise ServiceError("Injected construction failure")
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, "_construct", construct)
+    with pytest.raises(ServiceError, match="construction failure"):
+        await owner.acquire_primary_operation(primary_tasks(), limits=MediaImportLimits(), charge_request=lambda _: None)
+    assert len(clients) == 1 and clients[0].is_closed and not owner._handles and not owner._generations
+
+
+@pytest.mark.asyncio
+async def test_primary_unused_credential_removal_preserves_selected_operation(primary_runtime):
+    from dataclasses import replace
+    from leapflow.learning.media_source import MediaImportLimits
+    owner, settings, configs, requests, clients = primary_runtime
+    operation = await owner.acquire_primary_operation(primary_tasks(), limits=MediaImportLimits(), charge_request=lambda _: None)
+    selected = configs[0]["api_key"]
+    owner.publish_primary(owner.prepare_primary(replace(settings, llm_api_key=selected)))
+    handle = operation.handle(primary_tasks()[0])
+    assert (await handle.invoke({}, SCHEMA)).payload() == {"selected_id": "a"}
+    await operation.aclose()
+    handle.check_result_eligibility()
+    owner.publish_primary(owner.prepare_primary(replace(settings, llm_api_key="")))
+    owner.publish_primary(owner.prepare_primary(settings))
+    with pytest.raises(ServiceError):
+        handle.check_result_eligibility()  # Remove/re-add never restores a prior grant.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["replacement", "credential_removal", "contract_removal"])
+async def test_primary_bundle_pins_before_construction_yields(primary_runtime, monkeypatch, change):
+    from dataclasses import replace
+    from leapflow.learning.media_source import MediaImportLimits
+    owner, settings, configs, requests, clients = primary_runtime
+    original = owner._construct
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def construct(*args, **kwargs):
+        if not configs:
+            entered.set()
+            await release.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, "_construct", construct)
+    task = asyncio.create_task(owner.acquire_primary_operation(primary_tasks(), limits=MediaImportLimits(), charge_request=lambda _: None))
+    await entered.wait()
+    if change == "replacement":
+        owner.publish_primary(owner.prepare_primary(replace(settings, llm_api_key=settings.llm_api_key + ",test-primary-c",
+            llm_model="replacement", llm_base_url="http://127.0.0.1:8081/v1")))
+    elif change == "credential_removal":
+        owner.publish_primary(owner.prepare_primary(replace(settings, llm_api_key="test-primary-b")))
+    else:
+        owner._contract_scope.dispose()
+    release.set()
+    if change == "replacement":
+        operation = await task
+        assert len(configs) == 3
+        assert {config["model"] for config in configs} == {settings.llm_model}
+        assert {config["base_url"] for config in configs} == {settings.llm_base_url}
+        assert {config["api_key"] for config in configs} == {"test-primary-a"}
+        await operation.aclose()
+    else:
+        with pytest.raises(ServiceError):
+            await task
+    assert not requests and all(client.is_closed for client in clients)
+    assert not owner._handles and not owner._generations
+
+
+@pytest.mark.asyncio
+async def test_primary_charges_exact_sdk_shaped_bytes_and_retransmission(primary_runtime):
+    from leapflow.learning.media_source import MediaImportLimits, MediaSourceError
+    from leapflow.learning.media_analysis import MediaAnalysisBudget
+    owner, settings, configs, requests, clients = primary_runtime
+    limits = MediaImportLimits()
+    budget = MediaAnalysisBudget(limits)
+    operation = await owner.acquire_primary_operation(primary_tasks(), limits=limits, charge_request=budget.charge_request)
+    handle = operation.handle(primary_tasks()[0])
+    messages = [{"role": "user", "content": [{"type": "text", "text": "Synthetic probe"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]
+    try:
+        await handle.probe(messages, {"max_tokens": 16})
+        first = len(requests[0].content)
+        assert limits.max_bytes - budget.remaining_wire_bytes == first
+        await handle.probe(messages, {"max_tokens": 16})
+        assert limits.max_bytes - budget.remaining_wire_bytes == sum(len(request.content) for request in requests)
+        budget.remaining_wire_bytes = first - 1
+        with pytest.raises(MediaSourceError, match="byte budget exhausted"):
+            await handle.probe(messages, {"max_tokens": 16})
+        assert len(requests) == 2 and budget.remaining_wire_bytes == first - 1
+    finally:
+        await operation.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", ["context", "output", "slots", "wire_bytes"])
+async def test_primary_request_bounds_precede_provider_attempt(primary_runtime, bound):
+    from dataclasses import replace
+    from leapflow.learning.media_source import MediaImportLimits
+    from leapflow.learning.media_analysis import MediaAnalysisBudget
+    owner, settings, configs, requests, clients = primary_runtime
+    limits = MediaImportLimits()
+    budget = MediaAnalysisBudget(limits)
+    operation = await owner.acquire_primary_operation(primary_tasks(), limits=limits, charge_request=budget.charge_request)
+    handle = operation.handle(primary_tasks()[0])
+    messages, options = [{"role": "user", "content": "hello"}], {"max_tokens": 16}
+    if bound == "context":
+        handle._generation.spec = replace(handle.spec, declaration_json=json.dumps({
+            **handle.spec.declaration(), "primary_binding": {**handle.spec.declaration()["primary_binding"], "context_length": 2}}))
+    elif bound == "output":
+        options["max_tokens"] = handle.spec.limits.max_output_tokens + 1
+    elif bound == "slots":
+        messages[0]["content"] = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}] * 17
+    else:
+        messages[0]["content"] = "x" * handle.spec.limits.max_request_bytes
+    try:
+        with pytest.raises(ServiceError):
+            await handle.probe(messages, options)
+        assert not requests and budget.remaining_wire_bytes == limits.max_bytes
+    finally:
+        await operation.aclose()

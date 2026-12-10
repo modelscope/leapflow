@@ -52,6 +52,7 @@ class PromptAssembler:
         self._engine._calibration_manager._maybe_periodic_recalibration()
         self._engine._completed_history = self._engine._wm.completed_dialogue()
         self._engine._active_frame = None
+        self._engine._active_skill_invocation = None
         self._engine._cancel_requested = False
         self._engine._last_turn_outcome = None
         self._engine._usage_tracker.reset()
@@ -519,7 +520,8 @@ class PromptAssembler:
         return (
             "\n## Learned Skills\n"
             "You have access to the following learned skills. "
-            "Use `skills_list` to browse or `skill_view` to read details:\n"
+            "Use `skills_list` to browse or `skill_view` to read details. "
+                                "For an explicit execution request, use `skill_activate` and continue in this loop:\n"
             f"{skill_index_text}\n"
         )
 
@@ -544,10 +546,7 @@ class PromptAssembler:
             return {"tools": list(plan.tool_definitions)}
         return {}
 
-    # ------------------------------------------------------------------
     # Message preparation and compression admission
-    # ------------------------------------------------------------------
-
     def _prepare_llm_messages(
         self,
         messages: List[Dict[str, Any]],
@@ -578,6 +577,11 @@ class PromptAssembler:
             messages[:] = prepared
         prepared = self._ensure_task_contract_message(prepared)
         compression_trace = self._engine._compressor.last_trace.as_dict()
+        from leapflow.learning.task_execution import TASK_DIAGNOSTICS
+        prepared = self._prepare_execution_view(prepared)
+        # Keep only compact request-local diagnostics when compression retires the packet.
+        acquisition = next((dict(message[TASK_DIAGNOSTICS]) for message in reversed(prepared)
+                            if TASK_DIAGNOSTICS in message), {})
         prepared = self._engine._compressor.preflight_check(prepared, context_length=context_length)
         prepared = self._ensure_task_contract_message(prepared)
         if not defer_cache_optimization:
@@ -595,9 +599,14 @@ class PromptAssembler:
             round_number=round_number,
         )
         open_questions = self._engine._ledger_open_questions()
+        task_progress = self._engine._task_progress()
+        reporting = self._engine._session_persistence.reporting_context(task_progress)
+        if reporting:
+            prepared = [*prepared, {"role": "system", "content": reporting, "_volatile_context": True}]
         convergence = self._engine._context_governance_controller.convergence_notice(
             round_number,
             open_questions=open_questions,
+            unresolved_task_work=task_progress.unresolved_work,
         )
         checkpoint_msg = self._engine._context_governance_controller.checkpoint_notice(round_number)
         cost_notice = self._engine._calibration_manager._cost_ceiling_notice()
@@ -608,6 +617,17 @@ class PromptAssembler:
         if ledger_block:
             prepared = [*prepared, build_user_message_text(ledger_block)]
         prepared = self._ensure_task_contract_message(prepared)
+        from leapflow.learning.task_execution import ExecutionView, TASK_VIEW, TASK_LIVE, TASK_CONTEXT, TASK_OMITTED, presentation_status
+
+        frame = self._engine._active_frame
+        view = frame.metadata.get(TASK_VIEW) if frame is not None else None
+        visibility = {}
+        if isinstance(view, ExecutionView):
+            if not any(message.get(TASK_CONTEXT) for message in prepared) and not any(
+                    message.get("_task_context_omitted") for message in prepared):
+                prepared = [*prepared, {"role": "user", "content": TASK_OMITTED,
+                    "_volatile_context": True, "_task_context_omitted": True}]
+            visibility = presentation_status(prepared, view, frame.metadata.get(TASK_LIVE), acquisition=acquisition)
         snapshot = self._engine._context_controller.estimator.snapshot(
             prepared,
             tools=tools,
@@ -617,6 +637,7 @@ class PromptAssembler:
             context_ratio=snapshot.ratio,
             round_number=round_number,
             open_questions=open_questions,
+            unresolved_task_work=task_progress.unresolved_work,
         ).as_dict()
         compressed = decision.compressed or bool(compression_trace.get("stages_applied"))
         self._engine._last_context_tokens = snapshot.total_tokens
@@ -642,6 +663,10 @@ class PromptAssembler:
             "difficulty": governance.get("difficulty", 0.0),
             "cumulative_effective_tokens": self._engine._usage_tracker.summary().effective_prompt_tokens(),
             "open_questions": open_questions,
+            "task_progress": {"unattempted_effects": task_progress.unattempted_effects, "failed_effects": task_progress.failed_effects,
+                "committed_stages": task_progress.committed_stages, "verified_stages": task_progress.verified_stages,
+                "unresolved_observations": task_progress.unresolved_observations, "unresolved_conditions": task_progress.unresolved_conditions,
+                "unsettled_effects": task_progress.unsettled_effects, "unresolved_work": task_progress.unresolved_work},
             "context_posture": governance.get("posture", "baseline"),
             "context_signal": governance.get("dominant_signal", ""),
             "context_guidance": governance.get("guidance", ""),
@@ -651,10 +676,44 @@ class PromptAssembler:
             "disclosure_reason": self._engine._last_disclosure_metadata.get("reason", ""),
             "working_memory": working_snapshot,
             "working_memory_trimmed": bool(working_snapshot.get("evicted_messages", 0)),
+            **({"task_evidence_presentation": visibility} if visibility else {}),
         }
         if compressed:
             self._engine._usage_tracker.mark_compression()
         return prepared
+
+    def _prepare_execution_view(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Insert request-only context before budget decisions, without I/O or inference."""
+        from leapflow.learning.task_execution import (
+            EvidenceReason, ExecutionView, TASK_VIEW, TASK_LIVE, TASK_BASELINE, prepare_view, reference_authority,
+        )
+
+        engine = self._engine
+        frame = engine._active_frame
+        view = frame.metadata.get(TASK_VIEW) if frame is not None else None
+        if not isinstance(view, ExecutionView) or frame.skill_invocation != view.invocation:
+            return messages
+        llm = engine._llm
+        model = str(getattr(llm, "model", None) or getattr(engine._settings, "llm_model", "") or "")
+        resolver = getattr(engine, "_vision_capability", None)
+        mode = str(getattr(engine._settings, "llm_supports_vision", "auto"))
+        if mode == "auto" and resolver is not None:
+            mode = resolver.mode
+        qualification = frame.metadata.get("_task_execution_vision", ())
+        sees_images = mode == "true" or (mode == "auto" and
+            qualification[:3] == (id(llm), model, mode) and bool(qualification[3]))
+        authority = bool(reference_authority(engine._skill_dispatcher.execution_catalog()))
+        sharing = bool(getattr(engine._settings, "hardware_share_frames", False))
+        authorized = authority and sharing
+        vision_reason = (EvidenceReason.MODEL_ABSENT if not model else
+                         EvidenceReason.MODEL_NONVISION if mode == "false" else EvidenceReason.MODEL_UNQUALIFIED)
+        return prepare_view(messages, view, live=frame.metadata.get(TASK_LIVE),
+            baseline=frame.metadata.get(TASK_BASELINE, ""),
+            keep=int(getattr(engine._settings, "agent_tool_images_kept", 2)), sees_images=sees_images,
+            authorized=authorized, vision_reason=vision_reason,
+            restriction=EvidenceReason.AUTHORIZATION_RESTRICTED if not authority else EvidenceReason.SHARING_RESTRICTED,
+            max_chars=min(engine._compressor._config.trim_ceiling_chars,
+                            engine._active_context_length()))
 
     def _apply_message_cache_strategy(
         self, messages: List[Dict[str, Any]]

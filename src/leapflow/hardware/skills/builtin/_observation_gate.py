@@ -10,10 +10,10 @@ from leapflow.hardware.skills.protocol import (
 
 def require_observation(ctx: SkillContext, obj: LocatedObject, grasp: GraspCandidate) -> None:
     """Legacy cells remain unchanged; enabled cells cannot authorize unknown extent."""
-    if not getattr(ctx.workcell, 'observation', {}).get('enabled', False):
+    if not grasp.measurement_assumption and not getattr(ctx.workcell, 'observation', {}).get('enabled', False):
         return
     report = dict(ctx.scene.observation(obj, grasp))
-    if not report.get('sufficient', False):
+    if not report.get('sufficient', False) and not report.get('assumption_usable', False):
         raise SkillError(
             FAILURE_OBSERVATION_INSUFFICIENT,
             'Fresh measurement does not support this grasp; inspect observation.reasons',

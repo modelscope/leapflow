@@ -68,7 +68,7 @@ from leapflow.hardware.skills.protocol import (
 from leapflow.hardware.skills.runtime import SkillRuntime, SkillRuntimeSettings
 from leapflow.security.actions import ActionDescriptor, ActionKind
 from leapflow.security.risk import RiskLevel
-from leapflow.tools.execution_context import take_cancellation_notes
+from leapflow.tools.execution_context import CancellationEvidence, take_cancellation_evidence
 from tests._harness.skill_stubs import (
     SEQUENCE,
     WORKCELL_ID,
@@ -209,6 +209,7 @@ class _Rig:
         no_gate: bool = False,
         lease_s: float = 0.3,
         wrap: Any = None,
+        share_frames: bool = False,
         **sim: Any,
     ) -> None:
         self.issuer = PermitIssuer(generate_keypair()[0])
@@ -231,6 +232,7 @@ class _Rig:
             session_id="session-1",
             client_factory=factory,
             lease_s=lease_s,
+            share_frames=share_frames,
         )
 
     @property
@@ -279,6 +281,8 @@ async def test_list_qualifies_workcells_by_node(tmp_path: Path, rigs: Any) -> No
     result = await rig.service.hw_skill_list()
     (cell,) = result["workcells"]
     assert result["ok"] and cell["workcell"] == QUALIFIED
+    assert "not whole-task readiness" in cell["availability_scope"]
+    assert "native admission" in cell["availability_scope"]
     skills = {skill["skill_id"]: skill for skill in cell["skills"]}
     assert skills[SEQUENCE]["available"] is True
     # The catalog names arguments in one line; the full schema is disclosed per skill.
@@ -288,6 +292,7 @@ async def test_list_qualifies_workcells_by_node(tmp_path: Path, rigs: Any) -> No
     (narrowed,) = detail["workcells"]
     (only,) = narrowed["skills"]
     assert only["skill_id"] == SEQUENCE and only["args_schema"]["properties"]["steps"]
+    assert narrowed["availability_scope"] == cell["availability_scope"]
 
 
 async def test_list_refuses_a_skill_no_workcell_offers(tmp_path: Path, rigs: Any) -> None:
@@ -599,20 +604,22 @@ async def test_a_host_timeout_stops_the_run(tmp_path: Path, rigs: Any) -> None:
 async def test_a_cancelled_turn_stops_the_run_and_leaves_its_account(tmp_path: Path, rigs: Any) -> None:
     rig = rigs(tmp_path, stall=True)
 
-    async def _cancelled_wait() -> tuple[str, ...]:
+    async def _cancelled_wait() -> tuple[CancellationEvidence, ...]:
         try:
             await rig.service.hw_skill_run(**MOVE)
         except asyncio.CancelledError:
-            return take_cancellation_notes()  # what the dispatcher reads as the call unwinds
+            return take_cancellation_evidence()  # what the dispatcher reads as the call unwinds
         raise AssertionError("the wait was not cancelled")
 
     task = asyncio.ensure_future(_cancelled_wait())
     await _until(lambda: rig.sim.batches)
     task.cancel()
-    (note,) = await task
+    evidence = await task
+    (note,) = [item.note for item in evidence if item.note]
     await _until(lambda: _run_ended(rig.runtime))
     (run,) = rig.runtime.status()
     assert run.outcome is not None and run.outcome.failure_code == FAILURE_STOPPED
+    assert [item.run_id for item in evidence if item.run_id] == [run.run_id]
     assert note == (
         f"{QUALIFIED} {SEQUENCE} run {run.run_id[:8]} halted (robot_piper_arm: held in place)."
         " The run was stopped. Check hw_skill_status and the arm state before anything else."
@@ -695,6 +702,22 @@ def test_a_refusal_before_motion_is_not_reported_as_stopping_partway(code: str) 
     assert "partway" not in before and "never repeat" not in before
     assert "before anything moved" in before
     assert "before anything moved" not in next_step(code, SIDE_EFFECT_PARTIAL)
+
+
+@pytest.mark.parametrize("code", ["skill_unavailable", "model_unavailable", "calibration_missing"])
+def test_branch_failure_guidance_compares_alternatives_without_relaxing_refusal(code: str) -> None:
+    failure = {"status": "failed", "failure_code": code, "side_effect_state": "none",
+               "message": "Selected requirement is unmet"}
+    fields = outcome_fields(failure)
+    assert not fields["ok"] and fields["failure_code"] == code
+    assert fields["error"] == failure["message"]
+    assert "alternatives" in fields["next_step"] or "task-equivalent skills" in fields["next_step"]
+    if code == "skill_unavailable":
+        assert "denied consent" in fields["next_step"] and "measured verification" in fields["next_step"]
+        assert "needs_args" in fields["next_step"]
+    uncertain = outcome_fields({**failure, "side_effect_state": "partial"})
+    assert uncertain["effect_uncertain"] and "never repeat this plan" in uncertain["next_step"]
+    assert "do not retry" in next_step(FAILURE_APPROVAL_DENIED, SIDE_EFFECT_NONE)
 
 
 def test_only_a_read_answer_is_marked_as_an_observation() -> None:
@@ -1072,3 +1095,42 @@ async def test_tampered_plan_never_produces_verified_lineage(tmp_path, rigs):
         result = await rig.service.hw_skill_run(**MOVE, consultation_refs=[{"call_id": "a", "disposition": "adopted"}])
     assert result["failure_code"] == FAILURE_PLAN_UNVERIFIED
     assert not capture.plans and not rig.sim.batches
+
+
+async def test_measurement_assumption_rides_exact_motion_review_and_denial_moves_nothing(tmp_path, rigs):
+    from leapflow.hardware.skills.builtin.scene import skills as scene_skills
+    from leapflow.security.approval import ApprovalDecision, SessionAwareGate
+    from leapflow.security.orchestrator import ApprovalOrchestrator
+    from leapflow.security.policy import ApprovalPolicyEngine
+    from tests._harness.hardware_stubs import ScriptedHuman
+    from tests._harness.skill_stubs import PERCEPTION_WORKCELL_YAML
+    from tests.test_perception import CUP, _calibrated
+    cell = {**PERCEPTION_WORKCELL_YAML, 'grasp': {'open_margin_mm': 25.}}
+    human = ScriptedHuman(ApprovalDecision.DENY)
+    gate = ApprovalOrchestrator(SessionAwareGate(human), risk_classifier=HardwareRiskClassifier(None),
+                                policy=ApprovalPolicyEngine(bypass=True))
+    rig = rigs(tmp_path, cell=cell, devices=_calibrated(tmp_path / 'devices', CUP).devices,
+               node_skills=(*scene_skills(), *sequence_skills()), gate=gate)
+    rig.nodes[0].registry.calibrate_perception()
+    located = await rig.service.hw_skill_run(workcell=WORKCELL_ID, skill='perceive.locate', args={'queries': ['cup']})
+    assert located['ok'], located
+    proposed = await rig.service.hw_skill_run(workcell=WORKCELL_ID, skill='grasp.propose',
+        args={'object': 'o1', 'accept_measurement': 'camera', 'top_k': 1})
+    assert proposed['ok'], proposed
+    candidate = proposed['result']['grasps'][0]
+    assert candidate['measurement_assumption'] == 'camera'
+    request = {'workcell': WORKCELL_ID, 'skill': SEQUENCE,
+               'args': {'steps': [{'op': 'move', 'ref': 'grasp:g1.pregrasp'}]}}
+    preview = await rig.service.hw_skill_run(**request, dry_run=True)
+    assert preview['ok'] and not human.prompts, preview
+    assert preview['measurement_review'] and preview['task_review']
+    plan = preview['plan']
+    assert plan['basis']['grasps']['g1']['measurement_assumption'] == 'camera'
+    result = await rig.service.hw_skill_run(**{**request, 'args': plan['args']}, approved_plan=plan)
+    assert result['failure_code'] == FAILURE_APPROVAL_DENIED, result
+    assert not rig.sim.batches and len(human.prompts) == 1
+    prompt = human.prompts[0]
+    assert prompt.action.metadata['approval_binding'] == {
+        'purpose': 'measurement_assumption', 'target': QUALIFIED, 'plan_digest': plan['digest']}
+    assert 'unknown precision' in ' '.join(prompt.display['task_review'])
+    assert prompt.choices == ('allow_once', 'deny', 'show_details')

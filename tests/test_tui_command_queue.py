@@ -180,6 +180,43 @@ def _make_app(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["escape", "cancel", "satisfied", "unknown", "satisfied other-box"])
+async def test_human_observation_preserves_drafts_queue_and_prompt_ownership(action):
+    from leapflow.domain.skill_types import UserObservationRequest
+    from test_skill_outcomes import invocation
+    from prompt_toolkit.keys import Keys
+
+    app, console, _ = _make_app()
+    app._input_area.buffer.document = Document("unsent draft", cursor_position=4)
+    queued = app.submit_text("queued next task")
+    paste_store = app._paste_store
+    request = UserObservationRequest("human-question", invocation(), "Desired relation holds", "actual subject")
+    task = asyncio.create_task(app.observe_outcome(request))
+    await _wait_for(lambda: app._observation_input is not None)
+    assert console.systems[-2] == "Observed subject: actual subject"
+    assert "satisfied, violated or unknown" in app._placeholder_text()
+    assert await app.request_approval(ApprovalRequest(category="shell.command", detail="unrelated")) == ApprovalDecision.DENY
+    if action == "escape":
+        event = SimpleNamespace(current_buffer=app._input_area.buffer)
+        app._app.key_bindings.get_bindings_for_keys((Keys.Escape,))[-1].handler(event)
+        assert await task is None
+    elif action == "cancel":
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    else:
+        app.submit_text(action)
+        response = await task
+        # One reply carries the verdict and may name the subject actually observed.
+        assert response.status == action.split(" ", 1)[0]
+        # A subject the human names is kept, and then the reply answers that subject, not the requested one.
+        assert response.answers(request) is (" " not in action)
+        assert response.subject == ("other-box" if " " in action else "actual subject")
+    assert app._observation_input is None and app._paste_store is paste_store
+    assert app._input_area.buffer.document == Document("unsent draft", cursor_position=4)
+    assert app._pending_input.qsize() == 1 and app._pending_input.get_nowait() == queued
+
+
+@pytest.mark.asyncio
 async def test_tui_approval_modal_is_keyboard_selectable() -> None:
     app, _console, _status = _make_app()
     request = ApprovalRequest(

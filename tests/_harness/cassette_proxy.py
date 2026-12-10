@@ -131,6 +131,10 @@ class Script:
 
     turns: list[ScriptedTurn | CassetteResponse] = field(default_factory=list)
     _index: int = 0
+    model_turns: dict[str, list[ScriptedTurn | CassetteResponse]] = field(default_factory=dict)
+    _model_indices: dict[str, int] = field(default_factory=dict)
+    system_turns: dict[str, list[ScriptedTurn | CassetteResponse]] = field(default_factory=dict)
+    _system_indices: dict[str, int] = field(default_factory=dict)
 
     @classmethod
     def of(cls, *entries: str | ScriptedTurn | CassetteResponse) -> "Script":
@@ -143,12 +147,29 @@ class Script:
                 built.append(ScriptedTurn(text=str(entry)))
         return cls(turns=built)
 
-    def next_response(self, *, stream: bool, model: str) -> CassetteResponse | None:
-        """Return the next scripted response; the last turn repeats."""
-        if not self.turns:
+    def next_response(self, *, stream: bool, model: str, system_prompt: str = "") -> CassetteResponse | None:
+        """Return a declared provider lane's next response; the last turn repeats.
+
+        Exact system-message fixtures separate background evaluation from agent
+        turns on the same model. No task keywords or production routing change.
+        """
+        if system_prompt in self.system_turns:
+            turns = self.system_turns[system_prompt]
+            indices, lane = self._system_indices, system_prompt
+        elif model in self.model_turns:
+            turns = self.model_turns[model]
+            indices, lane = self._model_indices, model
+        else:
+            turns = self.turns
+            indices, lane = None, ""
+        if not turns:
             return None
-        entry = self.turns[min(self._index, len(self.turns) - 1)]
-        self._index += 1
+        index = indices.get(lane, 0) if indices is not None else self._index
+        entry = turns[min(index, len(turns) - 1)]
+        if indices is not None:
+            indices[lane] = index + 1
+        else:
+            self._index += 1
         if isinstance(entry, CassetteResponse):
             return entry
         return entry.render(stream=stream, model=model)
@@ -371,7 +392,11 @@ class CassetteProxy:
             return response
 
         if self._mode == SEED:
-            response = self._script.next_response(stream=stream, model=model)
+            messages = payload.get("messages") or ()
+            first = messages[0] if messages else {}
+            system_prompt = first.get("content", "") if first.get("role") == "system" else ""
+            response = self._script.next_response(stream=stream, model=model,
+                system_prompt=system_prompt if isinstance(system_prompt, str) else "")
             if response is not None:
                 mismatch = _shape_mismatch(response, stream=stream)
                 if mismatch:

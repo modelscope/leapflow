@@ -35,7 +35,8 @@ INPUT_SCHEMAS = {
                        "horizon_s": {"type": "number", "minimum": 0.000001, "maximum": 86400}},
                       ("observation_summary", "candidates", "horizon_s")),
     "evaluation": obj({"episode_ref": text(128), "outcome_summary": text(), "rubric": text(),
-                       "evidence": array(CANDIDATE)},
+                       "evidence": array(CANDIDATE),
+                       "postcondition": obj({"condition": text(), "subject": text()}, ("condition", "subject"))},
                       ("episode_ref", "outcome_summary", "rubric", "evidence")),
 }
 OUTPUT_SCHEMAS = {
@@ -53,7 +54,7 @@ OUTPUT_SCHEMAS = {
                        "rationale": text(), "model_score": SCORE,
                        "evidence_ids": array(text(128))}, ("assessment", "rationale")),
 }
-REVISIONS = {"decision": "advisory.v2", "prediction": "advisory.v1", "evaluation": "advisory.v1"}
+REVISIONS = {"decision": "advisory.v2", "prediction": "advisory.v1", "evaluation": "advisory.v2"}
 
 
 @dataclass(frozen=True)
@@ -103,6 +104,9 @@ class AdvisoryTaskContract:
 
     def validate_input(self, request: Mapping[str, Any]) -> None:
         eligible_ids(request, self.task)
+        if self.task == "evaluation" and "postcondition" in request:
+            if request["rubric"] != request["postcondition"]["condition"]:
+                raise ValueError("A bound evaluation rubric must address exactly its declared postcondition")
         if "state" in request:
             _bounded_state(request["state"])
 

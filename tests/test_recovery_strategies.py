@@ -413,8 +413,9 @@ class TestStrategyRoutingContract:
              Recoverability.AUTO_RETRY, "jittered_retry"),
             (FailureSource.SYSTEM, "system_network", "network down",
              Recoverability.AUTO_RETRY, "jittered_retry"),
+            # Tool failures are evidence for a changed approach, not blind replay.
             (FailureSource.TOOL, "tool_timeout", "timed out",
-             Recoverability.AUTO_RETRY, "jittered_retry"),
+             Recoverability.AUTO_RETRY, "tool_feedback"),
         ],
     )
     def test_failure_routes_to_expected_strategy(
@@ -451,10 +452,10 @@ class TestStrategyRoutingContract:
         """Repeatable strategies must be safe to re-apply within one turn.
 
         Compression advances through phases, compression_timeout escalates
-        through cooldown tiers, and jittered retry backs off — all three
-        converge. Every other strategy mutates provider/credential/mode
+        through cooldown tiers, jittered retry backs off, and tool feedback
+        never replays an effect. Every other strategy mutates provider/credential/mode
         state and must fire at most once per turn.
         """
         strategies = default_strategies()
         repeatable = {s.key for s in strategies if s.repeatable}
-        assert repeatable == {"context_compress", "compression_timeout", "jittered_retry"}
+        assert repeatable == {"context_compress", "compression_timeout", "jittered_retry", "tool_feedback"}

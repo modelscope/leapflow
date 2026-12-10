@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 
 from leapflow.hardware.audit import HardwareAuditLog
+from leapflow.hardware.context import Channel, ContextProvenance, Envelope, HardwareContext, TransportRef
 from leapflow.hardware.tools import HardwareTools
 from leapflow.hardware.write_governor import WriteFeasibilityResult
 
@@ -28,84 +29,48 @@ from leapflow.hardware.write_governor import WriteFeasibilityResult
 # ── Stubs ───────────────────────────────────────────────────────────────
 
 
-class _FakeChannel:
-    def __init__(
-        self,
-        channel_id: str = "power",
-        is_writable: bool = True,
-        is_readable: bool = True,
-        effect: str = "actuate",
-        quantity: str = "watts",
-        unit: str = "W",
-        envelope: Any = None,
-        privacy: str = "",
-        is_privacy_gated: bool = False,
-        representation: str = "scalar",
-        verification_channel_id: str = "",
-    ) -> None:
-        self.channel_id = channel_id
-        self.is_writable = is_writable
-        self.is_readable = is_readable
-        self.effect = effect
-        self.quantity = quantity
-        self.unit = unit
-        self.privacy = privacy
-        self.is_privacy_gated = is_privacy_gated
-        self.representation = representation
-        self.verification_channel_id = verification_channel_id
-        self.envelope = envelope or _FakeEnvelope()
+def _FakeChannel(
+    channel_id: str = "power",
+    is_writable: bool = True,
+    is_readable: bool = True,
+    effect: str = "actuate",
+    quantity: str = "watts",
+    unit: str = "W",
+    envelope: Envelope | None = None,
+    privacy: str = "",
+    representation: str = "scalar",
+    verification_channel_id: str = "",
+) -> Channel:
+    return Channel(
+        channel_id=channel_id, direction="readwrite" if is_readable and is_writable else
+        "write" if is_writable else "read", effect=effect, quantity=quantity, unit=unit,
+        privacy=privacy, representation=representation,
+        verification_channel_id=verification_channel_id, envelope=envelope or _FakeEnvelope(),
+    )
 
 
-class _FakeEnvelope:
-    def __init__(
-        self,
-        contains_result: bool = True,
-        max_rate: float | None = None,
-        reversible: bool = True,
-        settling_time_s: float = 0.0,
-        tolerance: float = 0.01,
-    ) -> None:
-        self._contains = contains_result
-        self.max_rate = max_rate
-        self.reversible = reversible
-        self.settling_time_s = settling_time_s
-        self.tolerance = tolerance
-        self.requires_interlocks: tuple[str, ...] = ()
-
-    def contains(self, value: Any) -> bool:
-        return self._contains
-
-    def rate_wait_s(self, delta: float = 0.0, elapsed_s: float = 0.0) -> float:
-        return 0.0
-
-    def band_key(self) -> str:
-        return "0-100"
-
-    @property
-    def effective_settling_s(self) -> float:
-        return self.settling_time_s
+def _FakeEnvelope(
+    contains_result: bool = True,
+    max_rate: float | None = None,
+    reversible: bool = True,
+    settling_time_s: float = 0.0,
+    tolerance: float = 0.01,
+) -> Envelope:
+    return Envelope(declared=True, min_value=0., max_value=100. if contains_result else 0.,
+                    max_rate=max_rate, reversible=reversible,
+                    settling_time_s=settling_time_s, tolerance=tolerance)
 
 
-class _FakeContext:
-    def __init__(
-        self,
-        device_id: str = "heater",
-        channels: list[_FakeChannel] | None = None,
-        location: str = "bench-1",
-    ) -> None:
-        self.device_id = device_id
-        self._channels = {c.channel_id: c for c in (channels or [_FakeChannel()])}
-        self.channels = list(self._channels.values())
-        self.writable_channels = [c for c in self.channels if c.is_writable]
-        self.location = location
-        self.transport = SimpleNamespace(kind="simulated")
-        self.provenance = SimpleNamespace(verified_by="tester")
-
-    def channel(self, channel_id: str) -> _FakeChannel | None:
-        return self._channels.get(channel_id)
-
-    def interlock(self, name: str) -> Any:
-        return None
+def _FakeContext(
+    device_id: str = "heater",
+    channels: list[Channel] | None = None,
+    location: str = "bench-1",
+) -> HardwareContext:
+    return HardwareContext(
+        device_id=device_id, location=location,
+        channels=tuple(channels if channels is not None else [_FakeChannel()]),
+        transport=TransportRef(kind="simulated"), provenance=ContextProvenance(verified_by="tester"),
+    )
 
 
 class _FakeTransport:
@@ -132,7 +97,7 @@ class _FakeTransport:
 class _FakeRegistry:
     def __init__(
         self,
-        contexts: list[_FakeContext] | None = None,
+        contexts: list[HardwareContext] | None = None,
         transport: _FakeTransport | None = None,
     ) -> None:
         self._contexts = {c.device_id: c for c in (contexts or [_FakeContext()])}
@@ -147,10 +112,10 @@ class _FakeRegistry:
         self.outcome_recorder = None
         self._commands: dict[str, tuple[float, float]] = {}
 
-    def contexts(self) -> list[_FakeContext]:
+    def contexts(self) -> list[HardwareContext]:
         return list(self._contexts.values())
 
-    def context(self, device_id: str) -> _FakeContext | None:
+    def context(self, device_id: str) -> HardwareContext | None:
         return self._contexts.get(device_id)
 
     async def transport(self, device_id: str) -> _FakeTransport:

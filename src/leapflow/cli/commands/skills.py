@@ -3,15 +3,56 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 from leapflow.cli.helpers import require_initialized
+from leapflow.domain.events import RecordScope
 
 if TYPE_CHECKING:
     from leapflow.cli.context import Context
+    from leapflow.daemon.client import DaemonClient
+
+
+DAEMON_SKILL_ACTIONS = frozenset({"list", "show", "disable", "delete", "review", "approve", "reject", "rollback"})
+
+
+async def cmd_skills_daemon(
+    client: "DaemonClient", action: str, name: str = "", *,
+    revision: Optional[int] = None, include_suggestions: bool = False, session_id: str = "",
+) -> int:
+    """Use the authoritative profile writer and existing skill command projections."""
+    import shlex
+
+    from leapflow.cli.commands.slash_handlers import render_command_payload
+    from leapflow.cli.tui_app import LeapConsole, detect_theme
+
+    command = "skill" if action == "list" else f"skill {action}"
+    arguments = name
+    if action == "rollback":
+        if not name or revision is None or revision < 1:
+            print("Usage: leap skills rollback <name> --revision <revision>")
+            return 1
+        arguments = f"{shlex.quote(name)} {revision}"
+    elif action in {"review", "approve", "reject"}:
+        arguments = shlex.quote(name) if name else ""
+    console = LeapConsole(detect_theme())
+    payload = await client.command_execute(command, arguments, session_id=session_id,
+        workspace_root=str(Path.cwd().resolve()))
+    render_command_payload(console, payload)
+    if not payload.get("ok"):
+        return 1
+    if action == "list" and include_suggestions:
+        pending = await client.command_execute("skill review", session_id=session_id,
+            workspace_root=str(Path.cwd().resolve()))
+        render_command_payload(console, pending)
+        if not pending.get("ok"):
+            return 1
+    return 0
 
 
 async def cmd_skills(
@@ -22,20 +63,24 @@ async def cmd_skills(
     limit: int = 20,
     *,
     include_suggestions: bool = False,
+    revision: Optional[int] = None,
 ) -> int:
     require_initialized(ctx)
+    if action in ("review", "approve", "reject", "rollback"):
+        payload = await asyncio.to_thread(revision_payload, ctx, action, name or "", revision=revision)
+        print(payload.get("message", payload.get("error", "")))
+        return 0 if payload["ok"] else 1
     if action == "list":
-        skills = ctx.registry.list_all()
+        skills = skill_inventory(ctx)
         if not skills:
-            print("No skills registered.")
+            print("No skills available.")
         else:
-            print(f"{'Name':<25} {'Version':<10} {'Confidence':<12} Description")
+            print(f"{'Name':<25} {'Revision':<10} {'Maturity':<12} {'State':<12} Description")
             print("-" * 80)
-            for s in skills:
-                m = s.metadata
-                print(f"{s.name:<25} v{m.version:<9} {m.confidence:<11.0%} {s.description[:40]}")
+            for item in skills:
+                print(f"{item['name']:<25} v{item['version']:<9} {item.get('maturity', {}).get('tier', 'code_backed'):<12} {item.get('curation_state', 'active'):<12} {item['description'][:40]}")
         if include_suggestions and ctx.skill_lib is not None:
-            pending = ctx.skill_lib.query_suggestions(limit=20)
+            pending = ctx.skill_lib.query_suggestions(limit=20, scope=caller_scope(ctx))
             if pending:
                 print()
                 print(f"[ PENDING SUGGESTIONS ({len(pending)}) ]")
@@ -52,6 +97,14 @@ async def cmd_skills(
         if not name:
             print("Usage: leap skills show <name>")
             return 1
+        detail = document_detail(ctx, name)
+        if detail is not None:
+            print(f"Name: {detail['name']}\nRevision: {detail['version']}\nState: {detail['curation_state']}\nReadiness: {detail['readiness']}")
+            print(f"Maturity: {detail['maturity']['tier']} (no approval exemption)")
+            print(detail["content"])
+            if detail.get("revision_history"):
+                print("Revision history: " + json.dumps(detail["revision_history"]))
+            return 0
         skill = ctx.registry.get(name)
         if skill is None:
             print(f"Skill '{name}' not found.")
@@ -84,7 +137,7 @@ async def cmd_skills(
         if not name:
             print("Usage: leap skills disable <name>")
             return 1
-        found = False
+        found = archive_document(ctx, name, reason="user disabled")
         if ctx.skill_lib and ctx.skill_lib.deactivate_parameterized(name):
             found = True
         if ctx.registry.unregister(name):
@@ -96,7 +149,7 @@ async def cmd_skills(
         if not name:
             print("Usage: leap skills delete <name>")
             return 1
-        found = False
+        found = archive_document(ctx, name, reason="user deleted; document retained for recovery")
         if ctx.skill_lib:
             stored = ctx.skill_lib.load_skill_by_title(name)
             if stored:
@@ -169,6 +222,120 @@ async def cmd_skills(
 
     print(f"Unknown skills action: {action}")
     return 1
+
+
+def skill_inventory(ctx: "Context") -> list[dict]:
+    """One document/code inventory for terminal and daemon command adapters."""
+    from dataclasses import asdict
+
+    index = getattr(ctx, "skill_index", None)
+    items = {e.name: {**asdict(e), "version": e.revision,
+             "readiness": e.readiness_error or ("dependencies_declared" if e.dependencies_assessed else "unassessed")}
+             for e in index.get_entries(include_archived=True)} if index else {}
+    for name, item in items.items():
+        detail = document_detail(ctx, name)
+        if detail is not None:
+            item["maturity"] = detail["maturity"]
+    if ctx.registry:
+        for skill in ctx.registry.list_all():
+            items.setdefault(skill.name, {"name": skill.name, "description": skill.description,
+                "version": skill.metadata.version, "confidence": skill.metadata.confidence,
+                "curation_state": "active", "readiness": "code_backed"})
+    return list(items.values())
+
+
+def document_detail(ctx: "Context", name: str) -> Optional[dict]:
+    """Show an artifact even when unavailable or disabled; never activate it."""
+    index = getattr(ctx, "skill_index", None)
+    entry = index.get_entry(name) if index else None
+    if entry is None:
+        return None
+    from dataclasses import asdict
+
+    from leapflow.learning.skill_outcome import document_evidence_status
+
+    content = (Path(entry.skill_dir) / "SKILL.md").read_text(encoding="utf-8")
+    library = getattr(ctx, "skill_lib", None)
+    revisions = getattr(getattr(ctx, "doc_store", None), "revisions", None)
+    return {**asdict(entry), "version": entry.revision,
+            "readiness": entry.readiness_error or ("dependencies_declared" if entry.dependencies_assessed else "unassessed"),
+            "content": content, "triggers": [],
+            "maturity": document_evidence_status(library, entry.skill_id, hashlib.sha256(content.encode()).hexdigest()),
+            "revision_history": revisions.history(entry.skill_id) if revisions else []}
+
+
+def caller_scope(ctx: "Context", *, session_id: str | None = None, workspace_root: str | None = None) -> RecordScope:
+    """Resolve caller identity, never a daemon's most recently active engine."""
+    from leapflow.layout import workspace_id_for_path
+    from leapflow.tools.execution_context import current_tool_context
+
+    tool = current_tool_context()
+    settings = getattr(ctx, "settings", None)
+    profile = str(getattr(settings, "profile", "") or "")
+    root = workspace_root if workspace_root is not None else (
+        str(tool.workspace_root) if tool else str(getattr(settings, "workspace_root", "") or ""))
+    session = session_id if session_id is not None else (tool.session_id if tool else str(getattr(ctx, "session_id", "") or ""))
+    return RecordScope(profile, workspace_id_for_path(Path(root)) if root else "", session)
+
+
+def revision_payload(ctx: "Context", action: str, name: str = "", *, revision: Optional[int] = None,
+                     scope: RecordScope | None = None) -> dict:
+    """One explicit review/accept/reject/rollback path for CLI and both TUI modes."""
+    library = getattr(ctx, "skill_lib", None)
+    documents = getattr(ctx, "doc_store", None)
+    if library is None:
+        return {"ok": False, "error": "Persistent skill suggestions are unavailable"}
+    scope = scope if scope is not None else caller_scope(ctx)
+    try:
+        if action == "review":
+            selected = [library.load_suggestion(name, scope=scope)] if name else library.load_pending_suggestions(scope=scope)
+            selected = [item for item in selected if item is not None]
+            # Review the actual portable change and diagnosis without disclosing
+            # private media locators, subject bindings, or receipt internals.
+            lines = [f"{item.suggestion_id}: {item.existing_skill_title} [{item.status}]\n"
+                     f"  Proposed changes: {json.dumps({key: value for key, value in item.proposed_changes.items() if key not in ('runtime_evidence', 'media_evidence', 'document_revision')}, ensure_ascii=False)}"
+                     for item in selected]
+            return {"ok": True, "message": "\n".join(lines) or "No pending skill suggestions.",
+                    "suggestion_ids": [item.suggestion_id for item in selected]}
+        if action == "rollback":
+            if not name or revision is None or revision < 1:
+                raise ValueError("Usage: /skill rollback <name> <revision>; CLI: leap skills rollback <name> --revision <revision>")
+            service = getattr(documents, "revisions", None)
+            if service is None:
+                raise ValueError("Immutable revision storage is unavailable; document was not changed")
+            merged = service.rollback(name, revision)
+        else:
+            suggestion = library.load_suggestion(name, scope=scope)
+            if suggestion is None:
+                raise ValueError("Select a suggestion ID from /skill review in the originating caller's session")
+            if action == "reject":
+                if suggestion.status != "pending":
+                    raise ValueError("Only pending suggestions can be rejected")
+                library.resolve_suggestion(name, "rejected", scope=scope)
+                return {"ok": True, "message": f"Rejected suggestion {name}; document unchanged."}
+            if action != "approve":
+                raise ValueError("Unknown revision action")
+            from leapflow.learning.active_learning import SkillMerger
+
+            merged = SkillMerger(doc_store=documents, registry=getattr(ctx, "registry", None)).apply(suggestion, library)
+        return {"ok": True, "message": f"Skill '{merged.title}' now uses revision {merged.version}; approvals still apply.",
+                "revision": merged.version, "skill_id": merged.skill_id}
+    except (OSError, ValueError, KeyError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def archive_document(ctx: "Context", name: str, *, reason: str) -> bool:
+    """Persist disablement in the existing curation table, not editable skill prose."""
+    index = getattr(ctx, "skill_index", None)
+    entry = index.get_entry(name) if index else None
+    if entry is None:
+        return False
+    curator = getattr(ctx, "skill_curator", None)
+    if curator is None:
+        raise RuntimeError("Persistent skill curation is unavailable; document was not disabled.")
+    curator.record_activity(entry.name)
+    curator.archive(entry.name, reason)
+    return True
 
 
 def _export_skill(ctx: "Context", name: str, output_path: Optional[str]) -> int:
@@ -252,7 +419,11 @@ def _import_skill(ctx: "Context", file_path: str) -> int:
         if not doc.name:
             print("Failed to parse SKILL.md: missing skill name.")
             return 1
-        ctx.doc_store.save(doc)
+        try:
+            ctx.doc_store.save(doc, overwrite=False)
+        except (OSError, ValueError) as exc:
+            print(f"Skill import refused: {exc}")
+            return 1
         print(f"Skill '{doc.name}' imported from SKILL.md.")
         return 0
 

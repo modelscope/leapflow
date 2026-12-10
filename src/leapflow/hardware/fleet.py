@@ -189,7 +189,8 @@ class FleetTopology:
 
 
 async def fetch_node_declarations(
-    endpoint: str, *, token: str = ""
+    endpoint: str, *, token: str = "",
+    declarations_out: dict[str, HardwareContext] | None = None,
 ) -> tuple[str, tuple[HardwareContext, ...], str]:
     """Fetch a node's identity and raw device declarations over LHP.
 
@@ -228,18 +229,37 @@ async def fetch_node_declarations(
 
     contexts: list[HardwareContext] = []
     raw_devices = devices.get("devices", ())
-    if isinstance(raw_devices, (list, tuple)):
-        for payload in raw_devices:
-            if not isinstance(payload, Mapping):
-                continue
-            try:
-                contexts.append(HardwareContext.from_mapping(dict(payload)))
-            except (KeyError, TypeError, ValueError) as exc:
-                raise FleetError(
-                    f"node at {endpoint!r} declaration is unreadable: {exc}",
-                    failure_code="fleet_bad_declaration",
-                ) from exc
+    if not isinstance(raw_devices, (list, tuple)):
+        raise FleetError("node devices must be a list", failure_code="fleet_malformed_list")
+    exported: set[str] = set()
+    for payload in raw_devices:
+        if not isinstance(payload, Mapping):
+            raise FleetError("node declaration must be a mapping", failure_code="fleet_bad_declaration")
+        try:
+            context = HardwareContext.from_mapping(dict(payload))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise FleetError("node declaration is unreadable", failure_code="fleet_bad_declaration") from exc
+        if context.device_id in exported:
+            raise FleetError("duplicate exported declaration", failure_code="fleet_bad_declaration")
+        contexts.append(context)
+        exported.add(context.device_id)
 
+    canonical = devices.get("declarations", ())
+    if not isinstance(canonical, (list, tuple)):
+        raise FleetError("node canonical declarations must be a list", failure_code="fleet_bad_declaration")
+    parsed: dict[str, HardwareContext] = {}
+    for payload in canonical:
+        if not isinstance(payload, Mapping):
+            raise FleetError("node canonical declaration must be a mapping", failure_code="fleet_bad_declaration")
+        try:
+            raw = HardwareContext.from_mapping(dict(payload))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise FleetError("node canonical declaration is unreadable", failure_code="fleet_bad_declaration") from exc
+        if raw.device_id in parsed or raw.device_id not in exported:
+            raise FleetError("duplicate or unexported canonical declaration", failure_code="fleet_bad_declaration")
+        parsed[raw.device_id] = raw
+    if declarations_out is not None:
+        declarations_out.update(parsed)
     reported = str(hello.get("node_id") or "")
     return reported, tuple(contexts), str(hello.get("declarations") or "")
 
@@ -350,8 +370,9 @@ class FleetManager:
                 failure_code="fleet_no_endpoint",
             )
 
+        canonical: dict[str, HardwareContext] = {}
         reported, remote_contexts, declarations = await fetch_node_declarations(
-            node.endpoint, token=node.token
+            node.endpoint, token=node.token, declarations_out=canonical
         )
         if reported and reported != node.node_id:
             # Identity mismatch is never resolved automatically: adopting the
@@ -364,13 +385,14 @@ class FleetManager:
         prefix = f"{node.node_id}__"
         local_contexts = tuple(
             replace(
-                self._adjust_remote_provenance(remote, node.node_id),
+                self._adjust_remote_provenance(remote, node.node_id, canonical.get(remote.device_id)),
                 device_id=node.host_device_id(remote.device_id),
                 transport=self._transport_ref(node, remote.device_id),
             )
             for remote in remote_contexts
         )
-        self._registry.register_external_contexts(node.node_id, local_contexts)
+        self._registry.register_external_contexts(node.node_id, local_contexts,
+            declarations={node.host_device_id(did): raw for did, raw in canonical.items()})
 
         report = await self._registry.reconcile()
         admitted_local = tuple(
@@ -916,7 +938,7 @@ class FleetManager:
             },
         )
 
-    def _adjust_remote_provenance(self, context: Any, node_id: str) -> Any:
+    def _adjust_remote_provenance(self, context: Any, node_id: str, canonical: Any = None) -> Any:
         """Strip self-reported verified status from remote contexts (P2-J).
 
         A node cannot be trusted to assert its own verification: a machine that
@@ -934,9 +956,9 @@ class FleetManager:
         if provenance is None or not getattr(provenance, "is_verified", False):
             return context
         host_device_id = f"{node_id}__{context.device_id}"
-        verifier, verified_at = verification_stamp(
-            self._verified_path(), host_device_id, context
-        )
+        verifier, verified_at = (verification_stamp(
+            self._verified_path(), host_device_id, canonical
+        ) if canonical is not None else ("", 0.0))
         if verifier:
             return replace(
                 context,

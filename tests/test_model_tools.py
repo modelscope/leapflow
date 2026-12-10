@@ -15,6 +15,7 @@ from leapflow.cache.manager import CacheManager
 from leapflow.config import load_config
 from leapflow.layout import workspace_id_for_path
 from leapflow.llm.provider_registry import LLMProviderRegistry
+from leapflow.llm.services.codec import validate_schema
 from leapflow.llm.services.config import parse_services
 from leapflow.llm.services.http_client import BoundedTransport
 from leapflow.llm.services.runtime import ModelServiceRuntime
@@ -41,7 +42,119 @@ class Human:
         return ApprovalDecision.ALLOW_ONCE if self.allow else ApprovalDecision.DENY
 
 
-def compose(payload, *, task="decision", transport_error=None, **changes):
+@pytest.mark.asyncio
+async def test_active_budget_excludes_real_human_wait_but_not_other_callers():
+    from leapflow.llm.services.protocol import ActiveCallBudget
+    from leapflow.security.actions import ActionDescriptor
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class WaitingHuman(Human):
+        async def request_approval(self, request):
+            entered.set()
+            await release.wait()
+            return await super().request_approval(request)
+
+    human = WaitingHuman()
+    gate = ApprovalOrchestrator(human)
+    budget = ActiveCallBudget(.1)
+    waiting = asyncio.create_task(budget.run(gate.evaluate(ActionDescriptor.shell("python << 'EOF'\nprint('budgeted')\nEOF"))))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        other = ActiveCallBudget(.02)
+        with pytest.raises(TimeoutError):
+            await other.run(asyncio.sleep(1))
+        await asyncio.sleep(.12)
+        assert not waiting.done()
+        release.set()
+        assert (await waiting).approved
+        assert budget.remaining > .02 and other.remaining <= 0
+        assert len(human.requests) == 1
+    finally:
+        release.set()
+        await asyncio.gather(waiting, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_active_budget_nested_waits_do_not_double_credit_and_work_times_out():
+    from leapflow.llm.services.protocol import ActiveCallBudget, exclude_approval_wait
+
+    outer, inner = ActiveCallBudget(.1), ActiveCallBudget(.1)
+
+    async def nested():
+        with exclude_approval_wait():
+            await asyncio.sleep(.03)
+            with exclude_approval_wait():
+                await asyncio.sleep(.03)
+        await asyncio.sleep(.01)
+
+    await outer.run(inner.run(nested()))
+    assert .04 < outer.remaining < .1 and .04 < inner.remaining < .1
+    with pytest.raises(TimeoutError):
+        await outer.run(asyncio.sleep(1))
+    assert outer.remaining <= 0
+
+
+@pytest.mark.asyncio
+async def test_active_budget_cancellation_during_real_approval_still_propagates():
+    from leapflow.llm.services.protocol import ActiveCallBudget
+    from leapflow.security.actions import ActionDescriptor
+
+    entered = asyncio.Event()
+
+    class WaitingHuman(Human):
+        async def request_approval(self, request):
+            entered.set()
+            await asyncio.Event().wait()
+
+    budget = ActiveCallBudget(.1)
+    task = asyncio.create_task(budget.run(ApprovalOrchestrator(WaitingHuman()).evaluate(
+        ActionDescriptor.shell("python << 'EOF'\nprint('budgeted')\nEOF"))))
+    await asyncio.wait_for(entered.wait(), 1)
+    await asyncio.sleep(.12)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert budget.remaining > 0
+    # The cancelled context must not suspend a subsequent unrelated deadline.
+    with pytest.raises(TimeoutError):
+        await ActiveCallBudget(.01).run(asyncio.sleep(1))
+
+
+@pytest.mark.asyncio
+async def test_background_approval_inherited_context_cannot_suspend_parent_work_deadline():
+    from leapflow.llm.services.protocol import ActiveCallBudget, exclude_approval_wait
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    tasks = []
+
+    async def background():
+        with exclude_approval_wait():
+            entered.set()
+            await release.wait()
+
+    async def foreground():
+        tasks.append(asyncio.create_task(background()))
+        await entered.wait()
+        await asyncio.sleep(1)
+
+    try:
+        with pytest.raises(TimeoutError):
+            await ActiveCallBudget(.03).run(foreground())
+        assert not tasks[0].done()
+    finally:
+        release.set()
+        # The inherited timer has exited; cleanup must not reschedule it.
+        await asyncio.gather(*tasks)
+
+
+def repair_text(wire):
+    """The note that follows the unchanged request on a repair pass."""
+    parts = wire["messages"][-1]["content"]
+    return parts[-1]["text"] if len(parts) > 1 else ""
+
+
+def compose(payload, *, task="decision", transport_error=None, contents=None, **changes):
     providers = LLMProviderRegistry()
     providers.discover_builtin()
     requests = []
@@ -50,7 +163,11 @@ def compose(payload, *, task="decision", transport_error=None, **changes):
         requests.append(json.loads(request.content))
         if transport_error is not None:
             raise transport_error
-        return httpx.Response(200, json=recorded_response(payload))
+        answer = payload if contents is None else next(contents)
+        body = recorded_response(answer)
+        if isinstance(answer, str):  # raw model text, e.g. broken JSON
+            body["choices"][0]["message"]["content"] = answer
+        return httpx.Response(200, json=body)
 
     owner = ModelServiceRuntime(providers, parse_services({"specialist": declaration(task=task, **changes)}),
         client_factory=lambda spec: httpx.AsyncClient(transport=BoundedTransport(spec, httpx.MockTransport(respond))))
@@ -251,8 +368,124 @@ async def test_denial_and_unknown_id_never_execute(tmp_path):
         result = await registry.tool_handlers["model_query"]("specialist", {
             "goal": "choose", "candidates": [{"id": "a", "description": "eligible"}]})
         assert result["failure_code"] == "model_invalid_output"
-        assert len(requests) == 1
+        # A refused answer gets exactly one repair pass that is told why, after an unchanged request.
+        assert len(requests) == 2
+        assert repair_text(requests[1]) == (
+            "Your previous result was refused by the task contract: "
+            "ValueError: decision contains an unknown or duplicate eligible identifier\n"
+            "Return the complete corrected result as one JSON object that satisfies the schema and this reason.\n"
+            "Refused result, to repair where the reason applies and keep elsewhere:\n"
+            '{"rationale":"invalid","selected_id":"unknown"}')
+        assert requests[1]["messages"][0]["content"][0] == requests[0]["messages"][0]["content"][0]
+        assert "_result_feedback" not in json.dumps(requests[1])
         assert not owner._handles
+    finally:
+        reset_tool_context(token)
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_repair_that_returns_broken_json_earns_one_more_pass(tmp_path):
+    # Refused -> broken JSON -> valid: the syntax failure carries no content verdict, so the
+    # model is asked once more and told both earlier reasons.
+    owner, registry, _, _, requests = compose(None, contents=iter([
+        {"selected_id": "unknown", "rationale": "invalid"}, '{"selected_id": "a",',
+        {"selected_id": "a", "rationale": "eligible"}]))
+    gate = ApprovalOrchestrator(Human())
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path), session_id="s", orchestrator=gate))
+    try:
+        result = await registry.tool_handlers["model_query"]("specialist", {
+            "goal": "choose", "candidates": [{"id": "a", "description": "eligible"}]})
+        assert result.get("ok", True) and "failure_code" not in result and len(requests) == 3, result
+        last = repair_text(requests[2])
+        assert last.startswith("Your previous result was refused by the task contract: "
+                             "ValueError: decision contains an unknown or duplicate eligible identifier | ")
+        assert "JSONDecodeError" in last and "Refused result" not in last, last
+    finally:
+        reset_tool_context(token)
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_schema_refusal_hands_back_the_refused_result_to_be_edited(tmp_path):
+    # An extra field is a slip to undo, not a reason to regenerate the whole answer.
+    owner, registry, _, _, requests = compose(None, contents=iter([
+        {"selected_id": "a", "rationale": "eligible", "invented": 1},
+        {"selected_id": "a", "rationale": "eligible"}]))
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path), session_id="s",
+                                                               orchestrator=ApprovalOrchestrator(Human())))
+    try:
+        result = await registry.tool_handlers["model_query"]("specialist", {
+            "goal": "choose", "candidates": [{"id": "a", "description": "eligible"}]})
+        assert result.get("ok", True) and "failure_code" not in result and len(requests) == 2, result
+        note = repair_text(requests[1])
+        assert "unexpected fields: invented" in note, note
+        assert note.endswith('Refused result, to repair where the reason applies and keep elsewhere:\n'
+                            '{"invented":1,"rationale":"eligible","selected_id":"a"}'), note
+    finally:
+        reset_tool_context(token)
+        await owner.aclose()
+
+
+def test_schema_refusal_names_the_fields_the_model_added():
+    # A repair can only drop what it is told it added.
+    schema = {"type": "object", "properties": {"input_kind": {"type": "string"}}, "additionalProperties": False}
+    with pytest.raises(ValueError, match="task_intent\\[0\\].*unexpected fields: source_end, source_start"):
+        validate_schema({"task_intent": [{"input_kind": "task", "source_start": 1, "source_end": 2}]},
+                      {"type": "object", "properties": {"task_intent": {"type": "array", "items": schema}}})
+    validate_schema({"input_kind": "task", "advised": True}, schema | {"additionalProperties": True})
+
+
+@pytest.mark.asyncio
+async def test_second_semantic_refusal_stands(tmp_path):
+    owner, registry, _, _, requests = compose(None, contents=iter([
+        {"selected_id": "unknown", "rationale": "invalid"}, {"selected_id": "unknown", "rationale": "again"}]))
+    gate = ApprovalOrchestrator(Human())
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path), session_id="s", orchestrator=gate))
+    try:
+        result = await registry.tool_handlers["model_query"]("specialist", {
+            "goal": "choose", "candidates": [{"id": "a", "description": "eligible"}]})
+        assert result["failure_code"] == "model_invalid_output" and len(requests) == 2
+    finally:
+        reset_tool_context(token)
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_repair_that_trips_a_different_rule_keeps_repairing_within_the_cap(tmp_path):
+    # Refused -> broken JSON -> refused for a new reason -> valid: each answer made progress, so the
+    # model is asked again; the feedback carries every reason seen so far.
+    owner, registry, _, _, requests = compose(None, contents=iter([
+        {"selected_id": "unknown", "rationale": "invalid"}, '{"selected_id": "a",',
+        {"selected_id": "a", "rationale": "eligible", "invented": 1},
+        {"selected_id": "a", "rationale": "eligible"}]))
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path), session_id="s",
+                                                               orchestrator=ApprovalOrchestrator(Human())))
+    try:
+        result = await registry.tool_handlers["model_query"]("specialist", {
+            "goal": "choose", "candidates": [{"id": "a", "description": "eligible"}]})
+        assert result.get("ok", True) and "failure_code" not in result and len(requests) == 4, result
+        last = repair_text(requests[3])
+        assert "unknown or duplicate eligible identifier | " in last and "unexpected fields: invented" in last, last
+    finally:
+        reset_tool_context(token)
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_repair_passes_are_capped_even_when_each_reason_is_new(tmp_path):
+    # Four different reasons (unknown id, syntax, extra field, syntax again): the cap stops the
+    # loop even though no reason ever repeated.
+    owner, registry, _, _, requests = compose(None, contents=iter([
+        {"selected_id": "unknown", "rationale": "r"}, '{"selected_id":',
+        {"selected_id": "a", "rationale": "r", "invented": 1}, '[1,',
+        {"selected_id": "a", "rationale": "eligible"}]))
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path), session_id="s",
+                                                               orchestrator=ApprovalOrchestrator(Human())))
+    try:
+        result = await registry.tool_handlers["model_query"]("specialist", {
+            "goal": "choose", "candidates": [{"id": "a", "description": "eligible"}]})
+        assert result["failure_code"] == "model_invalid_output" and len(requests) == 4, requests
     finally:
         reset_tool_context(token)
         await owner.aclose()
@@ -316,18 +549,23 @@ async def test_fixture_invalid_assertions_never_reach_endpoint(tmp_path, expecte
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope,allow,code", [
-    ("recorded", True, "model_privacy_unknown"), ("synthetic", False, "permission_denied"),
+    # An undeclared locality is disclosed in the consent; the user's answer decides.
+    ("recorded", True, None), ("recorded", False, "permission_denied"), ("synthetic", False, "permission_denied"),
 ])
 async def test_fixture_privacy_and_denial_are_terminal(tmp_path, scope, allow, code):
     owner, _, _, _, requests = compose({"selected_id": "a", "rationale": "eligible"})
-    gate = ApprovalOrchestrator(Human(allow=allow))
+    human = Human(allow=allow)
+    gate = ApprovalOrchestrator(human)
     token = set_tool_context(ToolExecutionContext.from_strings(
         workspace_root=str(tmp_path), session_id="s", orchestrator=gate))
     try:
         result = await check_fixture(owner, "specialist", fixture(tmp_path / "case.json", scope=scope))
-        assert result["failure_code"] == code, result
-        assert not requests and not owner._handles
-        if not allow:
+        assert result["ok"] is (code is None), result
+        assert bool(requests) is (code is None) and not owner._handles
+        if code is None:
+            assert "locality undeclared" in human.requests[-1].display["summary"]
+        else:
+            assert result["failure_code"] == code
             assert "User denied" in result["error"]
     finally:
         reset_tool_context(token)
@@ -459,7 +697,7 @@ async def test_fixture_failures_identify_validation_stage(tmp_path, payload, cod
         path = fixture(tmp_path / "case.json", expected={"properties": {"selected_id": {"enum": ["b"]}}})
         result = await check_fixture(owner, "specialist", path)
         assert result["failure_code"] == code and result["failed_stage"] == stage, result
-        assert len(requests) == 1 and not owner._handles
+        assert len(requests) == (2 if stage == "task_result_schema" else 1) and not owner._handles
     finally:
         reset_tool_context(token)
         await owner.aclose()
@@ -496,6 +734,39 @@ def session_artifact(cache, workspace, session, name, content, *, expires_at=Non
     return cache.register(path=path, scope="session", category="model", source="fixture",
         workspace_id=workspace_id, session_id=session, content_hash=hashlib.sha256(content).hexdigest(),
         expires_at=expires_at if expires_at is not None else time.time() + 120, sensitive=True, syncable=False)
+
+
+@pytest.mark.asyncio
+async def test_model_media_preserves_declared_order_beyond_ten_frames(tmp_path, monkeypatch):
+    monkeypatch.setenv("LEAPFLOW_DATA_DIR", str(tmp_path / "data"))
+    settings = load_config()
+    cache = CacheManager(settings.profile_layout.cache, profile_id=settings.profile)
+    labels = [f"frame_{index}" for index in range(12)]
+    contents = [b"\xff\xd8\xff" + bytes([index]) for index in range(12)]
+    artifacts = {label: session_artifact(cache, tmp_path, "ordered", label + ".jpg", content).entry_id
+                 for label, content in zip(labels, contents)}
+    owner, registry, _, _, requests = compose(
+        {"selected_id": "a", "rationale": "eligible"}, processing_location="local", media={"max_images": 16})
+    gate = ApprovalOrchestrator(Human())
+    registry.bind_runtime(settings=settings, model_approval_gate=gate)
+    token = set_tool_context(ToolExecutionContext.from_strings(
+        workspace_root=str(tmp_path), session_id="ordered", orchestrator=gate))
+    try:
+        result = await registry.tool_handlers["model_query"]("specialist", {
+            "goal": "choose", "candidates": [{"id": "a", "description": "eligible"}]}, artifacts)
+        assert result["ok"], result
+        blocks = requests[0]["messages"][-1]["content"]
+        assert json.loads(blocks[0]["text"])["artifact_order"] == labels
+        assert len(blocks) == 2 * len(labels) + 1
+        assert [json.loads(block["text"].removeprefix("Next media artifact (data): "))["label"]
+                for block in blocks[1::2]] == labels
+        assert [base64.b64decode(block["image_url"]["url"].split(",", 1)[1])
+                for block in blocks[2::2]] == contents
+        assert result["provenance"]["media"]["labels"] == labels
+        assert [item["label"] for item in result["provenance"]["evidence"]] == labels
+    finally:
+        reset_tool_context(token)
+        await owner.aclose()
 
 
 @pytest.mark.asyncio
@@ -676,7 +947,7 @@ async def test_query_phase_timing_retains_failed_and_cancelled_consultations(tmp
             assert not requests and "network_inference_ms" not in timing
             assert "encoding_ms" not in timing and "validation_ms" not in timing
         else:
-            assert len(requests) == 1
+            assert len(requests) == (2 if mode == "invalid" else 1)
             assert timing["network_inference_ms"] == sum(item.elapsed_ms for item in capture.attempts)
             assert ("validation_ms" in timing) is (mode != "timeout")
         if mode != "cancel":
@@ -829,6 +1100,7 @@ def unified_model_engine(tmp_path, monkeypatch, registry, llm):
     from leapflow.platform.event_bus import EventBus
     from leapflow.platform.mock import MockBridge
     from leapflow.skills.injector import SkillInjector
+    from leapflow.learning.document import SkillDocument, SkillDocRenderer
     from leapflow.storage.conversation_store import DuckDBConversationStore
 
     # Consultation scripts test advisory governance, independently of schema discovery.
@@ -842,6 +1114,18 @@ def unified_model_engine(tmp_path, monkeypatch, registry, llm):
     engine = AgentEngine(settings, rpc, llm, wm, memory, imm,
                          build_default_registry(rpc, llm, wm, memory), _FixedClassifier("complex"))
     engine._current_session_id = "own"
+    # This isolated registry intentionally has no file/shell tools required by the
+    # bundled data-analysis procedure. Author a real consultation-only document
+    # instead of bypassing dependency readiness on that unrelated builtin.
+    document = SkillDocument(name="data-analysis", description="Read-only comparison of supplied alternatives",
+        allowed_tools="model_describe model_query model_query_batch",
+        instructions=["Inspect supplied evidence and compare the declared alternatives.",
+                      "Optional specialist advice is not physical authority; decide independently."],
+        metadata={"leapflow": {"source": "user", "requires_tools": list(registry.tool_handlers),
+                               "dependencies_assessed": True}})
+    directory = settings.profile_layout.skills_dir / "data_analysis"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "SKILL.md").write_text(SkillDocRenderer().render(document), encoding="utf-8")
     engine._skill_injector = SkillInjector(settings.profile_layout.skills_dir)
     store = DuckDBConversationStore(tmp_path / "transcript.duckdb")
     engine.set_conversation_store(store)
@@ -898,7 +1182,7 @@ async def test_unified_skill_delegate_optional_consultation(tmp_path, monkeypatc
         if behavior == "decline":
             assert not queries and not requests and not human.requests
         else:
-            assert len(queries) == 1 and len(requests) == 1
+            assert len(queries) == 1 and len(requests) == (2 if behavior == "invalid" else 1)
             query = queries[0]
             assert "consultation" in query, query
             assert query["consultation"]["scope"]["session_id"] == sid
@@ -911,7 +1195,9 @@ async def test_unified_skill_delegate_optional_consultation(tmp_path, monkeypatc
             assert len(llm.calls) == 4  # failure returns to the same primary loop
         usage = parent_usage.combined_usage()
         assert usage["primary"]["calls"] == len(llm.calls)
-        assert usage["specialist"]["calls"] == len(requests)
+        # A repair pass is a second provider attempt of the same logical call.
+        assert usage["specialist"]["calls"] == (0 if behavior == "decline" else 1)
+        assert usage["specialist"]["attempts"] == len(requests)
         assert len(parent_usage.inference_records()) == len(llm.calls) + len(requests)
         assert not any(row.tool_name == "hw_skill_run" for row in rows)
         if route == "delegate":

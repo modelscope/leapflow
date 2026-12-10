@@ -72,7 +72,9 @@ _NO_REPLAY = "The arm may have moved: never repeat this plan; a retry is a new p
 
 _NEXT_STEPS: dict[str, str] = {
     FAILURE_CALIBRATION_MISSING: (
-        "A frame this skill needs does not hold. hw_skill_list names, for each unavailable "
+        "A frame this skill needs does not hold; this is not a whole-task readiness verdict. "
+        "Compare available task-equivalent skills, each with its own frame requirements. "
+        "If this skill is needed, hw_skill_list names, for each unavailable "
         "skill, the shortest way to restore it (next; motion=false steps move nothing) -- "
         "often vouching for or installing an existing measurement rather than recalibrating. "
         "Offer a complete step for preview/approval; collect needs_args before previewing it. "
@@ -86,8 +88,10 @@ _NEXT_STEPS: dict[str, str] = {
         "reference with guessed literal coordinates."
     ),
     FAILURE_MODEL_UNAVAILABLE: (
-        "The node's perception model did not answer. Ask the user to check that the model "
-        "server on the node is running, then plan again."
+        "The selected skill's model did not answer; other perception routes may still be usable. "
+        "Compare live declared alternatives in hw_skill_list that preserve the task's outcomes. "
+        "If this model is needed, ask the user to check its server, then plan again. "
+        "Never replace missing observations with invented geometry."
     ),
     FAILURE_UNREACHABLE: (
         "Rewrite every step in result.problems, not just result.step. "
@@ -132,12 +136,15 @@ _NEXT_STEPS: dict[str, str] = {
         "Unsettled model transactions require owner reconciliation, not a halt."
     ),
     FAILURE_SKILL_UNAVAILABLE: (
-        "A requirement is unmet (the error names it). When result.readiness.next_steps is "
-        "present, offer its first actionable step for preview and ordinary approval "
-        "(motion=false moves nothing). For actionable=false, collect needs_args first; "
-        "never execute an incomplete step as written. Missing grasp evidence can be inspected "
-        "with grasp.evidence without recalibration. Otherwise satisfy the named requirement "
-        "or use a skill hw_skill_list shows as available."
+        "A requirement of the selected skill is unmet (the error names it), not a whole-task "
+        "readiness verdict. Compare live declared, task-equivalent alternatives in hw_skill_list; "
+        "each still needs its own prerequisites, native planning and ordinary approval. "
+        "Do not substitute an alternative for denied consent or required measured verification. "
+        "If this skill is needed and result.readiness.next_steps is present, offer its first "
+        "actionable step for preview and ordinary approval (motion=false moves nothing). "
+        "For actionable=false, collect needs_args first; never execute an incomplete step. "
+        "Missing grasp evidence can be inspected with grasp.evidence without recalibration; "
+        "inspection metadata does not prove a grasp or lift."
     ),
     FAILURE_INVALID_ARGS: (
         "Nothing ran. The skill refused its args: the error names each argument it refused "
@@ -280,6 +287,10 @@ def workcell_view(
         card = {key: entry.get(key) for key in ("skill_id", "version", "effect", "card", "consent", "evidence_media")}
         if skill:
             card["args_schema"] = entry.get("args_schema")
+            for key in ("requires", "provides", "provides_when", "leased",
+                        "motion_allowed", "region", "bounded_planning", "prerequisite_bindings"):
+                if key in entry:
+                    card[key] = entry[key]
         else:
             card["args"] = args_signature(as_mapping(entry.get("args_schema")))
         if entry.get("batch_planning"):
@@ -305,8 +316,15 @@ def workcell_view(
         "calibration": cell.get("calibration"),
         "calibration_stale": cell.get("calibration_stale") or {},
         "calibration_status": frame_status_view(as_mapping(cell.get("calibration_status"))),
+        "availability_scope": (
+            "Per skill and its declared prerequisites, not whole-task readiness. Compare "
+            "task-equivalent alternatives; available skills still need argument-specific native "
+            "admission and ordinary consent. Availability does not prove measured task success."
+        ),
         "skills": skills,
     }
+    if skill and "declarations" in cell:
+        view["declarations"] = cell["declarations"]
     if cell.get("advisories"):
         # Declared tuning that works but will hinder the caller (e.g. ids expiring mid-task).
         view["advisories"] = list(cell["advisories"])

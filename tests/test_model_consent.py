@@ -145,16 +145,9 @@ async def test_once_and_session_keep_narrow_meanings(settings, tmp_path, choice,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("changes", [
-    {"model": "changed"}, {"base_url": "http://localhost:8081/v1"},
     {"processing_location": "remote"}, {"allow_remote": True},
-    {"auth": {"mode": "secret", "ref": "secret://profile/models/new"}},
-    {"request_options": {"temperature": 0.1}}, {"limits": {"max_inflight": 2}},
-    {"prompt_template": "private-template-content"},
-    {"identity": {"mode": "server_reported"},
-     "model_info": {"name": "new", "version": "v1", "checksum": "digest", "task": "decision"},
-     "deployment": {"engine_version": "v1", "adapter_digest": "adapter", "qualification_ref": "fixture"}},
 ])
-async def test_all_declaration_changes_get_new_consent(settings, changes):
+async def test_destination_or_scope_changes_get_new_consent(settings, changes):
     human = ChoosingHuman()
     gate = persistent_gate(settings, human)
     original = declaration(processing_location="local")
@@ -170,13 +163,36 @@ async def test_all_declaration_changes_get_new_consent(settings, changes):
 
 
 @pytest.mark.asyncio
-async def test_dns_destination_change_same_category_reprompts_and_wait_change_refuses(settings, monkeypatch):
+@pytest.mark.parametrize("changes", [
+    {"model": "changed"},
+    {"auth": {"mode": "secret", "ref": "secret://profile/models/new"}},
+    {"request_options": {"temperature": 0.1}}, {"limits": {"max_inflight": 2}},
+    {"prompt_template": "private-template-content"},
+    {"identity": {"mode": "server_reported"},
+     "model_info": {"name": "new", "version": "v1", "checksum": "digest", "task": "decision"},
+     "deployment": {"engine_version": "v1", "adapter_digest": "adapter", "qualification_ref": "fixture"}},
+])
+async def test_declaration_details_at_the_same_destination_reuse_consent(settings, changes):
+    # Consent answers where evidence may go; a model, credential or request-option
+    # change behind the same origin and scope is not a change of destination.
+    human = ChoosingHuman()
+    gate = persistent_gate(settings, human)
+    original = declaration(processing_location="local")
+    first = parse_services({"specialist": original})[0]
+    second = parse_services({"specialist": {**original, **changes}})[0]
+    await authorize_endpoint(first, gate, sensitive=False)
+    await authorize_endpoint(second, gate, sensitive=False)
+    assert len(human.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_address_rotation_reuses_consent_but_category_change_during_consent_refuses(settings, monkeypatch):
     from leapflow.tools import model_tools
 
-    address = "127.0.0.1"
+    address, category = "127.0.0.1", "loopback"
 
     async def resolve(url):
-        return NetworkTarget(url, "http", "localhost", 8080, "http://localhost:8080", "loopback", (address,))
+        return NetworkTarget(url, "http", "localhost", 8080, "http://localhost:8080", category, (address,))
 
     monkeypatch.setattr(model_tools, "classify_url", resolve)
     human = ChoosingHuman()
@@ -185,12 +201,16 @@ async def test_dns_destination_change_same_category_reprompts_and_wait_change_re
     await authorize_endpoint(spec, gate, sensitive=False)
     address = "127.0.0.2"
     await authorize_endpoint(spec, gate, sensitive=False)
-    assert len(human.requests) == 2
+    assert len(human.requests) == 1
+
+    # A new destination class needs its own consent; a class change while that
+    # prompt is open refuses instead of granting consent to an unseen destination.
+    category = "public"
 
     class RebindingHuman(ChoosingHuman):
         async def request_approval(self, request):
-            nonlocal address
-            address = "127.0.0.4"
+            nonlocal category
+            category = "loopback"
             return await super().request_approval(request)
 
     address = "127.0.0.3"
@@ -264,7 +284,13 @@ async def test_revoke_via_cli_and_slash_refreshes_running_gate_and_preserves_oth
         human.choice = ApprovalDecision.DENY
         assert (await query(registry, gate, tmp_path, "a"))["failure_code"] == "permission_denied"
         assert len(sent) == 1 and len(human.requests) == 2
-        assert {g.key for g in gate.grants.list()} == {"other", "other-model"}
+        remaining = gate.grants.list()
+        assert {g.key for g in remaining if not g.decision.startswith("deny")} == {"other", "other-model"}
+        denied = [g for g in remaining if g.decision.startswith("deny")]
+        assert len(denied) == 1 and denied[0].scope == "session"
+        assert denied[0].binding["service_id"] == "specialist"
+        revoked_denial = execute_service_config(service, parse_service_arguments(["revoke", "specialist"]))
+        assert revoked_denial["ok"] and revoked_denial["revoked"] == 1
         noop = execute_service_config(service, parse_service_arguments(["revoke", "specialist"]))
         assert noop["ok"] and noop["revoked"] == 0
         audit = [json.loads(line) for line in settings.profile_layout.approval.audit_path.read_text().splitlines()]
@@ -280,8 +306,8 @@ async def test_revoke_via_cli_and_slash_refreshes_running_gate_and_preserves_oth
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("location,choice", [
-    ("unknown", ApprovalDecision.ALLOW_ALWAYS), ("local", ApprovalDecision.DENY),
-    ("local", ApprovalDecision.CANCEL_WORKFLOW),
+    ("local", ApprovalDecision.DENY), ("local", ApprovalDecision.CANCEL_WORKFLOW),
+    ("unknown", ApprovalDecision.DENY),
 ])
 async def test_unknown_or_denied_owned_evidence_never_reads_or_sends(settings, tmp_path, monkeypatch, location, choice):
     owner, registry, _, _, sent = compose(RESULT, processing_location=location)
@@ -294,8 +320,25 @@ async def test_unknown_or_denied_owned_evidence_never_reads_or_sends(settings, t
     try:
         result = await query(registry, persistent_gate(settings, human), tmp_path, "a", {"image": image.entry_id})
         assert not result["ok"] and not read and not sent
-        if location == "unknown":
-            assert result["failure_code"] == "model_privacy_unknown" and not human.requests
+        assert result["failure_code"] == "permission_denied" and len(human.requests) == 1
+    finally:
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_undeclared_locality_is_disclosed_in_the_consent_and_the_user_decides(settings, tmp_path):
+    owner, registry, _, _, sent = compose(RESULT, processing_location="unknown")
+    registry.bind_runtime(settings=settings)
+    cache = CacheManager(settings.profile_layout.cache, profile_id=settings.profile)
+    image = session_artifact(cache, tmp_path, "a", "image.jpg", IMAGE)
+    human = ChoosingHuman(ApprovalDecision.ALLOW_ONCE)
+    try:
+        result = await query(registry, persistent_gate(settings, human), tmp_path, "a", {"image": image.entry_id})
+        assert result["ok"] and len(sent) == 1 and len(human.requests) == 1
+        request = human.requests[0]
+        assert "locality undeclared" in request.display["summary"]
+        assert request.risk.level == RiskLevel.HIGH and "allow_always" not in request.choices
+        assert request.risk.reasons == ("sensitive_network_disclosure",)
     finally:
         await owner.aclose()
 
@@ -345,7 +388,9 @@ async def test_remembered_permission_never_shares_artifacts_across_workspaces_or
             envelope = json.loads(contents[0]["text"])
             session = envelope["context"]["session_id"]
             import base64
-            image = base64.b64decode(contents[1]["image_url"]["url"].split(",", 1)[1])
+            images = [part for part in contents if part.get("type") == "image_url"]
+            assert len(images) == 1
+            image = base64.b64decode(images[0]["image_url"]["url"].split(",", 1)[1])
             assert image == IMAGE + session.encode()
         reads = []
         monkeypatch.setattr(CacheManager, "read_session_entry", lambda *args, **kwargs: reads.append(True))

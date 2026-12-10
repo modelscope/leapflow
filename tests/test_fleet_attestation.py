@@ -245,3 +245,131 @@ def test_recording_a_confirmation_keeps_the_other_devices(tmp_path) -> None:
     entries = read_verified(verified_path)
     assert entries["bench_rig"]["verifier"] == "alice"
     assert entries[HOST_DEVICE_ID]["verifier"] == "jason"
+
+
+async def test_canonical_evidence_is_separate_from_node_demotions_and_strips_secrets(tmp_path):
+    from dataclasses import replace
+    from leapflow.hardware.fleet import fetch_node_declarations
+    raw = replace(_declared_device(), provenance=ContextProvenance(),
+                  transport=TransportRef('mock', {'secret': 'private-test-binding'}))
+    provider = _MutableProvider((raw,))
+    node_registry = HardwareRegistry(HardwareSettings(stream_enabled=False, persist_readings=False),
+                                     providers=(provider,))
+    node_registry.load()
+    server, endpoint = await _start_node(node_registry)
+    manager = None
+    try:
+        canonical = {}
+        _, admitted, fingerprint = await fetch_node_declarations(endpoint, declarations_out=canonical)
+        assert not admitted[0].channel('setpoint').is_writable
+        assert canonical[DEVICE_ID].channel('setpoint').is_writable
+        assert canonical[DEVICE_ID].transport.config == {}
+        assert canonical[DEVICE_ID].control_bindings is None
+        entry = await confirm_node_device(FleetNode(NODE_ID, 'Jetson', endpoint), DEVICE_ID,
+            verifier='operator', verified_path=tmp_path / 'verified.json')
+        assert entry['declaration_digest'] == declaration_digest(raw)
+        manager, host = await _registered(endpoint, verified_path=str(tmp_path / 'verified.json'))
+        assert not host.context(HOST_DEVICE_ID).channel('setpoint').is_writable
+        assert host.declaration(HOST_DEVICE_ID).device_id == DEVICE_ID
+        assert not host.review_preview(HOST_DEVICE_ID)
+        provider.contexts = (replace(raw, notes='changed canonical evidence'),)
+        await node_registry.reconcile()
+        _, _, changed = await fetch_node_declarations(endpoint)
+        assert fingerprint != changed
+    finally:
+        if manager is not None:
+            await manager.close()
+        await server.stop()
+
+
+@pytest.mark.parametrize('change', ['notes', 'interlock', 'halt'])
+async def test_remote_freshness_checks_full_admitted_view_without_changing_authority(tmp_path, monkeypatch, change):
+    from dataclasses import replace
+    from leapflow.hardware.context import Interlock
+    node_registry = _registry(_declared_device())
+    server, endpoint = await _start_node(node_registry)
+    manager = None
+    try:
+        manager, host = await _registered(endpoint, verified_path=str(tmp_path / 'verified.json'))
+        digest = declaration_digest(host.declaration(HOST_DEVICE_ID))
+        original = host.context(HOST_DEVICE_ID)
+        assert await host.declaration_is_current(HOST_DEVICE_ID, digest)
+        effective = node_registry.context(DEVICE_ID)
+        changes = {'notes': {'notes': 'new admission constraint'},
+                   'interlock': {'interlocks': (Interlock('new_guard', 'setpoint', value=0.),)},
+                   'halt': {'halt_supported': False}}
+        monkeypatch.setattr(server, '_exported_contexts', lambda: (replace(effective, **changes[change]),))
+        assert not await host.declaration_is_current(HOST_DEVICE_ID, digest)
+        assert declaration_digest(node_registry.declaration(DEVICE_ID)) == digest
+        assert host.context(HOST_DEVICE_ID) is original
+        assert not read_verified(tmp_path / 'verified.json')
+    finally:
+        if manager is not None:
+            await manager.close()
+        await server.stop()
+
+
+async def test_legacy_node_is_non_reviewable_even_with_old_host_confirmation(tmp_path, monkeypatch):
+    from leapflow.hardware.fleet import fetch_node_declarations
+    node_registry = _registry(_declared_device())
+    server, endpoint = await _start_node(node_registry)
+    monkeypatch.setattr(server, '_canonical_contexts', lambda: ())
+    path = tmp_path / 'verified.json'
+    store_verification(path, HOST_DEVICE_ID, verifier='old-review', digest=declaration_digest(_declared_device()))
+    manager = None
+    try:
+        canonical = {}
+        await fetch_node_declarations(endpoint, declarations_out=canonical)
+        assert not canonical
+        with pytest.raises(FleetError) as caught:
+            await confirm_node_device(FleetNode(NODE_ID, 'Jetson', endpoint), DEVICE_ID,
+                verifier='new-review', verified_path=path)
+        assert caught.value.failure_code == 'fleet_declaration_non_reviewable'
+        manager, host = await _registered(endpoint, verified_path=str(path))
+        assert host.declaration(HOST_DEVICE_ID) is None
+        assert not host.context(HOST_DEVICE_ID).provenance.is_verified
+    finally:
+        if manager is not None:
+            await manager.close()
+        await server.stop()
+
+
+@pytest.mark.parametrize('case', ['container', 'entry', 'duplicate', 'unexported', 'devices'])
+async def test_malformed_canonical_evidence_is_rejected_without_output_sink(monkeypatch, case):
+    from leapflow.hardware.fleet import fetch_node_declarations
+    payload = _declared_device().to_dict()
+    declarations = {'container': {}, 'entry': [None], 'duplicate': [payload, payload],
+                    'unexported': [{**payload, 'device_id': 'absent'}], 'devices': [payload]}[case]
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+        async def connect(self):
+            return {'node_id': NODE_ID}
+        async def request(self, *args):
+            return {'devices': {} if case == 'devices' else [payload], 'declarations': declarations}
+        async def close(self):
+            pass
+    monkeypatch.setattr('leapflow.hardware.fleet.SocketLhpClient', Client)
+    with pytest.raises(FleetError):
+        await fetch_node_declarations('test-only')
+
+
+def test_confirmation_writes_from_concurrent_processes_preserve_all_entries(tmp_path):
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+    path = tmp_path / 'verified.json'
+    with ProcessPoolExecutor(max_workers=2, mp_context=get_context('spawn')) as workers:
+        futures = [workers.submit(store_verification, path, f'device_{i}',
+                    verifier=f'operator_{i}', digest=str(i)*64) for i in range(6)]
+        for future in futures:
+            future.result(timeout=30)
+    assert set(read_verified(path)) == {f'device_{i}' for i in range(6)}
+
+
+@pytest.mark.parametrize('content', ['broken: [', '[]', ''])
+def test_malformed_confirmation_ledger_is_not_overwritten(tmp_path, content):
+    path = tmp_path / 'verified.json'
+    path.write_text(content)
+    with pytest.raises(Exception):
+        store_verification(path, DEVICE_ID, verifier='operator', digest='a'*64)
+    assert path.read_text() == content

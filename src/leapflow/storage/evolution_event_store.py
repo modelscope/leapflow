@@ -368,7 +368,7 @@ class DuckDBEvolutionEventStore:
                     SELECT job_id, profile_id, workspace_id, session_id,
                            session_generation, episode_id, from_sequence,
                            through_sequence, reason, goal, attempts, model,
-                           prompt_hash, created_at
+                           prompt_hash, created_at, result_artifact_id
                     FROM evolution_teacher_jobs
                     WHERE {' AND '.join(clauses)}
                     ORDER BY created_at ASC
@@ -408,6 +408,7 @@ class DuckDBEvolutionEventStore:
             "model",
             "prompt_hash",
             "created_at",
+            "result_artifact_id",
         )
         claimed = dict(zip(keys, row))
         claimed["attempts"] = int(claimed["attempts"] or 0) + 1
@@ -442,6 +443,26 @@ class DuckDBEvolutionEventStore:
                     str(job_id),
                     str(lease_owner),
                 ],
+            ).fetchone()
+        return row is not None
+
+    def checkpoint_teacher_job(
+        self, job_id: str, *, lease_owner: str, result_artifact_id: str, prompt_hash: str,
+    ) -> bool:
+        """Pin the one-call result before local projections; terminal status is unchanged."""
+        if not result_artifact_id or not prompt_hash:
+            raise ValueError("Teacher checkpoint requires artifact and prompt identity")
+        with self._write_lock:
+            row = self._conn.execute(
+                """
+                UPDATE evolution_teacher_jobs
+                SET result_artifact_id=?, prompt_hash=?, updated_at=?
+                WHERE job_id=? AND status='RUNNING' AND lease_owner=?
+                  AND (result_artifact_id='' OR (result_artifact_id=? AND prompt_hash=?))
+                RETURNING job_id
+                """,
+                [str(result_artifact_id), str(prompt_hash), time.time(), str(job_id),
+                 str(lease_owner), str(result_artifact_id), str(prompt_hash)],
             ).fetchone()
         return row is not None
 

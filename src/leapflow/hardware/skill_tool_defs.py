@@ -41,6 +41,8 @@ _RUN_SCHEMA: dict[str, Any] = {
         "workcell": {"type": "string", "description": "<node>/<workcell>"},
         "skill": {"type": "string", "description": "Skill id from hw_skill_list"},
         "dry_run": {"type": "boolean", "description": "Plan only; nothing moves"},
+        "task_subtask_id": {"type": "string", "maxLength": 256,
+            "description": "Host association to the active frozen task leaf; also use on passive stage checks. Never a node motion argument."},
         "intent": {
             "type": "string",
             "maxLength": MAX_INTENT_CHARS,

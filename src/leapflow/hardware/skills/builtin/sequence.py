@@ -367,7 +367,9 @@ class MotionSequence:
         checks = []
         for oid, data in plan.basis['objects'].items():
             obj = LocatedObject.from_mapping(data)
-            seen = await ctx.scene.relocate(obj, commit=False)
+            assumed = any(g.get('object_id') == oid and g.get('measurement_assumption')
+                          for g in plan.basis['grasps'].values())
+            seen = await ctx.scene.relocate(obj, commit=False, **({'camera': obj.camera} if assumed else {}))
             check_drift(ctx.workcell.freshness, obj, seen)
             checks.append({'object_id': oid, 'camera': seen.camera, 'state': 'confirmed',
                            'table_offset_mm': seen.table_offset_mm})
@@ -378,7 +380,9 @@ class MotionSequence:
         objects: dict[str, LocatedObject] = {}
         for oid, data in plan.basis["objects"].items():
             planned = LocatedObject.from_mapping(data)
-            seen = await ctx.scene.relocate(planned)
+            assumed = any(g.get('object_id') == oid and g.get('measurement_assumption')
+                          for g in plan.basis['grasps'].values())
+            seen = await ctx.scene.relocate(planned, **({'camera': planned.camera} if assumed else {}))
             check_drift(fresh, planned, seen)
             objects[oid] = seen
         for data in plan.basis['grasps'].values():

@@ -318,7 +318,7 @@ async def test_top_down_offers_nothing_wider_than_the_gripper() -> None:
     assert fit["measured_width_mm"] == 68.0
     assert fit["max_object_width_mm"] == 66.0
     assert fit["available_slack_mm"] == 2.0
-    assert "camera.wrist" in refusal.value.message
+    assert "declared gripper limits" in refusal.value.message
 
 
 async def test_top_down_tuning_comes_from_the_declaration() -> None:
@@ -441,6 +441,29 @@ async def test_a_turned_object_is_remeasured_through_its_silhouette(tmp_path: Pa
     second = lift_detection(again, capture, PerceptionSettings())
     assert second.center[:2] == pytest.approx(first.center[:2], abs=1.5)
     assert (second.length, second.width) == pytest.approx((first.length, first.width), abs=3.0)
+
+
+async def test_native_freshness_is_read_only_and_preserves_ttl_boundary(tmp_path):
+    clock = _Clock()
+    scene = _scene(_calibrated(tmp_path, CUP), clock=clock)
+    (obj,) = await scene.locate(["cup"])
+    ttl = scene._settings.memory_ttl_s
+    frame = scene._memory.remember_frame(await scene.capture("camera"), scene._basis, keep=2)
+    clock.now += ttl
+    boundary = scene.observation(obj)["freshness"]
+    assert boundary["valid"] and boundary["remaining_s"] == 0
+    assert scene.object(obj.object_id) == obj
+    frame_fresh = scene._observations.freshness(frame, kind="frame")["freshness"]
+    assert frame_fresh["ttl_s"] == scene._settings.frame_ttl_s
+    assert frame_fresh["valid"] and frame_fresh["remaining_s"] > 0
+    clock.now += .01
+    for _ in range(2):
+        with pytest.raises(SkillError) as expired:
+            scene.object(obj.object_id)
+        assert expired.value.result["freshness"]["cause"] == "expired"
+        assert expired.value.result["freshness"]["age_s"] == pytest.approx(ttl + .01)
+    mismatch = scene._memory.freshness(obj.object_id, {"other": 1.}, ttl)
+    assert mismatch["cause"] == "calibration_changed" and not mismatch["valid"]
 
 
 async def test_a_point_grounding_is_one_surface_point_with_no_extent(tmp_path: Path) -> None:
@@ -709,6 +732,7 @@ async def test_locate_then_propose_shares_one_scene_across_runs(tmp_path: Path) 
     assert proposed.ok, proposed
     (grasp,) = proposed.result["grasps"]
     assert grasp["grasp_id"] == "g1" and grasp["object_id"] == "o1"
+    assert grasp.get('measurement_assumption', '') == ''
     assert proposed.result["planner"] == TOP_DOWN
     assert proposed.evidence["grasps"]["proposed"] == 2
     assert registry.devices[CAMERA_ID].captures == 1  # propose recalled o1
@@ -718,6 +742,10 @@ async def test_grasp_response_budget_uses_exact_outcome_without_consuming_handle
     registry = _calibrated(tmp_path, CUP)
     runtime = _runtime(tmp_path, registry, PERCEPTION_WORKCELL_YAML, skills=scene_skills())
     assert (await _read(runtime, "perceive.locate", {"queries": ["cup"]})).ok
+    # Hold only the native scene clock fixed so exact response sizes are comparable.
+    memory = runtime._scenes[WORKCELL_ID]
+    now = memory._clock()
+    memory._clock = lambda: now
     first = await _read(runtime, "grasp.propose", {"object": "o1", "top_k": 1})
     assert first.ok
     size = len(encoded({"outcome": first.to_dict()}).encode("utf-8"))
@@ -741,7 +769,11 @@ async def test_propose_refuses_a_forgotten_id_and_an_ungraspable_object(tmp_path
     assert unknown.failure_code == FAILURE_TARGET_NOT_FOUND
     assert (await _read(runtime, "perceive.locate", {"queries": ["tray"]})).ok
     refused = await _read(runtime, "grasp.propose", {"object": "o1"})
-    assert refused.failure_code == FAILURE_GRASP_INFEASIBLE
+    assert refused.failure_code == 'observation_insufficient'
+    assert refused.result['geometry_failure_code'] == FAILURE_GRASP_INFEASIBLE
+    assert refused.result['observation']['extent_is_lower_bound'] is False
+    assert refused.result['observation']['position_bound_mm'] is None
+    assert refused.result['next'][0]['skill'] == 'perceive.remeasure'
     assert refused.result["fit"]["measured_width_mm"] > refused.result["fit"]["max_object_width_mm"]
     assert "gripper opening needs" in refused.message
 

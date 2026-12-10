@@ -152,6 +152,7 @@ def test_builtin_skills_satisfy_the_protocol_with_unique_ids() -> None:
         "perceive.locate",
         "perceive.snapshot",
         "perceive.lift",
+        "perceive.remeasure",
         "grasp.propose",
         "episode.record",
         "grasp.verify",

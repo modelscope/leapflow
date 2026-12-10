@@ -88,7 +88,11 @@ def test_numerical_and_vision_dependencies_remain_optional_in_wheel(wheel: Path)
             assert "extra ==" in dependency, dependency
 
 
-def test_installed_wheel_discovery_is_lazy_and_compute_only(wheel: Path) -> None:
+def test_installed_wheel_discovery_is_lazy_and_compute_only(wheel: Path, tmp_path: Path) -> None:
+    # Installed wheels are extracted; zipimport cannot resolve namespace packages.
+    installed = tmp_path / "installed"
+    with zipfile.ZipFile(wheel) as archive:
+        archive.extractall(installed)
     code = """
 import importlib, importlib.metadata, pkgutil, sys
 from pathlib import Path
@@ -113,7 +117,7 @@ assert not {'numpy', 'cv2', 'pyrealsense2', 'rclpy', 'torch'} & sys.modules.keys
 assert not any(name.startswith('leapflow.engine') for name in sys.modules)
 """
     result = subprocess.run(
-        [sys.executable, "-I", "-c", code, str(wheel)],
+        [sys.executable, "-I", "-c", code, str(installed)],
         cwd=wheel.parent,
         capture_output=True,
         text=True,

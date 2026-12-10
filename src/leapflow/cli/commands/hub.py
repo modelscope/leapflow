@@ -405,17 +405,9 @@ def _install_via_doc_store(ctx: "Context", bundle: "SkillBundle", doc_store: obj
         logger.warning("hub.install: doc_store.save failed for %s", m.name, exc_info=True)
         return False
 
-    registry = getattr(ctx, "registry", None)
-    llm_chain = getattr(ctx, "llm_chain", None)
-    if registry is not None and llm_chain is not None:
-        try:
-            skill = doc_store.load_as_skill(  # type: ignore[union-attr]
-                m.name, llm_chain, execution=getattr(ctx, "execution_adapter", None),
-            )
-            if skill is not None:
-                registry.register(skill)
-        except Exception:
-            logger.warning("hub.install: registry load failed for %s", m.name, exc_info=True)
+    index = getattr(ctx, "skill_index", None)
+    if index is not None:
+        index.invalidate()
 
     return True
 

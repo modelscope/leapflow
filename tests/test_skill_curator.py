@@ -14,7 +14,7 @@ from leapflow.skills.curator import (
     SkillCurationEntry,
     SkillCurator,
 )
-from leapflow.skills.index import SkillEntry, SkillIndex, _BUILTIN_SKILLS_DIR
+from leapflow.skills.index import SkillIndex, _BUILTIN_SKILLS_DIR, _SNAPSHOT_SCHEMA
 
 
 # ── In-memory store (implements SkillCurationStore protocol) ──
@@ -345,13 +345,12 @@ class TestSkillIndexIntegration:
     def test_archived_skills_excluded_from_index(self, tmp_path) -> None:
         """SkillIndex filters out archived skills."""
         index = SkillIndex(tmp_path)
-        # Inject some entries into the cache
-        entries = [
-            SkillEntry(name="active-skill", description="Active"),
-            SkillEntry(name="archived-skill", description="Archived"),
-        ]
-        index._entries = entries
-        index._cache_time = time.monotonic()
+        for name in ("active-skill", "archived-skill"):
+            directory = tmp_path / name
+            directory.mkdir()
+            (directory / "SKILL.md").write_text(
+                f"---\nname: {name}\ndescription: {name}\n---\n", encoding="utf-8"
+            )
 
         # Filter with archived set
         result = index.get_entries(archived={"archived-skill"})
@@ -361,18 +360,28 @@ class TestSkillIndexIntegration:
 
     def test_include_archived_overrides_filter(self, tmp_path) -> None:
         index = SkillIndex(tmp_path)
-        entries = [
-            SkillEntry(name="active-skill", description="Active"),
-            SkillEntry(name="archived-skill", description="Archived"),
-        ]
-        index._entries = entries
-        index._cache_time = time.monotonic()
+        for name in ("active-skill", "archived-skill"):
+            directory = tmp_path / name
+            directory.mkdir()
+            (directory / "SKILL.md").write_text(
+                f"---\nname: {name}\ndescription: {name}\n---\n", encoding="utf-8"
+            )
 
         result = index.get_entries(
             archived={"archived-skill"}, include_archived=True
         )
         names = [e.name for e in result]
         assert "archived-skill" in names
+
+    def test_publication_of_an_archived_name_reactivates_it(self, tmp_path) -> None:
+        """A re-learned document is new content: the archive of the earlier one must not hide it."""
+        index = SkillIndex(tmp_path, curator=SkillCurator(InMemoryCurationStore()))
+        index._curator.record_activity("archived-skill")
+        index._curator.archive("archived-skill", "superseded")
+
+        index.note_publication("archived-skill")
+
+        assert index._curator.get_state("archived-skill") == CurationState.ACTIVE
 
     def test_fresh_scan_discovers_all_builtin_skills(self, tmp_path) -> None:
         """A fresh skills_dir must surface every bundled builtin SKILL.md."""
@@ -394,7 +403,8 @@ class TestSkillIndexIntegration:
         # The snapshot is rewritten in the new signed format.
         rewritten = json.loads((tmp_path / ".skills_index.json").read_text())
         assert isinstance(rewritten, dict)
-        assert rewritten.get("schema") == 2 and rewritten.get("signature")
+        assert rewritten.get("schema") == _SNAPSHOT_SCHEMA
+        assert rewritten.get("signature") == index._compute_source_signature()
         assert len(rewritten.get("entries", [])) == len(names)
 
     def test_signed_snapshot_is_reused_then_busted_by_new_skill(self, tmp_path) -> None:

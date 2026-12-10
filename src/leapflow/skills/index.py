@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from leapflow.skills.curator import CurationState
+
 logger = logging.getLogger(__name__)
 
 # Package-bundled builtin SKILL.md skills — always scanned in addition to
@@ -23,7 +25,7 @@ _BUILTIN_SKILLS_DIR = Path(__file__).resolve().parent / "builtin_skills"
 
 # Bumped when the snapshot layout or signing scheme changes; a mismatch forces
 # a fresh L3 rescan so an old on-disk snapshot can never mask new skills.
-_SNAPSHOT_SCHEMA = 2
+_SNAPSHOT_SCHEMA = 6
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,15 @@ class SkillEntry:
     requires_tools: Tuple[str, ...] = ()
     platforms: Tuple[str, ...] = ()
     skill_dir: str = ""
+    skill_id: str = ""
+    revision: int = 1
+    dependencies_assessed: bool = False
+    readiness_error: str = ""
+    curation_state: str = "active"
+    task_schema: str = ""
+    task_type: str = ""
+    task_goal: str = ""
+    task_digest: str = ""
 
 
 class SkillIndex:
@@ -56,11 +67,14 @@ class SkillIndex:
         skills_dir: Path,
         *,
         min_quality: float = 0.5,
+        curator: Any = None,
     ):
         self._skills_dir = Path(skills_dir).expanduser()
         self._min_quality = min_quality
+        self._curator = curator
         self._entries: Optional[List[SkillEntry]] = None
         self._cache_time: float = 0
+        self._source_signature: str = ""
         self._snapshot_path = self._skills_dir / ".skills_index.json"
 
     # ------------------------------------------------------------------
@@ -84,6 +98,10 @@ class SkillIndex:
             include_archived: If True, archived skills are included in results.
         """
         entries = self._load_entries()
+        if self._curator is not None:
+            archived = set(archived or ()) | self._curator.get_archived_names()
+            entries = [dataclasses.replace(e, curation_state="archived" if e.name in archived else "active")
+                       for e in entries]
         return self._apply_filters(
             entries, platform, available_tools, disabled,
             archived=archived, include_archived=include_archived,
@@ -92,7 +110,9 @@ class SkillIndex:
     def get_entry(self, name: str) -> Optional[SkillEntry]:
         """Get single entry by exact name."""
         for entry in self._load_entries():
-            if entry.name == name:
+            if entry.name == name or Path(entry.skill_dir).name == name:
+                if self._curator is not None:
+                    return dataclasses.replace(entry, curation_state=self._curator.get_state(entry.name).value)
                 return entry
         return None
 
@@ -103,6 +123,18 @@ class SkillIndex:
         if self._snapshot_path.exists():
             self._snapshot_path.unlink(missing_ok=True)
         logger.debug("skill_index.invalidated")
+
+    def note_publication(self, name: str) -> None:
+        """A newly published document is new content: an archive of the earlier one must not hide it."""
+        if self._curator is None:
+            return
+        entry = self._curator.get_entry(name)
+        if entry is not None and entry.state == CurationState.ARCHIVED:
+            self._curator.reactivate(name)
+
+    def archived_names(self) -> set[str]:
+        """Documents the user deleted; the coverage they stood for was withdrawn with them."""
+        return set(self._curator.get_archived_names()) if self._curator is not None else set()
 
     def compact_index_text(self, entries: Optional[List[SkillEntry]] = None) -> str:
         """Generate compact index for system prompt (~100 bytes/skill)."""
@@ -122,9 +154,11 @@ class SkillIndex:
 
     def _load_entries(self) -> List[SkillEntry]:
         """Load entries using cache hierarchy: L1 -> L2 -> L3."""
-        # L1: Memory cache
-        if self._entries is not None:
+        # Check source changes only when discovery is requested, never mid-prompt.
+        signature = self._compute_source_signature()
+        if self._entries is not None and signature == self._source_signature:
             return self._entries
+        self._source_signature = signature
 
         # L2: Disk snapshot
         entries = self._load_from_snapshot()
@@ -176,10 +210,10 @@ class SkillIndex:
         if not directory.exists():
             return entries
         for skill_dir in sorted(directory.iterdir()):
-            if not skill_dir.is_dir():
+            if not skill_dir.is_dir() or skill_dir.is_symlink():
                 continue
             skill_md = skill_dir / "SKILL.md"
-            if not skill_md.exists():
+            if skill_md.is_symlink() or not skill_md.is_file():
                 continue
             entry = self._parse_skill_md(skill_md, skill_dir)
             if entry is not None:
@@ -189,7 +223,16 @@ class SkillIndex:
     def _parse_skill_md(self, path: Path, skill_dir: Path) -> Optional[SkillEntry]:
         """Parse SKILL.md frontmatter YAML into SkillEntry."""
         try:
-            content = path.read_text(encoding="utf-8", errors="replace")
+            from leapflow.storage.skill_docs import SkillDocStore
+
+            pair_error = ""
+            store = SkillDocStore(skill_dir.parent)
+            try:
+                content, _ = store.read_pair(skill_dir.name)
+            except ValueError as exc:
+                pair_error = str(exc)
+                with store.revision_lock(skill_dir.name):
+                    content = store.read_content(skill_dir.name)
 
             # No frontmatter — use directory name and first heading
             if not content.startswith("---"):
@@ -215,11 +258,21 @@ class SkillIndex:
             except Exception:
                 fm = {}
 
+            from leapflow.learning.document import declared_tool_dependencies, leapflow_metadata
+
+            if not isinstance(fm, dict):
+                return None
             metadata = fm.get("metadata", {})
             hermes_meta = metadata.get("hermes", {}) if isinstance(metadata, dict) else {}
-            leapflow_meta = (
-                metadata.get("leapflow", {}) if isinstance(metadata, dict) else {}
-            )
+            if not isinstance(hermes_meta, dict):
+                hermes_meta = {}
+            leapflow_meta = leapflow_metadata(metadata)
+            readiness_error = pair_error
+            try:
+                dependencies = declared_tool_dependencies(metadata)
+            except ValueError as exc:
+                dependencies = ()
+                readiness_error = str(exc)
 
             return SkillEntry(
                 name=fm.get("name", skill_dir.name),
@@ -229,9 +282,19 @@ class SkillIndex:
                 confidence=float(leapflow_meta.get("confidence", 1.0)),
                 quality_score=float(leapflow_meta.get("quality_score", 1.0)),
                 tags=tuple(hermes_meta.get("tags", [])),
-                requires_tools=tuple(hermes_meta.get("requires_tools", [])),
+                requires_tools=dependencies,
                 platforms=tuple(fm.get("platforms", [])),
                 skill_dir=str(skill_dir),
+                skill_id=str(leapflow_meta.get("skill_id", "")),
+                revision=int(leapflow_meta.get("revision", 1)),
+                dependencies_assessed=bool(leapflow_meta.get(
+                    "dependencies_assessed", "requires_tools" in leapflow_meta)),
+                readiness_error=readiness_error,
+                task_schema=str(leapflow_meta.get("task_schema", "")),
+                task_type=str(leapflow_meta.get("task_type", "")),
+                task_goal=str(leapflow_meta.get("task_goal", "")),
+                task_digest=str(leapflow_meta["task_contract"].get("sha256", ""))
+                    if isinstance(leapflow_meta.get("task_contract"), dict) else "",
             )
         except Exception as exc:
             logger.debug("skill_index.parse_failed path=%s error=%s", path, exc)
@@ -275,6 +338,10 @@ class SkillIndex:
                 except OSError:
                     continue
                 parts.append(f"{label}/{skill_dir.name}:{st.st_mtime_ns}:{st.st_size}")
+                companion = skill_dir / "task.json"
+                if companion.exists() or companion.is_symlink():
+                    task_stat = companion.lstat()
+                    parts.append(f"{label}/{skill_dir.name}/task:{task_stat.st_mtime_ns}:{task_stat.st_size}:{task_stat.st_mode}")
         digest = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
         return f"{_SNAPSHOT_SCHEMA}:{digest}"
 
@@ -344,7 +411,7 @@ class SkillIndex:
                 continue
             if platform and entry.platforms and platform not in entry.platforms:
                 continue
-            if available_tools and entry.requires_tools:
+            if available_tools is not None and entry.requires_tools:
                 if not all(t in available_tools for t in entry.requires_tools):
                     continue
             if entry.quality_score < self._min_quality:

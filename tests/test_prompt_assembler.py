@@ -2,9 +2,12 @@
 """Unit tests for PromptAssembler — the engine's per-turn prompt/context assembly."""
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
+import pytest
 
 from leapflow.engine._stream_helpers import TaskContract
 from leapflow.engine.prompt_assembler import PromptAssembler
@@ -508,3 +511,252 @@ class TestCompressionAdmission:
             assert note in restored.to_state()["findings"]
             assert provenance["turn_id"] == "origin"
             assert provenance["adopted"] is True and provenance["verified_fact"] is False
+
+
+class TestOutcomeReporting:
+    """Real-engine prompt delivery, not a claim that a scripted model obeys prose."""
+
+    @staticmethod
+    def _facts(messages):
+        notice, = [message for message in messages
+                   if str(message.get("content", "")).startswith("## Current task reporting evidence")]
+        assert notice.get("_volatile_context") is True
+        assert "cache_control" not in notice
+        return json.loads(notice["content"].splitlines()[1])
+
+    @staticmethod
+    def _task_engine(tmp_path, llm):
+        from test_agent_execution import _owned_engine
+        from test_skill_outcomes import invocation
+        from test_task_contract import example_task
+
+        engine, memory = _owned_engine(tmp_path, llm)
+        engine._prompt_assembler._begin_turn_context("Execute the requested task")
+        engine._active_frame = engine._build_root_frame("Execute the requested task")
+        task = example_task()
+        active = invocation(task_id=engine._current_turn_id, skill_id=task.skill_id, revision=task.revision,
+            task_contract_json=task.canonical_bytes().decode(), task_digest=task.content_digest(),
+            postconditions=("Returned and released",))
+        engine._active_frame.skill_invocation = active
+        return engine, memory, active
+
+    @staticmethod
+    def _complete(engine, active, result, *, stage="pick", policy="mutating_once", call="effect"):
+        pending, duplicate = engine._tool_execution_ledger.reserve(
+            session_id=active.scope.session_id, turn_id=active.task_id, command_id="cmd",
+            tool_call_id=call, tool_name="producer", arguments={"task_subtask_id": stage},
+            policy=policy, skill_invocation=active,
+        )
+        assert duplicate is None
+        return engine._tool_execution_ledger.complete(pending, result)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [False, True])
+    @pytest.mark.parametrize("native", [False, True])
+    async def test_plain_query_gets_contract_without_extra_report_or_call(self, tmp_path, streaming, native):
+        from test_agent_execution import _owned_engine
+        from test_task_execution import RequestCaptureLLM
+
+        llm = RequestCaptureLLM(["42."])
+        engine, memory = _owned_engine(tmp_path, llm)
+        engine._settings = replace(engine._settings, native_tool_calling_enabled=native)
+        try:
+            if streaming:
+                events = [event async for event in engine.run_stream("What is six times seven?")]
+                assert [event.content for event in events if event.type == "final"] == ["42."]
+            else:
+                assert await engine.run("What is six times seven?") == "42."
+            assert len(llm.calls) == 1
+            prompt = str(llm.calls[0])
+            assert "## Outcome Reporting" in prompt
+            assert "Never open with success and contradict it later" in prompt
+            assert "optional follow-ups as optional" in prompt
+            assert "Do not force a task-status report" in prompt
+            assert "## Current task reporting evidence" not in prompt
+        finally:
+            await engine.drain_background()
+            memory.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", ["none", "committed", "partial", "unknown"])
+    async def test_task_evidence_is_regenerated_before_answer_and_counted(self, tmp_path, state):
+        from test_agent_execution import _OwnedCaptureLLM
+        from leapflow.engine.context.context_disclosure import CacheBoundary
+        from leapflow.prompts.templates import UNIFIED_SYSTEM_TEMPLATE
+
+        engine, memory, active = self._task_engine(tmp_path, _OwnedCaptureLLM(["Unused"]))
+        stable = UNIFIED_SYSTEM_TEMPLATE.format(tool_catalog="", skill_section="", app_connector_section="")
+        frozen = {"role": "assistant", "content": "Earlier frozen summary", "_compressed_summary": True}
+        raw = [{"role": "system", "content": stable}, frozen,
+               {"role": "user", "content": "Execute the requested task"}]
+        try:
+            initial = engine._prompt_assembler._prepare_llm_messages(raw, defer_cache_optimization=True)
+            assert self._facts(initial)["unattempted_stages"] == 3
+            result = {"ok": state == "committed", "side_effect_state": state}
+            if state != "committed":
+                result["failure_code"] = "producer_refusal"
+            completed = self._complete(engine, active, result)
+            engine._research_ledger.note("open_question", "Required terminal relation remains unverified")
+            prepared = engine._prompt_assembler._prepare_llm_messages(raw, defer_cache_optimization=True)
+            facts = self._facts(prepared)
+            assert facts["unattempted_stages"] == 2
+            assert facts["failed_stages"] == int(state == "none")
+            assert facts["committed_stages"] == int(state == "committed")
+            assert facts["unsettled_effects"] == (state in {"partial", "unknown"})
+            assert facts["side_effect_state"] == state
+            assert facts["required_effects_blocked"] == (state == "none")
+            assert facts["verified_success_if_completed_now"] is False
+            assert facts["unresolved_terminal_conditions"] == 1
+            assert frozen in prepared and "Required terminal relation" in str(prepared)
+            assert "reporting evidence" not in str(raw) and engine._last_turn_outcome is None
+            assert engine._tool_execution_ledger.snapshot(turn_id=active.task_id) == (completed,)
+            assert engine.context_budget_snapshot["total_tokens"] == engine._context_controller.estimator.snapshot(
+                prepared, tools=None, context_length=engine._active_context_length()).total_tokens
+            engine._current_cache_boundary = CacheBoundary.COMMITTED
+            cached = engine._prompt_assembler._apply_message_cache_strategy(prepared)
+            assert self._facts(cached) == facts
+            assert len(next(m["content"] for m in cached if m.get("_volatile_context"))) < 1300
+        finally:
+            memory.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("writeback", [False, True])
+    async def test_reporting_is_regenerated_after_real_history_compression(self, tmp_path, writeback):
+        from test_agent_execution import _OwnedCaptureLLM
+        from leapflow.engine.context.context_compressor import CompressorConfig, ContextCompressor
+        from leapflow.prompts.templates import UNIFIED_SYSTEM_TEMPLATE
+
+        engine, memory, active = self._task_engine(tmp_path, _OwnedCaptureLLM(["Unused"]))
+        engine._settings = replace(engine._settings, agent_compression_writeback=writeback)
+        engine._compressor = ContextCompressor(CompressorConfig(token_budget=1000, enabled_stages=["drop"]))
+        stable = UNIFIED_SYSTEM_TEMPLATE.format(tool_catalog="", skill_section="", app_connector_section="")
+        frozen = {"role": "assistant", "content": "Earlier frozen summary", "_compressed_summary": True}
+        raw = [{"role": "system", "content": stable}, frozen,
+               *[{"role": "user" if index % 2 == 0 else "assistant",
+                  "content": f"Old exchange {index}: " + "old context " * 200} for index in range(24)],
+               {"role": "user", "content": "Report the requested task"}]
+        try:
+            self._complete(engine, active, {"ok": False, "side_effect_state": "partial"})
+            prepared = engine._prompt_assembler._prepare_llm_messages(raw, defer_cache_optimization=True)
+            assert "drop" in engine.context_budget_snapshot["compression_trace"]["stages_applied"]
+            assert len(prepared) < 27 and frozen in prepared
+            assert prepared[0]["content"].startswith(stable)
+            assert self._facts(prepared)["side_effect_state"] == "partial"
+            assert self._facts(prepared)["verified_success_if_completed_now"] is False
+            assert not any(str(m.get("content", "")).startswith("## Current task reporting evidence") for m in raw)
+            assert engine._last_turn_outcome is None
+        finally:
+            memory.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("proof", ["fresh", "stale", "foreign", "model", "undeclared"])
+    async def test_zero_progress_is_not_proof_of_success(self, tmp_path, proof):
+        import time
+        from test_agent_execution import _OwnedCaptureLLM
+        from test_skill_outcomes import invocation, observation
+
+        engine, memory, _ = self._task_engine(tmp_path, _OwnedCaptureLLM(["Unused"]))
+        active = invocation(task_id=engine._current_turn_id, started_at=time.time(),
+                            postconditions=() if proof == "undeclared" else ("Desired relation holds",))
+        engine._active_frame.skill_invocation = active
+        try:
+            pending, _ = engine._tool_execution_ledger.reserve(session_id="s", turn_id=active.task_id,
+                command_id="cmd", tool_call_id="check", tool_name="observe", arguments={},
+                policy="read_only", skill_invocation=active)
+            now = time.time()
+            check = observation(replace(active, postconditions=("Desired relation holds",)),
+                                observed_at=now, expires_at=now + 60)
+            if proof == "stale":
+                check = replace(check, expires_at=now - 1)
+            elif proof == "foreign":
+                check = replace(check, invocation_id="foreign-invocation")
+            elif proof == "model":
+                check = replace(check, basis="model_assessed")
+            engine._tool_execution_ledger.complete(pending,
+                {"ok": True, "side_effect_state": "none", "skill_postconditions": [check]})
+            assert engine._task_progress().unresolved_work == 0
+            prepared = engine._prompt_assembler._prepare_llm_messages(
+                [{"role": "system", "content": "System"}, {"role": "user", "content": "Report the result"}])
+            assert self._facts(prepared)["verified_success_if_completed_now"] == (proof == "fresh")
+        finally:
+            memory.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stop_reason", [None, "round limit"])
+    async def test_forced_synthesis_uses_same_evidence_without_extra_validation(self, tmp_path, stop_reason):
+        from test_agent_execution import _OwnedCaptureLLM
+        from leapflow.engine._message_helpers import _FORCED_FINALIZE_PROMPT
+
+        llm = _OwnedCaptureLLM(["Incomplete: the required work is not yet executed."])
+        engine, memory, _ = self._task_engine(tmp_path, llm)
+        try:
+            answer = await engine._synthesize_forced_answer(
+                [{"role": "system", "content": "System"}, {"role": "user", "content": "Report the result"}],
+                stop_reason=stop_reason)
+            assert answer.startswith("Incomplete:") and len(llm.calls) == 1 and llm.schemas == [[]]
+            assert _FORCED_FINALIZE_PROMPT in str(llm.calls[0])
+            assert "say so in the opening" in str(llm.calls[0])
+            assert self._facts(llm.calls[0])["unattempted_stages"] == 3
+            assert engine._last_turn_outcome is None
+        finally:
+            memory.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [False, True])
+    async def test_published_skill_evidence_is_delivered_and_retired_next_turn(self, tmp_path, streaming):
+        from test_agent_execution import _OwnedCaptureLLM, _owned_engine
+        from leapflow.skills.index import SkillIndex
+        from leapflow.skills.injector import SkillInjector
+
+        skills = tmp_path / "skills"
+        document = skills / "report-task"
+        document.mkdir(parents=True)
+        (document / "SKILL.md").write_text("---\nname: Report Task\ndescription: Explain a report\n---\nExplain the supplied report.", encoding="utf-8")
+        llm = _OwnedCaptureLLM(["The report outcome is unverified.", "Hello."])
+        engine, memory = _owned_engine(tmp_path, llm, skill_index=SkillIndex(skills), skill_injector=SkillInjector(skills))
+        try:
+            if streaming:
+                events = [event async for event in engine.run_stream("/report_task")]
+                answer = next(event.content for event in events if event.type == "final")
+            else:
+                answer = await engine.run("/report_task")
+            assert self._facts(llm.calls[0])["verified_success_if_completed_now"] is False
+            assert "unverified" in answer and not engine._last_turn_outcome.skill_outcome.verified_success
+            assert await engine.run("Hello") == "Hello."
+            assert len(llm.calls) == 2
+            assert not any(str(m.get("content", "")).startswith("## Current task reporting evidence") for m in llm.calls[1])
+        finally:
+            await engine.drain_background()
+            memory.close()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_session_reporting_uses_only_its_own_invocation(self, tmp_path):
+        import asyncio
+        from test_agent_execution import _OwnedCaptureLLM, _owned_engine
+        from test_skill_outcomes import invocation
+        from leapflow.domain.events import RecordScope
+        from leapflow.engine.session.session_factory import build_session_engine
+        from leapflow.layout import workspace_id_for_path
+        from leapflow.memory import WorkingMemoryProvider
+
+        llm = _OwnedCaptureLLM(["An evidence-based answer."])
+        base, memory = _owned_engine(tmp_path, llm)
+        engines = [build_session_engine(base, session_id=name, workspace_root=tmp_path / name,
+                   working_memory=WorkingMemoryProvider()) for name in ("session-a", "session-b")]
+        try:
+            for engine in engines:
+                engine._prompt_assembler._begin_turn_context("Report the current task")
+                engine._active_frame = engine._build_root_frame("Report the current task")
+                engine._active_frame.skill_invocation = invocation(task_id=engine._current_turn_id,
+                    scope=RecordScope("p", workspace_id_for_path(engine._settings.workspace_root), engine._current_session_id))
+            self._complete(engines[0], engines[0]._active_frame.skill_invocation,
+                           {"ok": False, "side_effect_state": "partial"}, stage="")
+            await asyncio.gather(*(engine._synthesize_forced_answer([
+                {"role": "system", "content": "System"}, {"role": "user", "content": "Report the current task"},
+            ]) for engine in engines))
+            assert [self._facts(call)["side_effect_state"] for call in llm.calls] == ["partial", "none"]
+            assert [self._facts(call)["verified_success_if_completed_now"] for call in llm.calls] == [False, False]
+            assert not base._tool_execution_ledger.snapshot(turn_id=engines[0]._current_turn_id)
+            assert base._active_frame is None
+        finally:
+            memory.close()

@@ -383,7 +383,9 @@ async def _media_phases(journey: Journey, node: Any, requests: list[dict[str, An
                 with journey.phase(prompt):
                     events = await _drive_with_auto_approval(client, f"/r8-capture {prompt}", session_id=session, workspace=str(workspace))
                     assert _completed_ok(events, "hw_skill_run"), journey.daemon.tail_log()
-                    assert any(event.type == "approval_request" for event in events)
+                    assert _detail(events, "hw_skill_run")["side_effect_state"] == "none"
+                    assert not node.sim.batches
+                    assert not (await client.approval_status()).get("pending")
             assert journey.proxy.stats.call_count - before == 4  # No automatic specialist consultation.
             detail = await client.session_detail(session, workspace_root=str(workspace))
             assert detail.get("ok"), detail

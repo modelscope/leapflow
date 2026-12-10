@@ -2677,3 +2677,116 @@ def test_context_snapshot_declares_progress_by_state_not_by_time() -> None:
 
     still, later, moved = [asyncio.run(handler()) for _ in range(3)]
     assert result_progress_key(still) == result_progress_key(later) != result_progress_key(moved)
+
+
+@pytest.mark.parametrize('batch', [False, True])
+async def test_v7_exact_command_review_uses_real_human_and_retains_links(tmp_path, batch):
+    from leapflow.hardware.attestation import declaration_digest, read_verified
+    raw = replace(bench_node_context(), provenance=ContextProvenance())
+    other = liquid_handler_context()
+    path = tmp_path / 'verified.json'
+    bench = Bench(raw, other, bypass=True, verified_path=str(path))
+    link, unrelated = await bench.transport(raw.device_id), await bench.transport(other.device_id)
+    assert not bench.registry.context(raw.device_id).channel('aux_level').is_writable
+    assert bench.registry.review_preview(raw.device_id).channel('aux_level').is_writable
+    if batch:
+        result = await bench.tools.batch_actuate({'device_id': raw.device_id, 'commands': [
+            {'channel_id': 'aux_level', 'value': 11.}, {'channel_id': 'aux_level', 'value': 12.}]})
+    else:
+        result = await bench.tools.hw_actuate(device_id=raw.device_id, channel_id='aux_level', value=12.)
+    assert result['ok'], result
+    assert len(bench.human.prompts) == 1  # policy bypass cannot fabricate review
+    prompt = bench.human.prompts[0]
+    assert prompt.choices == ('allow_once', 'deny', 'show_details') and prompt.default_choice == 'deny'
+    action = prompt.action
+    binding = action.metadata['approval_binding']
+    assert binding['device_id'] == raw.device_id
+    assert binding['declaration_digest'] == declaration_digest(raw)
+    assert prompt.display['task_review']
+    stored = read_verified(path)[raw.device_id]
+    assert stored['declaration_digest'] == declaration_digest(raw)
+    assert stored['verifier'] == 'user:' + SESSION
+    assert await bench.transport(raw.device_id) is link
+    assert await bench.transport(other.device_id) is unrelated
+    assert link._write_log == ([('aux_level', 11.), ('aux_level', 12.)] if batch else [('aux_level', 12.)])
+    assert not bench.registry.report.demotions(raw.device_id)
+    assert bench.orchestrator.audit.entries[0]['actor'] == 'user'
+
+
+@pytest.mark.parametrize('case', ['dry_run', 'denied', 'stale', 'failed_commit', 'new_interlock',
+                                  'bad_batch', 'prewrite_stale', 'changed_action'])
+async def test_v7_review_never_writes_after_failed_or_non_authorizing_paths(tmp_path, monkeypatch, case):
+    from leapflow.hardware.attestation import read_verified
+    raw = liquid_handler_context(verified=False)
+    path = tmp_path / 'verified.json'
+    bench = Bench(raw, verified_path=str(path), decisions=(ApprovalDecision.DENY if case == 'denied' else ApprovalDecision.ALLOW_ONCE,))
+    link = await bench.transport(raw.device_id)
+    if case == 'stale':
+        original = bench.human.request_approval
+        async def changed(request):
+            bench.registry._explicit_providers[0]._contexts = (replace(raw, notes='edited during review'),)
+            return await original(request)
+        monkeypatch.setattr(bench.human, 'request_approval', changed)
+    elif case == 'failed_commit':
+        def failed(*args, **kwargs):
+            raise OSError('ledger unavailable')
+        monkeypatch.setattr(bench.registry, 'confirm_declaration', failed)
+    elif case == 'prewrite_stale':
+        original_check = bench.registry.declaration_is_current
+        checks = 0
+        async def current(device, digest):
+            nonlocal checks
+            checks += 1
+            if checks == 2:
+                bench.registry._explicit_providers[0]._contexts = (replace(raw, notes='edited before write'),)
+            return await original_check(device, digest)
+        monkeypatch.setattr(bench.registry, 'declaration_is_current', current)
+    elif case == 'changed_action':
+        original = bench.human.request_approval
+        async def changed_action(request):
+            request.action.metadata['value'] = 11.
+            return await original(request)
+        monkeypatch.setattr(bench.human, 'request_approval', changed_action)
+    elif case == 'new_interlock':
+        original = bench.human.request_approval
+        async def blocked(request):
+            link._values['tip_state'] = False
+            return await original(request)
+        monkeypatch.setattr(bench.human, 'request_approval', blocked)
+    if case == 'bad_batch':
+        result = await bench.tools.batch_actuate({'device_id': raw.device_id, 'commands': [
+            {'channel_id': 'aspirate', 'value': 10.}, {'channel_id': 'absent', 'value': 11.}]})
+    else:
+        result = await bench.tools.hw_dispense(device_id=raw.device_id, channel_id='aspirate', value=10.,
+                                               dry_run=case == 'dry_run')
+    assert link._write_log == [] and result['side_effect_state'] == SIDE_EFFECT_NONE
+    if case == 'dry_run':
+        assert result['ok'] and result['plan']['pending_declaration_review']
+    else:
+        assert not result['ok'], result
+    if case not in {'new_interlock', 'prewrite_stale'}:
+        assert not read_verified(path)
+        assert not bench.registry.context(raw.device_id).channel('aspirate').is_writable
+    if case in {'dry_run', 'bad_batch'}:
+        assert bench.human.prompts == []
+    else:
+        assert len(bench.human.prompts) == 1
+
+
+async def test_human_review_is_exact_once_and_isolated_between_sessions_and_workspaces(tmp_path):
+    bench = Bench(bench_node_context(), bypass=True)
+    action = ActionDescriptor.device(kind=ActionKind.DEVICE_ACTUATE.value,
+            device_id='bench_node', channel_id='aux_level', value=10.,
+        metadata={'human_review': True, 'approval_binding': {'purpose': 'test', 'digest': 'a'}})
+    for session, workspace in [('a', 'one'), ('b', 'two'), ('a', 'one')]:
+        token = set_tool_context(ToolExecutionContext.from_strings(
+            workspace_root=str(tmp_path / workspace), session_id=session))
+        try:
+            approved = await bench.orchestrator.evaluate(action)
+            assert approved.approved and approved.user_consent
+            assert approved.scope == ApprovalScope.ONCE.value and approved.action.session_id == session
+        finally:
+            reset_tool_context(token)
+    assert len(bench.human.prompts) == 3
+    denied = await bench.orchestrator.evaluate(replace(action, metadata={'human_review': True}))
+    assert not denied.approved and len(bench.human.prompts) == 3

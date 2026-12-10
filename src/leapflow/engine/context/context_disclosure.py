@@ -290,6 +290,9 @@ class DisclosurePlanner:
             if name in planned_tool_names and name not in expanded_names:
                 expanded_defs.append(tool_definition)
                 expanded_names.add(name)
+        for name in sorted(family_readers(planned_tool_names, manifests) - expanded_names):
+            expanded_defs.append(next(td for td in tool_definitions if _tool_name(td) == name))
+            expanded_names.add(name)
 
         for category in sorted(runtime.last_turn_tool_categories):
             if not category:
@@ -368,6 +371,9 @@ class DisclosurePlanner:
                 and value("turn_id") == runtime.turn_id and value("session_id") == runtime.session_id):
             planned.update(_planned_tool_names(bound))
             planned.update(value("tool_names", ()) or ())
+            # A planned capability opens its family's read-only companions: discovering what a
+            # skill may run is how the skill starts, and hiding that costs a round trip every turn.
+            planned.update(family_readers(planned, manifests))
         selected = set(names) | planned | (runtime.session_tool_names & by_name.keys())
         definitions = tuple(td for td in tool_definitions if _tool_name(td) in selected)
         actual = tuple(_tool_name(td) for td in definitions)
@@ -516,6 +522,12 @@ def _planned_tool_names(plan: Any | None) -> tuple[str, ...]:
         if name:
             result.append(name)
     return tuple(result)
+
+
+def family_readers(planned: set[str], manifests: tuple[CapabilityManifest, ...]) -> set[str]:
+    """Read-only tools in the categories a plan already opens, never a new category."""
+    opened = {item.category for item in manifests if item.name in planned}
+    return {item.name for item in manifests if item.category in opened and item.risk_level == "read_only"}
 
 
 def _tool_name(tool_definition: Mapping[str, Any]) -> str:

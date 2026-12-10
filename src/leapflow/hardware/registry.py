@@ -10,6 +10,11 @@ Admission is fail-closed and returns a structured report rather than raising. On
 malformed declaration must not make every other device in the profile disappear,
 and a device that fails a *write* precondition is demoted to read-only rather than
 removed, because reads stay valuable for diagnosis exactly when something is wrong.
+
+Size note (over 800 lines): admission, targeted declaration re-admission, device I/O
+and transport ownership share one context table and one lifecycle. Stream, control
+and outcome services are delegated; splitting the remaining owner would duplicate
+that state or allow authority changes to outlive the transport they govern.
 """
 
 from __future__ import annotations
@@ -406,6 +411,9 @@ class HardwareRegistry:
         self._observation_identities: dict[str, str] = {}
         self._explicit_providers = tuple(providers)
         self._contexts: dict[str, HardwareContext] = {}
+        self._declarations: dict[str, HardwareContext] = {}
+        self._canonical_declarations: dict[str, HardwareContext] = {}
+        self._external_declarations: dict[str, Mapping[str, HardwareContext]] = {}
         # Declarations owned by external sources (fabric nodes), keyed by source id
         # in registration order. Kept apart from ``_contexts`` because ``load()``
         # rebuilds the admitted set from scratch and must re-merge these.
@@ -637,6 +645,8 @@ class HardwareRegistry:
             or (self._settings.instrument_db_path and Path(self._settings.instrument_db_path).exists())
         )
         self._contexts.clear()
+        self._declarations.clear()
+        self._canonical_declarations.clear()
         self._degradation_latches.clear()
         # Discarded so the next request rebuilds them against the new declarations; a
         # cached source would keep sampling a channel that no longer exists.
@@ -724,6 +734,11 @@ class HardwareRegistry:
                 rejected.append(verdict.device_id)
                 continue
             self._contexts[verdict.device_id] = verdict
+            self._declarations[verdict.device_id] = context
+            canonical = next((rows[verdict.device_id] for rows in self._external_declarations.values()
+                              if verdict.device_id in rows), None) if context.transport.kind == 'lhp' else context
+            if canonical is not None:
+                self._canonical_declarations[verdict.device_id] = canonical
             admitted.append(verdict.device_id)
 
     def _resolve_providers(self, notes: list[AdmissionNote]) -> tuple[HardwareContextProvider, ...]:
@@ -747,7 +762,8 @@ class HardwareRegistry:
     # ── External sources (fabric nodes) ──
 
     def register_external_contexts(
-        self, source_id: str, contexts: Iterable[HardwareContext]
+        self, source_id: str, contexts: Iterable[HardwareContext], *,
+        declarations: Mapping[str, HardwareContext] | None = None,
     ) -> tuple[str, ...]:
         """Record the declarations owned by an external source (a fabric node).
 
@@ -761,6 +777,7 @@ class HardwareRegistry:
             raise ValueError("external source_id must be non-empty")
         snapshot = tuple(contexts)
         self._external_contexts[text] = snapshot
+        self._external_declarations[text] = dict(declarations or {})
         return tuple(context.device_id for context in snapshot if context.device_id)
 
     def unregister_external_source(self, source_id: str) -> tuple[str, ...]:
@@ -770,6 +787,7 @@ class HardwareRegistry:
         ``load()``/``reconcile()`` removes them, which is where transports are
         closed and no longer-running devices detach cleanly.
         """
+        self._external_declarations.pop(str(source_id or "").strip(), None)
         snapshot = self._external_contexts.pop(str(source_id or "").strip(), ())
         return tuple(context.device_id for context in snapshot if context.device_id)
 
@@ -853,7 +871,8 @@ class HardwareRegistry:
     # ── Admission rules ──
 
     def _admit(
-        self, context: HardwareContext, notes: list[AdmissionNote]
+        self, context: HardwareContext, notes: list[AdmissionNote], *,
+        preview_v7: bool = False, existing: bool = False,
     ) -> HardwareContext | None:
         """Apply V1-V7 to *context*, returning the admitted form or None.
 
@@ -875,7 +894,7 @@ class HardwareRegistry:
                 )
             )
             return None
-        if device_id in self._contexts:
+        if device_id in self._contexts and not existing:
             notes.append(
                 AdmissionNote(
                     device_id=device_id,
@@ -960,7 +979,7 @@ class HardwareRegistry:
 
         # V7 -- an unconfirmed context cannot authorize a physical change.
         if (
-            self._settings.denies_unverified_writes
+            self._settings.denies_unverified_writes and not preview_v7
             and not context.provenance.is_verified
             and any(c.is_writable for c in channels)
         ):
@@ -1088,6 +1107,69 @@ class HardwareRegistry:
 
     def context(self, device_id: str) -> HardwareContext | None:
         return self._contexts.get(str(device_id))
+
+    def declaration(self, device_id: str) -> HardwareContext | None:
+        """Canonical pre-admission evidence; remote declarations remain in node space."""
+        return self._canonical_declarations.get(device_id)
+
+    def review_preview(self, device_id: str) -> HardwareContext | None:
+        """Non-authorizing feasibility view: ignore only host V7, never node demotions."""
+        if not any(n.rule == 'V7' and n.outcome == 'demoted' for n in self.report.demotions(device_id)):
+            return None
+        raw = self._declarations.get(device_id)
+        if raw is None or self.declaration(device_id) is None or not self._settings.verified_path:
+            return None
+        return self._admit(raw, [], preview_v7=True, existing=True)
+
+    async def declaration_is_current(self, device_id: str, digest: str) -> bool:
+        """Re-read the owning source after review; never refresh authority or transports."""
+        from leapflow.hardware.attestation import declaration_digest
+        raw, canonical = self._declarations.get(device_id), self.declaration(device_id)
+        if raw is None or canonical is None or declaration_digest(canonical) != digest:
+            return False
+        if raw.transport.kind == 'lhp':
+            from leapflow.hardware.fleet import fetch_node_declarations
+            config = raw.transport.config
+            declarations: dict[str, HardwareContext] = {}
+            reported, contexts, _ = await fetch_node_declarations(
+                str(config.get('endpoint') or ''), token=str(config.get('token') or ''),
+                declarations_out=declarations)
+            node = device_id.partition('__')[0]
+            current = declarations.get(canonical.device_id)
+            effective = next((c for c in contexts if c.device_id == canonical.device_id), None)
+            return bool(reported == node and current and effective
+                        and declaration_digest(current) == digest
+                        and replace(effective, device_id=raw.device_id, transport=raw.transport,
+                                    provenance=raw.provenance) == raw)
+        for provider in self._resolve_providers([]):
+            for current in provider.discover():
+                if current.device_id == device_id:
+                    return declaration_digest(current) == digest and current.transport == raw.transport
+        return False
+
+    def confirm_declaration(self, device_id: str, digest: str, *, verifier: str) -> None:
+        """Commit actual human review, then re-admit only this device without teardown."""
+        from leapflow.hardware.attestation import declaration_digest, store_verification, verification_stamp
+        raw, canonical = self._declarations.get(device_id), self.declaration(device_id)
+        if raw is None or canonical is None or declaration_digest(canonical) != digest:
+            raise ValueError('declaration changed since review; nothing authorized')
+        if not self._settings.verified_path:
+            raise ValueError('host confirmation ledger is unavailable')
+        store_verification(self._settings.verified_path, device_id, verifier=verifier, digest=digest)
+        name, when = verification_stamp(self._settings.verified_path, device_id, canonical)
+        if not name:
+            raise ValueError('declaration confirmation did not persist')
+        confirmed = replace(raw, provenance=replace(raw.provenance, verified_by=name, verified_at=when))
+        notes: list[AdmissionNote] = []
+        admitted = self._admit(confirmed, notes, existing=True)
+        if admitted is None:
+            raise ValueError('reviewed declaration no longer admits')
+        self._declarations[device_id] = confirmed
+        for source_id, contexts in tuple(self._external_contexts.items()):
+            self._external_contexts[source_id] = tuple(confirmed if c.device_id == device_id else c for c in contexts)
+        self._contexts[device_id] = admitted
+        self._report = replace(self._report, notes=tuple(n for n in self._report.notes
+                               if n.device_id != device_id) + tuple(notes))
 
     def channel_is_writable(self, device_id: str, channel_id: str) -> bool:
         context = self.context(device_id)

@@ -24,7 +24,9 @@ adapter; dataset-specific exporters only own the writer:
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
@@ -64,6 +66,11 @@ class RecordedEpisode:
     rows: tuple[Mapping[str, Any], ...]
     success: bool  # the effective verdict: the newest label, else the run's own
     verified: bool | None = None  # the newest label's verdict, None when unlabelled
+    label: Mapping[str, Any] | None = None
+    command_events: Mapping[str, Any] | None = None
+    source_hashes: Mapping[str, str] = field(default_factory=dict)
+    features: Mapping[str, Any] = field(default_factory=dict)
+    frame_metadata: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
     @property
     def episode_id(self) -> str:
@@ -133,10 +140,172 @@ def read_episodes(root: Path, filters: EpisodeFilter) -> list[RecordedEpisode]:
             continue
         if filters.workcell and entry.get("workcell") != filters.workcell:
             continue
-        rows = tuple(_load(root / entry["data"]))
+        data_path = _owned_path(root, entry["data"])
+        data = data_path.read_bytes()
+        rows = tuple(json.loads(data))
         if len(rows) >= filters.min_rows:
-            episodes.append(RecordedEpisode(entry, rows, success, verified))
+            command_data = None
+            hashes = {"rows": hashlib.sha256(data).hexdigest(),
+                      "manifest": hashlib.sha256(line.encode()).hexdigest()}
+            if entry.get("commands"):
+                raw_commands = _owned_path(root, entry["commands"]).read_bytes()
+                command_data = json.loads(raw_commands)
+                hashes["commands"] = hashlib.sha256(raw_commands).hexdigest()
+            if label is not None:
+                hashes["label"] = _digest(label)
+            frame_metadata = {}
+            for index, row in enumerate(rows):
+                for camera, reference in (row.get("camera_frames") or {}).items():
+                    path = _owned_path(root, reference)
+                    if path.is_file():
+                        frame_metadata[f"{index}:{camera}"] = {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                            "capture_timestamp": None, "timestamp_basis": "row_time_only_not_capture_time"}
+            episodes.append(RecordedEpisode(entry, rows, success, verified, label, command_data, hashes,
+                                             info.get("features", {}), frame_metadata))
     return episodes
+
+
+def _owned_path(root: Path, relative: str) -> Path:
+    path = (root / relative).resolve()
+    if Path(relative).is_absolute() or not path.is_relative_to(root.resolve()):
+        raise ValueError("Episode reference escapes its admitted dataset root")
+    return path
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class EpisodeQuality:
+    """Explicit offline masks; no implicit interpolation or physical acceptance thresholds."""
+
+    max_gap_s: float
+    max_camera_skew_ms: float
+
+    def __post_init__(self) -> None:
+        if any(not math.isfinite(value) or value < 0 for value in (self.max_gap_s, self.max_camera_skew_ms)):
+            raise ValueError("Export quality bounds must be finite and nonnegative")
+
+
+def neutral_episode(episode: RecordedEpisode, *, quality: EpisodeQuality) -> dict[str, Any]:
+    """Native rows with validity and label provenance, never a behavior-cloning assertion."""
+    channels = sorted({key for row in episode.rows for key in _neutral_state(row)})
+    action_channels = sorted({key for row in episode.rows for key in (row.get("action") or {})}
+        | {key for event in (episode.command_events or {}).get("commands", ()) for key in (event.get("commands") or {})})
+    rows = []
+    previous = None
+    for index, row in enumerate(episode.rows):
+        at = _finite(row.get("t"))
+        gap = at - previous if at is not None and previous is not None else None
+        ordered = at is not None and at >= 0 and (index == 0 or previous is not None and at > previous)
+        contiguous = ordered and (gap is None or gap <= quality.max_gap_s)
+        measured = {name: _finite(_neutral_state(row).get(name)) for name in channels}
+        commands = {name: _finite((row.get("action") or {}).get(name)) for name in action_channels}
+        command_times = _command_times(episode, at, commands)
+        proxy = _neutral_state(episode.rows[index + 1]) if not episode.commanded and index + 1 < len(episode.rows) else {}
+        next_at = _finite(episode.rows[index + 1].get("t")) if proxy else None
+        proxy_timing = contiguous and next_at is not None and at is not None and 0 < next_at - at <= quality.max_gap_s
+        proxy_mask = {key: proxy_timing and _finite(proxy.get(key)) is not None for key in channels}
+        proxy_valid = bool(proxy) and all(proxy_mask.values())
+        skew = _finite(row.get("camera_skew_ms"))
+        images = {name: {"reference": f"frame:{episode.episode_id}:{index}:{name}",
+                         "available": bool(episode.frame_metadata.get(f"{index}:{name}", {}).get("sha256")),
+                         "sha256": episode.frame_metadata.get(f"{index}:{name}", {}).get("sha256"),
+                         "capture_timestamp": None, "timestamp_basis": "row_time_only_not_capture_time",
+                         "valid": False,
+                         "group_skew_valid": bool((row.get("camera_frames") or {}).get(name)) and contiguous
+                                  and skew is not None and 0 <= skew <= quality.max_camera_skew_ms}
+                  for name in episode.cameras}
+        rows.append({"sequence": row.get("sequence", index), "timestamp": _finite(row.get("timestamp")),
+            "t": at, "gap_s": gap, "camera_skew_ms": skew, "measured_state": measured,
+            "state_valid": {key: value is not None and contiguous for key, value in measured.items()},
+            "commanded_target": commands, "command_timestamps": command_times,
+            "command_valid": {key: value is not None and contiguous and command_times.get(key) is not None
+                              and 0 <= at - command_times[key] <= quality.max_gap_s for key, value in commands.items()},
+            "proxy_target": {key: _finite(proxy.get(key)) for key in channels} if proxy else {},
+            "proxy_channel_valid": proxy_mask, "proxy_valid": proxy_valid,
+            "action_provenance": "transport_command" if episode.commanded else "next_observed_state_proxy",
+            "images": images, "is_first": index == 0, "is_last": index == len(episode.rows) - 1,
+            "is_terminal": None})
+        rows[-1]["action_valid"] = not rows[-1]["is_last"] and (
+            bool(commands) and all(rows[-1]["command_valid"].values()) if episode.commanded else proxy_valid)
+        previous = at
+    drops = dict(episode.entry.get("dropped") or {})
+    state_complete = bool(rows) and all(bool(row["state_valid"]) and all(row["state_valid"].values()) for row in rows)
+    image_complete = all(all(image["valid"] for image in row["images"].values()) for row in rows)
+    action_complete = len(rows) > 1 and all(row["action_valid"] for row in rows[:-1])
+    complete = (state_complete and image_complete and action_complete and "dropped" in episode.entry
+                and not any(drops.values()))
+    label = episode.label or {}
+    return {"schema_version": "leapflow.dataset.v1", "sample_family": "recorded_execution_episode",
+        "episode_id": episode.episode_id, "run_id": episode.episode_id,
+        "source_hashes": dict(episode.source_hashes) or {"manifest": _digest(episode.entry), "rows": _digest(episode.rows)},
+        "split_group": "run:" + episode.episode_id, "rows": rows, "channel_names": channels,
+        "features": dict(episode.features), "encoding": episode.encoding,
+        "adapter_digest": (episode.entry.get("annotations") or {}).get("policy", {}).get("adapter_digest"),
+        "calibration": episode.entry.get("calibration"), "frame_convention": None,
+        "channel_metadata": {key: {"unit": None, "frame": None, "shape": [], "dtype": "float64_or_null",
+            "declaration_basis": "per_channel_units_and_frames_not_recorded"} for key in sorted(set(channels) | set(action_channels))},
+        "dimensions": {"measured_state": len(channels), "commanded_target": len(action_channels),
+                       "proxy_target": len(channels), "expected_embodiment": None},
+        "metadata_validity": {"units": "unknown", "frame_convention": "unknown", "calibration": "unassessed"},
+        "encoding_digest": _digest(episode.encoding) if episode.encoding is not None else None,
+        "resampling": {"policy": "none", "max_gap_s": quality.max_gap_s, "max_camera_skew_ms": quality.max_camera_skew_ms},
+        "quality": {"complete": complete, "state_complete": state_complete, "image_complete": image_complete,
+                    "action_complete": action_complete, "dropped": drops,
+                    "drop_coverage": "recorded" if "dropped" in episode.entry else "unknown",
+                    "missing_timing_is_invalid": True, "final_action_valid": False,
+                    "capture_timing": "unavailable_row_time_is_not_capture_time"},
+        "label": {"success": episode.verified, "basis": "recorded_label_not_independent_verification" if label else "unknown",
+                  "source": label.get("source", "unknown"), "timestamp": label.get("timestamp"),
+                  "sha256": _digest(label) if label else None},
+        "node_status": episode.entry.get("status"), "node_success": episode.entry.get("success"),
+        "command_events": _neutral_commands(episode), "positive_control_training_eligible": False,
+        "action_mode": "commanded_target" if episode.commanded else "next_state_proxy",
+        "normalization": "none_raw_recorded_channels",
+        "transformations": {"values": "nonfinite_or_missing_to_null_with_invalid_masks",
+                            "policy_encoding": "retained_provenance_only_not_applied",
+                            "media": "logical_references_only_no_copy"},
+        "target_conformance": {"lerobot_v3": "unassessed", "rlds": "unassessed"}}
+
+
+def _neutral_state(row: Mapping[str, Any]) -> dict[str, Any]:
+    state = dict(row.get("joint_positions") or {})
+    state.update(row.get("ee_pose") or {})
+    state[GRIPPER_POSITION] = row.get("gripper_state")
+    return state
+
+
+def _command_times(episode: RecordedEpisode, at: float | None, commands: Mapping[str, Any]) -> dict[str, float | None]:
+    latest: dict[str, tuple[float, Any]] = {}
+    devices: dict[str, set[str]] = {}
+    for event in (episode.command_events or {}).get("commands", ()):
+        timestamp = _finite(event.get("t"))
+        if timestamp is None or at is None or not 0 <= timestamp <= at:
+            continue
+        for key, value in (event.get("commands") or {}).items():
+            devices.setdefault(key, set()).add(str(event.get("device", "")))
+            if key not in latest or latest[key][0] <= timestamp:
+                latest[key] = (timestamp, _finite(value))
+    return {key: latest[key][0] if key in latest and latest[key][1] == value and len(devices[key]) == 1
+            and "" not in devices[key] else None for key, value in commands.items()}
+
+
+def _neutral_commands(episode: RecordedEpisode) -> dict[str, Any]:
+    events = episode.command_events or {}
+    return {"commands": [{"t": _finite(event.get("t")),
+        "device_alias": "device-" + hashlib.sha256(str(event.get("device", "")).encode()).hexdigest()[:16],
+        "commands": {key: _finite(value) for key, value in (event.get("commands") or {}).items()}}
+        for event in events.get("commands", ())],
+        "events": [{"t": _finite(event.get("t")), "kind": event.get("kind"), "payload_sha256": _digest(event)}
+                   for event in events.get("events", ())]}
+
+
+def _finite(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return None
 
 
 def sample_of(row: Mapping[str, Any]) -> dict[str, float]:
@@ -343,6 +512,8 @@ __all__ = [
     "SPACE_MODEL",
     "ChannelSpace",
     "EpisodeFilter",
+    "EpisodeQuality",
+    "neutral_episode",
     "Frame",
     "ModelSpace",
     "RecordedEpisode",

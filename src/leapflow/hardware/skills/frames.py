@@ -27,6 +27,7 @@ workcell can meet -- so one skill serves whichever camera is ready.
 from __future__ import annotations
 
 import itertools
+import json
 import logging
 import math
 import re
@@ -762,63 +763,123 @@ def bind_requirements(requires: Iterable[str], args: Mapping[str, Any]) -> tuple
     )
 
 
-def requirement_bindings(
-    requires: Sequence[str],
-    args_schema: Mapping[str, Any],
-    spec: WorkcellSpec,
-    frames: FrameGraph,
-    hint: Hint | None = None,
-) -> tuple[list[str], dict[str, list[str]]]:
-    """Why no binding of *requires* holds (empty when one does), and the values that do.
+PREREQUISITE_BINDING_REVISION = "1"
+MAX_PREREQUISITE_BINDINGS = 128
+MAX_PREREQUISITE_BINDING_BYTES = 65536
 
-    A bound argument's candidates are the workcell roles its schema ``pattern``
-    accepts, or its default when it declares no pattern. Without bound arguments
-    this is ``unmet_requirements`` with no bindings.
+
+def normalize_requirement_arguments(
+    requires: Sequence[str], args_schema: Mapping[str, Any], arguments: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Validate prerequisite arguments only, retaining defaults and correlation.
+
+    Other required arguments may be executable motion inputs and are deliberately
+    not part of this advisory evidence. Unknown fields are never admitted.
     """
+    from leapflow.hardware.skills.args import validate_args
+    from leapflow.hardware.skills.protocol import FAILURE_INVALID_ARGS, SkillError
+
+    names = requirement_arguments(requires)
+    properties = args_schema.get("properties") or {}
+    if any(name not in properties for name in names):
+        raise SkillError(FAILURE_INVALID_ARGS, "Prerequisite argument has no declared schema")
+    schema = {"type": "object", "properties": {name: properties[name] for name in names},
+              "required": list(names), "additionalProperties": False}
+    normalized = validate_args(schema, arguments)
+    # The ordinary validator applies defaults without checking them; validate the
+    # resulting explicit values as well before publishing authoritative evidence.
+    return validate_args(schema, normalized)
+
+
+def admissible_requirement_bindings(
+    requires: Sequence[str], args_schema: Mapping[str, Any], spec: WorkcellSpec,
+    frames: FrameGraph, hint: Hint | None = None, *,
+    max_bindings: int = MAX_PREREQUISITE_BINDINGS,
+    max_bytes: int = MAX_PREREQUISITE_BINDING_BYTES,
+) -> tuple[list[str], tuple[dict[str, Any], ...] | None]:
+    """Exact node-supported tuples; None means bounded evaluation is unassessed.
+
+    Count before enumerating: an oversized product cannot publish a misleading
+    prefix of admissible pairs. The same evaluator owns the legacy union view.
+    """
+    from leapflow.hardware.skills.protocol import SkillError
+
     names = requirement_arguments(requires)
     if not names:
-        return unmet_requirements(requires, spec, frames, hint), {}
+        reasons = unmet_requirements(requires, spec, frames, hint)
+        return reasons, () if reasons else ({},)
     choices = [argument_candidates(args_schema, name, spec) for name in names]
-    met: dict[str, list[str]] = {name: [] for name in names}
+    count = math.prod(len(values) for values in choices)
+    if count > max_bindings:
+        return ["Prerequisite binding evidence is unassessed: tuple budget exceeded"], None
+    if not count:
+        return [f"workcell {spec.workcell_id!r} binds no role {name} accepts" for name in names], ()
+    met: list[dict[str, Any]] = []
     refusals: list[str] = []
-    combos = list(itertools.product(*choices))
-    for combo in combos:
+    for combo in itertools.product(*choices):
         binding = dict(zip(names, combo))
-        reasons = unmet_requirements(bind_requirements(requires, binding), spec, frames, hint)
+        try:
+            binding = normalize_requirement_arguments(requires, args_schema, binding)
+            reasons = unmet_requirements(bind_requirements(requires, binding), spec, frames, hint)
+        except SkillError as exc:
+            reasons = [str(exc)]
         if not reasons:
-            for name, value in binding.items():
-                if value not in met[name]:
-                    met[name].append(value)
-        elif len(combos) == 1:
+            if binding not in met:
+                met.append(binding)
+        elif count == 1:
             refusals.extend(reasons)
         else:
             label = ", ".join(f"{name}={value}" for name, value in binding.items())
             refusals.append(f"{label}: {'; '.join(reasons)}")
-    if not combos:
-        refusals = [f"workcell {spec.workcell_id!r} binds no role {name} accepts" for name in names]
-    if any(met.values()):
-        return [], {name: values for name, values in met.items() if values}
-    return refusals, {}
+        if len(json.dumps([met, refusals], allow_nan=False).encode()) > max_bytes:
+            return ["Prerequisite binding evidence is unassessed: byte budget exceeded"], None
+    return ([] if met else refusals), tuple(met)
 
 
-def argument_candidates(args_schema: Mapping[str, Any], name: str, spec: WorkcellSpec) -> list[str]:
-    """The workcell values argument *name* may bind: roles its pattern accepts, else its default."""
+def project_requirement_bindings(bindings: Iterable[Mapping[str, Any]]) -> dict[str, list[Any]]:
+    """Compatible union projection for display, never proof of a correlated pair."""
+    projected: dict[str, list[Any]] = {}
+    for binding in bindings:
+        for name, value in binding.items():
+            values = projected.setdefault(name, [])
+            if value not in values:
+                values.append(value)
+    return projected
+
+
+def requirement_bindings(
+    requires: Sequence[str], args_schema: Mapping[str, Any], spec: WorkcellSpec,
+    frames: FrameGraph, hint: Hint | None = None,
+) -> tuple[list[str], dict[str, list[Any]]]:
+    """Compatible availability and display union from the exact bounded evaluator."""
+    reasons, bindings = admissible_requirement_bindings(requires, args_schema, spec, frames, hint)
+    return reasons, project_requirement_bindings(bindings or ())
+
+
+def argument_candidates(args_schema: Mapping[str, Any], name: str, spec: WorkcellSpec) -> list[Any]:
+    """Declared candidate values: matching roles, a bounded enum, or a typed default."""
     schema = (args_schema.get("properties") or {}).get(name) or {}
     pattern = schema.get("pattern")
     if isinstance(pattern, str):
         return sorted(role for role in spec.roles if re.fullmatch(pattern, role))
+    allowed = schema.get("enum")
+    if isinstance(allowed, (list, tuple)):
+        return list(allowed)
     default = schema.get("default")
-    return [str(default)] if default is not None else []
+    return [default] if default is not None else []
 
 
 __all__ = [
     "ATTESTATION_SUFFIX",
     "VERIFY_SUFFIX",
     "FrameGraph",
+    "admissible_requirement_bindings",
     "argument_candidates",
     "attestation_procedure",
     "bind_requirements",
     "frame_refusal",
+    "normalize_requirement_arguments",
+    "project_requirement_bindings",
     "requirement_arguments",
     "requirement_bindings",
     "required_records",

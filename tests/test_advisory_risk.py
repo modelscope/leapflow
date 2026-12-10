@@ -300,3 +300,26 @@ def test_render_omits_advisory_when_absent(capsys) -> None:
         _render(request, choices, show_details=False)
 
     assert "AI risk assessment" not in capsys.readouterr().err
+
+
+def test_render_shows_task_review_without_full_details(capsys) -> None:
+    # Approval is the task's structured review, so it is never hidden behind "Show full details".
+    from leapflow.cli.approval_view import _render, build_approval_choices
+    from leapflow.cli.tui_app.approval_modal import ApprovalModal
+
+    request = ApprovalRequest(
+        category="device.skill",
+        detail="Run 8 step(s) ... (truncated)",
+        display={"title": "High Risk Action", "summary": "Run motion.sequence on jetson/cell", "reason": "the arm moves",
+                 "task_review": ["Stage s1 declares no verification checkpoint"]},
+    )
+    with patch.dict(
+        "sys.modules",
+        {"rich": None, "rich.console": None, "rich.panel": None, "rich.text": None},
+    ):
+        _render(request, build_approval_choices(request), show_details=False)
+    err = capsys.readouterr().err
+    assert "Open point (approval does not verify it): Stage s1 declares no verification checkpoint" in err
+    modal = ApprovalModal(request, build_approval_choices(request), 0, False, None)  # rendering never touches the future
+    text = "".join(fragment[1] for fragment in modal.fragments())
+    assert "Open points for this run (approval does not verify them):" in text and "verification checkpoint" in text

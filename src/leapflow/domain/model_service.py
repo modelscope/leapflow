@@ -38,6 +38,21 @@ class ServiceMedia:
 
 
 @dataclass(frozen=True)
+class PrimaryModelBinding:
+    """Secret-free configuration shared by all tasks of a primary-model operation."""
+
+    provider: str
+    base_url: str
+    model: str
+    wire_profile: str
+    processing_location: str
+    vision_mode: str
+    context_length: int
+    max_output_tokens: int
+    tokens_per_image: int
+
+
+@dataclass(frozen=True)
 class ServiceSpec:
     service_id: str
     provider: str

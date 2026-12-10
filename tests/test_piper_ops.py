@@ -80,6 +80,84 @@ def test_config_refuses_invalid(name, value):
         Settings.load(**{name: value})
 
 
+def test_explicit_token_file_never_falls_back(tmp_path, monkeypatch):
+    import leapflow.config
+
+    def forbidden():
+        raise AssertionError("explicit credentials must not resolve another binding")
+
+    monkeypatch.setattr(leapflow.config, "get_settings", forbidden)
+    path = tmp_path / "token"
+    configured = replace(Settings(), token_file=path)
+    with pytest.raises(Refusal, match="unavailable"):
+        configured.resolve_token()
+    path.write_text("")
+    with pytest.raises(Refusal, match="empty"):
+        configured.resolve_token()
+    path.write_text("offline-test-token\n")
+    assert configured.resolve_token() == "offline-test-token"
+
+
+@pytest.mark.parametrize("binding", ["exact", "wrong_node", "wrong_endpoint", "duplicate", "empty"])
+async def test_default_token_resolves_only_unique_exact_fleet_binding(tmp_path, monkeypatch, binding):
+    import leapflow.config
+
+    default = Settings()
+    original_read = Path.read_text
+
+    def missing(path, *args, **kwargs):
+        if path == default.token_file:
+            raise FileNotFoundError()
+        return original_read(path, *args, **kwargs)
+
+    entry = {"node_id": default.node_id, "endpoint": default.endpoint, "token": "offline-test-token"}
+    if binding == "wrong_node":
+        entry["node_id"] = "other"
+    elif binding == "wrong_endpoint":
+        entry["endpoint"] = "tcp://other:8767"
+    elif binding == "empty":
+        entry["token"] = ""
+    entries = [entry, entry] if binding == "duplicate" else [entry]
+    monkeypatch.setattr(Path, "read_text", missing)
+    monkeypatch.setattr(leapflow.config, "get_settings", lambda: SimpleNamespace(
+        hardware_fleet_nodes=json.dumps(entries)))
+    connected = []
+
+    async def connect(client):
+        connected.append((client._endpoint, client._token))
+        return {"node_id": default.node_id, "write_mode": "permit_required", "capabilities": ["skill.v1"]}
+
+    async def request(client, method, params=None, **kwargs):
+        assert method == "skill.list" and params == {}
+        return {"workcells": [], "rejected": []}
+
+    monkeypatch.setattr(calibration.SocketLhpClient, "connect", connect)
+    monkeypatch.setattr(calibration.SocketLhpClient, "request", request)
+    run = Session(default, Evidence(tmp_path / "credentials.json"))
+    if binding == "exact":
+        assert default.resolve_token() == "offline-test-token"
+        async with calibration.service(run) as client:
+            result = await client.hw_skill_list(node=default.node_id)
+            assert result["ok"] is True
+        assert connected == [(default.endpoint, "offline-test-token")]
+    else:
+        with pytest.raises(Refusal, match="unique authenticated fleet binding"):
+            default.resolve_token()
+        with pytest.raises(Refusal, match="unique authenticated fleet binding"):
+            async with calibration.service(run):
+                pytest.fail("unresolved credentials reached the skill service")
+        assert connected == []
+
+
+def test_unreadable_default_token_does_not_fall_back(monkeypatch):
+    def denied(path, *args, **kwargs):
+        raise PermissionError()
+
+    monkeypatch.setattr(Path, "read_text", denied)
+    with pytest.raises(Refusal, match="unreadable"):
+        Settings().resolve_token()
+
+
 def test_unknown_config_and_max_evidence():
     with pytest.raises(ValueError, match="unknown"):
         Settings.load(not_a_setting=1)

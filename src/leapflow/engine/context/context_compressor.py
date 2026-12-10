@@ -17,7 +17,9 @@ Design principles:
 
 Size note (>800-line registered exception per AGENTS.md): the stage protocol
 and all four stage implementations live together so frozen-segment and
-cache-boundary invariants stay reviewable in one file.
+cache-boundary invariants stay reviewable in one file. Narrow task-packet
+retirement shares the forced-stage boundary so generated evidence cannot enter
+summaries or archives; ordinary volatile messages retain existing behavior.
 """
 from __future__ import annotations
 
@@ -29,6 +31,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Protocol, runtime_checkable
 
 from leapflow.llm.image_tokens import IMAGE_PART_TYPES, image_part_tokens
+from leapflow.llm.model_capabilities import estimate_text_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -80,23 +83,6 @@ def adaptive_tool_result_chars(base: int, context_length: int) -> int:
     if proportional < base:
         return max(_RESULT_FLOOR_CHARS, proportional)
     return min(_RESULT_CEILING_CHARS, proportional)
-
-
-def estimate_text_tokens(text: str) -> int:
-    """CJK-aware token estimate for a single text string.
-
-    CJK characters map roughly 1:1 to tokens; Latin text uses the
-    standard ~4 characters per token heuristic.  Shared across the
-    compression pipeline and budget estimator for consistency.
-    """
-    if not text:
-        return 0
-    cjk = sum(
-        1 for ch in text
-        if "\u4e00" <= ch <= "\u9fff" or "\u3000" <= ch <= "\u303f"
-    )
-    latin = len(text) - cjk
-    return max(1, cjk + latin // 4)
 
 
 def adaptive_trim_chars(base: int, context_length: int) -> int:
@@ -717,10 +703,14 @@ class ArchiveStage:
         if len(messages) <= self._keep_recent + 2:
             return messages
 
-        # Keep system head + recent tail
-        head = messages[:1] if messages and messages[0].get("role") == "system" else []
-        tail = messages[-self._keep_recent:]
-        archived = messages[len(head) : -self._keep_recent]
+        # Keep system head, existing frozen segments and the recent tail.
+        head_end = 1 if messages and messages[0].get("role") == "system" else 0
+        while head_end < len(messages) and messages[head_end].get("_compressed_summary"):
+            head_end += 1
+        tail_start = max(head_end, len(messages) - self._keep_recent)
+        head = messages[:head_end]
+        tail = messages[tail_start:]
+        archived = messages[head_end:tail_start]
 
         if not archived:
             return messages
@@ -966,6 +956,9 @@ class ContextCompressor:
             if stage.should_apply(messages, token_count, budget):
                 before_count = token_count
                 before_messages = len(messages)
+                from leapflow.learning.task_execution import retire_task_context
+
+                messages = retire_task_context(messages)
                 messages = stage.apply(messages, budget)
                 next_count = self._count_tokens(messages)
                 changed = next_count != before_count or len(messages) != before_messages
@@ -999,6 +992,14 @@ class ContextCompressor:
         messages_before = len(messages)
         stages_applied: List[str] = []
         stage_effects: List[Dict[str, Any]] = []
+        from leapflow.learning.task_execution import retire_task_context
+
+        messages = retire_task_context(messages)
+        current_tokens = self._count_tokens(messages)
+        if current_tokens != original_tokens:
+            stages_applied.append("task-context-retirement")
+            stage_effects.append({"stage": "task-context-retirement", "tokens_before": original_tokens,
+                "tokens_after": current_tokens, "messages_before": messages_before, "messages_after": len(messages)})
         for stage in self._stages:
             before_count = current_tokens
             before_messages = len(messages)
@@ -1100,6 +1101,11 @@ class ContextCompressor:
         Strategy: truncate any non-system message exceeding huge_message_chars,
         preserving head + tail with a truncation notice.
         """
+        from leapflow.learning.task_execution import TASK_CONTEXT, retire_task_context
+
+        if any(msg.get(TASK_CONTEXT) and isinstance(msg.get("content"), str)
+               and len(msg["content"]) > huge_message_chars for msg in messages):
+            messages = retire_task_context(messages)
         truncated_count = 0
         result = []
         for msg in messages:
