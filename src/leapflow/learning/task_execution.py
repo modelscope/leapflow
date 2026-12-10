@@ -75,8 +75,13 @@ SEMANTIC_GUIDANCE = (
     "Plan the next meaningful task effect with the existing eligible tools/native planner. "
     "Compare alternatives ordinally: required whole-task outcomes and order (including future obligations), "
     "next semantic transition, declared preferences only, then economy among outcome-equivalent plans. "
-    "A short prefix need not already finish the task. Map roles/relations to current affordances; "
-    "do not imitate pixels, human joints, incidental timing or historical coordinates. "
+    "A short prefix need not already finish the task. Historical capability advice is audit-only in the "
+    "paired SKILL.md/task.json, not current execution readiness. An unavailable skill or optional evidence "
+    "does not establish whole-task infeasibility: compare live declared, outcome-preserving alternatives "
+    "before proposing repair. Each selected primitive still needs its own prerequisites and native admission; "
+    "an alternative must not bypass consent, mandatory metric proof or uncertain effects. "
+    "Map roles/relations to current affordances; do not imitate pixels, human joints, incidental timing "
+    "or historical coordinates. "
     "Unknown contact, identity, measurements and outcomes stay unknown. Scores are advisory, not "
     "probabilities or numerical losses. Preserve intermediate obligations even when initial/final scenes match. "
     "A return target uses this invocation's actual initial evidence/bindings, never a later or historical scene. "
@@ -254,7 +259,8 @@ class ExecutionView:
         detail = {
             "procedure": [{"id": node.subtask_id, "reviewed_steps": node.procedure,
                 "reference_ids": stage_references(task, node)} for node in stages if node.subtask_id in related],
-            "capability_snapshot": asdict(task.capability_snapshot),
+            # Historical readiness verdicts stay in the immutable audit artifact,
+            # not in a regenerated execution packet masquerading as live state.
             "historical_references": json.loads(self.packet.references_json) if self.packet else [],
             "historical_limitation": self.packet.limitation if self.packet else "Publication evidence not yet prepared",
         }

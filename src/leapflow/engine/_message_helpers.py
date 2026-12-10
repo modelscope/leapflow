@@ -7,7 +7,8 @@ AgentEngine state.  Extracted from ``engine.py`` to reduce file size.
 Size note (>800-line registered exception per AGENTS.md): long because
 message building, parsing, fallback-text selection, and interaction
 rendering are numerous small pure helpers, not because any concern is
-misplaced; each cluster is a candidate for extraction the day it grows
+misplaced; shared outcome-reporting prompts remain stateless alongside
+fallback selection. Each cluster is a candidate for extraction the day it grows
 state.
 """
 
@@ -63,9 +64,13 @@ _EMPTY_RESPONSE_DEGRADED_MESSAGE = (
 _FORCED_FINALIZE_PROMPT = (
     "SYSTEM: No further tool calls are available for this turn. Do not attempt "
     "to call any tool. Answer the user's request directly and concisely using "
-    "the information already gathered above. If part of it cannot be determined "
-    "from what you have, say so plainly and state what would be needed \u2014 do "
-    "not repeat an earlier tool call."
+    "the information already gathered above. Lead with the actual result: distinguish "
+    "established results from unfinished required work and unverified outcomes. "
+    "Do not claim completion merely because this turn or its tool calls ended. "
+    "If required information is missing, say so in the opening and state the next "
+    "step; optional follow-ups are not blockers. Keep only task-relevant evidence "
+    "and limitations. Do not repeat an earlier tool call or blindly repeat actions "
+    "with partial/unknown effects; existing recovery and approval gates still apply."
 )
 
 _SIDE_EFFECT_STOP_POLICIES = frozenset(

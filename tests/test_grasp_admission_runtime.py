@@ -473,6 +473,9 @@ async def test_stored_evidence_inspection_is_readonly_while_blocked(admission_ri
     assert missing["result"]["stored_versions"] == []
     assert not missing["result"]["history_truncated"]
     assert not missing["result"]["execution_ready"]
+    assert missing["result"]["execution_ready_scope"] == PROCEDURE
+    assert "not whole-task" in missing["result"]["readiness_note"]
+    assert "metadata proves no grasp or lift" in missing["result"]["readiness_note"]
     assert all(row["status"] == "missing" for row in missing["result"]["components"].values())
     assert setup.registry.calibration_store.latest(WORKCELL_ID, PROCEDURE) is before
     await install(setup)
@@ -1092,6 +1095,7 @@ async def test_the_listing_reports_skills_that_need_an_uninstalled_record(
         report = inspected["result"]
         assert report["metadata_only"] and report["measured_task_outcome"] == "unverified"
         assert not report["verification_available"] and not report["execution_ready"]
+        assert report["execution_ready_scope"] == PROCEDURE and "not whole-task" in report["readiness_note"]
         assert "qualification" in report["warning"]
         assert not inspected.get("skill_postconditions")
         assert not inspected.get("operation_verification", {}).get("records")

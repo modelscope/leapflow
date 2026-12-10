@@ -28,6 +28,7 @@ from leapflow.llm.message_builder import (
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from leapflow.engine.engine import AgentEngine
     from leapflow.engine.agent_loop import AgentLoopFrame
+    from leapflow.engine.session.task_progress import TaskProgress
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,38 @@ class SessionPersistence:
 
     def __init__(self, engine: "AgentEngine") -> None:
         self._engine = engine
+
+    def reporting_context(self, progress: TaskProgress) -> str:
+        """Project current invocation evidence before generation, without finalizing a turn."""
+        from leapflow.learning.skill_outcome import assemble_skill_outcome
+
+        engine = self._engine
+        invocation = getattr(engine._active_frame, "skill_invocation", None)
+        if invocation is None:
+            return ""
+        records = engine._tool_execution_ledger.snapshot(turn_id=invocation.task_id, invocation=invocation)
+        provisional = assemble_skill_outcome(invocation, records, "completed")
+        facts = {
+            "unattempted_stages": len(progress.unattempted_effects),
+            "failed_stages": len(progress.failed_effects),
+            "committed_stages": len(progress.committed_stages),
+            "verified_stages": len(progress.verified_stages),
+            "unresolved_stage_observations": len(progress.unresolved_observations),
+            "unresolved_terminal_conditions": len(progress.unresolved_conditions),
+            "unsettled_effects": progress.unsettled_effects,
+            "side_effect_state": provisional.side_effect_state,
+            "conditions_status": provisional.task_status,
+            "required_effects_blocked": provisional.task_blocker is not None,
+            "verified_success_if_completed_now": provisional.verified_success,
+        }
+        return (
+            "## Current task reporting evidence (provisional, not a terminal decision)\n"
+            + json.dumps(facts, separators=(",", ":"))
+            + "\nCounts summarize exact invocation records, not action authority. Use the task contract "
+            "and relevant tool results for details. Zero unresolved counts alone do not establish success; "
+            "committed stages are not verified outcomes. Report required gaps in the opening. "
+            "Partial/unknown effects remain recovery-owned; do not repeat them blindly."
+        )
 
     @contextmanager
     def audit_turn(self, request: str) -> Iterator[None]:

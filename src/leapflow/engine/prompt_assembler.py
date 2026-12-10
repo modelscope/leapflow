@@ -546,10 +546,7 @@ class PromptAssembler:
             return {"tools": list(plan.tool_definitions)}
         return {}
 
-    # ------------------------------------------------------------------
     # Message preparation and compression admission
-    # ------------------------------------------------------------------
-
     def _prepare_llm_messages(
         self,
         messages: List[Dict[str, Any]],
@@ -603,6 +600,9 @@ class PromptAssembler:
         )
         open_questions = self._engine._ledger_open_questions()
         task_progress = self._engine._task_progress()
+        reporting = self._engine._session_persistence.reporting_context(task_progress)
+        if reporting:
+            prepared = [*prepared, {"role": "system", "content": reporting, "_volatile_context": True}]
         convergence = self._engine._context_governance_controller.convergence_notice(
             round_number,
             open_questions=open_questions,

@@ -209,6 +209,7 @@ class _Rig:
         no_gate: bool = False,
         lease_s: float = 0.3,
         wrap: Any = None,
+        share_frames: bool = False,
         **sim: Any,
     ) -> None:
         self.issuer = PermitIssuer(generate_keypair()[0])
@@ -231,6 +232,7 @@ class _Rig:
             session_id="session-1",
             client_factory=factory,
             lease_s=lease_s,
+            share_frames=share_frames,
         )
 
     @property
@@ -279,6 +281,8 @@ async def test_list_qualifies_workcells_by_node(tmp_path: Path, rigs: Any) -> No
     result = await rig.service.hw_skill_list()
     (cell,) = result["workcells"]
     assert result["ok"] and cell["workcell"] == QUALIFIED
+    assert "not whole-task readiness" in cell["availability_scope"]
+    assert "native admission" in cell["availability_scope"]
     skills = {skill["skill_id"]: skill for skill in cell["skills"]}
     assert skills[SEQUENCE]["available"] is True
     # The catalog names arguments in one line; the full schema is disclosed per skill.
@@ -288,6 +292,7 @@ async def test_list_qualifies_workcells_by_node(tmp_path: Path, rigs: Any) -> No
     (narrowed,) = detail["workcells"]
     (only,) = narrowed["skills"]
     assert only["skill_id"] == SEQUENCE and only["args_schema"]["properties"]["steps"]
+    assert narrowed["availability_scope"] == cell["availability_scope"]
 
 
 async def test_list_refuses_a_skill_no_workcell_offers(tmp_path: Path, rigs: Any) -> None:
@@ -697,6 +702,22 @@ def test_a_refusal_before_motion_is_not_reported_as_stopping_partway(code: str) 
     assert "partway" not in before and "never repeat" not in before
     assert "before anything moved" in before
     assert "before anything moved" not in next_step(code, SIDE_EFFECT_PARTIAL)
+
+
+@pytest.mark.parametrize("code", ["skill_unavailable", "model_unavailable", "calibration_missing"])
+def test_branch_failure_guidance_compares_alternatives_without_relaxing_refusal(code: str) -> None:
+    failure = {"status": "failed", "failure_code": code, "side_effect_state": "none",
+               "message": "Selected requirement is unmet"}
+    fields = outcome_fields(failure)
+    assert not fields["ok"] and fields["failure_code"] == code
+    assert fields["error"] == failure["message"]
+    assert "alternatives" in fields["next_step"] or "task-equivalent skills" in fields["next_step"]
+    if code == "skill_unavailable":
+        assert "denied consent" in fields["next_step"] and "measured verification" in fields["next_step"]
+        assert "needs_args" in fields["next_step"]
+    uncertain = outcome_fields({**failure, "side_effect_state": "partial"})
+    assert uncertain["effect_uncertain"] and "never repeat this plan" in uncertain["next_step"]
+    assert "do not retry" in next_step(FAILURE_APPROVAL_DENIED, SIDE_EFFECT_NONE)
 
 
 def test_only_a_read_answer_is_marked_as_an_observation() -> None:

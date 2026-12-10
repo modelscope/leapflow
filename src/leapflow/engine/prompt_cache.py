@@ -20,6 +20,7 @@ _KNOWN_STATIC_HEADERS = frozenset({
     "## Tool Usage",
     "## Guidelines",
     "## Coding & Verification",
+    "## Outcome Reporting",
     "## Presentation Style",
 })
 

@@ -21,10 +21,14 @@ from PIL import Image
 from test_agent_execution import _OwnedCaptureLLM, _owned_engine
 from test_media_analysis import composition, finite_import  # noqa: F401 - real publication fixtures
 from test_task_contract import example_task
+from test_skill_tools import rigs as native_rigs  # noqa: F401 - real node/host fixture
 from leapflow.domain.demonstration import DemonstrationTransition, EvidenceClaim, SourceInterval
 from leapflow.domain.events import RecordScope
 from leapflow.domain.skill_types import SkillInvocation
-from leapflow.domain.task import ReferenceTrajectory, ReferenceTransition, TaskReference, TaskSource
+from leapflow.domain.task import (
+    CapabilityAdvice, CapabilitySnapshot, ReferenceTrajectory, ReferenceTransition,
+    TaskReference, TaskRequirement, TaskSource,
+)
 from leapflow.engine.context.context_compressor import CompressorConfig, ContextCompressor
 from leapflow.learning.document import SkillDocument
 from leapflow.learning.media_source import MediaImportLimits, MediaSourceError
@@ -75,6 +79,16 @@ def semantic_task():
             evidence_refs=(f"r{i * 2}", f"r{i * 2 + 1}")) for i, node in enumerate(task.subtasks)),
         goal_validation=replace(task.goal_validation, status="supported", clauses=clauses),
         reference_trajectory=ReferenceTrajectory(transitions=transitions))
+
+
+def advisory_task():
+    """Frozen publication advice deliberately disagrees with eligible native alternatives."""
+    task = semantic_task()
+    advice = tuple(CapabilityAdvice(f"t{i % 3}", status,
+        chain=("perceive.locate", "grasp.cycle"), prerequisites=("record:grasp.qualification",),
+        gaps=("OPTIONAL_BRANCH_GAP",)) for i, status in enumerate(
+            ("blocked", "unresolved", "adaptation_required", "matched")))
+    return replace(task, capability_snapshot=CapabilitySnapshot(advice))
 
 
 def invocation(task=None, *, scope=RecordScope("p", "w", "s")):
@@ -161,6 +175,30 @@ def test_frozen_projection_preserves_effect_order_uncertainty_and_intermediate_g
     assert video_task(view.invocation) == task
     assert video_task(replace(view.invocation, evidence_refs=("trajectory:ordinary-learned",))) is None
     assert task.canonical_bytes() == view.invocation.task_contract_json.encode()
+
+
+@pytest.mark.parametrize("max_chars", [32000, 8000, 6000])
+def test_historical_readiness_stays_in_artifact_without_dropping_obligations(max_chars):
+    task = advisory_task()
+    requirement = TaskRequirement("measured", "Required measured outcome", "constraint", task.task_id,
+        EvidenceClaim("Required measured outcome", "unknown"))
+    task = replace(task, requirements=(requirement,),
+        conditions=(replace(task.conditions[0], mandatory=True, metric_required=True), *task.conditions[1:]))
+    active = invocation(task)
+    before = task.canonical_bytes()
+    view = ExecutionView(active, task)
+    prepared = prepare_view([], view, live=None, keep=0, sees_images=False, authorized=True, max_chars=max_chars)
+    for _ in range(2):
+        content = packet_text(prepared)
+        assert "capability_snapshot" not in content and "OPTIONAL_BRANCH_GAP" not in str(prepared)
+        assert "audit-only" in content["guidance"] and "native admission" in content["guidance"]
+        assert content["requirements"] == json.loads(json.dumps([asdict(requirement)]))
+        assert content["conditions"][0]["mandatory"] and content["conditions"][0]["metric_required"]
+        assert [stage["id"] for stage in content["stages"]] == ["pick", "display", "return"]
+        assert content["task_digest"] == active.task_digest
+        prepared = prepare_view(prepared, view, live=None, keep=0, sees_images=False, authorized=True, max_chars=max_chars)
+    assert task.canonical_bytes() == before == active.task_contract_json.encode()
+    assert video_task(active).capability_snapshot == task.capability_snapshot
 
 
 def test_selection_uses_owning_stage_and_source_qualified_pts():
@@ -377,7 +415,7 @@ class RequestCaptureLLM(_OwnedCaptureLLM):
 
 @pytest.fixture
 def video_engine(tmp_path, monkeypatch):
-    task = semantic_task()
+    task = advisory_task()
     store = SkillDocStore(tmp_path / "skills")
     doc = project_task(SkillDocument("video-task", "Task", metadata={"provenance": {"trajectory_id": "media-owned"}}), task)
     store.save(doc, task_content=task.canonical_bytes())
@@ -419,6 +457,14 @@ async def test_actual_provider_requests_deliver_history_and_live_without_extra_c
         else:
             await engine.run("/video-task initial-scene")
         assert len(llm.calls) == 3 and len(plugin.calls) == 1
+        for request in llm.calls:
+            assert "capability_snapshot" not in packet_text(request)
+            assert "OPTIONAL_BRANCH_GAP" not in str(request)
+            notice, = [m for m in request if str(m.get("content", "")).startswith("## Current task reporting evidence")]
+            facts = json.loads(notice["content"].splitlines()[1])
+            assert notice.get("_volatile_context") and facts["unattempted_stages"] == 3
+            assert facts["verified_success_if_completed_now"] is False
+        assert engine._last_turn_outcome.skill_invocation.task_contract_json == advisory_task().canonical_bytes().decode()
         assert len(reader.calls) == 3  # One packet, cross-stage owning reads, not one packet each round.
         assert len(visible_tool_images(llm.calls[-1])) == 2
         text = packet_text(llm.calls[-1])
@@ -439,6 +485,110 @@ async def test_actual_provider_requests_deliver_history_and_live_without_extra_c
         assert engine._skill_dispatcher.execution_catalog() == []
     finally:
         await engine.drain_background()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_provider_selected_native_alternative_uses_ordinary_governance(
+    video_engine, native_rigs, tmp_path, streaming,  # noqa: F811 - imported pytest fixture
+):
+    """Script only the provider boundary; real host/node plans and permits remain authoritative."""
+    from leapflow.hardware.skill_tools import build_skill_tools
+    from leapflow.hardware.skills.builtin.scene import skills as scene_skills
+    from leapflow.hardware.skills.builtin.sequence import skills as sequence_skills
+    from leapflow.plugins import get_registry
+    from leapflow.security.orchestrator import ApprovalOrchestrator
+    from test_model_tools import Human
+    from test_scene_sequence import CUP, NO_LOCATOR_YAML, PICK, _top_box
+    from test_skill_tools import QUALIFIED, WRITE_MODE_PERMIT_REQUIRED
+    from tests._harness.skill_stubs import TABLE_Z, WORKCELL_ID, perception_registry
+
+    _, _, reader, _ = video_engine
+    devices = perception_registry(tmp_path / "sensors.duckdb", (CUP,)).devices
+    human = Human()
+    rig = native_rigs(tmp_path / "native", cell=NO_LOCATOR_YAML, devices=devices,
+        node_skills=(*scene_skills(), *sequence_skills()), share_frames=True,
+        write_mode=WRITE_MODE_PERMIT_REQUIRED, gate=ApprovalOrchestrator(human), object_width_mm=CUP.width)
+    rig.nodes[0].registry.calibrate_perception()
+    assert rig.nodes[0].registry.calibration_store.latest(WORKCELL_ID, "grasp.qualification") is None
+
+    class NativePlugin(ObservationPlugin):
+        @property
+        def tools(self):
+            return [*super().tools, *build_skill_tools(rig.service)]
+
+    plugins = get_registry()
+    plugins.unregister_plugin("task-context-fixture")
+    plugin = NativePlugin()
+    plugins.register(plugin)
+    plugins.publish_plugin_tools(plugin)
+    assert {"hw_skill_list", "hw_skill_run"} <= plugins.tool_handlers.keys()
+
+    def call(identity, name, arguments):
+        return LLMChatResponse(content="", tool_calls=[ToolCallInfo(id=identity, name=name, arguments=arguments)])
+
+    class NativeProvider(RequestCaptureLLM):
+        async def achat(self, messages, **kwargs):
+            number = len(self.calls)
+            if number in (4, 5, 6, 7):
+                previous = json.loads(next(m["content"] for m in reversed(messages) if m["role"] == "tool"))
+                assert previous["ok"], previous
+                arguments = {"workcell": QUALIFIED, "task_subtask_id": "pick"}
+                if number == 4:
+                    arguments.update(skill="perceive.lift", args={"frame": previous["result"]["frame"],
+                        "capture_id": previous["result"]["capture_id"],
+                        "targets": [{"label": "cup", "box": _top_box(CUP, TABLE_Z + CUP.height)}]})
+                elif number == 5:
+                    arguments.update(skill="grasp.propose", args={"object": previous["result"]["objects"][0]["object_id"]})
+                elif number == 6:
+                    grasp = previous["result"]["grasps"][0]["grasp_id"]
+                    steps = [{**step, "ref": step["ref"].replace("g1", grasp)} for step in PICK]
+                    arguments.update(skill="motion.sequence", args={"steps": steps}, dry_run=True)
+                else:
+                    assert previous.get("dry_run") and not human.requests and not rig.sim.batches, previous
+                    arguments.update(skill="motion.sequence", args=previous["plan"]["args"],
+                        approved_plan=previous["plan"])
+                self._replies[number] = call("native-" + str(number), "hw_skill_run", arguments)
+            return await super().achat(messages, **kwargs)
+
+    llm = NativeProvider([
+        call("describe-list", "tool_describe", {"tool_name": "hw_skill_list"}),
+        call("list", "hw_skill_list", {}),
+        call("describe-run", "tool_describe", {"tool_name": "hw_skill_run"}),
+        call("snapshot", "hw_skill_run", {"workcell": QUALIFIED,
+            "skill": "perceive.snapshot", "task_subtask_id": "pick", "args": {}}),
+        *["pending provider response"] * 4,
+        "Native movement completed; display, return and measured task outcomes remain unverified",
+    ])
+    index = SkillIndex(tmp_path / "skills")
+    engine, semantic = _owned_engine(tmp_path / "provider-native", llm, skill_index=index,
+        skill_injector=SkillInjector(tmp_path / "skills", index=index), task_evidence_reader=reader)
+    engine.set_tool_result_budget(32000)  # Retain the full native preview through the provider boundary.
+    engine._settings = replace(engine._settings, hardware_share_frames=True, llm_supports_vision="true")
+    engine.set_vision_capability(VisionCapability(store=VisionVerdictStore(None), mode="true"))
+    try:
+        if streaming:
+            await anext_events(engine.run_stream("/video-task"))
+        else:
+            await engine.run("/video-task")
+        assert len(llm.calls) == 9 and len(reader.calls) == 3
+        for request in llm.calls:
+            assert "capability_snapshot" not in packet_text(request)
+            assert "OPTIONAL_BRANCH_GAP" not in str(request)
+        records = engine._last_turn_outcome.executions
+        catalog = next(row.result for row in records if row.tool_name == "hw_skill_list")
+        entries = {s["skill_id"]: s for s in catalog["workcells"][0]["skills"]}
+        assert not entries["perceive.locate"]["available"] and entries["motion.sequence"]["available"]
+        assert "perceive.lift" in entries["grasp.propose"]["card"]
+        runs = [row.result for row in records if row.tool_name == "hw_skill_run"]
+        assert len(runs) == 5 and all(result["ok"] for result in runs)
+        assert runs[-1]["side_effect_state"] == "committed" and rig.sim.batches
+        assert len(human.requests) == 1
+        assert len([row for row in rig.audit.records if row["action"] == "skill_permit"]) == 1
+        assert not engine._last_turn_outcome.skill_outcome.verified_success
+    finally:
+        await engine.drain_background()
+        semantic.close()
 
 
 async def anext_events(events):

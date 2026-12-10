@@ -378,14 +378,15 @@ def _targets(args: Mapping[str, Any]) -> tuple[PixelTarget, ...]:
 
 
 class GraspPropose:
-    """Ask the workcell's grasp planner for scored grasps of one located object."""
+    """Ask the workcell's grasp planner for scored grasps of one located or lifted object."""
 
     spec = SkillSpec(
         skill_id="grasp.propose",
         version="1.2.0",
         card=(
-            "Propose grasps for one object id from perceive.locate, without moving: "
-            "each grasp has an id, the TCP poses pregrasp / grasp / retreat (mm, deg, "
+            "Propose grasps for one current object id from perceive.locate or perceive.lift, "
+            "without moving; a lifted object needs no locator model. "
+            "Each grasp has an id, the TCP poses pregrasp / grasp / retreat (mm, deg, "
             "arm base frame), the width the jaws should open to, the expected closed "
             "width, a score, and the planner that produced it. Every candidate is "
             "inside the workspace at planning time. When kinematics is verified, the "
