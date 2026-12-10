@@ -629,51 +629,50 @@ class ModelServiceHandle:
             self._tasks.discard(task)
 
     def _admit_wire(self, messages: list[dict[str, Any]], options: dict[str, Any]) -> None:
-        """Admit the wire request; the output allowance may shrink to fit the context."""
+        """Reuse final-shape admission, preserving the primary's authorized output fitting."""
+        from leapflow.llm.request_budget import ContextAdmissionError, RequestPreparer, RequestSizeError, admit_request
+
         if self._generation.primary_epoch is None:
             return
         declaration = self.spec.declaration()["primary_binding"]
-        size = len(canonical({"model": self.spec.model, "messages": messages, **options}).encode())
-        if size > self.spec.limits.max_request_bytes:
-            raise ServiceError("Encoded primary request exceeds its byte limit", code="model_invalid_request")
-        input_tokens, images = estimate_wire_tokens(messages, options, declaration["tokens_per_image"])
-        # Use the shared text estimate and declared image cost, never base64 length.
         output = options.get("max_tokens", self.spec.limits.max_output_tokens)
         if type(output) is not int or not 0 < output <= self.spec.limits.max_output_tokens:
             raise ServiceError("Primary output allowance exceeds its admitted limit", code="model_invalid_request")
-        if images > self.spec.media.max_images:
-            raise ServiceError("Primary request exceeds its image-slot limit", code="model_invalid_request")
-        estimated = input_tokens + output
-        context = declaration["context_length"]
-        if estimated > context:
-            # The output allowance yields to the context before the request is refused: whatever
-            # room remains is still a usable answer, while a refusal here is not user-fixable.
-            room = context - (estimated - output)
-            if room >= MIN_OUTPUT_TOKENS:
-                logger.info("Primary output allowance reduced to fit the context task=%s output_tokens=%d",
-                            self.spec.task, room)
+        options.update(max_tokens=output)
+        provider = self._generation.provider
+
+        def prepare() -> Any:
+            if isinstance(provider, RequestPreparer):
+                # These options are consumed privately by the adapter on each attempt.
+                options.update(_context_length=declaration["context_length"], _context_margin_ratio=1.0)
+                prepared = provider.prepare_request(messages, options)
+                admit_request(prepared.messages, prepared.options,
+                    context_length=prepared.input_budget, output_tokens=prepared.output_tokens,
+                    shared_window=False, token_counter=lambda messages, options: prepared.input_tokens,
+                    tokens_per_image=declaration["tokens_per_image"],
+                    max_request_bytes=self.spec.limits.max_request_bytes)
+                return prepared
+            return admit_request(messages, {"model": self.spec.model, **options},
+                context_length=declaration["context_length"], output_tokens=options["max_tokens"],
+                tokens_per_image=declaration["tokens_per_image"],
+                max_request_bytes=self.spec.limits.max_request_bytes)
+
+        try:
+            try:
+                prepared = prepare()
+            except ContextAdmissionError as exc:
+                room = output - max(1, exc.tokens - exc.budget)
+                if room < MIN_OUTPUT_TOKENS:
+                    raise
                 options["max_tokens"] = room
-                return
-            logger.warning("Primary context refused task=%s text_tokens=%d image_tokens=%d output_tokens=%d",
-                           self.spec.task, input_tokens - images * declaration["tokens_per_image"],
-                           images * declaration["tokens_per_image"], output)
-            for message in messages:
-                content = message.get("content")
-                if message.get("role") == "user" and isinstance(content, list):
-                    for part in content:
-                        if part.get("type") == "text":
-                            try:
-                                body = json.loads(part["text"])
-                            except (ValueError, TypeError):
-                                continue
-                            if isinstance(body, dict):
-                                logger.warning("Primary context field sizes task=%s bytes=%s", self.spec.task,
-                                               {name: len(canonical(value).encode()) for name, value in body.items()})
-            raise ServiceError(
-                f"Primary request plus output reserve exceeds its context budget "
-                f"(task {self.spec.task}, estimated {estimated}, limit {declaration['context_length']}); "
-                f"narrow the supplied context",
-                code="model_invalid_request")
+                prepared = prepare()  # Re-admit the changed final shape before transmission.
+                logger.info("Primary output allowance reduced task=%s output_tokens=%d", self.spec.task, room)
+            _, images = estimate_wire_tokens(prepared.messages, prepared.options, declaration["tokens_per_image"])
+            if images > self.spec.media.max_images:
+                raise ServiceError("Primary request exceeds its image-slot limit", code="model_invalid_request")
+        except (ContextAdmissionError, RequestSizeError) as exc:
+            raise ServiceError("Primary request exceeds its context or byte budget; narrow the supplied context",
+                               code="model_invalid_request") from exc
 
     async def _charge_wire_request(self, request: httpx.Request) -> None:
         """Charge the actual SDK-shaped bytes for every transmission before transport."""

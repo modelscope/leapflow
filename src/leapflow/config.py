@@ -804,6 +804,7 @@ class Settings:
     llm_context_length: int = (
         DEFAULT_LLM_CONTEXT_LENGTH  # Primary provider's runtime context budget
     )
+    llm_max_output_tokens: int = 8192  # Explicit local response budget, not a provider default.
     # Whether the primary model accepts images: "auto" trusts the static model
     # table, "true"/"false" override it for a model the table does not know.
     llm_supports_vision: str = "auto"
@@ -1782,6 +1783,7 @@ def _build_settings_from_env(
     llm_context_length = int(
         os.getenv("LEAPFLOW_LLM_CONTEXT_LENGTH", str(DEFAULT_LLM_CONTEXT_LENGTH))
     )
+    llm_max_output_tokens = int(os.getenv("LEAPFLOW_LLM_MAX_OUTPUT_TOKENS", "8192"))
     llm_supports_vision = _tri_state("LEAPFLOW_LLM_SUPPORTS_VISION")
     llm_processing_location = os.getenv("LEAPFLOW_LLM_PROCESSING_LOCATION", "unknown").strip().lower()
     if llm_processing_location not in {"local", "remote", "unknown"}:
@@ -2317,6 +2319,7 @@ def _build_settings_from_env(
         llm_aux_api_key=llm_aux_api_key,
         llm_aux_base_url=llm_aux_base_url,
         llm_context_length=llm_context_length,
+        llm_max_output_tokens=llm_max_output_tokens,
         llm_supports_vision=llm_supports_vision,
         llm_processing_location=llm_processing_location,
         llm_credential_cooldown_s=llm_credential_cooldown_s,

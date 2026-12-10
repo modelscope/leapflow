@@ -1146,6 +1146,32 @@ def test_hermetic_env_drops_inherited_leapflow_variables(
     assert env["PATH"], "non-LeapFlow environment must be preserved"
 
 
+def test_hermetic_env_can_remove_pinned_process_overrides(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Removing a test override must not restore inherited provider settings."""
+    monkeypatch.setenv("LEAPFLOW_LLM_MODEL", "inherited-model")
+    monkeypatch.setenv("LEAPFLOW_LLM_CONTEXT_LENGTH", "8192")
+    env = hermetic_env(
+        data_dir=tmp_path,
+        profile="default",
+        llm_base_url="http://127.0.0.1:9/v1",
+        extra={
+            "LEAPFLOW_LLM_MODEL": None,
+            "LEAPFLOW_LLM_CONTEXT_LENGTH": None,
+            "LEAPFLOW_HARDWARE_ENABLED": "0",
+            "LEAPFLOW_ABSENT_OVERRIDE": None,
+        },
+    )
+    assert "LEAPFLOW_LLM_MODEL" not in env
+    assert "LEAPFLOW_LLM_CONTEXT_LENGTH" not in env
+    assert "LEAPFLOW_ABSENT_OVERRIDE" not in env
+    assert env["LEAPFLOW_HARDWARE_ENABLED"] == "0"
+    assert env["LEAPFLOW_DATA_DIR"] == str(tmp_path)
+    assert env["LEAPFLOW_LLM_API_KEY"] == "cassette-key"
+    assert env["LEAPFLOW_LLM_BASE_URL"] == "http://127.0.0.1:9/v1"
+
+
 def test_hermetic_env_child_loads_the_parents_package(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

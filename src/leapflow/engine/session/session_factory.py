@@ -398,6 +398,15 @@ def build_session_engine(
     from leapflow.engine.tool_dispatch_engine import ToolDispatchEngine
 
     engine._tool_dispatch = ToolDispatchEngine(engine)
+    from leapflow.engine.session.primary_inference import PrimaryInference
+    from leapflow.engine.session.response_replay import ResponseReplay
+
+    # Nested delegates retain their own engine references too; copying the outer
+    # bridge alone would route child inference and replay into the parent session.
+    if getattr(engine, "_learning_bridge", None) is not None:
+        engine._learning_bridge._primary_inference = PrimaryInference(engine)
+    if getattr(engine, "_session_persistence", None) is not None:
+        engine._session_persistence._replay = ResponseReplay(engine)
     engine._settings = _settings_for_workspace(
         getattr(base_engine, "_settings", None),
         workspace_root,

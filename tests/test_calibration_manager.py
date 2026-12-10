@@ -11,6 +11,7 @@ from leapflow.engine.budget import BudgetConfig, IterationBudget
 from leapflow.engine.calibration import CalibrationManager
 from leapflow.engine.context.context_disclosure import CacheBoundary
 from leapflow.engine.prefix_commitment import PrefixCommitmentController
+from leapflow.engine.turn_usage import TurnUsageTracker
 
 
 # ── Minimal engine stub ──────────────────────────────────────────────
@@ -48,8 +49,10 @@ def _stub_engine(
         agent_cost_ceiling_context_multiple=cost_ceiling_multiple,
         context_finalizing_ratio=context_finalizing_ratio,
         profile="default",
+        usage_pricing={},
     )
-    usage_summary = SimpleNamespace(effective_prompt_tokens=lambda: 50_000)
+    usage_tracker = TurnUsageTracker()
+    usage_tracker.record_api_call({"prompt_tokens": 50_000, "completion_tokens": 0, "total_tokens": 50_000})
     engine = SimpleNamespace(
         _settings=settings,
         _budget_config=budget_config,
@@ -62,7 +65,7 @@ def _stub_engine(
         _context_governance_controller=SimpleNamespace(),
         _new_governance=lambda: SimpleNamespace(),
         _active_context_length=lambda: context_length,
-        _usage_tracker=SimpleNamespace(summary=lambda: usage_summary),
+        _usage_tracker=usage_tracker,
         _research_ledger=SimpleNamespace(
             as_dict=lambda: {"findings": [], "open_questions": [], "decisions": [], "next_step": ""},
         ),

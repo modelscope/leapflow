@@ -220,6 +220,49 @@ class TestComputeCost:
         assert result.pricing_source == "prefix"
 
 
+def test_cache_prices_are_declared_and_cache_creation_is_not_double_counted():
+    pricing = {"native": {"input_per_mtok": 2, "output_per_mtok": 4,
+                           "cached_input_per_mtok": 0.2, "cache_creation_per_mtok": 2.5}}
+    result = compute_cost(prompt_tokens=1_000_000, completion_tokens=100_000,
+        cached_tokens=700_000, cache_creation_tokens=200_000, model="native", pricing_config=pricing)
+    assert result.input_cost == 0.2
+    assert result.cached_input_cost == 0.14
+    assert result.cache_creation_cost == 0.5
+    assert result.dollar_cost == 1.24
+    del pricing["native"]["cache_creation_per_mtok"]
+    assert not compute_cost(prompt_tokens=1_000_000, completion_tokens=100_000,
+        cached_tokens=700_000, cache_creation_tokens=200_000, model="native", pricing_config=pricing).known
+    pricing["native"] = {"input_per_mtok": 2, "output_per_mtok": 4}
+    assert not compute_cost(prompt_tokens=100, completion_tokens=10, cached_tokens=80,
+                            model="native", pricing_config=pricing).known
+    assert resolve_pricing("native", {"native": {"input_per_mtok": 1}}) is None
+
+
+def test_mixed_attempt_cost_includes_summarizer_failed_usage_and_unknowns():
+    import json
+    from dataclasses import replace
+    from leapflow.engine.cost_calculator import compute_attempt_cost
+    from leapflow.engine.turn_usage import TurnUsageTracker
+    from leapflow.llm.services.telemetry import InferenceAttempt
+
+    first = InferenceAttempt("call", "call:1", "primary", "provider", "native", "failed", 1,
+        usage_json=json.dumps({"input_tokens": 100_000, "cache_read_input_tokens": 700_000,
+                              "cache_creation_input_tokens": 200_000, "output_tokens": 100_000}))
+    summary = replace(first, call_id="summary", attempt_id="summary:1", source="specialist", model="cheap",
+                      usage_json=json.dumps({"prompt_tokens": 100_000, "completion_tokens": 10_000}))
+    pricing = {"native": {"input_per_mtok": 2, "output_per_mtok": 4,
+                           "cached_input_per_mtok": 0.2, "cache_creation_per_mtok": 2.5},
+               "cheap": {"input_per_mtok": 1, "output_per_mtok": 2}}
+    result = compute_attempt_cost([first, first, summary], pricing)
+    assert result.dollar_cost == 1.36
+    assert not compute_attempt_cost([first, replace(summary, usage_json="{}")], pricing).known
+    tracker = TurnUsageTracker()
+    tracker.record_inference(first)
+    tracker.record_inference(summary)
+    assert tracker.effective_prompt_tokens(pricing) == 520_000
+    assert tracker.effective_prompt_tokens({}) == 1_100_000
+
+
 # ═══════════════════════════════════════════════════════════════
 #  Format cost
 # ═══════════════════════════════════════════════════════════════

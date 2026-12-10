@@ -79,15 +79,18 @@ def test_a_registered_override_is_authoritative() -> None:
     assert _active_length("custom-model", 1_000_000, registry) == 64_000
 
 
-def test_a_learned_length_becomes_authoritative() -> None:
-    """A length observed from a real response outranks a family guess."""
+def test_observed_usage_is_a_lower_bound_not_an_authoritative_limit() -> None:
+    """A successful request establishes support, never the maximum capacity."""
     registry = ModelCapabilityRegistry()
     registry.update_from_usage("qwen3.8-max", {"prompt_tokens": 300_000, "completion_tokens": 1_000})
 
     caps = registry.resolve("qwen3.8-max")
 
-    assert caps.authoritative is True
-    assert caps.context_length > 300_000
+    assert caps.authoritative is False
+    assert caps.observed_context_lower_bound == 301_000
+    assert _active_length("qwen3.8-max", 1_000_000, registry) == 1_000_000
+    registry.update_from_usage("qwen3.8-max", {"prompt_tokens": 500, "completion_tokens": 10})
+    assert registry.resolve("qwen3.8-max").observed_context_lower_bound == 301_000
 
 
 def test_a_non_authoritative_entry_with_a_small_length_is_ignored() -> None:

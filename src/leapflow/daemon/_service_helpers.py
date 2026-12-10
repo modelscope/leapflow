@@ -70,7 +70,10 @@ def engine_context_metadata(engine: Any | None, settings: Any) -> dict[str, Any]
         snapshot = snapshot()
     if isinstance(snapshot, dict) and snapshot:
         safe_snapshot = dict(snapshot)
-        if safe_snapshot.get("context_length"):
+        if isinstance(effective, int) and effective > 0:
+            # A previous request's snapshot cannot override a live reload/failover.
+            safe_snapshot["context_length"] = effective
+        elif safe_snapshot.get("context_length"):
             metadata["llm_context_length"] = max(1, int(safe_snapshot["context_length"]))
         if safe_snapshot.get("total_tokens") is not None:
             metadata["context_used"] = max(0, int(safe_snapshot["total_tokens"]))

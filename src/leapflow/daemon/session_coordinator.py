@@ -516,8 +516,10 @@ class SessionCoordinator:
 
     @staticmethod
     def _conversation_message_to_dict(message: Any) -> dict[str, Any]:
+        from leapflow.llm.replay import public_metadata
+
         if isinstance(message, dict):
-            return dict(message)
+            return public_metadata(message)
         return {
             "message_id": str(getattr(message, "message_id", "") or ""),
             "session_id": str(getattr(message, "session_id", "") or ""),
@@ -530,7 +532,7 @@ class SessionCoordinator:
             "compacted": bool(getattr(message, "compacted", False)),
             "token_count": int(getattr(message, "token_count", 0) or 0),
             "created_at": float(getattr(message, "created_at", 0.0) or 0.0),
-            "metadata": dict(getattr(message, "metadata", {}) or {}),
+            "metadata": public_metadata(getattr(message, "metadata", {}) or {}),
         }
 
     def _collect_session_artifacts(

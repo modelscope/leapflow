@@ -9,15 +9,15 @@ outcome recording. It holds a back-reference to the owning engine so every
 access reads the engine's *live* mutable state (stores injected at runtime via
 ``set_*`` methods), preserving exact runtime semantics.
 
-This delegate remains slightly above the 800-line soft limit because durable
-learning causality and live requirement resolution share the owning engine's
-injected stores and caller scope. Domain comparison, capability planning and
+Durable learning causality and live requirement resolution share the owning
+engine's injected stores and caller scope. Domain comparison, capability planning and
 mutation remain in their existing learning/plugin owners; this bridge only
 composes those owners and records their outcomes, without another state store.
 """
 
 from __future__ import annotations
 
+from contextlib import aclosing
 import asyncio
 import hashlib
 import json
@@ -51,7 +51,10 @@ class LearningBridge:
     )
 
     def __init__(self, engine: "AgentEngine") -> None:
+        from leapflow.engine.session.primary_inference import PrimaryInference
+
         self._engine = engine
+        self._primary_inference = PrimaryInference(engine)
         self._nudge_policy = MemoryNudgePolicy()
         self._episode_lock = asyncio.Lock()
         self._last_turn_end: float = time.monotonic()
@@ -365,93 +368,20 @@ class LearningBridge:
             )
 
     def _primary_capture(self) -> Any:
-        from pathlib import Path
-        from leapflow.domain.events import RecordScope
-        from leapflow.layout import workspace_id_for_path
-        from leapflow.llm.services.telemetry import InferenceCapture, current_capture
-
-        engine = self._engine
-        contract = engine._current_task_contract
-        scope = RecordScope(str(engine._settings.profile or ""),
-            workspace_id_for_path(Path(contract.workspace_root if contract else engine._settings.workspace_root)),
-            str(engine._current_session_id or ""))
-        parent = current_capture()
-        owned = parent if parent is not None and parent.scope == scope else None
-        return InferenceCapture(scope=scope, task_id=contract.task_id if contract else owned.task_id if owned else "",
-            tool_call_id=owned.tool_call_id if owned else "", sink=engine._usage_tracker)
+        return self._primary_inference.capture()
 
     async def call_primary(self, provider: Any, messages: List[Dict[str, Any]], *,
                            inference_tool_call_id: str | None = None, **options: Any) -> Any:
         """Capture attempts, including auxiliary inference for an owned tool attachment."""
-        from leapflow.llm.services.telemetry import ProviderAttempt, new_call_id, use_inference_capture
-
-        capture = self._primary_capture()
-        if inference_tool_call_id is not None:
-            capture.tool_call_id = inference_tool_call_id
-        response = None
-        failure: BaseException | None = None
-        with use_inference_capture(capture):
-            fallback = ProviderAttempt(new_call_id(), 1, str(getattr(provider, "active_provider_name", "")),
-                                       str(getattr(provider, "model", "")), accounting_level="call_boundary")
-            try:
-                response = await provider.achat(messages, **options)
-                return response
-            except BaseException as exc:
-                failure = exc
-                raise
-            finally:
-                if not capture.attempts:
-                    if response is not None:
-                        fallback.response(response)
-                    fallback.__exit__(type(failure) if failure else None, failure, None)
-                await self._retain_primary_capture(capture)
+        return await self._primary_inference.call(provider, messages,
+            inference_tool_call_id=inference_tool_call_id, **options)
 
     async def stream_primary(self, provider: Any, messages: List[Dict[str, Any]], *,
                              accounting: Dict[str, Any], **options: Any) -> AsyncIterator[str]:
         """Capture each generator await in its own ContextVar scope (stale-guard safe)."""
-        from leapflow.llm.services.telemetry import ProviderAttempt, new_call_id, use_inference_capture
-
-        capture = self._primary_capture()
-        with use_inference_capture(capture):
-            fallback = ProviderAttempt(new_call_id(), 1, str(getattr(provider, "active_provider_name", "")),
-                                       str(getattr(provider, "model", "")), accounting_level="call_boundary")
-        stream = None
-        failure: BaseException | None = None
-        try:
-            with use_inference_capture(capture):
-                stream = provider.achat_stream(messages, **options).__aiter__()
-            while True:
-                with use_inference_capture(capture):
-                    try:
-                        chunk = await stream.__anext__()
-                    except StopAsyncIteration:
-                        break
+        async with aclosing(self._primary_inference.stream(provider, messages, accounting=accounting, **options)) as stream:
+            async for chunk in stream:
                 yield chunk
-        except BaseException as exc:
-            failure = exc
-            raise
-        finally:
-            try:
-                with use_inference_capture(capture):
-                    close = getattr(stream, "aclose", None)
-                    if callable(close):
-                        await close()
-            except BaseException as exc:
-                if failure is None:
-                    failure = exc
-                    raise
-                logger.warning("Provider stream cleanup failed after terminal failure", exc_info=True)
-            finally:
-                if not capture.attempts:
-                    fallback.__exit__(type(failure) if failure else None, failure, None)
-                try:
-                    last = capture.attempts[-1]
-                    import json
-                    accounting.update(usage=json.loads(last.usage_json), model=last.model,
-                                      inference_call_id=last.call_id)
-                except Exception:  # noqa: BLE001 - stream metadata must not change completion
-                    logger.warning("Streaming usage metadata unavailable", exc_info=True)
-                await self._retain_primary_capture(capture)
 
     def _retain_child_inference(self, tracker: Any) -> None:
         """Include delegated costs once without transferring child artifact/advice authority."""

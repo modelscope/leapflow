@@ -16,7 +16,9 @@ Canonical turn finalization lives in SessionPersistence; this module adds only
 entry/exit adapters and retains a single OutputSink loop. Video evidence preparation
 is awaited at that loop's existing continuation boundary and retired on exit;
 projection, acquisition and presentation remain in focused helpers. Task-work
-convergence is a thin delegation to the existing invocation-local projection."""
+convergence is a thin delegation to the existing invocation-local projection.
+Provider replay is carried by the frame-owned session delegate; this loop only
+attaches private replay records at assistant-message boundaries."""
 
 from __future__ import annotations
 
@@ -97,7 +99,6 @@ from leapflow.engine.session.session import SessionController
 from leapflow.analysis.pipeline import ImitationPipeline
 from leapflow.llm.base import LLMProvider
 from leapflow.llm.message_builder import (
-    build_assistant_message,
     build_system_message,
     build_user_message_text,
 )
@@ -1114,7 +1115,7 @@ class AgentEngine:
         multiple = float(getattr(self._settings, "agent_cost_ceiling_context_multiple", 0.0) or 0.0)
         if multiple <= 0:
             return True
-        effective = self._usage_tracker.summary().effective_prompt_tokens()
+        effective = self._usage_tracker.effective_prompt_tokens(self._settings.usage_pricing)
         ceiling = multiple * float(self._active_context_length() or 0)
         return ceiling <= 0 or effective < ceiling
 
@@ -1346,7 +1347,10 @@ class AgentEngine:
             logger.warning("llm call telemetry recording failed", exc_info=True)
 
     def _record_provider_usage(self, model: str, usage: Dict[str, Any]) -> None:
-        """Prefer provider prompt usage when available and learn observed limits."""
+        """Prefer normalized input usage and learn lower bounds, never maximums."""
+        from leapflow.llm.services.telemetry import normalize_usage
+
+        usage = normalize_usage(usage)
         provider_prompt = int(usage.get("prompt_tokens", 0) or 0)
         if provider_prompt > 0:
             # Calibrate before overwriting: the snapshot still holds this turn's
@@ -1569,6 +1573,7 @@ class AgentEngine:
                 provider, [build_user_message_text(prompt)],
                 stream=False,
                 enable_thinking=False,
+                inference_tool_call_id="context_compaction",
             )
             return (getattr(resp, "content", "") or "").strip()
 
@@ -1948,6 +1953,7 @@ class AgentEngine:
             })
         messages.extend(assembly.prior_turns)
         messages.append(build_user_message_text(user_text))
+        frame.metadata["canonical_messages"] = messages
 
         content = ""
         fatal_error: Optional[str] = None
@@ -2005,7 +2011,7 @@ class AgentEngine:
             )
 
             healed = self._healer.heal(messages)
-            compressed = self._prompt_assembler._prepare_llm_messages(
+            compressed = await self._prompt_assembler._prepare_owned_messages(
                 healed,
                 tools=tools_kwarg.get("tools") if use_native_tools else None,
                 round_number=budget.used,
@@ -2082,7 +2088,7 @@ class AgentEngine:
                 finish = getattr(resp, "finish_reason", None)
                 if finish in ("length", "max_tokens") and recovery.try_length_continuation():
                     logger.info("unified_loop: length continuation (finish_reason=%s)", finish)
-                    messages.append(build_assistant_message(content))
+                    messages.append(self._session_persistence._replay.message(content, consume=True))
                     messages.append(build_user_message_text(build_continuation_prompt(content)))
                     continue
 
@@ -2096,10 +2102,13 @@ class AgentEngine:
                         native_calls,
                         thinking_content=thinking,
                     )
+                    assistant_msg.update(self._session_persistence._replay.message("", consume=True))
                     messages.append(assistant_msg)
                     content = ""  # Tool-call preambles are not final answers.
                     self._session_persistence._persist_message(
-                        session_id, "assistant", "", tool_calls=assistant_msg.get("tool_calls")
+                        session_id, "assistant", "", tool_calls=assistant_msg.get("tool_calls"),
+                                                metadata={"turn_id": self._current_turn_id, "message_kind": "execution",
+                                                          **{k: v for k, v in assistant_msg.items() if k == "_provider_replay"}}
                     )
 
                     # Emit tool_start events
@@ -2269,7 +2278,7 @@ class AgentEngine:
                                 "stale_stream: recovering with %d chars partial", len(partial)
                             )
                             content = partial.strip()
-                            messages.append(build_assistant_message(content))
+                            messages.append(self._session_persistence._replay.message(content, consume=True))
                             messages.append(
                                 build_user_message_text(build_continuation_prompt(content))
                             )
@@ -2369,7 +2378,7 @@ class AgentEngine:
                     finish = getattr(resp, "finish_reason", None)
                     if finish in ("length", "max_tokens") and recovery.try_length_continuation():
                         logger.info("unified_loop: length continuation (finish_reason=%s)", finish)
-                        messages.append(build_assistant_message(content))
+                        messages.append(self._session_persistence._replay.message(content, consume=True))
                         messages.append(build_user_message_text(build_continuation_prompt(content)))
                         continue
 
@@ -2405,10 +2414,13 @@ class AgentEngine:
             tool_name = str(normalized_tool_call["name"])
             original_tool_name = str(normalized_tool_call.get("original_tool_name", tool_name))
             self._session_persistence._persist_message(
-                session_id, "assistant", content, metadata={"message_kind": "execution"}
+                session_id, "assistant", content, metadata={"message_kind": "execution",
+                                    "turn_id": self._current_turn_id,
+                                    **{k: v for k, v in self._session_persistence._replay.message(content).items()
+                                       if k == "_provider_replay"}}
             )
 
-            messages.append(build_assistant_message(content))
+            messages.append(self._session_persistence._replay.message(content, consume=True))
             content = ""  # A text-mode tool request is never the visible final answer.
             tool_arguments = normalized_tool_call.get("arguments")
             self._learning_bridge._emit_chat_event(
@@ -2741,7 +2753,7 @@ class AgentEngine:
                     "continuation does not bypass existing safety or approval gates."
                 )
             prompt.append(build_user_message_text(finalize_prompt))
-            compressed = self._prompt_assembler._prepare_llm_messages(
+            compressed = await self._prompt_assembler._prepare_owned_messages(
                 self._healer.heal(prompt), tools=None, round_number=0
             )
             resp = await self._learning_bridge.call_primary(

@@ -20,11 +20,6 @@ from leapflow.engine.agent_loop import TurnOutcome
 from leapflow.domain.events import RecordScope
 from leapflow.domain.skill_types import PostconditionEvidence
 
-from leapflow.llm.message_builder import (
-    build_assistant_message,
-    build_user_message_text,
-)
-
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from leapflow.engine.engine import AgentEngine
     from leapflow.engine.agent_loop import AgentLoopFrame
@@ -416,11 +411,15 @@ class SessionPersistence:
         if not self._engine._conversation_store:
             return False
         try:
-            messages = self._engine._conversation_store.get_messages(session_id, limit=500)
+            store = self._engine._conversation_store
+            pager = getattr(store, "page_messages", None)
+            messages = (list(reversed(pager(session_id, limit=128))) if callable(pager)
+                        else store.get_messages(session_id, limit=128))
             # Compression retires replay text, not applicable corrections or uncertain effects.
             pinned = self._engine._conversation_store.get_messages(session_id, limit=128,
                 active_only=False, pinned_evidence=True)
-            messages = list({msg.message_id: msg for msg in [*messages, *pinned]}.values())
+            messages = sorted({msg.message_id: msg for msg in [*messages, *pinned]}.values(),
+                              key=lambda msg: (msg.created_at, msg.message_id))
             if not messages:
                 return False
             session = self._engine._conversation_store.get_session(session_id)
@@ -436,14 +435,12 @@ class SessionPersistence:
                 metadata = getattr(msg, "metadata", {}) or {}
                 owner = str(metadata.get("turn_id") or "")
                 if role == "user":
-                    self._engine._wm.remember_chat(build_user_message_text(content), turn_id=owner, kind="request")
-                elif role == "assistant" and not getattr(msg, "tool_calls_json", None):
+                    kind = "summary" if metadata.get("_compressed_summary") else "request"
+                    self._engine._wm.remember_chat(self._replay.stored_message(msg), turn_id=owner, kind=kind)
+                elif role == "assistant":
                     self._restore_skill_outcome(msg, session_id)
-                    kind = metadata.get("message_kind", "final")
-                    restored = build_assistant_message(content)
-                    if "_provider_replay" in metadata:
-                        restored["_provider_replay"] = metadata["_provider_replay"]
-                    self._engine._wm.remember_chat(restored, turn_id=owner, kind=kind)
+                    kind = "execution" if msg.tool_calls_json else metadata.get("message_kind", "final")
+                    self._engine._wm.remember_chat(self._replay.stored_message(msg), turn_id=owner, kind=kind)
                 elif role == "tool":
                     self.retain_evidence(session_id, content, tool_name=str(msg.tool_name or ""),
                                          message_id=msg.message_id, tool_call_id=str(msg.tool_call_id or ""), metadata=metadata)

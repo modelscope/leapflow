@@ -100,7 +100,7 @@ def hermetic_env(
     llm_base_url: str,
     llm_model: str = "cassette-model",
     llm_api_key: str = "cassette-key",
-    extra: Mapping[str, str] | None = None,
+    extra: Mapping[str, str | None] | None = None,
 ) -> dict[str, str]:
     """Build a daemon environment with every inherited ``LEAPFLOW_*`` removed.
 
@@ -142,7 +142,11 @@ def hermetic_env(
         }
     )
     if extra:
-        env.update({str(k): str(v) for k, v in extra.items()})
+        for key, value in extra.items():
+            if value is None:
+                env.pop(str(key), None)
+            else:
+                env[str(key)] = str(value)
     # pytest's source path is process-local. A child started in its scratch root
     # must load the same package as the parent, not a stale installed release.
     package_root = str(Path(leapflow.__file__).resolve().parent.parent)
@@ -243,7 +247,7 @@ def start_leapd(
     llm_base_url: str,
     profile: str = "default",
     llm_model: str = "cassette-model",
-    extra_env: Mapping[str, str] | None = None,
+    extra_env: Mapping[str, str | None] | None = None,
     ready_timeout_s: float = READY_TIMEOUT_S,
 ) -> Leapd:
     """Start a real leapd process rooted at ``root`` and wait until it is healthy.
@@ -253,7 +257,7 @@ def start_leapd(
         llm_base_url: Cassette-proxy base URL every provider is pointed at.
         profile: Profile id to create and activate.
         llm_model: Model name recorded in cassette fingerprints.
-        extra_env: Additional ``LEAPFLOW_*`` overrides for this journey.
+        extra_env: Additional overrides; ``None`` removes a pinned environment value.
         ready_timeout_s: How long to wait for a healthy socket.
 
     Returns:

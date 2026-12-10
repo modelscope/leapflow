@@ -123,6 +123,12 @@ class RecoveryBudget:
         elapsed = time.monotonic() - self._deadline_start
         return elapsed > self.turn_deadline_s
 
+    def remaining_deadline_s(self) -> float | None:
+        """Remaining time on this turn's existing clock; None means unlimited."""
+        if self._deadline_start == 0.0 or self.turn_deadline_s <= 0:
+            return None
+        return max(0.0, self.turn_deadline_s - (time.monotonic() - self._deadline_start))
+
     def remaining(self) -> int:
         """Remaining global recovery action budget."""
         return max(0, self.total_recovery_actions - self._consumed)

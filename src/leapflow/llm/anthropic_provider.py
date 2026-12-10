@@ -19,12 +19,13 @@ import json
 import logging
 import random
 import time
+from copy import deepcopy
 from typing import Any, AsyncIterator, Dict, List
 
 import httpx
 
-from leapflow.llm.replay import make_replay, replay_scope, restore_replay
-from leapflow.llm.request_budget import PreparedRequest, admit_request
+from leapflow.llm.replay import ProviderReplay, make_replay, replay_scope, restore_replay
+from leapflow.llm.request_budget import PreparedRequest, admit_request, request_calibration, resolve_body_overrides, sdk_wire_body
 from leapflow.llm.base import ChunkCallback, LLMChatResponse, LLMProvider, ToolCallInfo
 from leapflow.llm.services.telemetry import ProviderAttempt, new_call_id
 
@@ -116,6 +117,19 @@ def _convert_messages(messages: List[Dict[str, Any]]) -> tuple[
                 }]
             else:
                 converted_msg["content"] = str(content)
+            calls = msg.get("tool_calls") or []
+            if role == "assistant" and calls:
+                blocks = converted_msg["content"]
+                if isinstance(blocks, str):
+                    blocks = [{"type": "text", "text": blocks}] if blocks else []
+                blocks = list(blocks)
+                for call in calls:
+                    fn = call["function"]
+                    arguments = json.loads(fn["arguments"]) if isinstance(fn["arguments"], str) else fn["arguments"]
+                    if not isinstance(arguments, dict):
+                        raise ValueError("Tool arguments must be a complete JSON object")
+                    blocks.append({"type": "tool_use", "id": call["id"], "name": fn["name"], "input": arguments})
+                converted_msg["content"] = blocks
             conversation.append(converted_msg)
 
     # Anthropic requires alternating user/assistant. Merge consecutive same-role
@@ -164,6 +178,8 @@ def _convert_tools(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             if "cache_control" in tool:
                 entry["cache_control"] = tool["cache_control"]
             converted.append(entry)
+        elif "input_schema" in tool and "name" in tool:
+            converted.append(dict(tool))
     return converted
 
 
@@ -171,7 +187,7 @@ def _parse_usage(usage: Any) -> Dict[str, int]:
     """Extract token counts from an Anthropic usage object.
 
     Mapping:
-    - ``input_tokens`` → ``prompt_tokens``
+    - ``input_tokens`` + cache reads/writes → total ``prompt_tokens``
     - ``output_tokens`` → ``completion_tokens``
     - ``cache_read_input_tokens`` → ``cached_tokens`` (cache hit count)
     - Preserves original Anthropic-specific fields for regression telemetry.
@@ -182,14 +198,11 @@ def _parse_usage(usage: Any) -> Dict[str, int]:
 
     input_t = getattr(usage, "input_tokens", None)
     if isinstance(input_t, int):
-        result["prompt_tokens"] = input_t
+        result["input_tokens"] = input_t
 
     output_t = getattr(usage, "output_tokens", None)
     if isinstance(output_t, int):
-        result["completion_tokens"] = output_t
-
-    if isinstance(input_t, int) and isinstance(output_t, int):
-        result["total_tokens"] = input_t + output_t
+        result["output_tokens"] = output_t
 
     # Anthropic cache fields
     cache_read = getattr(usage, "cache_read_input_tokens", None)
@@ -201,7 +214,9 @@ def _parse_usage(usage: Any) -> Dict[str, int]:
     if isinstance(cache_create, int):
         result["cache_creation_input_tokens"] = cache_create
 
-    return result
+    from leapflow.llm.services.telemetry import normalize_usage
+
+    return normalize_usage(result)
 
 
 def _safe_provider_usage(usage: Any) -> Dict[str, int]:
@@ -222,14 +237,16 @@ def _observe_stream_snapshot(stream: Any, accounting: ProviderAttempt) -> None:
         logger.warning("Anthropic stream snapshot unavailable", exc_info=True)
 
 
-async def _observe_stream_final(stream: Any, accounting: ProviderAttempt) -> None:
+async def _observe_stream_final(stream: Any, accounting: ProviderAttempt | None) -> Any:
     """Retain final usage after text completion without retrying on telemetry defects."""
     try:
         final = getattr(stream, "get_final_message", None)
         if callable(final):
             message = await final()
-            accounting.observe(_safe_provider_usage(getattr(message, "usage", None)),
-                               getattr(message, "model", None))
+            if accounting is not None:
+                accounting.observe(_safe_provider_usage(getattr(message, "usage", None)),
+                                   getattr(message, "model", None))
+            return message
     except Exception:  # noqa: BLE001 - cancellation still propagates
         logger.warning("Anthropic final stream usage unavailable", exc_info=True)
 
@@ -298,18 +315,40 @@ class AnthropicChat(LLMProvider):
         """Admit native content after system hoisting and tool conversion."""
         from leapflow.llm.model_capabilities import ModelCapabilityRegistry
 
-        options = dict(options)
+        messages, options = resolve_body_overrides(messages, options)
         model = options.get("model", self._model)
-        caps = ModelCapabilityRegistry().resolve(model)
+        caps = ModelCapabilityRegistry().resolve(model, self._base_url)
         context = int(options.pop("_context_length", caps.context_length))
+        if caps.authoritative:
+            context = min(context, caps.context_length)
         ratio = float(options.pop("_context_margin_ratio", 1.0))
+        counter = options.pop("_token_counter", None)
+        forecast = bool(options.pop("_forecast", False))
+        residual = int(options.pop("_estimation_residual", 0))
+        changed = options.pop("_on_replay_change", None)
         restored = restore_replay(messages, replay_scope("anthropic", self._base_url, model))
+        if changed is not None and any(a.get("role") != b.get("role") for a, b in zip(messages, restored)):
+            changed()
         body = self._build_create_kwargs(restored, **options)
         self._limit_breakpoints(body)
         conversation = body.pop("messages")
         return admit_request(conversation, body, context_length=context,
                              output_tokens=body["max_tokens"], tokens_per_image=caps.tokens_per_image,
-                             margin_ratio=ratio)
+                             margin_ratio=ratio, shared_window=caps.shared_context_window,
+                             max_output_tokens=caps.max_output_tokens if caps.authoritative else None,
+                             overhead_tokens=caps.request_overhead_tokens,
+                             max_request_bytes=caps.max_request_bytes,
+                             token_counter=counter, estimation_residual=residual,
+                             calibration=request_calibration(self, replay_scope("anthropic", self._base_url, model),
+                                                             context, ratio, body, counter, forecast=forecast),
+                             wire_body=sdk_wire_body(conversation, body))
+
+    def _prepared_create(self, messages: List[Dict[str, Any]], *,
+                         accounting: ProviderAttempt | None = None, **options: Any) -> Dict[str, Any]:
+        prepared = self.prepare_request(messages, options)
+        if accounting is not None:
+            accounting.usage_observer = prepared.observe_usage
+        return {"messages": prepared.messages, **prepared.options}
 
     @staticmethod
     def _limit_breakpoints(body: Dict[str, Any]) -> None:
@@ -330,11 +369,11 @@ class AnthropicChat(LLMProvider):
         for marker in markers[2:max(2, len(markers) - 2)]:
             marker.pop("cache_control", None)
 
-    def _native_replay(self, blocks: Any, model: str) -> Any:
+    def _native_replay(self, blocks: Any, model: str, *, complete: bool = True) -> ProviderReplay:
         """Preserve signed native blocks exactly, not normalized visible prose."""
         values = [block.model_dump(exclude_none=True) if hasattr(block, "model_dump")
                   else dict(block) if isinstance(block, dict) else vars(block) for block in blocks]
-        return make_replay(replay_scope("anthropic", self._base_url, model), {"role": "assistant", "content": values})
+        return make_replay(replay_scope("anthropic", self._base_url, model), {"role": "assistant", "content": values}, complete=complete)
 
     async def aclose(self) -> None:
         """Close both SDK clients once, even if the awaiting consumer is canceled."""
@@ -364,6 +403,21 @@ class AnthropicChat(LLMProvider):
         on_chunk: ChunkCallback = None,
         **kwargs: Any,
     ) -> AnthropicChatResponse:
+        on_replay = kwargs.pop("_on_replay", None)
+        delivered = False
+
+        def accept(replay: ProviderReplay) -> None:
+            nonlocal delivered
+            delivered = True
+            if on_replay is not None:
+                on_replay(replay)
+
+        def emit(text: str) -> None:
+            nonlocal delivered
+            delivered = True
+            if on_chunk is not None:
+                on_chunk(text)
+
         call_id = new_call_id()
         last_err: BaseException | None = None
         for attempt in range(self._max_retries):
@@ -374,16 +428,20 @@ class AnthropicChat(LLMProvider):
                         response = await self._achat_stream_collapsed(
                             messages,
                             enable_thinking=enable_thinking,
-                            on_chunk=on_chunk,
+                            on_chunk=emit, on_replay=accept,
                             accounting=accounting, **kwargs,
                         )
                     else:
                         response = await self._achat_nonstream(
                             messages, enable_thinking=enable_thinking, accounting=accounting, **kwargs,
                         )
+                    if response.replay is not None:
+                        accept(response.replay)
                     return accounting.response(response)
             except _RETRYABLE_ERRORS as exc:
                 last_err = exc
+                if delivered:
+                    raise
                 if attempt >= self._max_retries - 1:
                     logger.warning(
                         "Anthropic request failed after %d attempts: %s",
@@ -408,25 +466,35 @@ class AnthropicChat(LLMProvider):
         **kwargs: Any,
     ) -> AsyncIterator[str]:
         on_replay = kwargs.pop("_on_replay", None)
-        create_kwargs = self._build_create_kwargs(
-            messages, enable_thinking=enable_thinking, **kwargs,
-        )
+        prepared = self.prepare_request(messages, {"enable_thinking": enable_thinking, **kwargs})
+        create_kwargs = {"messages": prepared.messages, **prepared.options}
         call_id = new_call_id()
         last_err: BaseException | None = None
         for attempt in range(self._max_retries):
+            delivered = False
             try:
-                with ProviderAttempt(call_id, attempt + 1, "anthropic", create_kwargs["model"]) as accounting:
+                with ProviderAttempt(call_id, attempt + 1, "anthropic", create_kwargs["model"],
+                                     usage_observer=prepared.observe_usage) as accounting:
                     async with self._async.messages.stream(**create_kwargs) as stream:
                         async for text in stream.text_stream:
                             _observe_stream_snapshot(stream, accounting)
+                            delivered = True
+                            if on_replay is not None:
+                                try:
+                                    snapshot = getattr(stream, "current_message_snapshot", None)
+                                    if snapshot is not None:
+                                        on_replay(self._native_replay(snapshot.content, create_kwargs["model"], complete=False))
+                                except Exception:  # noqa: BLE001 - missing snapshots must not retry delivered text
+                                    logger.warning("Partial native replay unavailable", exc_info=True)
                             yield text
-                        await _observe_stream_final(stream, accounting)
-                        if on_replay is not None:
-                            final = await stream.get_final_message()
+                        final = await _observe_stream_final(stream, accounting)
+                        if on_replay is not None and final is not None:
                             on_replay(self._native_replay(final.content, create_kwargs["model"]))
                     return
             except _RETRYABLE_ERRORS as exc:
                 last_err = exc
+                if delivered:
+                    raise
                 if attempt >= self._max_retries - 1:
                     logger.warning(
                         "Anthropic stream failed after %d attempts: %s",
@@ -462,7 +530,7 @@ class AnthropicChat(LLMProvider):
                         and all(isinstance(item, str) for item in stop)):
                     raise ValueError("stop must be text or a list of text")
                 kwargs["stop_sequences"] = [stop] if isinstance(stop, str) else list(stop)
-        messages = restore_replay(messages, replay_scope("anthropic", self._base_url, kwargs.get("model", self._model)))
+        messages = deepcopy(restore_replay(messages, replay_scope("anthropic", self._base_url, kwargs.get("model", self._model))))
         system_content, conversation = _convert_messages(messages)
 
         create_kwargs: Dict[str, Any] = {
@@ -470,13 +538,14 @@ class AnthropicChat(LLMProvider):
             "max_tokens": kwargs.pop("max_tokens", self._max_tokens),
             "messages": conversation,
         }
+        system_content = kwargs.pop("system", system_content)
         if system_content:
-            create_kwargs["system"] = system_content
+            create_kwargs["system"] = deepcopy(system_content)
 
         # Tool definitions
         tools_raw = kwargs.pop("tools", None)
         if tools_raw:
-            create_kwargs["tools"] = _convert_tools(tools_raw)
+            create_kwargs["tools"] = _convert_tools(deepcopy(tools_raw))
 
         # Anthropic extended thinking (beta)
         if enable_thinking:
@@ -490,17 +559,6 @@ class AnthropicChat(LLMProvider):
             if k not in create_kwargs:
                 create_kwargs[k] = v
 
-        context = kwargs.get("_context_length")
-        ratio = kwargs.get("_context_margin_ratio", 1.0)
-        create_kwargs.pop("_context_length", None)
-        create_kwargs.pop("_context_margin_ratio", None)
-        self._limit_breakpoints(create_kwargs)
-        if context is not None:
-            from leapflow.llm.model_capabilities import ModelCapabilityRegistry
-            caps = ModelCapabilityRegistry().resolve(create_kwargs["model"])
-            admit_request(conversation, {key: value for key, value in create_kwargs.items() if key != "messages"},
-                          context_length=int(context), output_tokens=create_kwargs["max_tokens"],
-                          tokens_per_image=caps.tokens_per_image, margin_ratio=float(ratio))
         return create_kwargs
 
     async def _achat_nonstream(
@@ -511,8 +569,8 @@ class AnthropicChat(LLMProvider):
         accounting: ProviderAttempt | None = None,
         **kwargs: Any,
     ) -> AnthropicChatResponse:
-        create_kwargs = self._build_create_kwargs(
-            messages, enable_thinking=enable_thinking, **kwargs,
+        create_kwargs = self._prepared_create(
+            messages, accounting=accounting, enable_thinking=enable_thinking, **kwargs,
         )
         t0 = time.monotonic()
         resp = await self._async.messages.create(**create_kwargs)
@@ -557,11 +615,12 @@ class AnthropicChat(LLMProvider):
         *,
         enable_thinking: bool = False,
         on_chunk: ChunkCallback = None,
+        on_replay: Any = None,
         accounting: ProviderAttempt | None = None,
         **kwargs: Any,
     ) -> AnthropicChatResponse:
-        create_kwargs = self._build_create_kwargs(
-            messages, enable_thinking=enable_thinking, **kwargs,
+        create_kwargs = self._prepared_create(
+            messages, accounting=accounting, enable_thinking=enable_thinking, **kwargs,
         )
         t0 = time.monotonic()
 
@@ -578,6 +637,13 @@ class AnthropicChat(LLMProvider):
 
         async with self._async.messages.stream(**create_kwargs) as stream:
             async for event in stream:
+                if on_replay is not None:
+                    try:
+                        snapshot = getattr(stream, "current_message_snapshot", None)
+                        if snapshot is not None and snapshot.content:
+                            on_replay(self._native_replay(snapshot.content, create_kwargs["model"], complete=False))
+                    except Exception:  # noqa: BLE001 - optional replay extraction cannot retry a response
+                        logger.warning("Partial native replay unavailable", exc_info=True)
                 event_type = getattr(event, "type", "")
 
                 if event_type == "message_start":
@@ -624,7 +690,13 @@ class AnthropicChat(LLMProvider):
                         try:
                             args = json.loads(raw_json) if raw_json else {}
                         except (json.JSONDecodeError, TypeError):
-                            args = {}
+                            _current_tool = None
+                            _tool_json_parts = []
+                            continue
+                        if not isinstance(args, dict):
+                            _current_tool = None
+                            _tool_json_parts = []
+                            continue
                         tool_calls.append(ToolCallInfo(
                             id=_current_tool["id"],
                             name=_current_tool["name"],
@@ -645,9 +717,13 @@ class AnthropicChat(LLMProvider):
                         if accounting is not None:
                             accounting.observe(usage, model_name)
 
-            final_getter = getattr(stream, "get_final_message", None)
-            final = await final_getter() if callable(final_getter) else None
+            final = await _observe_stream_final(stream, accounting)
 
+        from leapflow.llm.services.telemetry import normalize_usage
+
+        if final is not None:
+            usage.update(_safe_provider_usage(getattr(final, "usage", None)))
+        usage = normalize_usage(usage)
         dt_ms = int((time.monotonic() - t0) * 1000)
         usage.setdefault("latency_ms", dt_ms)
 

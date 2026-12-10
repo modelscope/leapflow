@@ -117,6 +117,10 @@ class ConversationStore(Protocol):
         message_ids: Optional[List[str]] = None, source_refs: Optional[List[str]] = None,
         pinned_evidence: bool = False,
     ) -> List[ConversationMessage]: ...
+    def page_messages(self, session_id: str, *, limit: int = 64,
+                      before: tuple[float, str] | None = None) -> List[ConversationMessage]: ...
+    def commit_summary(self, session_id: str, sources: List[ConversationMessage], content: str, *,
+                       workspace_root: str, token_count: int = 0) -> Optional[ConversationMessage]: ...
     def search_messages(
         self,
         query: str,
@@ -525,6 +529,26 @@ class DuckDBConversationStore:
         sql += " ORDER BY created_at " + ("DESC" if pinned_evidence else "ASC") + " LIMIT ? OFFSET ?"
         rows = self._conn.execute(sql, [*params, limit, offset]).fetchall()
         return [self._row_to_message(r) for r in (reversed(rows) if pinned_evidence else rows)]
+
+    def page_messages(self, session_id: str, *, limit: int = 64,
+                      before: tuple[float, str] | None = None) -> List[ConversationMessage]:
+        """Read an active newest-first page with a stable keyset, not an offset."""
+        sql = "SELECT * FROM conversation_messages WHERE session_id = ? AND active = TRUE"
+        params: List[Any] = [session_id]
+        if before is not None:
+            sql += " AND (created_at < ? OR (created_at = ? AND message_id < ?))"
+            params.extend([before[0], before[0], before[1]])
+        sql += " ORDER BY created_at DESC, message_id DESC LIMIT ?"
+        rows = self._conn.execute(sql, [*params, min(256, max(0, int(limit)))]).fetchall()
+        return [self._row_to_message(row) for row in rows]
+
+    def commit_summary(self, session_id: str, sources: List[ConversationMessage], content: str, *,
+                       workspace_root: str, token_count: int = 0) -> Optional[ConversationMessage]:
+        """Atomically replace unchanged source records; failure retains originals."""
+        from leapflow.storage.conversation_compaction import commit_summary
+
+        return commit_summary(self, session_id, sources, content,
+                              workspace_root=workspace_root, token_count=token_count)
 
     def _prepare_fts_query(self, query: str) -> str:
         """Prepare query for DuckDB FTS. CJK chars become individual tokens."""

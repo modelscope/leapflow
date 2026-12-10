@@ -255,19 +255,27 @@ def estimate_wire_tokens(messages: list[dict[str, Any]], options: Mapping[str, A
     """Count encoded text and declared image costs, excluding embedded pixel bytes."""
     from leapflow.llm.model_capabilities import estimate_text_tokens
 
-    text, images = estimate_text_tokens(canonical(options)), 0
+    images = 0
+
+    def without_pixels(value: Any) -> Any:
+        nonlocal images
+        if isinstance(value, Mapping):
+            if value.get("type") in {"image_url", "image"}:
+                images += 1
+                return {"type": value["type"]}
+            return {key: without_pixels(item) for key, item in value.items() if not key.startswith("_")}
+        if isinstance(value, (list, tuple)):
+            return [without_pixels(item) for item in value]
+        return value
+
+    # Native system blocks and nested tool results carry media too. Strip only
+    # pixel carriers for token estimation; byte admission counts the full body.
+    text = estimate_text_tokens(canonical(without_pixels(options)))
     for message in messages:
         fields = {key: value for key, value in message.items() if key != "content" and not key.startswith("_")}
-        text += estimate_text_tokens(canonical(fields))
+        text += estimate_text_tokens(canonical(without_pixels(fields)))
         content = message.get("content", "")
-        if isinstance(content, str):
-            text += estimate_text_tokens(content)
-        elif isinstance(content, list):
-            for part in content:
-                if part.get("type") in {"image_url", "image"}:
-                    images += 1
-                else:
-                    text += estimate_text_tokens(canonical(part))
+        text += estimate_text_tokens(content if isinstance(content, str) else canonical(without_pixels(content)))
     return text + images * tokens_per_image, images
 
 

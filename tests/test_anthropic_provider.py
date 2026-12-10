@@ -31,9 +31,11 @@ class TestUsageParsing:
 
         result = _parse_usage(usage)
 
-        assert result["prompt_tokens"] == 1000
+        assert result["input_tokens"] == 1000
+        assert result["output_tokens"] == 200
+        assert result["prompt_tokens"] == 1900
         assert result["completion_tokens"] == 200
-        assert result["total_tokens"] == 1200
+        assert result["total_tokens"] == 2100
         assert result["cached_tokens"] == 800
         assert result["cache_read_input_tokens"] == 800
         assert result["cache_creation_input_tokens"] == 100

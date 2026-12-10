@@ -64,6 +64,7 @@ def test_shipped_llm_defaults_preserve_explicit_profile_and_env(monkeypatch, tmp
 def test_deepseek_default_wire_and_usage_without_network(monkeypatch, tmp_path) -> None:
     import asyncio
     import json
+    from pathlib import Path
 
     import httpx
 
@@ -79,14 +80,13 @@ def test_deepseek_default_wire_and_usage_without_network(monkeypatch, tmp_path) 
 
     def respond(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        return httpx.Response(200, json={
-            "id": "test-completion", "object": "chat.completion", "created": 0,
-            "model": "deepseek-flash",
-            "choices": [{"index": 0, "finish_reason": "stop",
-                         "message": {"role": "assistant", "content": "ok"}}],
-            "usage": {"prompt_tokens": 100, "completion_tokens": 2, "total_tokens": 102,
-                      "prompt_cache_hit_tokens": 80, "prompt_cache_miss_tokens": 20},
-        })
+        body = json.loads((Path(__file__).parent / "_fixtures/llm_responses/recorded_chat_completion.json")
+                          .read_text(encoding="utf-8"))
+        body["model"] = settings.llm_model
+        body["choices"][0]["message"]["content"] = "ok"
+        body["usage"].update(prompt_tokens=100, completion_tokens=2, total_tokens=102,
+                             prompt_cache_hit_tokens=80, prompt_cache_miss_tokens=20)
+        return httpx.Response(200, json=body)
 
     async def invoke() -> None:
         client = httpx.AsyncClient(transport=httpx.MockTransport(respond))

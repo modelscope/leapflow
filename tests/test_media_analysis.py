@@ -831,9 +831,10 @@ async def test_primary_alignment_progressive_catalog_preserves_contracts_and_con
         operation = await owner.acquire_primary_operation(
             ("demonstration_alignment",), limits=analyzer.limits, charge_request=budget.charge_request)
         count = len(requests)
-        with pytest.raises(MediaSourceError, match="context budget"):
+        with pytest.raises(MediaSourceError, match="context or byte budget") as failure:
             await GovernedFlowAligner(repo, analyzer.consultation, analyzer.cache, analyzer.limits).align(
                 full, topology=full_topology, handle=operation.handle("demonstration_alignment"), budget=budget)
+        assert failure.value.failure.failure_code == "model_invalid_request"
         assert len(requests) == count  # A genuinely smaller admitted context rejects full disclosure before egress.
     finally:
         await operation.aclose()

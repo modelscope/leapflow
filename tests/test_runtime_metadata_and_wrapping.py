@@ -146,6 +146,18 @@ def test_status_reads_context_from_the_session_engine() -> None:
     assert metadata["llm_context_length"] == _CONTEXT_LENGTH
 
 
+def test_live_context_capacity_wins_over_previous_request_snapshot() -> None:
+    from leapflow.daemon._service_helpers import engine_context_metadata
+
+    engine = SimpleNamespace(active_context_length=128_000, context_token_count=64,
+        context_budget_snapshot={"context_length": 1_000_000, "total_tokens": 64})
+    metadata = engine_context_metadata(engine, SimpleNamespace(llm_context_length=128_000, llm_model="new-model"))
+    assert metadata["llm_context_length"] == 128_000
+    assert metadata["context_budget_snapshot"]["context_length"] == 128_000
+    assert metadata["context_used"] == 64
+    assert engine.context_budget_snapshot["context_length"] == 1_000_000
+
+
 def test_base_engine_would_have_reported_zero() -> None:
     """Pins why this matters: the old path could only ever report 0."""
     from leapflow.daemon._service_helpers import engine_context_metadata
@@ -246,3 +258,35 @@ def test_console_is_not_configured_to_defer_wrapping() -> None:
     console = _console()
 
     assert console._console.soft_wrap is False
+
+
+@pytest.mark.asyncio
+async def test_usage_reports_only_the_named_session_engine() -> None:
+    from leapflow.engine.turn_usage import TurnUsageTracker
+
+    base = _BaseEngine()
+    base.usage_tracker = TurnUsageTracker()
+    base.active_context_length = 999999
+    registry = SessionRegistry(base_engine=base,
+        build_engine=lambda b, sid, wm, root: _SessionEngine(sid, 100 if sid == "a" else 200),
+        build_working_memory=lambda: None)
+    for session_id, root, prompt in (("a", "/tmp/alpha", 100), ("b", "/tmp/beta", 200)):
+        owned = await registry.acquire(session_id, workspace_root=root)
+        owned.engine.usage_tracker = TurnUsageTracker()
+        owned.engine.usage_tracker.record_api_call({"prompt_tokens": prompt, "completion_tokens": 10,
+                                                    "total_tokens": prompt + 10})
+        owned.engine.active_context_length = 128000 if session_id == "a" else 256000
+    service = RuntimeLeapService(SimpleNamespace())
+    service._ctx = SimpleNamespace(engine=base, settings=SimpleNamespace(llm_model="configured", usage_pricing={}))
+    service._session_coordinator._session_registry = registry
+    for session_id, expected, capacity in (("a", 100, 128000), ("b", 200, 256000)):
+        payload = await service.usage_summary(session_id)
+        command = await service.command_execute("usage", session_id=session_id)
+        assert payload == command
+        assert payload["prompt_tokens"] == expected and payload["context_used"] == expected
+        assert payload["context_length"] == capacity
+    for session_id in ("", "missing"):
+        payload = await service.usage_summary(session_id)
+        assert not payload["ok"] and "prompt_tokens" not in payload
+        assert "context_used" not in payload and "session_id" not in payload
+    assert base.usage_tracker.summary().total_tokens == 0

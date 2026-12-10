@@ -40,6 +40,154 @@ SESSION_A = "r2-client-a"
 SESSION_B = "r2-client-b"
 
 
+async def _provider_context_two_owned_tuis_without_cassette_rebaseline(scratch: Path) -> None:
+    """Two real terminals exercise history, config, cancellation and resume offline."""
+    import tempfile
+    import threading
+    from tests._harness.cassette import CassetteStore
+    from tests._harness.cassette_proxy import CassetteProxy, SEED
+    from tests._harness import leapd as harness
+
+    blocked, release = threading.Event(), threading.Event()
+    requests = []
+    class LocalProvider(CassetteProxy):
+        def _resolve(self, key, payload, *, stream, model):
+            requests.append(payload)
+            latest = next((str(message.get("content", "")) for message in reversed(payload.get("messages") or [])
+                           if message.get("role") == "user" and str(message.get("content", "")).startswith(
+                               ("A-constraint", "B-constraint", "WAIT-A", "B remains", "A resumes", "Initialize"))), "")
+            if latest == "WAIT-A":
+                blocked.set()
+                release.wait(timeout=20)
+            return answer("Local response: " + latest[-100:]).render(stream=stream, model=model)
+    # This proxy serves fixtures directly and never records or consults existing cassettes.
+    with LocalProvider(CassetteStore(scratch / "unused-cassettes"), mode=SEED,
+                       max_calls=14, max_tokens=160_000) as proxy:
+        with tempfile.TemporaryDirectory(prefix="lf-context-", dir="/tmp") as directory:
+            daemon = await asyncio.to_thread(harness.start_leapd, root=Path(directory).resolve(),
+                llm_base_url=proxy.base_url, extra_env={"LEAPFLOW_HARDWARE_ENABLED": "0",
+                    "LEAPFLOW_LLM_MODEL": None, "LEAPFLOW_LLM_CONTEXT_LENGTH": None})
+            terminals = []
+            try:
+                client = daemon.client()
+                workspaces = [daemon.workspace("alpha"), daemon.workspace("beta")]
+                await asyncio.gather(*(_turn(client, "Initialize " + session, session_id=session,
+                    workspace=str(workspace)) for workspace, session in zip(workspaces, (SESSION_A, SESSION_B))))
+                for workspace, session in zip(workspaces, (SESSION_A, SESSION_B)):
+                    terminals.append(harness.TuiTerminal(daemon, workspace, session))
+                async def ready():
+                    return all("Ask LeapFlow" in terminal.drain() for terminal in terminals)
+                await harness.await_for(ready, timeout_s=20, what="both isolated terminal prompts")
+                await _context_terminal_turns(client, terminals, workspaces)
+                a, b = terminals
+                a.send("WAIT-A\r")
+                async def waiting():
+                    a.drain()
+                    b.drain()
+                    return blocked.is_set()
+                await harness.await_for(waiting, timeout_s=15, what="A's owned provider request")
+                before = await client.status(SESSION_B)
+                b.send("B remains usable\r")
+                async def b_finished():
+                    a.drain()
+                    b.drain()
+                    status = await client.status(SESSION_B)
+                    return status["session_turn_count"] > before["session_turn_count"]
+                await harness.await_for(b_finished, timeout_s=15, what="B completes while A waits")
+                a.send("/cancel\r")
+                async def cancelled():
+                    return "cancelled" in a.drain().lower()
+                await harness.await_for(cancelled, timeout_s=10, what="A's actionable cancellation")
+                release.set()
+                assert (await client.status(SESSION_B))["session_id"] == SESSION_B
+                assert "WAIT-A" not in str((await client.session_history(session_id=SESSION_B))["messages"])
+                await _context_terminal_config_resume(client, daemon, terminals, workspaces)
+                resumed_requests = [request for request in requests if request.get("model") == "context-mock-changed"
+                    and "A resumes its original constraints" in json.dumps(request.get("messages"))]
+                assert resumed_requests, "the resumed turn never reached the configured provider generation"
+                resumed_history = json.dumps(resumed_requests[-1]["messages"], ensure_ascii=False)
+                for index in range(3):
+                    assert f"A-constraint-{index} Ω stays original" in resumed_history
+                assert "B-constraint" not in resumed_history
+                assert not proxy.stats.misses and not proxy.stats.budget_exceeded
+                assert not proxy.stats.token_budget_exceeded and proxy.stats.total_tokens <= 160_000
+                assert requests and not any("cache_control" in json.dumps(request) for request in requests)
+            except AssertionError as exc:
+                states = await asyncio.gather(client.status(SESSION_A), client.status(SESSION_B))
+                raise AssertionError(f"{exc}\nStates: {states}\nTerminals: "
+                    + "\n".join(terminal.drain() for terminal in terminals)
+                    + "\nDaemon: " + daemon.tail_log()) from exc
+            finally:
+                release.set()
+                for terminal in terminals:
+                    terminal.close()
+                await asyncio.to_thread(daemon.stop)
+
+
+async def _context_terminal_turns(client, terminals, workspaces) -> None:
+    from tests._harness.leapd import await_for
+
+    for index in range(3):
+        before = await asyncio.gather(client.status(SESSION_A), client.status(SESSION_B))
+        for label, terminal in zip(("A", "B"), terminals):
+            terminal.send(f"{label}-constraint-{index} Ω stays original\r")
+        async def finished():
+            for terminal in terminals:
+                terminal.drain()
+            states = await asyncio.gather(client.status(SESSION_A), client.status(SESSION_B))
+            return all(state["session_turn_count"] > old["session_turn_count"] for state, old in zip(states, before))
+        await await_for(finished, timeout_s=20, what="independent concurrent terminal turns")
+    for session, foreign, workspace, terminal in zip((SESSION_A, SESSION_B), ("B", "A"), workspaces, terminals):
+        status = await client.status(session)
+        assert status["session_id"] == session and status["context_used"] > 0
+        usage = await client.usage_summary(session)
+        assert usage["ok"] and usage["total_tokens"] > 0
+        assert usage["context_length"] == status["llm_context_length"]
+        assert usage["turn_count"] == status["session_turn_count"]
+        assert usage == await client.command_execute("usage", session_id=session)
+        history = await client.session_history(session_id=session)
+        assert f"{foreign}-constraint" not in str(history["messages"])
+        offset = len(terminal.drain())
+        terminal.send("/status\r")
+        async def rendered():
+            text = terminal.drain()[offset:]
+            return session in text and str(workspace) in text and "Context:" in text
+        await await_for(rendered, timeout_s=10, what="terminal's own context/status rendering")
+        offset = len(terminal.drain())
+        terminal.send("/usage\r")
+        async def usage_rendered():
+            text = terminal.drain()[offset:]
+            return "Input tokens:" in text and "Context:" in text and "No active engine" not in text
+        await await_for(usage_rendered, timeout_s=10, what="terminal's own usage rendering")
+    assert not (await client.usage_summary())["ok"]
+
+
+async def _context_terminal_config_resume(client, daemon, terminals, workspaces) -> None:
+    from tests._harness.leapd import TuiTerminal, await_for
+
+    for key, value in (("llm.context_length", "128000"), ("llm.model", "context-mock-changed")):
+        result = await client.command_execute("config", f"set {key} {value}", session_id=SESSION_B)
+        assert result.get("ok"), result
+    for session in (SESSION_A, SESSION_B):
+        status = await client.status(session)
+        assert status["session_id"] == session
+        assert status["model"] == "context-mock-changed" and status["llm_context_length"] == 128000
+        usage = await client.usage_summary(session)
+        assert usage["model"] == "context-mock-changed" and usage["context_length"] == 128000
+    terminals[0].close()
+    terminals[0] = TuiTerminal(daemon, workspaces[0], SESSION_A)
+    async def resumed():
+        return "Ask LeapFlow" in terminals[0].drain()
+    await await_for(resumed, timeout_s=20, what="A resumes on the still-shared daemon")
+    previous = (await client.status(SESSION_A))["session_turn_count"]
+    terminals[0].send("A resumes its original constraints\r")
+    async def complete():
+        terminals[0].drain()
+        return (await client.status(SESSION_A))["session_turn_count"] > previous
+    await await_for(complete, timeout_s=15, what="resumed A's next turn")
+    assert "B-constraint" not in str((await client.session_history(session_id=SESSION_A))["messages"])
+
+
 async def _turn(client: Any, message: str, *, session_id: str, workspace: str) -> list[Any]:
     """Run one turn to completion and return its stream events."""
     events: list[Any] = []
@@ -80,6 +228,10 @@ async def test_r2_two_workspaces_stay_isolated(journeys: JourneyFactory) -> None
             "an anonymous caller must receive no session identity; reporting one "
             "is how a fresh client adopts another client's session"
         )
+
+    if not journey.is_live:
+        with journey.phase("provider context: owned terminals, usage, cancellation, config and resume"):
+            await _provider_context_two_owned_tuis_without_cassette_rebaseline(journey.daemon.data_dir)
 
     with journey.phase("first turns: each client opens its own session"):
         events_a = await _turn(

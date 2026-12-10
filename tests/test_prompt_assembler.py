@@ -187,17 +187,19 @@ class TestBuildSessionSummaryContext:
         result = assembler._build_session_summary_context(max_messages=10)
         assert result == ""
 
-    def test_user_turn_preserved(self) -> None:
+    def test_user_turn_preserved_as_original_history_without_duplicate_summary(self) -> None:
+        from leapflow.engine.context.context_disclosure import DisclosureLevel, PromptAssemblyPlan
+
         msgs = [
             {"role": "user", "content": "What is Python?"},
             {"role": "assistant", "content": "Python is a programming language."},
         ]
         engine = _stub_engine(wm_messages=msgs)
         assembler = PromptAssembler(engine)
-        result = assembler._build_session_summary_context(max_messages=0)
-        assert "[user]" in result
-        assert "What is Python?" in result
-        assert "[assistant]" in result
+        assert assembler._build_session_summary_context(max_messages=0) == ""
+        history = assembler._prior_turns_for_plan(PromptAssemblyPlan(level=DisclosureLevel.CORE))
+        assert [{k: v for k, v in row.items() if k != "_history"} for row in history] == msgs
+        assert all(row.get("_history") for row in history)
 
     def test_tool_call_turn_extracted(self) -> None:
         msgs = [
@@ -209,18 +211,21 @@ class TestBuildSessionSummaryContext:
         result = assembler._build_session_summary_context(max_messages=10)
         assert result == ""
 
-    def test_max_messages_respected(self) -> None:
+    def test_history_is_independent_of_pcd_pair_limit(self) -> None:
+        from leapflow.engine.context.context_disclosure import DisclosureLevel, PromptAssemblyPlan
+
         msgs = [message for i in range(20) for message in (
             {"role": "user", "content": f"Question {i}"},
             {"role": "assistant", "content": f"Answer {i}"},
         )]
         engine = _stub_engine(wm_messages=msgs)
         assembler = PromptAssembler(engine)
-        result = assembler._build_session_summary_context(max_messages=3)
-        # The most recent three pairs are replayed, never duplicated in the summary.
-        assert "Question 16" in result
-        assert "Question 17" not in result
-        assert "Question 0" not in result
+        assert assembler._build_session_summary_context(max_messages=3) == ""
+        for level in DisclosureLevel:
+            plan = PromptAssemblyPlan(level=level, max_prior_turns=2)
+            history = assembler._prior_turns_for_plan(plan)
+            assert [row["content"] for row in history] == [row["content"] for row in msgs]
+            assert all(row.get("_history") for row in history)
 
 
 # ── Skill section ────────────────────────────────────────────────────
@@ -624,28 +629,54 @@ class TestOutcomeReporting:
     async def test_reporting_is_regenerated_after_real_history_compression(self, tmp_path, writeback):
         from test_agent_execution import _OwnedCaptureLLM
         from leapflow.engine.context.context_compressor import CompressorConfig, ContextCompressor
+        from leapflow.engine.context.history import measure_request
+        from leapflow.engine.session.response_replay import ResponseReplay
         from leapflow.prompts.templates import UNIFIED_SYSTEM_TEMPLATE
+        from leapflow.storage.conversation_store import DuckDBConversationStore
 
         engine, memory, active = self._task_engine(tmp_path, _OwnedCaptureLLM(["Unused"]))
-        engine._settings = replace(engine._settings, agent_compression_writeback=writeback)
-        engine._compressor = ContextCompressor(CompressorConfig(token_budget=1000, enabled_stages=["drop"]))
+        store = DuckDBConversationStore(tmp_path / "history.duckdb")
+        store.create_session("report-history", cwd=str(tmp_path))
+        engine._conversation_store = store
+        engine._current_session_id = "report-history"
+        engine._settings = replace(engine._settings, agent_compression_writeback=writeback,
+                                   session_persistence_enabled=True, context_hard_limit_ratio=1.0)
+        summaries = []
+        async def summarize(prompt):
+            summaries.append(prompt)
+            return "Earlier closed exchanges retained their constraints."
+        engine._compressor = ContextCompressor(CompressorConfig(summarize_fn=summarize))
+        rows = [store.append_message("report-history", role, f"Old exchange {index}: " + "old context " * 200,
+                    metadata={"turn_id": f"old-{index // 2}", "message_kind": "request" if role == "user" else "final"})
+                for index in range(24) for role in ["user" if index % 2 == 0 else "assistant"]]
         stable = UNIFIED_SYSTEM_TEMPLATE.format(tool_catalog="", skill_section="", app_connector_section="")
         frozen = {"role": "assistant", "content": "Earlier frozen summary", "_compressed_summary": True}
         raw = [{"role": "system", "content": stable}, frozen,
-               *[{"role": "user" if index % 2 == 0 else "assistant",
-                  "content": f"Old exchange {index}: " + "old context " * 200} for index in range(24)],
+               *[{**ResponseReplay.stored_message(row), "_history": True, "_history_row": row} for row in rows],
                {"role": "user", "content": "Report the requested task"}]
         try:
             self._complete(engine, active, {"ok": False, "side_effect_state": "partial"})
-            prepared = engine._prompt_assembler._prepare_llm_messages(raw, defer_cache_optimization=True)
-            assert "drop" in engine.context_budget_snapshot["compression_trace"]["stages_applied"]
-            assert len(prepared) < 27 and frozen in prepared
+            projection = engine._prompt_assembler._prepare_llm_messages(raw, defer_cache_optimization=True)
+            tokens, _ = measure_request(engine, projection)
+            engine._settings = replace(engine._settings,
+                llm_context_length=tokens + engine._settings.llm_max_output_tokens + 1024)
+            engine._active_frame.metadata.update(canonical_messages=list(raw), context_round_tokens=0)
+            prepared = await engine._prompt_assembler._prepare_owned_messages(raw, defer_cache_optimization=True)
+            compaction = engine.context_budget_snapshot["canonical_compaction"]
+            assert compaction["recovery"] == "committed" and compaction["saved_tokens"] > 0
+            assert summaries and all(row.content in summaries[0] for row in rows
+                                     if row.message_id in compaction["source_message_ids"])
+            assert len(prepared) < len(raw) and frozen in prepared
+            assert frozen in engine._active_frame.metadata["canonical_messages"]
             assert prepared[0]["content"].startswith(stable)
             assert self._facts(prepared)["side_effect_state"] == "partial"
             assert self._facts(prepared)["verified_success_if_completed_now"] is False
             assert not any(str(m.get("content", "")).startswith("## Current task reporting evidence") for m in raw)
             assert engine._last_turn_outcome is None
+            assert len(store.get_messages("report-history", active_only=False,
+                message_ids=[row.message_id for row in rows])) == len(rows)
         finally:
+            store.close()
             memory.close()
 
     @pytest.mark.asyncio
@@ -785,10 +816,13 @@ async def test_generated_projection_never_enters_summaries_or_archives(stage, fo
     prepared = compressor.force_compress(messages) if forced else compressor.compress(messages)
     await asyncio.sleep(0)
     assert frozen in prepared and messages[0] == prepared[0]
-    assert "DYNAMIC SOURCE PROJECTION" not in str(prepared) + str(archived)
+    assert not archived  # Synchronous compatibility stages never persist source replacements.
+    if forced:
+        assert "DYNAMIC SOURCE PROJECTION" not in str(prepared)
+    else:
+        assert packet in prepared  # No pressure-owned retirement occurs during source deduplication.
+    assert all(message in prepared for message in messages if message is not packet)
     assert packet in messages  # Request-local retirement leaves the caller untouched.
-    if stage == "archive":
-        assert archived
 
 
 @pytest.mark.asyncio

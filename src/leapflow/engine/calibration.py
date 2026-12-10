@@ -293,7 +293,7 @@ class CalibrationManager:
         )
         if multiple <= 0:
             return ""
-        effective = self._engine._usage_tracker.summary().effective_prompt_tokens()
+        effective = self._engine._usage_tracker.effective_prompt_tokens(self._engine._settings.usage_pricing)
         if not cost_ceiling_exceeded(
             effective_prompt_tokens=effective,
             context_length=self._engine._active_context_length(),

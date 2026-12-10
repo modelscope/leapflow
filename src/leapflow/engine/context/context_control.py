@@ -259,39 +259,13 @@ class ContextWindowController:
         context_length: int,
         compressor: MessageCompressor | None = None,
     ) -> ContextBudgetDecision:
-        """Return messages that fit the active budget as safely as possible."""
+        """Observe context without deleting sources or forcing a terminal answer.
+
+        Adapter final-wire admission owns actual overflow. The awaited canonical
+        compactor owns pressure reduction and persists a source-state transaction.
+        """
         snapshot = self._estimator.snapshot(messages, tools=tools, context_length=context_length)
-        if snapshot.ratio < self._hard_limit_ratio:
-            return ContextBudgetDecision(messages=messages, snapshot=snapshot)
-
-        compressed = False
-        prepared = messages
-        if compressor is not None:
-            prepared = compressor.force_compress(prepared)
-            compressed = True
-            snapshot = self._estimator.snapshot(prepared, tools=tools, context_length=context_length)
-
-        forced_final = False
-        notice = ""
-        if snapshot.ratio >= self._hard_limit_ratio:
-            prepared = self._tail_preserving_drop(prepared)
-            compressed = True
-            forced_final = True
-            notice = (
-                "SYSTEM: Context budget is critically high after compression. "
-                "Use the remaining evidence and provide the final answer now; "
-                "do not call more exploratory tools unless absolutely required."
-            )
-            prepared.append({"role": "user", "content": notice})
-            snapshot = self._estimator.snapshot(prepared, tools=tools, context_length=context_length)
-
-        return ContextBudgetDecision(
-            messages=prepared,
-            snapshot=snapshot,
-            compressed=compressed,
-            forced_final_answer=forced_final,
-            notice=notice,
-        )
+        return ContextBudgetDecision(messages=messages, snapshot=snapshot)
 
     def warning_notice(self, snapshot: ContextBudgetSnapshot, *, round_number: int) -> str:
         """Return a concise system notice when the payload is growing too large."""

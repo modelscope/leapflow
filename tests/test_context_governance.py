@@ -64,7 +64,7 @@ def test_context_compressor_tolerates_none_tool_calls() -> None:
     assert token_count > 0
 
 
-def test_context_window_controller_forces_final_answer_when_over_budget() -> None:
+def test_context_window_controller_leaves_overflow_to_final_admission() -> None:
     controller = ContextWindowController(
         estimator=ContextBudgetEstimator(),
         hard_limit_ratio=0.50,
@@ -78,10 +78,15 @@ def test_context_window_controller_forces_final_answer_when_over_budget() -> Non
         compressor=_NoopCompressor(),
     )
 
-    assert decision.compressed is True
-    assert decision.forced_final_answer is True
-    assert any("final answer now" in str(item.get("content", "")) for item in decision.messages)
-    assert len(decision.messages) < len(messages) + 1
+    from leapflow.llm.request_budget import ContextAdmissionError, admit_request
+
+    assert decision.messages == messages
+    assert decision.compressed is False
+    assert decision.forced_final_answer is False
+    assert decision.snapshot.total_tokens > decision.snapshot.context_length
+    with pytest.raises(ContextAdmissionError):
+        admit_request(decision.messages, {}, context_length=100, output_tokens=10,
+                      tokens_per_image=1600, margin_ratio=0.50)
 
 
 def test_context_compressor_records_transparent_trace() -> None:
@@ -92,16 +97,16 @@ def test_context_compressor_records_transparent_trace() -> None:
     ))
     messages = [
         {"role": "system", "content": "system"},
-        {"role": "tool", "content": "A" * 1_000},
+        {"role": "tool", "content": "A" * 1_000, "_source_message_id": "delivery"},
     ]
+    messages.append(dict(messages[-1]))
 
     prepared = compressor.compress(messages)
     trace = compressor.last_trace.as_dict()
 
-    assert prepared[1]["content"] != messages[1]["content"]
-    assert trace["stages_applied"] == ["trim"]
-    assert trace["stage_effects"][0]["stage"] == "trim"
-    assert trace["decision_reason"] == "threshold-triggered"
+    assert prepared == messages[:2]
+    assert trace["stages_applied"] == ["source-dedup"]
+    assert trace["decision_reason"] == "source-delivery-dedup"
     assert trace["tokens_after"] < trace["tokens_before"]
     assert trace["saved_tokens"] > 0
     assert trace["savings_ratio"] > 0
@@ -133,9 +138,8 @@ def test_no_drop_on_message_count_when_budget_has_room() -> None:
     assert not any("dropped" in str(m.get("content", "")) for m in result)
 
 
-def test_drop_is_token_driven_and_preserves_summary_and_recent() -> None:
-    """Drop fires only near the token budget and preserves system + frozen summary
-    + recent tail, dropping only the uncompressed middle."""
+def test_pressure_never_drops_unrecoverable_sources_or_frozen_summary() -> None:
+    """Only the canonical owner may replace a closed, recoverable source range."""
     config = CompressorConfig(
         token_budget=1_000,
         context_length=4_000,
@@ -152,15 +156,14 @@ def test_drop_is_token_driven_and_preserves_summary_and_recent() -> None:
 
     result = compressor.compress(messages)
 
-    assert result[0]["role"] == "system"                                   # prefix kept
-    assert any(m.get("_compressed_summary") for m in result)               # frozen summary kept
-    assert any("dropped" in str(m.get("content", "")) for m in result)     # drop notice present
-    assert len(result) < len(messages)                                     # middle dropped
+    assert result == messages
+    assert result[1] is messages[1]
+    assert compressor.last_trace.saved_tokens == 0
+    assert compressor.last_trace.decision_reason == "originals-retained"
 
 
-def test_summarize_fires_before_drop_under_pressure() -> None:
-    """Under moderate pressure the gentle Summarize stage compresses (producing a
-    structured summary) so the last-resort Drop never fires."""
+def test_sync_compression_never_summarizes_open_ranges_under_pressure() -> None:
+    """Message count and occupancy cannot authorize replacing unresolved work."""
     config = CompressorConfig(
         token_budget=10_000,
         context_length=40_000,
@@ -175,9 +178,9 @@ def test_summarize_fires_before_drop_under_pressure() -> None:
 
     result = compressor.compress(messages)
 
-    assert any(m.get("_compressed_summary") for m in result)               # summarize produced a summary
-    assert not any("dropped" in str(m.get("content", "")) for m in result)  # drop did not fire
-    assert len(result) < len(messages)                                     # middle compressed
+    assert result == messages
+    assert not any(m.get("_compressed_summary") for m in result)
+    assert compressor.last_trace.stages_applied == []
 
 
 def test_tool_evidence_builder_compacts_file_read_content() -> None:
@@ -436,7 +439,7 @@ def test_trim_stage_skips_when_budget_is_plentiful() -> None:
     assert compressor.last_trace.stages_applied == []
 
 
-def test_trim_stage_activates_when_budget_pressure_exists() -> None:
+def test_budget_pressure_never_authorizes_character_trimming() -> None:
     config = CompressorConfig(
         token_budget=10_000,
         context_length=10_000,
@@ -451,11 +454,11 @@ def test_trim_stage_activates_when_budget_pressure_exists() -> None:
     ]
     result = compressor.compress(messages, token_count=8_000)
 
-    assert result[1]["content"] != messages[1]["content"]
-    assert "trim" in compressor.last_trace.stages_applied
+    assert result == messages
+    assert "trim" not in compressor.last_trace.stages_applied
 
 
-def test_trim_stage_always_trims_ceiling_exceeding_messages() -> None:
+def test_authorized_large_sources_are_not_clipped_at_character_ceiling() -> None:
     config = CompressorConfig(
         token_budget=1_000_000,
         context_length=1_000_000,
@@ -471,8 +474,8 @@ def test_trim_stage_always_trims_ceiling_exceeding_messages() -> None:
     ]
     result = compressor.compress(messages, token_count=100)
 
-    assert result[1]["content"] != messages[1]["content"]
-    assert "trim" in compressor.last_trace.stages_applied
+    assert result == messages
+    assert "trim" not in compressor.last_trace.stages_applied
 
 
 # ── Compressor reconfigure ───────────────────────────────────────────

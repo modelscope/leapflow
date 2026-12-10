@@ -18,7 +18,7 @@ from openai import AsyncOpenAI, OpenAI
 
 from leapflow.llm.base import ChunkCallback, LLMChatResponse, LLMProvider, ToolCallInfo
 from leapflow.llm.replay import make_replay, replay_scope, restore_replay
-from leapflow.llm.request_budget import PreparedRequest, admit_request, strip_cache_markers
+from leapflow.llm.request_budget import PreparedRequest, admit_request, request_calibration, resolve_body_overrides, sdk_wire_body, strip_cache_markers
 from leapflow.llm.services.telemetry import ProviderAttempt, new_call_id
 
 logger = logging.getLogger(__name__)
@@ -157,6 +157,44 @@ def _profile_for(provider: Optional[str], base_url: str) -> _ProviderProfile:
     return _PROVIDERS.get(key, _PROVIDERS["generic"])
 
 
+class _ToolDeltas:
+    """Retain raw incremental arguments; only complete JSON objects are executable."""
+
+    def __init__(self) -> None:
+        self.calls: dict[int, dict[str, Any]] = {}
+
+    def add(self, delta: Any) -> None:
+        for item in getattr(delta, "tool_calls", None) or ():
+            index = getattr(item, "index", 0)
+            call = self.calls.setdefault(index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+            if getattr(item, "id", None):
+                call["id"] = item.id
+            function = getattr(item, "function", None)
+            if function is not None:
+                for key in ("name", "arguments"):
+                    value = getattr(function, key, None)
+                    if isinstance(value, str):
+                        call["function"][key] += value
+
+    def raw(self) -> list[dict[str, Any]]:
+        return [self.calls[index] for index in sorted(self.calls)]
+
+    def parsed(self, finish_reason: str | None) -> list[ToolCallInfo]:
+        if finish_reason != "tool_calls":
+            return []
+        result = []
+        for call in self.raw():
+            fn = call["function"]
+            try:
+                arguments = json.loads(fn["arguments"])
+            except (ValueError, TypeError):
+                continue
+            if call["id"] and fn["name"] and isinstance(arguments, dict):
+                result.append(ToolCallInfo(id=call["id"], name=fn["name"], arguments=arguments,
+                                           raw_arguments=fn["arguments"]))
+        return result
+
+
 class OpenAIChatResponse(LLMChatResponse):
     """Concrete chat response type used by :class:`OpenAIChat`."""
 
@@ -173,6 +211,7 @@ class OpenAIChat(LLMProvider):
         max_retries: int = 3,
         provider: Optional[str] = None,
         timeout_s: float = 180.0,
+        max_tokens: int = 8192,
         async_http_client: httpx.AsyncClient | None = None,
     ) -> None:
         timeout = httpx.Timeout(
@@ -202,6 +241,7 @@ class OpenAIChat(LLMProvider):
             raise
         self._close_task: asyncio.Task[None] | None = None
         self._model = model
+        self._max_tokens = max_tokens
         self._max_retries = max(1, int(max_retries))
         self._base_url = base_url
         self._profile = _profile_for(provider, base_url)
@@ -215,23 +255,48 @@ class OpenAIChat(LLMProvider):
         """Restore transport history and admit each actual endpoint attempt."""
         from leapflow.llm.model_capabilities import ModelCapabilityRegistry
 
-        options = dict(options)
-        model = options.get("model", self._model)
-        caps = ModelCapabilityRegistry().resolve(model)
+        messages, options = resolve_body_overrides(messages, options)
+        model = options.setdefault("model", self._model)
+        caps = ModelCapabilityRegistry().resolve(model, self._base_url)
         context = int(options.pop("_context_length", caps.context_length))
+        if caps.authoritative:
+            context = min(context, caps.context_length)
         ratio = float(options.pop("_context_margin_ratio", 1.0))
-        output = int(options.setdefault("max_tokens", caps.max_output_tokens))
+        counter = options.pop("_token_counter", None)
+        forecast = bool(options.pop("_forecast", False))
+        residual = int(options.pop("_estimation_residual", 0))
+        changed = options.pop("_on_replay_change", None)
+        output_key = "max_completion_tokens" if "max_completion_tokens" in options else "max_tokens"
+        output = int(options.setdefault(output_key, caps.default_output_tokens or self._max_tokens))
         scope = replay_scope(self._profile.name, self._base_url, model)
-        thinking_requested = bool(options.pop("_replay_required", False))
-        required = self._profile.thinking_type_toggle and thinking_requested
+        thinking_requested = bool(options.pop("_replay_required", options.pop("enable_thinking", False)))
+        streaming = bool(options.pop("_streaming", options.get("stream", False)))
+        mode = self._thinking_kwargs(thinking_requested)
+        if mode:
+            options["extra_body"] = {**mode.get("extra_body", {}), **options.get("extra_body", {})}
+        thinking_mode = options.get("extra_body", {}).get(self._profile.thinking_param)
+        required = self._profile.thinking_type_toggle and isinstance(thinking_mode, dict) and thinking_mode.get("type") == "enabled"
         restored = restore_replay(messages, scope, required=required)
+        if changed is not None and any(a.get("role") != b.get("role") for a, b in zip(messages, restored)):
+            changed()
         wire = strip_cache_markers(_sanitize_messages(restored))
+        if streaming:
+            options.update(stream=True, **self._stream_options())
         options = strip_cache_markers(options)
         return admit_request(wire, options, context_length=context, output_tokens=output,
-                             tokens_per_image=caps.tokens_per_image, margin_ratio=ratio)
+                             tokens_per_image=caps.tokens_per_image, margin_ratio=ratio,
+                             shared_window=caps.shared_context_window,
+                             max_output_tokens=caps.max_output_tokens if caps.authoritative else None,
+                             overhead_tokens=caps.request_overhead_tokens,
+                             max_request_bytes=caps.max_request_bytes,
+                             token_counter=counter, estimation_residual=residual,
+                             calibration=request_calibration(self, scope, context, ratio, options, counter, forecast=forecast),
+                             wire_body=sdk_wire_body(wire, options))
 
     def _response_replay(self, response: LLMChatResponse, model: str) -> None:
         """Keep original prose and raw argument strings, separate from rendering."""
+        if response.replay is not None:
+            return
         message: dict[str, Any] = {"role": "assistant", "content": response.content}
         if response.thinking_content is not None:
             message["reasoning_content"] = response.thinking_content
@@ -240,6 +305,17 @@ class OpenAIChat(LLMProvider):
                 "name": call.name, "arguments": call.raw_arguments if call.raw_arguments is not None
                 else json.dumps(call.arguments, ensure_ascii=False)}} for call in response.tool_calls]
         response.replay = make_replay(replay_scope(self._profile.name, self._base_url, model), message)
+
+    def _original_replay(self, message: Any, model: str) -> Any:
+        original = {"role": getattr(message, "role", "assistant"), "content": getattr(message, "content", None)}
+        thinking = getattr(message, self._profile.thinking_content_field or "reasoning_content", None)
+        if isinstance(thinking, str):
+            original["reasoning_content"] = thinking
+        calls = getattr(message, "tool_calls", None) or []
+        if calls:
+            original["tool_calls"] = [{"id": call.id, "type": "function", "function": {
+                "name": call.function.name, "arguments": call.function.arguments}} for call in calls]
+        return make_replay(replay_scope(self._profile.name, self._base_url, model), original)
 
     async def aclose(self) -> None:
         """Close both SDK clients once, even if the awaiting consumer is canceled."""
@@ -293,27 +369,44 @@ class OpenAIChat(LLMProvider):
         on_chunk: ChunkCallback = None,
         **kwargs: Any,
     ) -> OpenAIChatResponse:
-        prepared = self.prepare_request(messages, {**kwargs, "_replay_required": enable_thinking})
-        messages, kwargs = prepared.messages, prepared.options
+        on_replay = kwargs.pop("_on_replay", None)
+        delivered = False
+
+        def accept(replay: Any) -> None:
+            nonlocal delivered
+            delivered = True
+            if on_replay is not None:
+                on_replay(replay)
+
+        def emit(text: str) -> None:
+            nonlocal delivered
+            delivered = True
+            if on_chunk is not None:
+                on_chunk(text)
+
         call_id = new_call_id()
         last_err: Optional[BaseException] = None
         for attempt in range(self._max_retries):
+            prepared = self.prepare_request(messages, {**kwargs, "_replay_required": enable_thinking, "_streaming": stream})
             try:
                 with ProviderAttempt(call_id, attempt + 1, self._profile.name,
-                                     kwargs.get("model", self._model)) as accounting:
+                                     prepared.options.get("model", self._model), usage_observer=prepared.observe_usage) as accounting:
                     if stream:
                         response = await self._achat_stream_collapsed(
-                            messages, enable_thinking=enable_thinking,
-                            on_chunk=on_chunk, accounting=accounting, **kwargs,
+                            prepared.messages, enable_thinking=enable_thinking,
+                            on_chunk=emit, accounting=accounting, _on_replay=accept, **prepared.options,
                         )
                     else:
                         response = await self._achat_nonstream(
-                            messages, enable_thinking=enable_thinking, accounting=accounting, **kwargs
+                            prepared.messages, enable_thinking=enable_thinking, accounting=accounting, **prepared.options
                         )
-                    self._response_replay(response, kwargs.get("model", self._model))
+                    self._response_replay(response, prepared.options.get("model", self._model))
+                    accept(response.replay)
                     return accounting.response(response)
             except _RETRYABLE_ERRORS as exc:
                 last_err = exc
+                if delivered:
+                    raise
                 if attempt >= self._max_retries - 1:
                     logger.warning("LLM request failed after %d attempts: %s", self._max_retries, exc)
                     break
@@ -362,7 +455,9 @@ class OpenAIChat(LLMProvider):
             try:
                 fn_args = json.loads(fn_args_raw) if isinstance(fn_args_raw, str) else fn_args_raw
             except (json.JSONDecodeError, TypeError):
-                fn_args = {}
+                continue
+            if not isinstance(fn_args, dict):
+                continue
             tool_calls_parsed.append(ToolCallInfo(
                 id=tc_id, name=fn_name, arguments=fn_args,
                 raw_arguments=fn_args_raw if isinstance(fn_args_raw, str) else None,
@@ -376,6 +471,7 @@ class OpenAIChat(LLMProvider):
             finish_reason=getattr(choice, "finish_reason", None),
             thinking_content=thinking,
             tool_calls=tool_calls_parsed,
+            replay=self._original_replay(msg, create_kwargs["model"]),
         )
 
     async def _achat_stream_collapsed(
@@ -387,6 +483,7 @@ class OpenAIChat(LLMProvider):
         accounting: ProviderAttempt | None = None,
         **kwargs: Any,
     ) -> OpenAIChatResponse:
+        on_replay = kwargs.pop("_on_replay", None)
         create_kwargs = {
             "model": kwargs.pop("model", self._model),
             "messages": messages,
@@ -403,6 +500,7 @@ class OpenAIChat(LLMProvider):
         finish_reason: Optional[str] = None
         model_name: Optional[str] = None
         usage_map: Dict[str, int] = {}
+        tool_deltas = _ToolDeltas()
 
         async for chunk in stream:
             if getattr(chunk, "model", None):
@@ -416,6 +514,7 @@ class OpenAIChat(LLMProvider):
             if getattr(ch0, "finish_reason", None):
                 finish_reason = ch0.finish_reason
             delta = ch0.delta
+            tool_deltas.add(delta)
             d_content = getattr(delta, "content", None)
             if d_content:
                 parts.append(d_content)
@@ -425,19 +524,26 @@ class OpenAIChat(LLMProvider):
             d_think = getattr(delta, field, None)
             if isinstance(d_think, str) and d_think:
                 thinking_parts.append(d_think)
+            if on_replay is not None:
+                original = {"role": "assistant", "content": "".join(parts)}
+                if thinking_parts:
+                    original["reasoning_content"] = "".join(thinking_parts)
+                if tool_deltas.calls:
+                    original["tool_calls"] = tool_deltas.raw()
+                on_replay(make_replay(replay_scope(self._profile.name, self._base_url, create_kwargs["model"]), original, complete=False))
 
         dt_ms = int((time.monotonic() - t0) * 1000)
         usage_map.setdefault("latency_ms", dt_ms)
         thinking = "".join(thinking_parts) if thinking_parts else None
 
-        # Extract native tool_calls from final streamed chunk (if available)
-        # Note: tool_calls in streaming arrive as incremental deltas;
-        # the OpenAI SDK accumulates them on the final chunk's message.
-        # For streaming mode, we accumulate tool_call deltas.
-        tool_calls_parsed: list[ToolCallInfo] = []
-        # tool_calls are NOT reliably available from stream chunks in all providers;
-        # this is handled by the non-stream path. Streaming + tool_calls should use
-        # stream=False mode (which engine._unified_tool_loop already does).
+        tool_calls_parsed = tool_deltas.parsed(finish_reason)
+        original = {"role": "assistant", "content": "".join(parts)}
+        if thinking is not None:
+            original["reasoning_content"] = thinking
+        if tool_deltas.calls:
+            original["tool_calls"] = tool_deltas.raw()
+        replay = make_replay(replay_scope(self._profile.name, self._base_url, create_kwargs["model"]), original,
+                             complete=not tool_deltas.calls or len(tool_calls_parsed) == len(tool_deltas.calls))
 
         return OpenAIChatResponse(
             content="".join(parts),
@@ -446,6 +552,7 @@ class OpenAIChat(LLMProvider):
             finish_reason=finish_reason,
             thinking_content=thinking,
             tool_calls=tool_calls_parsed,
+            replay=replay,
         )
 
     async def achat_stream(
@@ -456,46 +563,58 @@ class OpenAIChat(LLMProvider):
         **kwargs: Any,
     ) -> AsyncIterator[str]:
         on_replay = kwargs.pop("_on_replay", None)
-        prepared = self.prepare_request(messages, {**kwargs, "_replay_required": enable_thinking})
-        messages, kwargs = prepared.messages, prepared.options
-        create_kwargs = {
-            "model": kwargs.pop("model", self._model),
-            "messages": messages,
-            "stream": True,
-            **self._stream_options(),
-            **self._thinking_kwargs(enable_thinking),
-            **kwargs,
-        }
-
         call_id = new_call_id()
         last_err: Optional[BaseException] = None
         for attempt in range(self._max_retries):
+            prepared = self.prepare_request(messages, {**kwargs, "_replay_required": enable_thinking, "_streaming": True})
+            create_kwargs = {"messages": prepared.messages, **prepared.options}
+            parts: list[str] = []
+            reasoning: list[str] = []
+            tool_deltas = _ToolDeltas()
+            finish_reason = None
             try:
-                with ProviderAttempt(call_id, attempt + 1, self._profile.name, create_kwargs["model"]) as accounting:
+                with ProviderAttempt(call_id, attempt + 1, self._profile.name, create_kwargs["model"],
+                                     usage_observer=prepared.observe_usage) as accounting:
                     stream = await self._async.chat.completions.create(**create_kwargs)
-                    parts: list[str] = []
-                    reasoning: list[str] = []
                     async for chunk in stream:
                         accounting.observe(_parse_provider_usage(getattr(chunk, "usage", None)),
                                            getattr(chunk, "model", None))
                         ch0 = chunk.choices[0] if chunk.choices else None
                         if ch0 is None:
                             continue
+                        finish_reason = getattr(ch0, "finish_reason", None) or finish_reason
                         delta = ch0.delta
+                        tool_deltas.add(delta)
                         d_content = getattr(delta, "content", None)
                         thought = getattr(delta, self._profile.thinking_content_field or "reasoning_content", None)
                         if isinstance(thought, str):
                             reasoning.append(thought)
                         if d_content:
                             parts.append(d_content)
+                        if on_replay is not None:
+                            original = {"role": "assistant", "content": "".join(parts)}
+                            if reasoning:
+                                original["reasoning_content"] = "".join(reasoning)
+                            if tool_deltas.calls:
+                                original["tool_calls"] = tool_deltas.raw()
+                            on_replay(make_replay(replay_scope(self._profile.name, self._base_url, create_kwargs["model"]),
+                                                  original, complete=False))
+                        if d_content:
                             yield d_content
-                    response = OpenAIChatResponse(content="".join(parts), thinking_content="".join(reasoning) or None)
-                    self._response_replay(response, create_kwargs["model"])
+                    original = {"role": "assistant", "content": "".join(parts)}
+                    if reasoning:
+                        original["reasoning_content"] = "".join(reasoning)
+                    if tool_deltas.calls:
+                        original["tool_calls"] = tool_deltas.raw()
+                    complete = not tool_deltas.calls or len(tool_deltas.parsed(finish_reason)) == len(tool_deltas.calls)
                     if on_replay is not None:
-                        on_replay(response.replay)
+                        on_replay(make_replay(replay_scope(self._profile.name, self._base_url, create_kwargs["model"]),
+                                              original, complete=complete))
                     return
             except _RETRYABLE_ERRORS as exc:
                 last_err = exc
+                if parts or reasoning or tool_deltas.calls:
+                    raise
                 if attempt >= self._max_retries - 1:
                     logger.warning("LLM stream failed after %d attempts: %s", self._max_retries, exc)
                     break
@@ -513,24 +632,22 @@ class OpenAIChat(LLMProvider):
         **kwargs: Any,
     ) -> OpenAIChatResponse:
         """Synchronous chat with retry (uses the synchronous OpenAI client)."""
-        prepared = self.prepare_request(messages, {**kwargs, "_replay_required": enable_thinking})
-        messages, kwargs = prepared.messages, prepared.options
-
         call_id = new_call_id()
         last_err: Optional[BaseException] = None
         for attempt in range(self._max_retries):
+            prepared = self.prepare_request(messages, {**kwargs, "_replay_required": enable_thinking, "_streaming": stream})
             try:
                 with ProviderAttempt(call_id, attempt + 1, self._profile.name,
-                                     kwargs.get("model", self._model)) as accounting:
+                                     prepared.options.get("model", self._model), usage_observer=prepared.observe_usage) as accounting:
                     if stream:
                         response = self._chat_stream_collapsed(
-                            messages, enable_thinking=enable_thinking, accounting=accounting, **kwargs
+                            prepared.messages, enable_thinking=enable_thinking, accounting=accounting, **prepared.options
                         )
                     else:
                         response = self._chat_nonstream(
-                            messages, enable_thinking=enable_thinking, accounting=accounting, **kwargs
+                            prepared.messages, enable_thinking=enable_thinking, accounting=accounting, **prepared.options
                         )
-                    self._response_replay(response, kwargs.get("model", self._model))
+                    self._response_replay(response, prepared.options.get("model", self._model))
                     return accounting.response(response)
             except _RETRYABLE_ERRORS as exc:
                 last_err = exc
@@ -582,7 +699,9 @@ class OpenAIChat(LLMProvider):
             try:
                 fn_args = json.loads(fn_args_raw) if isinstance(fn_args_raw, str) else fn_args_raw
             except (json.JSONDecodeError, TypeError):
-                fn_args = {}
+                continue
+            if not isinstance(fn_args, dict):
+                continue
             tool_calls_parsed.append(ToolCallInfo(
                 id=tc_id, name=fn_name, arguments=fn_args,
                 raw_arguments=fn_args_raw if isinstance(fn_args_raw, str) else None,
@@ -596,6 +715,7 @@ class OpenAIChat(LLMProvider):
             finish_reason=getattr(choice, "finish_reason", None),
             thinking_content=thinking,
             tool_calls=tool_calls_parsed,
+            replay=self._original_replay(msg, create_kwargs["model"]),
         )
 
     def _chat_stream_collapsed(
@@ -606,6 +726,7 @@ class OpenAIChat(LLMProvider):
         accounting: ProviderAttempt | None = None,
         **kwargs: Any,
     ) -> OpenAIChatResponse:
+        on_replay = kwargs.pop("_on_replay", None)
         create_kwargs = {
             "model": kwargs.pop("model", self._model),
             "messages": messages,
@@ -622,6 +743,7 @@ class OpenAIChat(LLMProvider):
         finish_reason: Optional[str] = None
         model_name: Optional[str] = None
         usage_map: Dict[str, int] = {}
+        tool_deltas = _ToolDeltas()
 
         for chunk in stream:
             if getattr(chunk, "model", None):
@@ -635,6 +757,7 @@ class OpenAIChat(LLMProvider):
             if getattr(ch0, "finish_reason", None):
                 finish_reason = ch0.finish_reason
             delta = ch0.delta
+            tool_deltas.add(delta)
             d_content = getattr(delta, "content", None)
             if d_content:
                 parts.append(d_content)
@@ -642,6 +765,13 @@ class OpenAIChat(LLMProvider):
             d_think = getattr(delta, field, None)
             if isinstance(d_think, str) and d_think:
                 thinking_parts.append(d_think)
+            if on_replay is not None:
+                original = {"role": "assistant", "content": "".join(parts)}
+                if thinking_parts:
+                    original["reasoning_content"] = "".join(thinking_parts)
+                if tool_deltas.calls:
+                    original["tool_calls"] = tool_deltas.raw()
+                on_replay(make_replay(replay_scope(self._profile.name, self._base_url, create_kwargs["model"]), original, complete=False))
 
         dt_ms = int((time.monotonic() - t0) * 1000)
         usage_map.setdefault("latency_ms", dt_ms)
@@ -652,4 +782,5 @@ class OpenAIChat(LLMProvider):
             model=model_name,
             finish_reason=finish_reason,
             thinking_content=thinking,
+            tool_calls=tool_deltas.parsed(finish_reason),
         )

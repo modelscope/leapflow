@@ -116,6 +116,7 @@ _SECRET_SETTINGS = frozenset(
 )
 
 _FIELD_DESCRIPTIONS = {
+    "llm.max_output_tokens": "Explicit primary response-token allowance, including generated reasoning. Sent on each call; per-call service limits override it. Takes effect on the next turn.",
     "observer.focus_poll_interval_s": "Foreground application polling interval in seconds (default 0.5). Requires daemon restart.",
     "observer.focus_max_backoff_s": "Maximum focus polling backoff while locked or unavailable (default 30 seconds). Requires daemon restart.",
     "db.memory_limit": "DuckDB buffer-pool limit per database instance (default 1GB). Requires daemon restart.",
@@ -592,8 +593,8 @@ _FIELD_DESCRIPTIONS = {
     "usage.pricing": (
         "Per-model token pricing for cost accounting. A YAML/JSON mapping keyed by model "
         "family or exact model name; each value has input_per_mtok, output_per_mtok, and "
-        "cached_input_ratio (ratio applied to cached prompt tokens). When absent for the "
-        "active model, cost is reported as unknown. Example: "
+        "optional declared cached_input_ratio or cached_input_per_mtok, and cache_creation_per_mtok. "
+        "Missing model or applicable cache prices remain unknown. Example: "
         '{"deepseek": {"input_per_mtok": 0.27, "output_per_mtok": 1.10, '
         '"cached_input_ratio": 0.1}}'
     ),
@@ -730,7 +731,7 @@ _VALUE_HINTS = {
     "web.extractor": "auto|stdlib",
     "web.private_targets": "approval|deny|allow",
     "session.resume_cache_policy": "cache_priority|tool_freshness",
-    "usage.pricing": "YAML/JSON mapping: {model: {input_per_mtok, output_per_mtok, cached_input_ratio}}",
+    "usage.pricing": "YAML/JSON mapping: {model: {input_per_mtok, output_per_mtok, cached_input_ratio?, cached_input_per_mtok?, cache_creation_per_mtok?}}",
     # Callable rather than a literal: the valid ids come from the live policy
     # registry, which a third-party package can add to through an entry point. A
     # hardcoded enumeration here would silently omit every such policy and would

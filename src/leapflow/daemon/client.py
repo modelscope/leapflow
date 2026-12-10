@@ -578,9 +578,9 @@ class DaemonClient:
         result = await self.request("tools.list")
         return dict(result or {})
 
-    async def usage_summary(self) -> dict[str, Any]:
-        """Return token usage for the daemon-owned session."""
-        result = await self.request("usage.summary")
+    async def usage_summary(self, session_id: str = "") -> dict[str, Any]:
+        """Return token usage only for the caller's named session."""
+        result = await self.request("usage.summary", {"session_id": session_id} if session_id else None)
         return dict(result or {})
 
     async def app_command(self, args: str = "") -> dict[str, Any]:

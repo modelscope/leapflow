@@ -699,10 +699,8 @@ def _writeback_engine(td, *, enabled: bool):
 
 
 @pytest.mark.parametrize("stage", ["summarize", "drop"])
-def test_compression_writeback_persists_when_enabled(stage) -> None:
-    """E-3 (CL-8): with writeback on, structural compression is persisted back into
-    the loop's message history (so the frozen prefix stays byte-stable). Off = intact.
-    """
+def test_projection_preparation_never_owns_canonical_writeback(stage) -> None:
+    """Even the legacy writeback opt-in cannot replace uncommitted source records."""
     with tempfile.TemporaryDirectory() as td:
         engine, lt = _writeback_engine(td, enabled=True)
         from leapflow.engine.context.context_compressor import CompressorConfig, ContextCompressor
@@ -716,13 +714,13 @@ def test_compression_writeback_persists_when_enabled(stage) -> None:
             messages.insert(1, frozen)
             messages.append({"role": "system", "content": "STALE GENERATED FINDING", "_volatile_context": True,
                              EVIDENCE_PACKET: True})
-            before = len(messages)
+            from copy import deepcopy
+            before = deepcopy(messages)
             prepared = engine._prompt_assembler._prepare_llm_messages(messages)
-            assert len(messages) < before        # write-back shrank the caller-owned history
-            assert messages[0]["role"] == "system"  # cacheable prefix preserved
+            assert messages == before
+            assert messages[0]["role"] == "system"
             assert frozen in messages and frozen in prepared
-            assert not any(message.get("_volatile_context") for message in messages)
-            assert "STALE GENERATED FINDING" not in str(messages)
+            assert "STALE GENERATED FINDING" not in str(prepared)
         finally:
             lt.close()
 
@@ -1434,7 +1432,8 @@ def test_guardrail_finalize_prompt_and_fallback_are_actionable(monkeypatch) -> N
         try:
             reason = "Turn tool-call cap reached (150/150)"
             engine._last_guardrail_halt = GuardrailViolation(True, reason=reason, severity="halt")
-            engine._llm = AsyncMock()
+            engine._settings = replace(engine._settings, llm_context_length=128_000, llm_max_output_tokens=128)
+            engine._llm = AsyncMock(spec=StubLLM)
             engine._llm.achat.return_value = LLMChatResponse(content="Remaining work needs another turn.")
             monkeypatch.setattr(engine._prompt_assembler, "_prepare_llm_messages", lambda msgs, **kw: msgs)
             messages = [{"role": "user", "content": "Complete the task"}]
@@ -2606,11 +2605,11 @@ async def test_owned_history_contains_complete_pairs_without_duplicate_current_i
         assert len({outcome.turn_id for outcome in outcomes}) == 4
         for index, call in enumerate(llm.calls):
             users = [message["content"] for message in call if message["role"] == "user"]
-            assert users == requests[max(0, index - 2):index + 1]
-            for previous in range(max(0, index - 2), index):
+            assert users == requests[:index + 1]
+            for previous in range(index):
                 assert sum(message.get("content") == outcomes[previous].final_answer
                            for message in call) == 1
-        assert "answer one" not in str(llm.calls[-1])
+        assert "answer one" in str(llm.calls[-1])
         assert len(engine._wm.completed_dialogue()) == 8
         assert all("file_read" not in {tool["function"]["name"] for tool in tools}
                    for tools in llm.schemas)

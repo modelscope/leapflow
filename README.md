@@ -567,6 +567,7 @@ and [lifecycle contract](docs/plugins/plugin_lifecycle_management.md#specialist-
 | `llm.base_url` | — | OpenAI-compatible endpoint |
 | `llm.services` | `{}` | Profile-only optional structured specialist declarations |
 | `llm.context_length` | `1000000` | Runtime context budget shown in the TUI status bar |
+| `llm.max_output_tokens` | `8192` | Explicit response allowance, including generated reasoning; per-call service caps take precedence |
 | `memory.working_max_tokens` | `12000` | Working memory budget |
 | `tools.terminal_session_enabled` | `false` | Persistent terminal sessions |
 | `dashboard.enabled` | `true` | LeapBoard |

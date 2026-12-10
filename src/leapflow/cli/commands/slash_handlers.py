@@ -74,9 +74,8 @@ def render_tool_payload(console: "LeapConsole", payload: dict[str, Any]) -> None
     console.system(f"{int(payload.get('total') or 0)} tools available")
 
 
-def build_usage_payload(ctx: "Context") -> dict[str, Any]:
-    """Build a serializable token usage summary with cost and latency."""
-    engine = ctx.engine
+def build_usage_payload(ctx: "Context", *, engine: Any) -> dict[str, Any]:
+    """Build usage from the explicitly owned engine, never a daemon template."""
     if engine is None:
         return {"ok": False, "error": "No active engine — send a message first."}
 
@@ -85,29 +84,25 @@ def build_usage_payload(ctx: "Context") -> dict[str, Any]:
         return {"ok": False, "error": "Usage tracking not available."}
 
     summary = tracker.summary()
-    cap_registry = getattr(engine, "model_capabilities", None)
-    context_length = 0
-    if cap_registry is not None:
-        caps = cap_registry.resolve(ctx.settings.llm_model)
-        context_length = int(caps.context_length)
+    context_length = int(getattr(engine, "active_context_length", 0) or 0)
+    model = str(getattr(getattr(engine, "_llm", None), "model", "") or summary.model or ctx.settings.llm_model)
 
     # Cost computation (graceful: missing pricing => cost unknown)
     cost_payload: dict[str, Any] = {"dollar_cost": None, "session_dollar_cost": None}
     try:
-        from leapflow.engine.cost_calculator import compute_cost, format_cost
+        from leapflow.engine.cost_calculator import compute_attempt_cost, compute_cost, format_cost
 
         pricing_config = ctx.settings.usage_pricing
         if pricing_config:
-            result = compute_cost(
-                prompt_tokens=summary.prompt_tokens,
-                completion_tokens=summary.completion_tokens,
-                cached_tokens=summary.cached_tokens,
-                model=summary.model or ctx.settings.llm_model,
-                pricing_config=pricing_config,
-            )
+            records = tracker.inference_records()
+            result = compute_attempt_cost(records, pricing_config) if records else compute_cost(
+                prompt_tokens=summary.prompt_tokens, completion_tokens=summary.completion_tokens,
+                cached_tokens=summary.cached_tokens, model=summary.model or ctx.settings.llm_model,
+                pricing_config=pricing_config)
             cost_payload["dollar_cost"] = result.dollar_cost
             cost_payload["dollar_cost_formatted"] = format_cost(result.dollar_cost)
             cost_payload["pricing_source"] = result.pricing_source
+            cost_payload["cache_creation_cost"] = result.cache_creation_cost
     except Exception:  # noqa: BLE001 — never let cost accounting break /usage
         pass
 
@@ -130,7 +125,8 @@ def build_usage_payload(ctx: "Context") -> dict[str, Any]:
 
     return {
         "ok": True,
-        "model": ctx.settings.llm_model,
+        "view": "usage",
+        "model": model,
         "prompt_tokens": int(summary.prompt_tokens),
         "completion_tokens": int(summary.completion_tokens),
         "total_tokens": int(summary.total_tokens),
@@ -707,7 +703,7 @@ def handle_tool(ctx: "Context", console: "LeapConsole", args: str) -> None:
 
 def handle_usage(ctx: "Context", console: "LeapConsole", args: str) -> None:
     """Display token usage for the current session."""
-    render_usage_payload(console, build_usage_payload(ctx))
+    render_usage_payload(console, build_usage_payload(ctx, engine=ctx.engine))
 
 
 def handle_model(ctx: "Context", console: "LeapConsole", args: str) -> None:
@@ -2054,7 +2050,7 @@ async def command_execute(
     if name == "tool":
         return build_tool_payload(ctx)
     if name == "usage":
-        return build_usage_payload(ctx)
+        return build_usage_payload(ctx, engine=ctx.engine)
     if name == "model":
         return build_model_payload(ctx, args)
     if name == "config":
@@ -3930,6 +3926,9 @@ def render_command_payload(console: "LeapConsole", payload: dict[str, Any]) -> N
         return
     if view == "tools":
         render_tool_payload(console, payload)
+        return
+    if view == "usage":
+        render_usage_payload(console, payload)
         return
     if view == "model":
         render_model_payload(console, payload)

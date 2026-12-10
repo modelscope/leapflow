@@ -28,7 +28,7 @@ from leapflow.engine.tools.tool_execution import (
 )
 
 from leapflow.domain.events import RecordAdmission, RecordScope
-from leapflow.llm.services.telemetry import InferenceAttempt, admitted_record_value, freeze_usage, usage_totals
+from leapflow.llm.services.telemetry import InferenceAttempt, admitted_record_value, freeze_usage, normalize_usage, usage_totals
 
 logger = logging.getLogger(__name__)
 
@@ -69,13 +69,10 @@ class TurnUsageSummary:
         """
         return round(self.cached_tokens / self.prompt_tokens, 4) if self.prompt_tokens else 0.0
 
-    def effective_prompt_tokens(self, cached_price_ratio: float = 0.1) -> float:
-        """Prompt tokens weighted by cache pricing (cached reads are cheaper).
-
-        ``cached_price_ratio`` is the price of a cached-read token relative to an
-        uncached (miss) token; providers typically bill cached reads at ~0.1x.
-        Used by cost accounting so a well-cached long task costs less per turn.
-        """
+    def effective_prompt_tokens(self, cached_price_ratio: Optional[float] = None) -> float:
+        """Apply only a declared discount; absence means unweighted token allowance."""
+        if cached_price_ratio is None:
+            return float(self.prompt_tokens)
         miss = max(0, self.prompt_tokens - self.cached_tokens)
         return round(miss + self.cached_tokens * max(0.0, cached_price_ratio), 2)
 
@@ -240,12 +237,9 @@ class TurnUsageTracker:
         Handles provider-specific usage semantics:
         - **OpenAI/DeepSeek**: ``prompt_tokens`` is the full prompt token count
           (including cached reads).  ``cached_tokens`` ≤ ``prompt_tokens``.
-        - **Anthropic**: ``prompt_tokens`` = ``input_tokens`` which *excludes*
-          cache reads/writes.  The Anthropic provider preserves the original
-          ``cache_read_input_tokens`` and ``cache_creation_input_tokens`` keys.
-          When detected, the effective prompt denominator is recomputed as
-          ``input_tokens + cache_read + cache_creation`` so that
-          ``cached / effective_prompt ≤ 1.0``.
+        - **Anthropic**: ``prompt_tokens`` includes cache reads/writes once.
+          Raw native fields remain available; legacy records are normalized
+          through the same shared helper before accumulation.
 
         Detection is structural (key existence), not provider-name matching.
         """
@@ -261,16 +255,9 @@ class TurnUsageTracker:
     def _accumulate_primary(self, usage: Dict[str, Any], *, provider: str, model: str) -> None:
         """Primary cache counters remain separate from specialist compute usage."""
         self._api_calls += 1
+        usage = normalize_usage(usage)
         prompt = usage.get("prompt_tokens", 0)
         cached = usage.get("cached_tokens", 0)
-
-        # Anthropic semantic adaptation: input_tokens excludes cache
-        # reads/writes, so prompt_tokens alone understates the true prompt
-        # consumption.  Recompute when Anthropic-specific keys are present.
-        cache_read = usage.get("cache_read_input_tokens", 0) or 0
-        cache_create = usage.get("cache_creation_input_tokens", 0) or 0
-        if cache_read or cache_create:
-            prompt = prompt + cache_read + cache_create
 
         self._prompt_tokens += prompt
         self._completion_tokens += usage.get("completion_tokens", 0)
@@ -304,6 +291,30 @@ class TurnUsageTracker:
 
     def combined_usage(self) -> dict[str, Any]:
         return usage_totals(list(self._inference_records.values()))
+
+    def effective_prompt_tokens(self, pricing_config: Dict[str, Any]) -> float:
+        """Weight known input prices per attempt, including cache rebuilds and summaries."""
+        from leapflow.engine.cost_calculator import resolve_pricing
+
+        total = 0.0
+        for attempt in self._inference_records.values():
+            usage = normalize_usage(json.loads(attempt.usage_json))
+            prompt = usage.get("prompt_tokens", 0)
+            scoped = pricing_config.get(attempt.provider, pricing_config)
+            if not isinstance(scoped, dict) or "input_per_mtok" in scoped:
+                scoped = pricing_config
+            pricing = resolve_pricing(attempt.model, scoped)
+            if pricing is None or not pricing.validate() or pricing.input_per_mtok <= 0:
+                total += prompt
+                continue
+            cached = min(prompt, usage.get("cached_tokens", 0))
+            created = min(prompt - cached, usage.get("cache_creation_input_tokens", 0))
+            read = pricing.cached_input_per_mtok
+            ratio = read / pricing.input_per_mtok if read is not None else pricing.cached_input_ratio
+            write = pricing.cache_creation_per_mtok
+            total += (prompt - cached - created) + cached * (ratio if ratio is not None else 1)
+            total += created * (write / pricing.input_per_mtok if write is not None else 1)
+        return round(total, 2)
 
     def record_collaboration(self, receipt: RecordAdmission) -> None:
         """Retain private signal receipts, never model-authored success claims."""

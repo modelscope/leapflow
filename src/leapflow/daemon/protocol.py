@@ -446,8 +446,8 @@ class LeapService(Protocol):
         """Return available tool groups for slash-command rendering."""
         ...
 
-    async def usage_summary(self) -> Dict[str, Any]:
-        """Return token usage for the current daemon session."""
+    async def usage_summary(self, session_id: str = "") -> Dict[str, Any]:
+        """Return token usage only for the caller's named session."""
         ...
 
     async def app_command(self, args: str = "") -> Dict[str, Any]:

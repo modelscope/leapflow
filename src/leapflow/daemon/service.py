@@ -1877,9 +1877,13 @@ class RuntimeLeapService:
         from leapflow.cli.commands.slash_handlers import build_tool_payload
         return build_tool_payload(self.context)
 
-    async def usage_summary(self) -> dict[str, Any]:
+    async def usage_summary(self, session_id: str = "") -> dict[str, Any]:
         from leapflow.cli.commands.slash_handlers import build_usage_payload
-        return build_usage_payload(self.context)
+
+        engine = self._active_engine(session_id) if session_id else None
+        if engine is not None and str(getattr(engine, "_current_session_id", "") or "") != session_id:
+            engine = None
+        return build_usage_payload(self.context, engine=engine)
 
     async def app_command(self, args: str = "") -> dict[str, Any]:
         from leapflow.cli.commands.slash_handlers import build_app_payload
@@ -1889,6 +1893,8 @@ class RuntimeLeapService:
         self, name: str, args: str = "", session_id: str = "", workspace_root: str = "",
     ) -> dict[str, Any]:
         from leapflow.cli.commands.slash_handlers import build_status_payload, command_execute
+        if name == "usage":
+            return await self.usage_summary(session_id)
         if name == "status":
             engine = self._active_engine(session_id) if session_id else None
             if engine is not None and str(getattr(engine, "_current_session_id", "") or "") != session_id:

@@ -25,6 +25,8 @@ from leapflow.engine.recovery.failure_envelope import (
     SideEffectState,
 )
 from leapflow.llm.credential_state import AllCredentialsExhausted
+from leapflow.llm.replay import ReplayUnavailableError
+from leapflow.llm.request_budget import ContextAdmissionError, RequestSizeError
 
 logger = logging.getLogger(__name__)
 
@@ -241,7 +243,16 @@ class UnifiedErrorClassifier:
         if isinstance(exc, AllCredentialsExhausted):
             return self._classify_credentials_exhausted(exc, provider=provider, model=model)
 
-        category = self._classifier.classify(exc)
+        if isinstance(exc, ReplayUnavailableError):
+            return FailureEnvelope.create(
+                source=FailureSource.LLM, category="replay_unavailable", failure_class="provider_history",
+                failure_code="llm_replay_unavailable", message=str(exc),
+                recoverability=Recoverability.USER_FIXABLE, side_effect_state=SideEffectState.UNKNOWN,
+                context=FailureContext.from_dict_args(arguments={"provider": provider, "model": model}),
+                provider_hint=RecoveryHint(hint_text="Verify outstanding tool effects from the checkpoint before resuming with a compatible provider."),
+            )
+        categories = {ContextAdmissionError: ErrorCategory.CONTEXT_OVERFLOW, RequestSizeError: ErrorCategory.PAYLOAD_TOO_LARGE}
+        category = categories.get(type(exc)) or self._classifier.classify(exc)
         category_str = category.value
 
         recoverability, failure_class = self._registry.get(category_str)

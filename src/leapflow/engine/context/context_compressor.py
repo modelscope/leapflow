@@ -1,7 +1,9 @@
 # Copyright (c) Alibaba, Inc. and its affiliates.
 """Multi-stage context compression pipeline (Chain of Responsibility).
 
-Four stages applied in order, each only activating when token budget is exceeded:
+Legacy stage objects remain import-compatible; runtime source replacement now
+belongs to ``canonical_compaction`` and synchronous entry points retain originals.
+Four legacy stages:
 1. TrimStage: Truncate oversized tool outputs (zero LLM cost)
 2. SummarizeStage: LLM-based summarization of middle turns (LLM cost)
 3. ArchiveStage: Move early turns to long-term memory for retrieval (zero LLM cost)
@@ -548,16 +550,8 @@ class SummarizeStage:
                         f"{_SUMMARIZE_SYSTEM_PROMPT}\n\n"
                         f"CONVERSATION TURNS TO SUMMARIZE:\n{turns_text}"
                     )
-                loop = asyncio.get_event_loop()
-                if loop.is_running():
-                    import concurrent.futures
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                        future = pool.submit(asyncio.run, self._summarize_fn(prompt))
-                        result = future.result(timeout=30.0)
-                else:
-                    result = loop.run_until_complete(self._summarize_fn(prompt))
-                if result and len(result.strip()) > 20:
-                    return result.strip()
+                # Network summaries are awaited only by the canonical frame owner.
+                del prompt
             except Exception as exc:
                 logger.warning("SummarizeStage: LLM summarization failed (%s), using fallback", exc)
 
@@ -943,94 +937,34 @@ class ContextCompressor:
         return [stage_map[name] for name in config.enabled_stages if name in stage_map]
 
     def compress(self, messages: List[Dict[str, Any]], *, token_count: int = 0) -> List[Dict[str, Any]]:
-        """Apply compression pipeline. Stages activate progressively as needed."""
-        budget = self._config.token_budget
-
-        if token_count <= 0:
-            token_count = self._count_tokens(messages)
-        tokens_before = token_count
-        messages_before = len(messages)
-        stages_applied: List[str] = []
-
-        stage_effects: List[Dict[str, Any]] = []
-        for stage in self._stages:
-            if stage.should_apply(messages, token_count, budget):
-                before_count = token_count
-                before_messages = len(messages)
-                from leapflow.learning.task_execution import retire_task_context
-                from leapflow.engine.context.evidence import retire_evidence_projection
-
-                messages = retire_evidence_projection(retire_task_context(messages))
-                messages = stage.apply(messages, budget)
-                next_count = self._count_tokens(messages)
-                changed = next_count != before_count or len(messages) != before_messages
-                if changed:
-                    stages_applied.append(stage.name)
-                    stage_effects.append({
-                        "stage": stage.name,
-                        "tokens_before": before_count,
-                        "tokens_after": next_count,
-                        "messages_before": before_messages,
-                        "messages_after": len(messages),
-                    })
-                token_count = next_count
-
-        self._last_trace = self._build_trace(
-            stages_applied=stages_applied,
-            stage_effects=stage_effects,
-            tokens_before=tokens_before,
-            tokens_after=token_count,
-            messages_before=messages_before,
-            messages_after=len(messages),
-            decision_reason="threshold-triggered" if stages_applied else "within-budget",
-        )
-        return messages
+        """Deduplicate repeated delivery only; awaited compaction owns source loss."""
+        before = token_count or self._count_tokens(messages)
+        seen: Dict[str, Dict[str, Any]] = {}
+        result: List[Dict[str, Any]] = []
+        for message in messages:
+            identity = str(message.get("_source_message_id") or "")
+            if identity and not message.get("_compressed_summary"):
+                if seen.get(identity) == message:
+                    continue
+                seen[identity] = message
+            result.append(message)
+        after = self._count_tokens(result)
+        self._last_trace = self._build_trace(stages_applied=["source-dedup"] if len(result) < len(messages) else [],
+            tokens_before=before, tokens_after=after, messages_before=len(messages), messages_after=len(result),
+            decision_reason="source-delivery-dedup" if len(result) < len(messages) else "originals-retained")
+        return result
 
     def force_compress(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Force all stages regardless of thresholds (for overflow recovery)."""
-        budget = self._config.token_budget
-        original_tokens = self._count_tokens(messages)
-        current_tokens = original_tokens
-        messages_before = len(messages)
-        stages_applied: List[str] = []
-        stage_effects: List[Dict[str, Any]] = []
+        """Retire generated projections, never evict the only copy of a source."""
         from leapflow.learning.task_execution import retire_task_context
         from leapflow.engine.context.evidence import retire_evidence_projection
 
-        messages = retire_evidence_projection(retire_task_context(messages))
-        current_tokens = self._count_tokens(messages)
-        if current_tokens != original_tokens:
-            stages_applied.append("task-context-retirement")
-            stage_effects.append({"stage": "task-context-retirement", "tokens_before": original_tokens,
-                "tokens_after": current_tokens, "messages_before": messages_before, "messages_after": len(messages)})
-        for stage in self._stages:
-            before_count = current_tokens
-            before_messages = len(messages)
-            messages = stage.apply(messages, budget)
-            next_count = self._count_tokens(messages)
-            changed = next_count != before_count or len(messages) != before_messages
-            if changed:
-                stages_applied.append(stage.name)
-                stage_effects.append({
-                    "stage": stage.name,
-                    "tokens_before": before_count,
-                    "tokens_after": next_count,
-                    "messages_before": before_messages,
-                    "messages_after": len(messages),
-                })
-            current_tokens = next_count
-        tokens_after = self._count_tokens(messages)
-        self._last_trace = self._build_trace(
-            stages_applied=stages_applied,
-            stage_effects=stage_effects,
-            tokens_before=original_tokens,
-            tokens_after=tokens_after,
-            messages_before=messages_before,
-            messages_after=len(messages),
-            forced=True,
-            decision_reason="hard-gate-overflow",
-        )
-        return messages
+        before = self._count_tokens(messages)
+        result = self.compress(retire_evidence_projection(retire_task_context(messages)))
+        self._last_trace = self._build_trace(stages_applied=["projection-retirement"] if result != messages else [],
+            tokens_before=before, tokens_after=self._count_tokens(result), messages_before=len(messages),
+            messages_after=len(result), forced=True, decision_reason="canonical-compaction-required")
+        return result
 
     @staticmethod
     def _build_trace(
@@ -1095,95 +1029,8 @@ class ContextCompressor:
         context_length: int = 128_000,
         huge_message_chars: int = 50_000,
     ) -> List[Dict[str, Any]]:
-        """Preflight gate: detect and compress few-but-huge messages before LLM call.
-
-        Handles cases where message count is low but individual messages are enormous
-        (e.g., base64 images, massive file reads, large paste buffers). These won't
-        trigger the standard count-based stages but will overflow the context window.
-
-        Strategy: truncate any non-system message exceeding huge_message_chars,
-        preserving head + tail with a truncation notice.
-        """
-        from leapflow.learning.task_execution import TASK_CONTEXT, retire_task_context
-        from leapflow.engine.context.evidence import EVIDENCE_PACKET, retire_evidence_projection
-
-        if any((msg.get(TASK_CONTEXT) or msg.get(EVIDENCE_PACKET)) and isinstance(msg.get("content"), str)
-               and len(msg["content"]) > huge_message_chars for msg in messages):
-            messages = retire_evidence_projection(retire_task_context(messages))
-        truncated_count = 0
-        result = []
-        for msg in messages:
-            if msg.get("role") == "system":
-                result.append(msg)
-                continue
-
-            content = msg.get("content", "")
-            if not isinstance(content, str) or len(content) <= huge_message_chars:
-                result.append(msg)
-                continue
-
-            head_size = huge_message_chars // 3
-            tail_size = huge_message_chars // 6
-            truncated_content = (
-                content[:head_size]
-                + f"\n\n[... {len(content) - head_size - tail_size:,} chars truncated ...]\n\n"
-                + content[-tail_size:]
-            )
-            new_msg = dict(msg, content=truncated_content)
-            result.append(new_msg)
-            truncated_count += 1
-            logger.info(
-                "preflight: truncated %s message from %d to %d chars",
-                msg.get("role", "?"), len(content), len(truncated_content),
-            )
-
-        estimated_tokens = self._count_tokens(result)
-        preflight_messages_after = len(result)
-        if estimated_tokens > context_length * 0.9:
-            result = self.force_compress(result)
-            previous = self._last_trace
-            self._last_trace = CompressionTrace(
-                stages_applied=[*(['preflight'] if truncated_count else []), *previous.stages_applied],
-                stage_effects=[
-                    *([{
-                        "stage": "preflight",
-                        "tokens_before": self._count_tokens(messages),
-                        "tokens_after": estimated_tokens,
-                        "messages_before": len(messages),
-                        "messages_after": preflight_messages_after,
-                    }] if truncated_count else []),
-                    *previous.stage_effects,
-                ],
-                tokens_before=max(previous.tokens_before, estimated_tokens),
-                tokens_after=previous.tokens_after,
-                messages_before=max(previous.messages_before, len(messages)),
-                messages_after=previous.messages_after,
-                savings_ratio=previous.savings_ratio,
-                saved_tokens=previous.saved_tokens,
-                forced=previous.forced,
-                preflight_truncated_messages=truncated_count,
-                decision_reason="huge-message-preflight+hard-gate-overflow" if truncated_count else previous.decision_reason,
-            )
-        elif truncated_count:
-            tokens_before = self._count_tokens(messages)
-            self._last_trace = self._build_trace(
-                stages_applied=["preflight"],
-                stage_effects=[{
-                    "stage": "preflight",
-                    "tokens_before": tokens_before,
-                    "tokens_after": estimated_tokens,
-                    "messages_before": len(messages),
-                    "messages_after": len(result),
-                }],
-                tokens_before=tokens_before,
-                tokens_after=estimated_tokens,
-                messages_before=len(messages),
-                messages_after=len(result),
-                preflight_truncated_messages=truncated_count,
-                decision_reason="huge-message-preflight",
-            )
-
-        return result
+        """Preserve authorized originals; token and wire admission replace clipping."""
+        return self.compress(messages)
 
     @staticmethod
     def _estimate_tokens(messages: List[Dict[str, Any]]) -> int:

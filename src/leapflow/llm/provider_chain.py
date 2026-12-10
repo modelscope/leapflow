@@ -25,6 +25,8 @@ from typing import Any, AsyncIterator, Dict, FrozenSet, List, Optional, Protocol
 from leapflow.config import DEFAULT_LLM_CONTEXT_LENGTH
 from leapflow.domain.effect_scope import EffectScope
 from leapflow.llm.base import ChunkCallback, LLMChatResponse, LLMProvider
+from leapflow.llm.model_capabilities import ModelCapabilities
+from leapflow.llm.request_budget import PreparedRequest, RequestPreparer, admit_request
 from leapflow.llm.credential_state import (
     AllCredentialsExhausted,
     CredentialDisposition,
@@ -330,6 +332,36 @@ class FailoverChain(LLMProvider):
     def context_length(self) -> int:
         return self._configs[self._active_idx].context_length
 
+    def prepare_request(self, messages: List[Dict[str, Any]], options: Dict[str, Any]) -> PreparedRequest:
+        """Expose optional preparation without replacing the direct provider call path."""
+        provider = self._get_or_create(self._active_idx)
+        options = self._attempt_options(provider, messages, options)
+        if isinstance(provider, RequestPreparer):
+            options.pop("_on_replay", None)
+            return provider.prepare_request(messages, options)
+        return admit_request(messages, options, context_length=self.context_length,
+                             output_tokens=int(options.get("max_tokens", 8192)),
+                             tokens_per_image=ModelCapabilities().tokens_per_image)
+
+    def _attempt_options(self, provider: LLMProvider, messages: List[Dict[str, Any]],
+                         options: Dict[str, Any]) -> Dict[str, Any]:
+        """Re-admit the original request for the actual endpoint on every attempt."""
+        options = dict(options)
+        config = self.active_config
+        context = min(int(options.get("_context_length", config.context_length)), config.context_length)
+        options["model"] = config.model
+        if isinstance(provider, RequestPreparer):
+            options["_context_length"] = context
+        else:
+            ratio = float(options.pop("_context_margin_ratio", 1.0))
+            options.pop("_context_length", None)
+            for key in ("_on_replay", "_on_replay_change", "_token_counter", "_estimation_residual"):
+                options.pop(key, None)
+            admit_request(messages, options, context_length=context,
+                          output_tokens=int(options.get("max_tokens", 8192)),
+                          tokens_per_image=ModelCapabilities().tokens_per_image, margin_ratio=ratio)
+        return options
+
     def _get_or_create(self, idx: int) -> LLMProvider:
         """Return the provider for ``idx``, acquiring a credential from its pool.
 
@@ -504,7 +536,7 @@ class FailoverChain(LLMProvider):
                 resp = await provider.achat(
                     messages, stream=stream,
                     enable_thinking=enable_thinking,
-                    on_chunk=on_chunk, **kwargs,
+                    on_chunk=on_chunk, **self._attempt_options(provider, messages, kwargs),
                 )
                 self._circuits[self._active_idx].record_success()
                 self._record_credential_success(self._active_idx)
@@ -512,6 +544,9 @@ class FailoverChain(LLMProvider):
             except Exception as exc:
                 self._circuits[self._active_idx].record_failure()
                 last_exc = exc
+                changed = kwargs.get("_on_replay_change")
+                if callable(changed):
+                    changed()
 
                 if self._handle_credential_error(self._active_idx, exc):
                     continue
@@ -544,17 +579,24 @@ class FailoverChain(LLMProvider):
                     raise
                 continue
 
+            delivered = False
             try:
                 async for chunk in provider.achat_stream(
-                    messages, enable_thinking=enable_thinking, **kwargs
+                    messages, enable_thinking=enable_thinking, **self._attempt_options(provider, messages, kwargs)
                 ):
+                    delivered = True
                     yield chunk
                 self._circuits[self._active_idx].record_success()
                 self._record_credential_success(self._active_idx)
                 return
             except Exception as exc:
+                if delivered:
+                    raise
                 self._circuits[self._active_idx].record_failure()
                 last_exc = exc
+                changed = kwargs.get("_on_replay_change")
+                if callable(changed):
+                    changed()
 
                 if self._handle_credential_error(self._active_idx, exc):
                     continue

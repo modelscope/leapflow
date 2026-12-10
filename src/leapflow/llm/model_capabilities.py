@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 from leapflow.config import DEFAULT_LLM_CONTEXT_LENGTH
@@ -52,6 +52,11 @@ class ModelCapabilities:
     # family-matched model defers to the configured budget instead of being
     # clamped by stale data.
     authoritative: bool = True
+    observed_context_lower_bound: int = 0
+    default_output_tokens: int | None = None
+    shared_context_window: bool = True
+    request_overhead_tokens: int = 0
+    max_request_bytes: int | None = None
 
 
 @runtime_checkable
@@ -142,33 +147,8 @@ class ModelCapabilityRegistry:
         learned = self._learned.get(model)
         pattern_caps = self._match_known(model)
 
-        if pattern_caps and learned:
-            return ModelCapabilities(
-                context_length=learned.get("context_length", pattern_caps.context_length),
-                max_output_tokens=learned.get("max_output_tokens", pattern_caps.max_output_tokens),
-                supports_tools=pattern_caps.supports_tools,
-                supports_vision=pattern_caps.supports_vision,
-                supports_thinking=pattern_caps.supports_thinking,
-                supports_streaming_tools=pattern_caps.supports_streaming_tools,
-                tokens_per_image=pattern_caps.tokens_per_image,
-                # A learned length comes from a real response, so it is
-                # authoritative even when the pattern was only a family guess.
-                authoritative=(
-                    True if "context_length" in learned else pattern_caps.authoritative
-                ),
-            )
-
-        if pattern_caps:
-            return pattern_caps
-
-        if learned:
-            return ModelCapabilities(
-                context_length=learned.get("context_length", self._default.context_length),
-                max_output_tokens=learned.get("max_output_tokens", self._default.max_output_tokens),
-                authoritative="context_length" in learned,
-            )
-
-        return self._default
+        caps = pattern_caps or self._default
+        return replace(caps, observed_context_lower_bound=learned.get("observed_context_lower_bound", 0)) if learned else caps
 
     def update_from_usage(self, model: str, usage: Dict[str, int]) -> None:
         """Learn context limits from API response usage fields.
@@ -184,10 +164,8 @@ class ModelCapabilityRegistry:
             return
 
         entry = self._learned.setdefault(model, {})
-        current_ctx = entry.get("context_length", 0)
         observed_total = prompt + completion
-        if observed_total > current_ctx * 0.8:
-            entry["context_length"] = max(current_ctx, int(observed_total * 1.2))
+        entry["observed_context_lower_bound"] = max(entry.get("observed_context_lower_bound", 0), observed_total)
 
     def context_length(self, model: str) -> int:
         """Shorthand for resolve().context_length."""

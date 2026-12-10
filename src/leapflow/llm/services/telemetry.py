@@ -16,7 +16,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
-from typing import Any, Iterator, Literal, Mapping, Protocol, runtime_checkable
+from typing import Any, Callable, Iterator, Literal, Mapping, Protocol, runtime_checkable
 
 from leapflow.domain.events import RecordAdmission, RecordScope
 
@@ -210,10 +210,41 @@ class InferenceUsageSink(Protocol):
     def record_inference(self, attempt: InferenceAttempt) -> None: ...
 
 
+def normalize_usage(usage: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Normalize input once, retaining raw counts and accepting legacy records.
+
+    Native input excludes cache reads/writes. Legacy adapters called it prompt
+    input; retain that value as raw input before replacing the unified total.
+    Missing counts stay unknown, including output-only streaming snapshots.
+    """
+    result = dict(usage or {})
+    native = any(key in result for key in ("input_tokens", "cache_read_input_tokens",
+                                           "cache_creation_input_tokens"))
+    if native:
+        raw = result.get("input_tokens", result.get("prompt_tokens"))
+        if type(raw) is int and raw >= 0:
+            result["input_tokens"] = raw
+            result["prompt_tokens"] = raw + sum(
+                value if type(value) is int and value >= 0 else 0
+                for value in (result.get("cache_read_input_tokens"),
+                              result.get("cache_creation_input_tokens")))
+        read = result.get("cache_read_input_tokens")
+        if type(read) is int and read >= 0:
+            result["cached_tokens"] = read
+    output = result.get("output_tokens", result.get("completion_tokens"))
+    if type(output) is int and output >= 0:
+        result["completion_tokens"] = output
+    prompt = result.get("prompt_tokens")
+    completion = result.get("completion_tokens")
+    if type(prompt) is int and type(completion) is int:
+        result["total_tokens"] = prompt + completion
+    return result
+
+
 def freeze_usage(usage: Mapping[str, Any] | None) -> str:
     """Retain only finite, nonnegative numeric usage; absence remains unknown."""
     try:
-        values = {key: value for key, value in (usage or {}).items()
+        values = {key: value for key, value in normalize_usage(usage).items()
                   if isinstance(key, str) and type(value) in (int, float) and value >= 0}
         return json.dumps(values, allow_nan=False, sort_keys=True, separators=(",", ":"))
     except Exception:  # noqa: BLE001 - malformed telemetry cannot fail an inference
@@ -329,7 +360,8 @@ class ProviderAttempt:
     """Metadata-only attempt recorder; ownership is captured before streaming yields."""
 
     def __init__(self, call_id: str, number: int, provider: str, model: str, *,
-                 accounting_level: Literal["provider_attempt", "call_boundary"] = "provider_attempt") -> None:
+                 accounting_level: Literal["provider_attempt", "call_boundary"] = "provider_attempt",
+                 usage_observer: Callable[[dict[str, Any]], None] | None = None) -> None:
         self.owner = current_capture()
         self.accounting_level = accounting_level
         self.call_id = call_id
@@ -337,6 +369,7 @@ class ProviderAttempt:
         self.provider = provider
         self.model = model
         self.usage_json = "{}"
+        self.usage_observer = usage_observer
         self.started = time.monotonic()
 
     def observe(self, usage: Mapping[str, Any] | None, model: str | None = None) -> None:
@@ -345,6 +378,8 @@ class ProviderAttempt:
             prior = json.loads(self.usage_json)
             prior.update(json.loads(freeze_usage(usage)))
             self.usage_json = freeze_usage(prior)
+            if self.usage_observer is not None:
+                self.usage_observer(json.loads(self.usage_json))
             if isinstance(model, str) and model:
                 self.model = model
         except Exception:  # noqa: BLE001 - observations never fail the provider boundary
@@ -399,7 +434,7 @@ def usage_totals(attempts: list[InferenceAttempt]) -> dict[str, Any]:
     for source in ("primary", "specialist", "combined"):
         selected = [record for record in records.values()
                     if source == "combined" or record.source == source]
-        usages = [json.loads(record.usage_json) for record in selected]
+        usages = [normalize_usage(json.loads(record.usage_json)) for record in selected]
         totals[source] = {
             "calls": len({record.call_id for record in selected}),
             "attempts": len(selected),  # Lower bound when opaque call boundaries are present.
@@ -409,9 +444,7 @@ def usage_totals(attempts: list[InferenceAttempt]) -> dict[str, Any]:
             "failed_attempts": sum(record.status != "returned" for record in selected),
             "unknown_usage_attempts": sum(not all(type(usage.get(key)) is int
                 for key in ("prompt_tokens", "completion_tokens")) for usage in usages),
-            "known_prompt_tokens": sum(usage.get("prompt_tokens", 0) +
-                usage.get("cache_read_input_tokens", 0) + usage.get("cache_creation_input_tokens", 0)
-                for usage in usages),
+            "known_prompt_tokens": sum(usage.get("prompt_tokens", 0) for usage in usages),
             "known_completion_tokens": sum(usage.get("completion_tokens", 0) for usage in usages),
             "known_cached_tokens": sum(usage.get("cached_tokens", 0) for usage in usages),
             "elapsed_ms": sum(record.elapsed_ms for record in selected),

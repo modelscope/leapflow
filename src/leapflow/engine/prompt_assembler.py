@@ -29,7 +29,6 @@ from leapflow.engine.context.context_disclosure import (
 from leapflow.engine.context.context_focus import ContextPlane
 from leapflow.engine._message_helpers import (
     _TASK_CONTRACT_HEADING,
-    _single_line_preview,
     _keywords_from_query,
 )
 from leapflow.engine._stream_helpers import _PromptAssembly, TaskContract
@@ -468,47 +467,8 @@ class PromptAssembler:
         self._engine._session_tool_names = frozenset(called) | self._engine._session_tool_names
 
     def _build_session_summary_context(self, *, max_messages: int) -> str:
-        """Return a structured local session summary without retrieval or extra LLM calls.
-
-        Structured format preserves more signal per turn compared to a flat
-        180-char single-line preview:
-        - User turns: full first line up to 400 chars (preserves intent).
-        - Assistant turns with tool calls: tool names + brief outcome.
-        - Assistant prose turns: content preview up to 300 chars.
-        """
-        history = getattr(self._engine, "_completed_history", None)
-        if history is None:
-            history = self._engine._wm.completed_dialogue()
-        # Summaries cover only older pairs, never dialogue already replayed.
-        messages = history[:-max_messages * 2] if max_messages > 0 else history
-        summary_lines: list[str] = []
-        for message in messages[-8:]:
-            role = str(message.get("role") or "").strip()
-            if role not in {"user", "assistant"}:
-                continue
-            content = message.get("content", "")
-            if isinstance(content, list):
-                content = " ".join(
-                    str(part.get("text", part)) if isinstance(part, dict) else str(part)
-                    for part in content
-                )
-            elif not isinstance(content, str):
-                content = str(content)
-
-            if role == "user":
-                # Preserve full user intent: first meaningful line, up to 400 chars.
-                first_line = content.strip().split("\n")[0][:400]
-                if first_line:
-                    summary_lines.append(f"- [user] {first_line}")
-            else:
-                # Assistant prose: single-line preview up to 300 chars.
-                preview = _single_line_preview(content, limit=300)
-                if preview:
-                    summary_lines.append(f"- [assistant] {preview}")
-
-        if not summary_lines:
-            return ""
-        return "\n## Recent Session Summary\n" + "\n".join(summary_lines) + "\n"
+        """Canonical originals and frozen summaries are selected by request budget."""
+        return ""
 
     def _build_skill_section(self, *, include_skills: bool) -> str:
         """Return compact learned-skill prompt text when the plan allows it."""
@@ -527,14 +487,13 @@ class PromptAssembler:
         )
 
     def _prior_turns_for_plan(self, plan: PromptAssemblyPlan) -> List[Dict[str, Any]]:
-        """Return bounded prior conversation turns according to the disclosure plan."""
+        """Seed the bounded local history; durable paging is independent of tool PCD."""
         history = getattr(self._engine, "_completed_history", None)
         if history is None:
             history = self._engine._wm.completed_dialogue(
                 exclude_turn_id=getattr(self._engine, "_current_turn_id", "")
             )
-        count = max(0, plan.max_prior_turns) * 2
-        return history[-count:] if count else []
+        return [{**message, "_history": True} for message in history]
 
     @staticmethod
     def _planned_enable_thinking(plan: PromptAssemblyPlan, requested: bool) -> bool:
@@ -548,6 +507,25 @@ class PromptAssembler:
         return {}
 
     # Message preparation and compression admission
+    async def _prepare_owned_messages(self, messages: List[Dict[str, Any]], **kwargs: Any) -> List[Dict[str, Any]]:
+        """Await paging and canonical compaction after all request-local notices exist."""
+        from leapflow.engine.context.history import budgeted_history
+        from leapflow.engine.context.canonical_compaction import compact_canonical
+
+        prepared = self._prepare_llm_messages(messages, **kwargs)
+        tools = kwargs.get("tools")
+        prepared = await budgeted_history(self._engine, prepared, tools)
+        prepared = await compact_canonical(self._engine, prepared, tools)
+        snapshot = self._engine._context_controller.estimator.snapshot(prepared, tools=tools,
+            context_length=self._engine.active_context_length)
+        self._engine._last_context_tokens = snapshot.total_tokens
+        self._engine._last_context_snapshot.update(message_tokens=snapshot.message_tokens,
+            tool_schema_tokens=snapshot.tool_schema_tokens, total_tokens=snapshot.total_tokens, ratio=snapshot.ratio)
+        frame = self._engine._active_frame
+        if frame is not None:
+            self._engine._last_context_snapshot["canonical_compaction"] = frame.metadata.get("context_compaction", {})
+        return prepared
+
     def _prepare_llm_messages(
         self,
         messages: List[Dict[str, Any]],
@@ -567,26 +545,17 @@ class PromptAssembler:
         if self._provider_plan is not None and isinstance(tools, list):
             from dataclasses import replace
             self._provider_plan = replace(self._provider_plan, tool_definitions=tools)
-        caller_messages = messages
         messages = self._refresh_task_evidence(messages)
         context_length = self._engine._active_context_length()
-        token_count = self._engine._context_controller.estimator.estimate_messages(messages)
-        # Raw observations are retained by source in session evidence, not adopted as findings.
-        prepared = self._engine._compressor.compress(messages, token_count=token_count)
-        if getattr(self._engine._settings, "agent_compression_writeback", False) and len(prepared) < len(messages):
-            # E-3 (CL-8): persist the structural compression so append-only frozen
-            # segments stay byte-stable across rounds -> continuous prefix-cache
-            # reuse. The volatile notices appended below are NOT written back; the
-            # recent raw tail is preserved by the compressor. Opt-in (default off).
-            caller_messages[:] = [message for message in prepared if not message.get("_volatile_context")]
-        prepared = self._ensure_task_contract_message(prepared)
+        # Projection assembly never mutates canonical originals. Async compaction
+        # commits a closed source range after every late notice has been assembled.
+        prepared = self._ensure_task_contract_message(messages)
         compression_trace = self._engine._compressor.last_trace.as_dict()
         from leapflow.learning.task_execution import TASK_DIAGNOSTICS
         prepared = self._prepare_execution_view(prepared)
         # Keep only compact request-local diagnostics when compression retires the packet.
         acquisition = next((dict(message[TASK_DIAGNOSTICS]) for message in reversed(prepared)
                             if TASK_DIAGNOSTICS in message), {})
-        prepared = self._engine._compressor.preflight_check(prepared, context_length=context_length)
         prepared = self._ensure_task_contract_message(prepared)
         if not defer_cache_optimization:
             prepared = self._apply_message_cache_strategy(prepared)
@@ -671,7 +640,7 @@ class PromptAssembler:
             "compression_saved_tokens": compression_trace.get("saved_tokens", 0),
             "context_governance": governance,
             "difficulty": governance.get("difficulty", 0.0),
-            "cumulative_effective_tokens": self._engine._usage_tracker.summary().effective_prompt_tokens(),
+            "cumulative_effective_tokens": self._engine._usage_tracker.effective_prompt_tokens(self._engine._settings.usage_pricing),
             "open_questions": open_questions,
             "task_progress": {"unattempted_effects": task_progress.unattempted_effects, "failed_effects": task_progress.failed_effects,
                 "committed_stages": task_progress.committed_stages, "verified_stages": task_progress.verified_stages,

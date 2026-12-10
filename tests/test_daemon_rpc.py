@@ -2045,7 +2045,7 @@ async def test_daemon_client_slash_metadata_rpc() -> None:
 
 
 @pytest.mark.asyncio
-async def test_runtime_service_slash_metadata_payloads() -> None:
+async def test_runtime_service_slash_metadata_payloads(monkeypatch: pytest.MonkeyPatch) -> None:
     from conftest import make_settings
     from leapflow.daemon.service import RuntimeLeapService
 
@@ -2060,16 +2060,10 @@ async def test_runtime_service_slash_metadata_payloads() -> None:
         def summary(self) -> FakeSummary:
             return FakeSummary()
 
-    class FakeCapabilities:
-        context_length = 4096
-
-    class FakeCapabilityRegistry:
-        def resolve(self, model: str) -> FakeCapabilities:
-            return FakeCapabilities()
-
     class FakeEngine:
+        _current_session_id = "usage-session"
         usage_tracker = FakeUsageTracker()
-        model_capabilities = FakeCapabilityRegistry()
+        active_context_length = 4096
         context_token_count = 20
         turn_count = 3
 
@@ -2092,9 +2086,10 @@ async def test_runtime_service_slash_metadata_payloads() -> None:
         service = RuntimeLeapService(settings, mock_host=True)
         service._ctx = FakeContext(settings)
         service._ctx.gateway_server = gateway_server
+        monkeypatch.setattr(service, "_active_engine", lambda sid: service._ctx.engine if sid == "usage-session" else None)
         try:
             tools = await service.tools_list()
-            usage = await service.usage_summary()
+            usage = await service.usage_summary("usage-session")
             model = await service.command_execute("model", "")
             app_list = await service.app_command("list")
             app_status = await service.app_command("status feishu")

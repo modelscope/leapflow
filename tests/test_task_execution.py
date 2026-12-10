@@ -357,7 +357,10 @@ async def test_forced_compression_never_freezes_or_archives_generated_context(ke
     await asyncio.sleep(0)
     assert packet not in prepared and "generated-private-task-bytes" not in str(summarized + archived + prepared)
     assert frozen in prepared and frozen == {"role": "system", "content": "frozen", "_compressed_summary": True}
-    assert "task-context-retirement" in compressor.last_trace.stages_applied
+    assert "projection-retirement" in compressor.last_trace.stages_applied
+    assert all(message in prepared for message in raw)
+    assert not summarized and not archived
+    assert compressor.last_trace.decision_reason == "canonical-compaction-required"
 
 
 class ObservationPlugin:
@@ -882,14 +885,16 @@ async def test_permission_terminal_preserves_no_additional_evidence_work(video_e
         await engine.drain_background()
 
 
-def test_huge_task_packet_is_atomically_omitted_not_truncated_by_preflight():
+def test_fitting_huge_task_packet_survives_preflight_and_retires_atomically_under_pressure():
     compressor = ContextCompressor(CompressorConfig(token_budget=100000))
     raw = [{"role": "system", "content": "stable"},
         {"role": "user", "content": "secret obligation " * 5000, TASK_CONTEXT: True}]
     prepared = compressor.preflight_check(raw, context_length=100000)
-    assert not any(message.get(TASK_CONTEXT) for message in prepared)
-    assert "secret obligation" not in str(prepared)
-    assert any(message.get("_task_context_omitted") for message in prepared)
+    assert prepared == raw  # Character length alone is not a request-admission limit.
+    retired = compressor.force_compress(prepared)
+    assert not any(message.get(TASK_CONTEXT) for message in retired)
+    assert "secret obligation" not in str(retired)
+    assert any(message.get("_task_context_omitted") for message in retired)
     assert raw[1].get(TASK_CONTEXT)
 
 
