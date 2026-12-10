@@ -49,6 +49,35 @@ def test_original_reasoning_and_prose_override_postprocessed_text() -> None:
     assert prepared.options["extra_body"]["thinking"]["type"] == "enabled"
 
 
+@pytest.mark.parametrize("reasoning", [None, "  Original reasoning Ω\n"])
+def test_engine_tool_continuation_replays_original_prose_reasoning_and_raw_arguments(reasoning) -> None:
+    from leapflow.engine._message_helpers import _build_native_tool_assistant_message
+    from leapflow.llm.base import ToolCallInfo
+
+    client = openai_client()
+    arguments = '{ "path": "文档.py", "range": [1, 9] }'
+    tool = ToolCallInfo(id="call", name="inspect", arguments={"path": "文档.py", "range": [1, 9]})
+    fallback = _build_native_tool_assistant_message([tool], thinking_content=reasoning)
+    assert fallback["role"] == "assistant" and fallback["content"] == ""
+    assert fallback["tool_calls"] == [{"id": "call", "type": "function", "function": {
+        "name": "inspect", "arguments": json.dumps(tool.arguments, ensure_ascii=False)}}]
+    assert ("reasoning_content" in fallback) == (reasoning is not None)
+    if reasoning is not None:
+        assert fallback["reasoning_content"] == reasoning
+    original = {"role": "assistant", "content": "  Original preamble Ω\n", "tool_calls": [
+        {"id": "call", "type": "function", "function": {"name": "inspect", "arguments": arguments}}]}
+    if reasoning is not None:
+        original["reasoning_content"] = reasoning
+    replay = make_replay(replay_scope("deepseek", client._base_url, client.model), original)
+    messages = [attach_replay(fallback, replay), {"role": "tool", "tool_call_id": "call", "content": "Observed Ω"}]
+    before = deepcopy(messages)
+    prepared = client.prepare_request(messages, {"enable_thinking": reasoning is not None})
+
+    assert prepared.messages == [original, {"role": "tool", "tool_call_id": "call", "content": "Observed Ω"}]
+    assert len(prepared.messages[0]["tool_calls"]) == 1
+    assert messages == before
+
+
 def test_native_signed_blocks_restore_without_duplicate_tool_calls() -> None:
     client = anthropic_client()
     blocks = [{"type": "thinking", "thinking": "Reason", "signature": "signed-original"},
@@ -173,15 +202,45 @@ def test_final_openai_shape_has_no_nested_markers_or_maximum_output_guess() -> N
     assert len(observed) == 1
 
 
-def test_final_native_breakpoint_limit_does_not_mutate_source() -> None:
-    client = anthropic_client()
+@pytest.mark.parametrize("factory", [openai_client, anthropic_client])
+def test_final_wire_cache_allowance_covers_tools_system_and_history_without_prefix_drift(factory) -> None:
+    from leapflow.engine.context.context_disclosure import CacheBoundary
+    from leapflow.engine.prompt_cache import AnthropicCacheStrategy, PrefixCacheOptimizer
+    from leapflow.llm.request_budget import sdk_wire_body
+
+    client = factory()
+    native = isinstance(client, AnthropicChat)
+    strategy = AnthropicCacheStrategy() if native else PrefixCacheOptimizer()
     marker = {"type": "ephemeral"}
-    messages = [{"role": "system", "content": [{"type": "text", "text": str(i), "cache_control": marker} for i in range(6)]},
-                {"role": "user", "content": "Hi", "cache_control": marker}]
-    before = deepcopy(messages)
-    body = client._prepared_create(messages)
-    assert json.dumps(body).count('"cache_control"') == 4
-    assert messages == before
+    tools = [{"type": "function", "function": {"name": "inspect", "parameters": {"type": "object"}},
+              "cache_control": marker}]
+    messages = [
+        {"role": "system", "content": [{"type": "text", "text": f"STATIC Ω {index}", "cache_control": marker} for index in range(6)]},
+        {"role": "user", "content": "FROZEN Ω", "_compressed_summary": True},
+        {"role": "system", "content": "Volatile retrieval", "_volatile_context": True},
+        {"role": "user", "content": "Older question"},
+        {"role": "assistant", "content": "Older answer"},
+        {"role": "user", "content": "Current request"},
+    ]
+    before, tools_before = deepcopy(messages), deepcopy(tools)
+    bodies = []
+    for current in ("Current request", "Next request Ω"):
+        turn = [*messages[:-1], {**messages[-1], "content": current}]
+        optimized = strategy.optimize(turn, cache_boundary=CacheBoundary.COMMITTED)
+        request = client.prepare_request(optimized, {"tools": tools, "enable_thinking": False})
+        body = sdk_wire_body(request.messages, request.options)
+        assert json.dumps(body).count('"cache_control"') == (4 if native else 0)
+        assert "FROZEN Ω" in json.dumps(body, ensure_ascii=False)
+        assert request.input_tokens <= request.input_budget
+        assert "_compressed_summary" not in json.dumps(body)
+        bodies.append(body)
+    assert bodies[0]["tools"] == bodies[1]["tools"]
+    if native:
+        assert bodies[0]["system"] == bodies[1]["system"]
+        assert bodies[0]["messages"][:-1] == bodies[1]["messages"][:-1]
+    else:
+        assert bodies[0]["messages"][:-1] == bodies[1]["messages"][:-1]
+    assert messages == before and tools == tools_before
 
 
 @pytest.mark.asyncio

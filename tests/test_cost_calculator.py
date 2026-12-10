@@ -11,6 +11,8 @@ Covers:
 """
 from __future__ import annotations
 
+import pytest
+
 from leapflow.engine.cost_calculator import (
     ModelPricing,
     compute_cost,
@@ -345,40 +347,72 @@ class TestLatencyAggregation:
 # ═══════════════════════════════════════════════════════════════
 
 
-class TestUsagePayloadCostIntegration:
-    """Test that cost data flows through the usage payload structure."""
+@pytest.mark.parametrize("missing", [None, "usage", "model_price", "cache_write_price"])
+def test_usage_payload_reports_owned_attempt_cost_and_preserves_unknowns(tmp_path, missing):
+    import json
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from test_agent_execution import _OwnedCaptureLLM, _owned_engine
+    from leapflow.cli.commands.slash_handlers import build_usage_payload
+    from leapflow.engine.session.session_factory import build_session_engine
+    from leapflow.llm.services.telemetry import InferenceAttempt
+    from leapflow.memory import WorkingMemoryProvider
 
-    def test_cost_in_payload_when_pricing_configured(self) -> None:
-        """Verify the payload structure includes cost fields."""
-        from leapflow.engine.cost_calculator import compute_cost, format_cost
-
-        result = compute_cost(
-            prompt_tokens=500_000,
-            completion_tokens=100_000,
-            cached_tokens=50_000,
-            model="deepseek-chat",
-            pricing_config=SAMPLE_PRICING,
-        )
-        # Simulate payload construction
-        payload = {
-            "dollar_cost": result.dollar_cost,
-            "dollar_cost_formatted": format_cost(result.dollar_cost),
-            "pricing_source": result.pricing_source,
-        }
-        assert payload["dollar_cost"] is not None
-        assert "$" in payload["dollar_cost_formatted"]
-        assert payload["pricing_source"] == "exact"
-
-    def test_no_cost_when_pricing_missing(self) -> None:
-        """Verify graceful degradation in payload."""
-        from leapflow.engine.cost_calculator import compute_cost
-
-        result = compute_cost(
-            prompt_tokens=500_000,
-            completion_tokens=100_000,
-            cached_tokens=50_000,
-            model="unknown-model",
-            pricing_config=SAMPLE_PRICING,
-        )
-        assert result.dollar_cost is None
-        assert not result.known
+    llm = _OwnedCaptureLLM(["Unused"])
+    llm.model = "live-model"
+    base, memory = _owned_engine(tmp_path, llm)
+    engines = [build_session_engine(base, session_id=name, workspace_root=tmp_path / name,
+               working_memory=WorkingMemoryProvider()) for name in ("a", "b")]
+    a, b = engines
+    a._settings = replace(a._settings, llm_context_length=1_000_000)
+    b._settings = replace(b._settings, llm_context_length=128_000)
+    a._last_context_tokens, b._last_context_tokens = 12_345, 4567
+    a._session_turn_count, b._session_turn_count = 2, 1
+    failed = InferenceAttempt("primary", "primary:1", "primary", "provider", "native", "failed", 1,
+        usage_json=json.dumps({"input_tokens": 100_000, "cache_read_input_tokens": 700_000,
+                              "cache_creation_input_tokens": 200_000, "output_tokens": 100_000}))
+    summary = replace(failed, call_id="summary", attempt_id="summary:1", source="specialist", model="cheap",
+        tool_call_id="context_compaction", status="returned",
+        usage_json="{}" if missing == "usage" else json.dumps({"prompt_tokens": 100_000, "completion_tokens": 10_000}))
+    pricing = {"native": {"input_per_mtok": 2, "output_per_mtok": 4,
+                          "cached_input_per_mtok": 0.2, "cache_creation_per_mtok": 2.5},
+               "cheap": {"input_per_mtok": 1, "output_per_mtok": 2}}
+    if missing == "model_price":
+        pricing.pop("cheap")
+    elif missing == "cache_write_price":
+        pricing["native"].pop("cache_creation_per_mtok")
+    class Context:
+        settings = SimpleNamespace(usage_pricing=pricing, llm_model="stale-model")
+        @property
+        def engine(self):
+            raise AssertionError("Usage must never read the template engine")
+    try:
+        for record in (failed, failed, summary):
+            a.usage_tracker.record_inference(record)
+        b.usage_tracker.record_api_call({"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10})
+        payload = build_usage_payload(Context(), engine=a)
+        other = build_usage_payload(Context(), engine=b)
+        assert payload["ok"] and payload["view"] == "usage"
+        assert payload["model"] == "live-model"
+        assert (payload["context_length"], payload["context_used"], payload["turn_count"]) == (1_000_000, 12_345, 2)
+        assert payload["cached_tokens"] == 700_000
+        assert payload["pricing_source"] == "attempts"
+        assert payload["dollar_cost"] == (1.36 if missing is None else None)
+        assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (
+            1_000_000, 100_000, 1_100_000)
+        combined = a.usage_tracker.combined_usage()
+        assert combined["primary"]["failed_attempts"] == 1
+        assert combined["specialist"]["attempts"] == 1
+        assert combined["combined"]["attempts"] == 2
+        assert combined["combined"]["unknown_usage_attempts"] == (1 if missing == "usage" else 0)
+        assert combined["combined"]["known_prompt_tokens"] == (1_000_000 if missing == "usage" else 1_100_000)
+        assert combined["combined"]["known_completion_tokens"] == (100_000 if missing == "usage" else 110_000)
+        if missing is None:
+            assert payload["cache_creation_cost"] == 0.5
+            assert payload["dollar_cost_formatted"] == "$1.36"
+        assert (other["context_length"], other["context_used"], other["turn_count"]) == (128_000, 4567, 1)
+        assert other["total_tokens"] == 10
+        assert base.usage_tracker.summary().total_tokens == 0
+        assert len(a.usage_tracker.inference_records()) == 2
+    finally:
+        memory.close()

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -69,6 +69,69 @@ async def test_large_original_middle_constraint_survives_without_character_clipp
     assert result[0]["content"] == text
     assert result[0]["_source_message_id"] == rows[0].message_id
     assert engine._compressor.preflight_check(result, context_length=capacity) == result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protection", ["current", "open_tool", "pinned", "frozen", "projection"])
+async def test_canonical_compaction_excludes_protected_and_unresolved_ranges(store, tmp_path, protection):
+    rows = add_turn(store)
+    messages = history_messages(rows)
+    if protection == "current":
+        for message in messages:
+            message.pop("_history")
+    elif protection == "open_tool":
+        messages[-1].update(content="", tool_calls=[{"id": "pending", "function": {"name": "inspect", "arguments": "{}"}}])
+    else:
+        flag = {"pinned": "_pinned_evidence", "frozen": "_compressed_summary", "projection": "_generated_projection"}[protection]
+        messages[0][flag] = True
+    engine = engine_for(store, tmp_path, capacity=2400)
+    engine._active_frame.metadata.update(canonical_messages=list(messages), context_round_tokens=0)
+    summarize = AsyncMock(return_value="Must not replace protected work")
+    engine._compressor._config.summarize_fn = summarize
+    before = deepcopy(messages)
+
+    assert await compact_canonical(engine, messages) == before
+    summarize.assert_not_awaited()
+    assert engine._active_frame.metadata["canonical_messages"] == before
+    assert store.get_messages("owned") == rows
+
+
+@pytest.mark.asyncio
+async def test_canonical_summary_receives_full_tool_exchange_without_private_replay(store, tmp_path):
+    import json
+    from leapflow.llm.replay import make_replay
+
+    arguments = '{ "path": "/src/main.py", "range": [1, 900] }'
+    calls = [{"id": "inspect", "function": {"name": "file_read", "arguments": arguments}}]
+    private = make_replay("scope", {"role": "assistant", "content": "", "reasoning_content": "PRIVATE REASONING"}).metadata()
+    result = json.dumps({"ok": False, "error": "Traceback <module> Ω", "content": "x" * 60_000 + "MIDDLE CONSTRAINT Ω"})
+    rows = [
+        store.append_message("owned", "user", "Fix the database; preserve Ω", metadata={"turn_id": "old"}),
+        store.append_message("owned", "assistant", "", tool_calls=calls,
+                             metadata={"turn_id": "old", "_provider_replay": private}),
+        store.append_message("owned", "tool", result, tool_call_id="inspect", metadata={"turn_id": "old"}),
+        store.append_message("owned", "assistant", "The read failed; no fix was performed", metadata={"turn_id": "old"}),
+    ]
+    engine = engine_for(store, tmp_path, capacity=2400)
+    messages = history_messages(rows)
+    engine._active_frame.metadata.update(canonical_messages=list(messages), context_round_tokens=0)
+    async def summarize(prompt):
+        sources = json.loads(prompt.splitlines()[-1])
+        assert [source["source_message_id"] for source in sources] == [row.message_id for row in rows]
+        assert [source["content"] for source in sources] == [row.content for row in rows]
+        assert sources[1]["tool_calls"] == calls
+        assert sources[2]["tool_call_id"] == "inspect"
+        assert "PRIVATE REASONING" not in prompt and "_provider_replay" not in prompt
+        return "Read failed; the database remains unchanged. Preserve Ω."
+    engine._compressor._config.summarize_fn = summarize
+
+    compacted = await compact_canonical(engine, messages)
+    assert engine._active_frame.metadata["context_compaction"]["recovery"] == "committed"
+    assert len(compacted) == 1 and compacted[0]["_compressed_summary"]
+    assert all(row.message_id in compacted[0]["content"] for row in rows)
+    originals = store.get_messages("owned", active_only=False, message_ids=[row.message_id for row in rows])
+    assert [row.content for row in originals] == [row.content for row in rows]
+    assert originals[1].metadata["_provider_replay"] == private
 
 
 def test_atomic_commit_is_idempotent_and_originals_remain_retrievable(store, tmp_path):
@@ -318,18 +381,24 @@ def test_summary_sources_stop_before_protected_gap_and_summarizer_budget(store, 
 
 
 @pytest.mark.asyncio
-async def test_compaction_preserves_frozen_segments_in_canonical_owner(store, tmp_path):
-    from unittest.mock import AsyncMock
-
+async def test_capacity_reload_compacts_new_ranges_without_mutating_frozen_segments(store, tmp_path):
     frozen_row = store.commit_summary("owned", add_turn(store, "frozen", "old"), "EXACT Ω", workspace_root=str(tmp_path))
     frozen = {**ResponseReplay.stored_message(frozen_row), "_compressed_summary": True}
     rows = add_turn(store)
-    engine = engine_for(store, tmp_path, capacity=2400)
+    engine = engine_for(store, tmp_path)
     messages = [frozen, *history_messages(rows), {"role": "user", "content": "Continue"}]
     canonical = list(messages)
     engine._active_frame.metadata.update(canonical_messages=canonical, context_round_tokens=0)
-    engine._compressor._config.summarize_fn = AsyncMock(return_value="Faithful summary")
+    summarize = AsyncMock(return_value="Faithful summary")
+    engine._compressor._config.summarize_fn = summarize
+    assert await compact_canonical(engine, messages) == messages
+    summarize.assert_not_awaited()
+    engine.active_context_length = 2400
+    engine._compressor.reconfigure(token_budget=2400, context_length=2400)
+    engine._active_frame.metadata["context_round_tokens"] = 0
     result = await compact_canonical(engine, messages)
+    summarize.assert_awaited_once()
+    assert store.get_messages("owned", message_ids=[frozen_row.message_id]) == [frozen_row]
     assert sum(m.get("_source_message_id") == frozen_row.message_id for m in canonical) == 1
     assert [m for m in canonical if m.get("_source_message_id") == frozen_row.message_id] == [frozen]
     assert [m for m in result if m.get("_source_message_id") == frozen_row.message_id] == [frozen]

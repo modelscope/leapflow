@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 import pytest
 
@@ -22,7 +22,6 @@ def _stub_engine(
     turn_count: int = 1,
     task_contract: TaskContract | None = None,
     skill_index: Any = None,
-    wm_messages: List[Dict[str, Any]] | None = None,
     knowledge_store: Any = None,
     environment_fingerprint_id: str = "",
     last_turn_tool_categories: frozenset[str] = frozenset(),
@@ -37,8 +36,6 @@ def _stub_engine(
     from leapflow.memory.providers.working import WorkingMemoryProvider
 
     wm = WorkingMemoryProvider()
-    for message in wm_messages or []:
-        wm.remember_chat(message)
     engine = SimpleNamespace(
         _settings=settings,
         _session_turn_count=turn_count,
@@ -177,55 +174,50 @@ class TestStripTaskContractBlock:
         assert PromptAssembler._strip_task_contract_block(content) == content
 
 
-# ── Session summary context ──────────────────────────────────────────
+# ── Budgeted original history ─────────────────────────────────────────
 
 
-class TestBuildSessionSummaryContext:
-    def test_empty_messages(self) -> None:
-        engine = _stub_engine(wm_messages=[])
-        assembler = PromptAssembler(engine)
-        result = assembler._build_session_summary_context(max_messages=10)
-        assert result == ""
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level", ["core", "expanded", "full"])
+async def test_owned_assembly_pages_original_history_without_expanding_tool_disclosure(tmp_path, level):
+    from test_agent_execution import _OwnedCaptureLLM, _owned_engine
+    from leapflow.engine.context.context_disclosure import DisclosureLevel, PromptAssemblyPlan
+    from leapflow.engine.session.response_replay import ResponseReplay
+    from leapflow.storage.conversation_store import DuckDBConversationStore
 
-    def test_user_turn_preserved_as_original_history_without_duplicate_summary(self) -> None:
-        from leapflow.engine.context.context_disclosure import DisclosureLevel, PromptAssemblyPlan
-
-        msgs = [
-            {"role": "user", "content": "What is Python?"},
-            {"role": "assistant", "content": "Python is a programming language."},
-        ]
-        engine = _stub_engine(wm_messages=msgs)
-        assembler = PromptAssembler(engine)
-        assert assembler._build_session_summary_context(max_messages=0) == ""
-        history = assembler._prior_turns_for_plan(PromptAssemblyPlan(level=DisclosureLevel.CORE))
-        assert [{k: v for k, v in row.items() if k != "_history"} for row in history] == msgs
-        assert all(row.get("_history") for row in history)
-
-    def test_tool_call_turn_extracted(self) -> None:
-        msgs = [
-            {"role": "user", "content": "run ls"},
-            {"role": "assistant", "content": "[Called: shell, read_file]"},
-        ]
-        engine = _stub_engine(wm_messages=msgs)
-        assembler = PromptAssembler(engine)
-        result = assembler._build_session_summary_context(max_messages=10)
-        assert result == ""
-
-    def test_history_is_independent_of_pcd_pair_limit(self) -> None:
-        from leapflow.engine.context.context_disclosure import DisclosureLevel, PromptAssemblyPlan
-
-        msgs = [message for i in range(20) for message in (
-            {"role": "user", "content": f"Question {i}"},
-            {"role": "assistant", "content": f"Answer {i}"},
-        )]
-        engine = _stub_engine(wm_messages=msgs)
-        assembler = PromptAssembler(engine)
-        assert assembler._build_session_summary_context(max_messages=3) == ""
-        for level in DisclosureLevel:
-            plan = PromptAssemblyPlan(level=level, max_prior_turns=2)
-            history = assembler._prior_turns_for_plan(plan)
-            assert [row["content"] for row in history] == [row["content"] for row in msgs]
-            assert all(row.get("_history") for row in history)
+    llm = _OwnedCaptureLLM(["Unused"])
+    engine, memory = _owned_engine(tmp_path, llm)
+    store = DuckDBConversationStore(tmp_path / "assembly.duckdb")
+    store.create_session("assembly", cwd=str(tmp_path))
+    engine._conversation_store = store
+    engine._current_session_id = "assembly"
+    engine._settings = replace(engine._settings, session_persistence_enabled=True)
+    assembler = engine._prompt_assembler
+    assembler._begin_turn_context("Continue")
+    rows = [store.append_message("assembly", role, f"{role}-{index} Ω",
+                metadata={"turn_id": f"old-{index}", "message_kind": "request" if role == "user" else "final"})
+            for index in range(20) for role in ("user", "assistant")]
+    # A bounded startup seed cannot limit the durable history selected by budget.
+    engine._completed_history = [ResponseReplay.stored_message(row) for row in rows[-2:]]
+    plan = PromptAssemblyPlan(level=DisclosureLevel(level), max_prior_turns=0, native_tools=False)
+    assembler._provider_plan = plan
+    current = [{"role": "system", "content": "Stable instructions"}, {"role": "user", "content": "Continue"}]
+    try:
+        seeded = [current[0], *assembler._prior_turns_for_plan(plan), current[1]]
+        result = await assembler._prepare_owned_messages(seeded, tools=[])
+        history = [message for message in result if message.get("_history")]
+        assert [message["content"] for message in history] == [row.content for row in rows]
+        assert [message["_source_message_id"] for message in history] == [row.message_id for row in rows]
+        assert sum(message.get("content") == "Continue" for message in result) == 1
+        assert not any(message.get("_compressed_summary") for message in result)
+        assert not any("## Session Summary" in str(message.get("content")) for message in result)
+        assert assembler._provider_plan.tool_definitions == []
+        assert not llm.calls
+        assert store.get_messages("assembly") == rows
+    finally:
+        await engine.drain_background()
+        store.close()
+        memory.close()
 
 
 # ── Skill section ────────────────────────────────────────────────────
@@ -793,36 +785,27 @@ class TestOutcomeReporting:
             memory.close()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["summarize", "archive", "drop"])
 @pytest.mark.parametrize("forced", [False, True])
-async def test_generated_projection_never_enters_summaries_or_archives(stage, forced):
-    import asyncio
+def test_projection_retirement_preserves_all_source_records(forced):
+    from copy import deepcopy
     from leapflow.engine.context.context_compressor import CompressorConfig, ContextCompressor
     from leapflow.engine.context.evidence import EVIDENCE_PACKET
 
-    archived = []
-    async def retain(rows):
-        archived.extend(rows)
-
-    compressor = ContextCompressor(CompressorConfig(token_budget=400, enabled_stages=[stage], archive_fn=retain))
+    compressor = ContextCompressor(CompressorConfig(token_budget=400))
     frozen = {"role": "user", "content": "Frozen source summary", "_compressed_summary": True}
     messages = [{"role": "system", "content": "Stable static head"}, frozen,
-        *[{"role": "user" if index % 2 == 0 else "assistant", "content": "old context " * 100}
+        *[{"role": "user" if index % 2 == 0 else "assistant", "content": f"original-{index} " * 100}
           for index in range(60)]]
     packet = {"role": "system", "content": "DYNAMIC SOURCE PROJECTION", "_volatile_context": True,
               EVIDENCE_PACKET: True}
     messages.insert(15, packet)
+    before = deepcopy(messages)
     prepared = compressor.force_compress(messages) if forced else compressor.compress(messages)
-    await asyncio.sleep(0)
-    assert frozen in prepared and messages[0] == prepared[0]
-    assert not archived  # Synchronous compatibility stages never persist source replacements.
-    if forced:
-        assert "DYNAMIC SOURCE PROJECTION" not in str(prepared)
-    else:
-        assert packet in prepared  # No pressure-owned retirement occurs during source deduplication.
-    assert all(message in prepared for message in messages if message is not packet)
-    assert packet in messages  # Request-local retirement leaves the caller untouched.
+
+    assert prepared == [message for message in before if not forced or not message.get(EVIDENCE_PACKET)]
+    assert messages == before
+    assert prepared[1] is frozen
+    assert compressor.last_trace.stages_applied == (["projection-retirement"] if forced else [])
 
 
 @pytest.mark.asyncio

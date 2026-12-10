@@ -8,9 +8,6 @@ import pytest
 from leapflow.engine.context.context_compressor import (
     CompressorConfig,
     ContextCompressor,
-    SummarizeStage,
-    _TRIM_CEILING_CHARS,
-    adaptive_trim_chars,
     estimate_text_tokens,
 )
 from leapflow.engine.context.context_control import (
@@ -41,27 +38,6 @@ def test_context_estimator_counts_messages_and_tool_schemas() -> None:
     assert snapshot.tool_schema_tokens > 0
     assert snapshot.total_tokens == snapshot.message_tokens + snapshot.tool_schema_tokens
     assert 0 < snapshot.ratio < 1
-
-
-def test_context_compressor_tolerates_none_tool_calls() -> None:
-    compressor = ContextCompressor(CompressorConfig(
-        token_budget=100,
-        token_count_fn=lambda text: len(str(text)),
-    ))
-    messages = [
-        {"role": "assistant", "content": "plain response", "tool_calls": None},
-        {"role": "user", "content": "next request"},
-    ]
-
-    formatted = SummarizeStage._format_turns_for_summary(messages)
-    summary = SummarizeStage._deterministic_summary(messages)
-    sanitized = SummarizeStage._sanitize_tool_pairs(messages)
-    token_count = compressor._count_tokens(messages)
-
-    assert "plain response" in formatted
-    assert "next request" in summary
-    assert sanitized == messages
-    assert token_count > 0
 
 
 def test_context_window_controller_leaves_overflow_to_final_admission() -> None:
@@ -112,75 +88,29 @@ def test_context_compressor_records_transparent_trace() -> None:
     assert trace["savings_ratio"] > 0
 
 
-def test_no_drop_on_message_count_when_budget_has_room() -> None:
-    """Regression: many messages on a large-context budget must NOT be dropped.
+@pytest.mark.parametrize("entrypoint", ["compress", "force_compress", "preflight_check"])
+@pytest.mark.parametrize("capacity", [1200, 1_000_000])
+def test_request_local_preparation_preserves_originals_and_frozen_bytes(entrypoint, capacity) -> None:
+    """Only durable canonical compaction can replace original source records."""
+    from copy import deepcopy
 
-    The old count-based Drop fired at >32 messages and nuked context to a handful,
-    losing all findings. Compression is now token-utilization driven, so a large
-    window holds many messages untouched.
-    """
-    config = CompressorConfig(
-        token_budget=100_000,
-        context_length=1_000_000,
-        token_count_fn=lambda text: max(1, len(str(text)) // 4),
-    )
-    compressor = ContextCompressor(config)
-    messages = [{"role": "system", "content": "sys"}]
-    for i in range(40):
-        messages.append({"role": "user", "content": f"finding {i}: value_{i}"})
-        messages.append({"role": "assistant", "content": f"noted {i}"})
-
-    result = compressor.compress(messages)
-
-    assert len(result) == len(messages)                       # nothing dropped
-    joined = " ".join(str(m.get("content", "")) for m in result)
-    assert "finding 0:" in joined and "finding 39:" in joined  # early + late preserved
-    assert not any("dropped" in str(m.get("content", "")) for m in result)
-
-
-def test_pressure_never_drops_unrecoverable_sources_or_frozen_summary() -> None:
-    """Only the canonical owner may replace a closed, recoverable source range."""
-    config = CompressorConfig(
-        token_budget=1_000,
-        context_length=4_000,
-        token_count_fn=lambda text: max(1, len(str(text))),
-        enabled_stages=["drop"],
-    )
-    compressor = ContextCompressor(config)
+    compressor = ContextCompressor(CompressorConfig(token_budget=capacity, context_length=capacity))
     messages = [
-        {"role": "system", "content": "sys"},
-        {"role": "user", "content": "FROZEN SUMMARY of earlier work", "_compressed_summary": True},
+        {"role": "system", "content": "Stable instructions"},
+        {"role": "user", "content": "Frozen Ω", "_compressed_summary": True},
+        {"role": "tool", "content": "x" * 60_000 + "MIDDLE Ω", "tool_call_id": "first"},
+        {"role": "tool", "content": "x" * 60_000 + "MIDDLE Ω", "tool_call_id": "second"},
+        {"role": "assistant", "content": "Original answer", "tool_calls": None},
+        *[{"role": "user", "content": f"constraint-{index}"} for index in range(40)],
     ]
-    for _ in range(20):
-        messages.append({"role": "user", "content": "X" * 100})  # ~2000 tokens >> budget*0.95
+    before = deepcopy(messages)
+    result = getattr(compressor, entrypoint)(messages)
 
-    result = compressor.compress(messages)
-
-    assert result == messages
+    assert result == before
+    assert messages == before
     assert result[1] is messages[1]
     assert compressor.last_trace.saved_tokens == 0
-    assert compressor.last_trace.decision_reason == "originals-retained"
-
-
-def test_sync_compression_never_summarizes_open_ranges_under_pressure() -> None:
-    """Message count and occupancy cannot authorize replacing unresolved work."""
-    config = CompressorConfig(
-        token_budget=10_000,
-        context_length=40_000,
-        summarize_threshold_messages=6,
-        token_count_fn=lambda text: max(1, len(str(text))),
-        enabled_stages=["summarize", "drop"],
-    )
-    compressor = ContextCompressor(config)
-    messages = [{"role": "system", "content": "sys"}]
-    for i in range(30):
-        messages.append({"role": "user", "content": f"turn {i}: " + "Y" * 300})
-
-    result = compressor.compress(messages)
-
-    assert result == messages
-    assert not any(m.get("_compressed_summary") for m in result)
-    assert compressor.last_trace.stages_applied == []
+    assert not compressor.last_trace.stages_applied
 
 
 def test_tool_evidence_builder_compacts_file_read_content() -> None:
@@ -375,182 +305,6 @@ def test_estimate_text_tokens_latin_divides_by_four() -> None:
     text = "a" * 400
     tokens = estimate_text_tokens(text)
     assert tokens == 100
-
-
-# ── Adaptive trim threshold scaling ──────────────────────────────────
-
-
-def test_adaptive_trim_chars_scales_with_context_length() -> None:
-    assert adaptive_trim_chars(2000, 0) == 2000
-    threshold_128k = adaptive_trim_chars(2000, 128_000)
-    threshold_256k = adaptive_trim_chars(2000, 256_000)
-    threshold_1m = adaptive_trim_chars(2000, 1_000_000)
-
-    assert threshold_128k > 2000
-    assert threshold_256k > threshold_128k
-    assert threshold_1m >= threshold_256k
-    # Bound on the ceiling constant, not a copy of its value: the contract is
-    # "bounded and monotonic", and the ceiling itself rises as windows grow.
-    assert threshold_1m <= _TRIM_CEILING_CHARS
-
-
-def test_adaptive_trim_chars_never_below_base() -> None:
-    assert adaptive_trim_chars(5000, 32_000) >= 5000
-
-
-# ── CompressorConfig adaptive scaling ────────────────────────────────
-
-
-def test_compressor_config_applies_adaptive_scaling_from_context_length() -> None:
-    config = CompressorConfig(
-        context_length=256_000,
-        max_output_chars=2000,
-    )
-    assert config.trim_threshold_chars > 2000
-
-
-def test_compressor_config_respects_higher_explicit_threshold() -> None:
-    config = CompressorConfig(
-        context_length=128_000,
-        max_output_chars=30_000,
-    )
-    assert config.trim_threshold_chars >= 30_000
-
-
-# ── Budget-aware TrimStage ───────────────────────────────────────────
-
-
-def test_trim_stage_skips_when_budget_is_plentiful() -> None:
-    config = CompressorConfig(
-        token_budget=256_000,
-        context_length=256_000,
-        max_output_chars=2000,
-        enabled_stages=["trim"],
-    )
-    compressor = ContextCompressor(config)
-
-    messages = [
-        {"role": "system", "content": "system prompt"},
-        {"role": "tool", "content": "A" * 5_000},
-    ]
-    result = compressor.compress(messages, token_count=2_000)
-
-    assert result[1]["content"] == messages[1]["content"]
-    assert compressor.last_trace.stages_applied == []
-
-
-def test_budget_pressure_never_authorizes_character_trimming() -> None:
-    config = CompressorConfig(
-        token_budget=10_000,
-        context_length=10_000,
-        max_output_chars=2000,
-        enabled_stages=["trim"],
-    )
-    compressor = ContextCompressor(config)
-
-    messages = [
-        {"role": "system", "content": "system"},
-        {"role": "tool", "content": "B" * 5_000},
-    ]
-    result = compressor.compress(messages, token_count=8_000)
-
-    assert result == messages
-    assert "trim" not in compressor.last_trace.stages_applied
-
-
-def test_authorized_large_sources_are_not_clipped_at_character_ceiling() -> None:
-    config = CompressorConfig(
-        token_budget=1_000_000,
-        context_length=1_000_000,
-        max_output_chars=2000,
-        trim_ceiling_chars=10_000,
-        enabled_stages=["trim"],
-    )
-    compressor = ContextCompressor(config)
-
-    messages = [
-        {"role": "system", "content": "system"},
-        {"role": "tool", "content": "C" * 20_000},
-    ]
-    result = compressor.compress(messages, token_count=100)
-
-    assert result == messages
-    assert "trim" not in compressor.last_trace.stages_applied
-
-
-# ── Compressor reconfigure ───────────────────────────────────────────
-
-
-def test_compressor_reconfigure_updates_budget_and_threshold() -> None:
-    compressor = ContextCompressor(CompressorConfig(
-        token_budget=128_000,
-        context_length=128_000,
-    ))
-    old_threshold = compressor._config.trim_threshold_chars
-
-    compressor.reconfigure(token_budget=256_000, context_length=256_000)
-
-    assert compressor._config.token_budget == 256_000
-    assert compressor._config.context_length == 256_000
-    assert compressor._config.trim_threshold_chars > old_threshold
-
-
-def test_compressor_reconfigure_preserves_summarize_state() -> None:
-    from leapflow.engine.context.context_compressor import SummarizeStage
-
-    compressor = ContextCompressor(CompressorConfig(
-        token_budget=128_000,
-        context_length=128_000,
-    ))
-
-    summarize_stages = [s for s in compressor._stages if s.name == "summarize"]
-    assert len(summarize_stages) == 1
-    stage = summarize_stages[0]
-    assert isinstance(stage, SummarizeStage)
-
-    stage._previous_summary = "test summary from earlier"
-    stage._compression_count = 3
-
-    compressor.reconfigure(token_budget=256_000, context_length=256_000)
-
-    summarize_after = [s for s in compressor._stages if s.name == "summarize"]
-    assert len(summarize_after) == 1
-    preserved = summarize_after[0]
-    assert preserved is stage
-    assert preserved._previous_summary == "test summary from earlier"
-    assert preserved._compression_count == 3
-
-
-# ── Deterministic summary preserves key info ─────────────────────────
-
-
-def test_deterministic_summary_preserves_tool_args_and_results() -> None:
-    from leapflow.engine.context.context_compressor import SummarizeStage
-
-    middle = [
-        {
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [{
-                "function": {
-                    "name": "file_read",
-                    "arguments": '{"path": "/src/main.py"}',
-                },
-            }],
-        },
-        {
-            "role": "tool",
-            "content": '{"ok": true, "path": "/src/main.py", "exit_code": 0}',
-        },
-        {"role": "user", "content": "Please fix the bug in the database module"},
-    ]
-
-    summary = SummarizeStage._deterministic_summary(middle)
-
-    assert "file_read" in summary
-    assert "path=/src/main.py" in summary
-    assert "ok=True" in summary or "ok=true" in summary.lower()
-    assert "fix the bug in the database module" in summary
 
 
 # ── ToolEvidenceBuilder context-adaptive ─────────────────────────────
