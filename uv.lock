@@ -1584,6 +1584,7 @@ name = "leapflow"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
+    { name = "anthropic" },
     { name = "async-timeout", marker = "python_full_version < '3.11'" },
     { name = "cryptography" },
     { name = "duckdb" },
@@ -1604,9 +1605,6 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
-anthropic = [
-    { name = "anthropic" },
-]
 benchmark = [
     { name = "gymnasium" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -1663,7 +1661,7 @@ web = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.9" },
-    { name = "anthropic", marker = "extra == 'anthropic'", specifier = ">=0.39" },
+    { name = "anthropic", specifier = ">=0.39" },
     { name = "async-timeout", marker = "python_full_version < '3.11'", specifier = ">=5.0" },
     { name = "cryptography", specifier = ">=42.0" },
     { name = "cua-sandbox", marker = "python_full_version >= '3.11' and python_full_version < '3.14' and extra == 'leapspace'" },
@@ -1674,7 +1672,7 @@ requires-dist = [
     { name = "huggingface-hub", marker = "extra == 'huggingface'", specifier = ">=0.20.0" },
     { name = "huggingface-hub", marker = "extra == 'robot'", specifier = ">=0.20" },
     { name = "mcp", specifier = ">=1.26.0" },
-    { name = "modelscope-hub", marker = "extra == 'hub'", specifier = ">=0.4.5" },
+    { name = "modelscope-hub", marker = "extra == 'hub'", specifier = ">=0.7.0" },
     { name = "msgpack", specifier = ">=1.0.8" },
     { name = "numpy", marker = "extra == 'benchmark'", specifier = ">=1.24" },
     { name = "numpy", marker = "extra == 'leapcalib'", specifier = ">=1.24" },
@@ -1707,7 +1705,7 @@ requires-dist = [
     { name = "trafilatura", marker = "extra == 'web'", specifier = ">=2.2" },
     { name = "watchdog", specifier = ">=3.0" },
 ]
-provides-extras = ["dev", "hub", "huggingface", "anthropic", "web", "leapspace", "leapcalib", "vision", "robot", "benchmark"]
+provides-extras = ["dev", "hub", "huggingface", "web", "leapspace", "leapcalib", "vision", "robot", "benchmark"]
 
 [[package]]
 name = "lxml"
@@ -2035,7 +2033,7 @@ wheels = [
 
 [[package]]
 name = "modelscope-hub"
-version = "0.4.6"
+version = "0.7.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
@@ -2044,9 +2042,9 @@ dependencies = [
     { name = "tqdm" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/08/d9/ac46c39b957ff44b55c550c641ad5c625ffe3eb5c0b6f20a849b591e9d14/modelscope_hub-0.4.6.tar.gz", hash = "sha256:c54de09be2ccb27b9214f7c3ebe5751121f335f5016643f789589d0547e78c52", size = 298574, upload-time = "2026-10-09T08:08:21.468Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cd/8a/0fad2aaac24402c65d90642354f12ccd8ac6eda521c8e5c24602e6c75a20/modelscope_hub-0.7.3.tar.gz", hash = "sha256:49d42a6fa9073ebe51f789efa7f0e0d58e55d1ae1f63eb202411de2f9d471078", size = 441389, upload-time = "2026-12-04T03:19:40.694Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4d/74/8872ae511d8a336ca918a8d0234cfbccfff0e2304de672882b2768ff628f/modelscope_hub-0.4.6-py3-none-any.whl", hash = "sha256:361bcec229bfbed645a9291ec5b167d76cd94b795207dc2eceba628108f4023a", size = 237177, upload-time = "2026-10-09T08:08:19.861Z" },
+    { url = "https://files.pythonhosted.org/packages/f1/c2/588a4368241f1fbcd8ae3fc16f02b8602de22a76ca00953e651ff1250f95/modelscope_hub-0.7.3-py3-none-any.whl", hash = "sha256:00f806768829b6b95062d562d467fca811f6f322c48fac948999e52f6aaf33ea", size = 315366, upload-time = "2026-12-04T03:19:39.379Z" },
 ]
 
 [[package]]
