@@ -1,10 +1,32 @@
-# LeapFlow
+<div align="center">
 
-**Everything is a signal**
+# LeapFlow: Everything is a signal.
 
 LeapFlow is a signal-driven agent framework for coding, desktop workflows, and physical tasks. Virtual signals (IM, OS events, web) and physical signals (arms, cameras, instruments, IoT) enter one pipeline for observation, context, decision, and action. Demonstrations and execution evidence support reusable skills, knowledge, and governed capability improvements.
 
-[Quick Start](#quick-start) · [Architecture](#architecture) · [Learn & Evolve](#learn--evolve) · [Physical AI](#physical-ai) · [Reference](#reference) · [Documentation](https://wangxingjun778.github.io/leapflow-web/docs/)
+[![CI](https://github.com/modelscope/leapflow/actions/workflows/ci.yaml/badge.svg)](https://github.com/modelscope/leapflow/actions/workflows/ci.yaml)
+[![PyPI](https://img.shields.io/pypi/v/leapflow?style=flat-square)](https://pypi.org/project/leapflow/)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/downloads/)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey?style=flat-square)](https://github.com/modelscope/leapflow)
+[![DuckDB](https://img.shields.io/badge/DuckDB-OLAP-FFF000?style=flat-square&logo=duckdb&logoColor=black)](https://duckdb.org/)
+[![MCP](https://img.shields.io/badge/MCP-Python_SDK-8B5CF6?style=flat-square&logo=python&logoColor=white)](https://github.com/modelcontextprotocol/python-sdk)
+[![OpenAI](https://img.shields.io/badge/OpenAI-compatible-412991?style=flat-square&logo=openai&logoColor=white)](https://github.com/openai/openai-python)
+[![prompt_toolkit](https://img.shields.io/badge/TUI-prompt__toolkit-1E8E3E?style=flat-square)](https://github.com/prompt-toolkit/python-prompt-toolkit)
+[![Ed25519](https://img.shields.io/badge/Plugins-Ed25519_signed-4B5563?style=flat-square)](https://cryptography.io/)
+
+[**Quick Start**](#quick-start) · [**Architecture**](#architecture) · [**Key Features**](#features) · [**Learn & Evolve**](#learn--evolve) · [**Physical AI**](#physical-ai) · [**Reference**](#reference)
+
+</div>
+
+<div align="center">
+
+🛰️ **One Signal Space** &nbsp;•&nbsp; 🧩 **Plugin Protocols** &nbsp;•&nbsp; 🧠 **Adaptive-Depth OODA**<br>
+⚡ **Prefix-Cache Stability** &nbsp;•&nbsp; 🦾 **Physical AI and Hardware** &nbsp;•&nbsp; 🔁 **Learn & Evolve**
+
+</div>
+
+---
 
 ### News
 
@@ -21,13 +43,13 @@ LeapFlow is a signal-driven agent framework for coding, desktop workflows, and p
 - **v0.7.0** — LHP hardware fabric and fleet lifecycle, Piper driver, node-local skills, LeapCalib, shared vision, closed-loop execution, and Python 3.10 compatibility.
 - **v0.6.0** — Benchmark qualification suite (36 scenarios, 12 external integrations), governed hardware degradation coordinator, failure fingerprints, CUA window-target contract, adaptive context retention.
 - **v0.5.0** — LeapRobot: governed robot control, local/remote VLA inference, real-time servo, teleoperation + episode export; hc.v1 descriptors, robot-arm & ROS 2 transports.
-- **v0.4.0** — Engine decomposition (6 delegates, 5 sub-packages), BM25 progressive tool disclosure, PCD prefix-commitment, cache-hit telemetry, skill curator, scheduler productization.
+- **v0.4.0** — Progressive tool disclosure, prompt-prefix caching, cache-hit telemetry, skill curator, scheduler productization.
 - **v0.3.0** — Event-sourced self-evolution pipeline, `leap evolve` CLI, LeapBoard evolution & causal views.
 - **v0.2.0** — Teacher/student world-model self-evolution, Hardware Context Protocol (hc.v0), 8 generic hardware tools, LeapBoard hardware lens, device preview pipeline.
 - **v0.1.1** — DeepSeek Harness plugin compatibility, restricted Node.js bridge, component-aware verdicts.
-- **v0.1.0** — First-class plugin subsystem: adaptive evolution, marketplace (Ed25519 signing), sandbox isolation, Gateway adapter registry.
+- **v0.1.0** — First-class plugins: adaptive evolution, marketplace (Ed25519 signing), sandbox isolation, Gateway adapters.
 - **v0.0.9** — Real-time signal pipeline, TUI thinking display, cross-session history, long-task convergence hardening.
-- **v0.0.8** — Cross-platform Windows support (DaemonTransport), journey test layer with cassette-backed CI.
+- **v0.0.8** — Cross-platform Windows support, journey test layer with cassette-backed CI.
 - **v0.0.7** — 1M-class context windows, self-calibrating token estimator, concurrent-TUI session isolation.
 
 </details>
@@ -107,38 +129,27 @@ Grant the required macOS privacy permissions. Coding tools and hardware integrat
 
 [![Layered LeapFlow architecture from signal sources through context, OODA, hardware, and learning](assets/readme/leapflow-system-architecture.en.svg)](assets/readme/leapflow-system-architecture.en.svg)
 
-*Layered architecture, from the English architecture wiki's section 3.1. Solid connections show the per-turn observation/action path; dashed connections show deferred learning and feedback across turns. Open the image for full-size detail.*
+*Layered architecture, from signal sources through context, OODA, hardware, and learning. Solid connections show the per-turn observation/action path; dashed connections show deferred learning and feedback across turns. Open the image for full-size detail.*
 
-Signals pass through ingestion and normalization, bus/state, and the context pipeline before the **Observe → Orient → Decide → Act (OODA)** loop selects actions. Action results return as observations. Continuous observation does not require a model call for every sample.
+Signals pass through ingestion and normalization, shared state, and the context pipeline before the **Observe → Orient → Decide → Act (OODA)** loop selects actions. Action results return as observations. Continuous observation does not require a model call for every sample.
 
-| Responsibility | Implementation |
-|---|---|
-| Sources and normalization | `perception/`, `gateway/`, `platform/`, hardware drivers |
-| State and context | `memory/`, `storage/`, `engine/context/`, prompt assembly and caching |
-| Decision and recovery | `engine/`, tool dispatch, task planning, `engine/recovery/` |
-| Actions and hardware | `tools/`, `skills/`, `hardware/`, node-local skills and transports |
-| Learning and evolution | `learning/`, `world_model/`, `evolution/`, plugin lifecycle |
-| Presentation and operations | `cli/`, `daemon/`, `dashboard/`, `monitor/` |
-
-The OODA engine owns cognition and execution orchestration; the hardware plane owns governed device/node access. The figure is a responsibility map, not exact invocation order or a timing guarantee.
+Six responsibilities stay separated: signal sources and normalization, state and context, decision and recovery, actions and hardware, learning and evolution, presentation and operations. Cognition and execution orchestration run in one loop; device and node access stays in the governed hardware layer. The figure is a responsibility map, not exact invocation order or a timing guarantee.
 
 **Physical Recursive Self-Improvement (RSI)** connects execution, evidence-based learning, and governed capability updates. Skills, knowledge, and causal records make improvements reusable and inspectable; effectiveness and autonomy still require task- and device-specific validation.
 
 ### Everything is a Plugin
 
-Most extension points use `typing.Protocol` with runtime-checkable contracts. The LLM invocation base class remains an abstract base class (ABC). Plugin registration, publication, cleanup, trust, and hot reload compose capabilities without vendor-specific logic in the core.
+Most extension points follow one plugin contract, and every plugin is discovered, injected, and disposed by the same machinery.
 
-| Extension | Role |
+| Extension kind | Role |
 |---|---|
-| `ToolPlugin` / `GatewayAdapterPlugin` | Tools and IM integrations |
-| `LLMProviderPlugin` | Inference providers |
-| `SignalSource` / `ActiveSignalSource` | Passive and active observations |
-| `HardwareTransport` / `InferenceStrategy` | Device protocols and policy inference |
-| `CVProcessor` | Computer-vision processors |
+| Tools and IM integrations | Actions the agent can take, and platform bridges |
+| Inference providers | Model backends behind one chat interface |
+| Passive and active observations | Ambient signals and on-demand probes |
+| Device transports and inference strategies | Physical protocols and policy selection |
+| Vision processors | Image and video understanding |
 
-Each client owns its session and workspace binding. Multiple TUIs can share one daemon/profile while their session engines retain independent conversation and context state. High-rate hardware control stays in the device-owning node.
-
-Plugin authoring and lifecycle: [integration guide](https://wangxingjun778.github.io/leapflow-web/docs/extending/plugin-development/) · [governance contract](https://wangxingjun778.github.io/leapflow-web/docs/extending/plugin-lifecycle/).
+Each client owns its session and workspace binding. Multiple TUIs can share one daemon/profile while every session keeps its own conversation and context state. High-rate hardware control stays in the device-owning node.
 
 ## Features
 
@@ -162,7 +173,7 @@ Ask `leap "summarize this repo"` for orientation, then request a scoped change a
 
 [![Demonstration learning, execution feedback, and capability evolution with accumulated knowledge and causal records](assets/readme/leapflow-learn-evolve.en.svg)](assets/readme/leapflow-learn-evolve.en.svg)
 
-*Learning and evolution path overview, from English wiki section 8.2. Solid arrows show primary processing; dashed arrows show conditional requirements and cross-session feedback. Each path has its own trigger and lifecycle.*
+*Learning and evolution path overview. Solid arrows show primary processing; dashed arrows show conditional requirements and cross-session feedback. Each path has its own trigger and lifecycle.*
 
 | Path | Four stages | Output / continuation |
 |---|---|---|
@@ -224,7 +235,7 @@ The daemon seals new evidence for the named session and queues durable teacher w
 
 Task progress distinguishes committed stages from verified outcomes. Completed tool calls or motion do not prove whole-task success; fresh measurements or appropriate independent observations must support required conditions.
 
-More: [Learn & Evolve reference](#learn--evolve-reference) · [world-model and evolution design](https://wangxingjun778.github.io/leapflow-web/docs/architecture/harness-evolution/).
+More: [Learn & Evolve reference](#learn--evolve-reference).
 
 ### Physical AI
 
@@ -232,23 +243,23 @@ More: [Learn & Evolve reference](#learn--evolve-reference) · [world-model and e
 
 [![YAML device descriptions, HCP operations, and an LHP network of local and compute nodes](assets/readme/leapflow-hardware-stack.en.svg)](assets/readme/leapflow-hardware-stack.en.svg)
 
-*Device descriptions and multi-node networking, from the English wiki's Hardware Protocols and Device Access section. Each node owns a device group; local deployment is the single-node case.*
+*Device descriptions and multi-node networking. Each node owns a device group; local deployment is the single-node case.*
 
-**Hardware access components (wiki Table 7a)**
+**Hardware access components**
 
 | Component | Role | Scope |
 |---|---|---|
 | HCP — Hardware Context Protocol | Uniform device descriptions and read, write, probe, and halt operations | Description and operation formats are independent of node location. |
 | LHP — LeapFlow Hardware Protocol | Host–node connections, device discovery, request routing, and state aggregation | Local deployment is the single-node case; other devices execute on their owning nodes. |
-| Device adapter | Connections to robotics protocols, external services, and vendor drivers | Loads in the device-owning process and handles actual communication. |
+| Device adapter | Connections to robotics protocols, external services, and vendor drivers | Runs on the owning node and handles actual communication. |
 
-A **node** is the runtime owning a device group; the **fabric** is the LHP device network. YAML describes identity, channels, safety ranges, and connection settings. Admission exposes uniform operations through an installed adapter; a new protocol or vendor SDK still needs its integration and device validation.
+A **node** is the runtime owning a device group; the **fabric** is the LHP device network. YAML describes identity, channels, safety ranges, and connection settings. A declared device is validated before use; the operations look uniform everywhere, while a new protocol or vendor SDK still needs its own integration and device validation.
 
 #### Multi-node Networking and Device Operation Flow
 
 [![Checked task requests become HCP operations, route through LHP to device owners, and return observations and results](assets/readme/leapflow-hardware-access.en.svg)](assets/readme/leapflow-hardware-access.en.svg)
 
-*Device operation flow, from English wiki section 6.3. Local and remote devices use the same operation model; results return along the request path.*
+*Device operation flow. Local and remote devices use the same operation model; results return along the request path.*
 
 Task request → applicable state/safety/approval checks → HCP operation → LHP routing by device identity → owner-node checks → adapter/device → uniform observations and results. Nodes may own heterogeneous arms, cameras, sensors, and instruments. High-rate sampling and servo control stay near devices; task-relevant derived observations feed later decisions.
 
@@ -273,7 +284,7 @@ Example TUI request: “Plan the selected motion skill for my workcell. Show its
 
 Bundled integrations include Piper/Feetech arms, RealSense cameras, ROS 2 transports, model services, and node skills for calibration, perception, grasp proposals, motion sequences, and policies. Driver SDKs and optional dependencies install on their owning nodes.
 
-Model inference alone never actuates a device. Policy use stays behind `hw_skill_*` / `policy.run`; native serving and physical qualification are separate requirements. Episode recording/export supports a separate offline training workflow.
+Model inference alone never actuates a device. Policy use stays behind node-local skills with plan-digest approval; native serving and physical qualification are separate requirements. Episode recording/export supports a separate offline training workflow.
 
 </details>
 
@@ -308,8 +319,6 @@ leap hw stop --node-id edge01
 
 **Stopping the service is not power-off, parking, or verified physical safety.** The arm may remain energized; posture, torque, and object retention after disconnect are unverified. Node monitoring/deadman and remote intervention through that node become unavailable. Keep hardware attended and follow its physical safety procedures.
 
-Full setup, stop outcomes, timeout behavior, and restart instructions: [node operations](https://wangxingjun778.github.io/leapflow-web/docs/hardware/peripheral-reference/#11-hostnode-setup-and-node-operations).
-
 </details>
 
 <details>
@@ -324,7 +333,7 @@ leap hw verify my_sensor --as operator
 
 Unverified or halt-less actuators remain read-only. Permits are Ed25519-signed, nonce/TTL-bound, and checked on the node; trust is earned through observed success. Local halt remains available without approval, including during network loss.
 
-Follow the [LeapCalib quickstart](src/leapcalib/README.md) for arm/camera calibration and the [device readiness guide](https://wangxingjun778.github.io/leapflow-web/docs/hardware/readiness-reference/). Calibration does not certify every grasp or policy; the selected operation owns its required evidence.
+Follow the [LeapCalib quickstart](src/leapcalib/README.md) for arm/camera calibration. Calibration does not certify every grasp or policy; the selected operation owns its required evidence.
 
 </details>
 
@@ -337,7 +346,7 @@ Follow the [LeapCalib quickstart](src/leapcalib/README.md) for arm/camera calibr
 /board templates add ./custom.yaml
 ```
 
-Real-time, server-driven dashboards for session analysis, hardware, and evolution. YAML templates add views without board code. [Peripheral discovery, previews, and settings](https://wangxingjun778.github.io/leapflow-web/docs/hardware/peripheral-reference/) use the same runtime consent and write paths.
+Real-time, server-driven dashboards for session analysis, hardware, and evolution. YAML templates add views without board code. Peripheral discovery, previews, and settings use the same runtime consent and write paths.
 
 ### Gateway
 
@@ -345,7 +354,7 @@ Real-time, server-driven dashboards for session analysis, hardware, and evolutio
 connect to Telegram
 ```
 
-IM integrations (Feishu, DingTalk, Telegram, Slack) extend the signal boundary. Inbound events are normalized, classified, filtered, and routed to isolated chat sessions; setup is conversational. A custom platform supplies a manifest and adapter rather than changing gateway core.
+IM integrations (Feishu, DingTalk, Telegram, Slack) extend the signal boundary. Inbound events are normalized, classified, filtered, and routed to isolated chat sessions; setup is conversational. A custom platform is added through a manifest and adapter, leaving routing, isolation, approval, and audit behavior unchanged.
 
 ### Optional Read-only Model Specialists
 
@@ -353,7 +362,7 @@ Connect a supported decision, perception, or evaluation model without replacing 
 
 > Connect a read-only decision specialist named chooser at http://127.0.0.1:8080/v1 using the OpenAI provider and model YOUR_SERVED_MODEL. It processes data locally. Keep my chat model unchanged; show the proposal and ask before saving.
 
-The discoverable `config_model_service` tool manages declarations even with an empty catalog. `model_describe` reads cached availability/schema; `model_query` returns read-only results or advisory recommendations. Generated calls never execute and scores are not automatically calibrated.
+Declarations can be created through the agent itself, even while the catalog is empty. Cached availability and schema are readable, and queries return read-only results or advisory recommendations. Generated calls never execute and scores are not automatically calibrated.
 
 ```bash
 leap config llm services show chooser
@@ -362,8 +371,6 @@ leap config llm services permissions chooser
 ```
 
 These checks do not contact an endpoint without an explicit bounded fixture. Evidence uses caller-owned session IDs and separate retention/disclosure consent; localhost does not prove local processing. Native vision-language-action (VLA) or world-action-model (WAM) serving/decoding, deployment qualification, and physical-policy authorization remain separate.
-
-Declarations and bounded fixtures: [model-service integration](https://wangxingjun778.github.io/leapflow-web/docs/extending/plugin-development/#structured-model-services). Toggles, revocation, locality, and evidence retention: [specialist lifecycle](https://wangxingjun778.github.io/leapflow-web/docs/extending/plugin-lifecycle/#specialist-service-lifecycle).
 
 ## Reference
 
@@ -437,7 +444,7 @@ Use each command's `--help` for full options. `/config` mirrors shell configurat
 
 Risk classification and scoped grants determine approval; dangerous shell commands and hardware mutations are governed, while prohibited destructive commands remain blocked. Sensitive reads retain privacy consent. Plugin mutations use the same approval machinery, sandbox/trust, and reversible lifecycle.
 
-All execution failures enter the typed recovery path. Unknown, partial, or committed side effects prevent blind replay: inspect current state and follow the reported next step. Optional hardware observation advisories are not universal blocking gates. Cancellation and halt are distinct from verified task completion.
+All execution failures enter one recovery decision path. Unknown, partial, or committed side effects prevent blind replay: inspect current state and follow the reported next step. Optional hardware observation advisories are not universal blocking gates. Cancellation and halt are distinct from verified task completion.
 
 ### Optional Dependencies and Preview Features
 
@@ -452,7 +459,7 @@ All execution failures enter the typed recovery path. Unknown, partial, or commi
 
 LeapBoard ships in the base install. Vendor SDKs and ROS 2 are separate node-local prerequisites; `rclpy` comes from the ROS distribution, not a pip extra.
 
-Adaptive-depth execution adjusts disclosure and reasoning to task evidence while preserving prompt-prefix cache stability. See the [OODA design](https://wangxingjun778.github.io/leapflow-web/docs/architecture/adaptive-depth/). Workflow Copilot remains a preview: predictions are computed internally; the display overlay is pending.
+Adaptive-depth execution adjusts disclosure and reasoning to task evidence while reusing the cached prompt prefix across turns. Workflow Copilot remains a preview: predictions are computed internally; the display overlay is pending.
 
 ## Development
 
@@ -462,7 +469,7 @@ make test                     # lint + offline units/components + real daemon jo
 ```
 
 <details>
-<summary>Focused checks and package map</summary>
+<summary>Focused checks</summary>
 
 ```bash
 make lint
@@ -473,13 +480,6 @@ make test-live                 # real provider; requires credentials
 leap-bench --help              # optional qualification integrations need their dependencies
 ```
 
-| Package | Responsibility |
-|---|---|
-| `src/leapflow/` | Agent runtime, CLI/TUI, daemon, plugins, signals, hardware, learning, gateway, dashboard |
-| `src/leapcalib/` | Calibration contracts and numerical methods; `leap-calib` |
-| `src/benchmarks/` | Qualification suite; `leap-bench` |
-| `src/leapspace/` | Optional AppSpace environment and evaluation |
-
 </details>
 
 ## Troubleshooting
@@ -489,10 +489,10 @@ leap-bench --help              # optional qualification integrations need their 
 | `cua-driver not found` / backend connection failure | Install the native driver and run `leap host doctor` |
 | Missing LLM credentials | `leap config llm key` or `/config llm set`; confirm the configured endpoint/model |
 | Accessibility denied | Grant macOS permissions in System Settings → Privacy & Security |
-| Device read-only / `writable: 0` | Inspect admission and `leap hw verify`; follow the device's reported readiness gaps |
+| Device read-only / `writable: 0` | Run `leap hw validate` and `leap hw verify`; follow the device's reported readiness gaps |
 | `permit_required` | Generate the host issuer key and configure its public key on the node; see [LeapCalib](src/leapcalib/README.md) |
 | Media learning cannot decode / lacks visual evidence | Check the reported source/decoder and primary multimodal-model requirements; supplement evidence without executing the task |
-| Node stop timed out | Inspect the structured outcome and [node operations guide](https://wangxingjun778.github.io/leapflow-web/docs/hardware/peripheral-reference/#11-hostnode-setup-and-node-operations); physical state remains unverified |
+| Node stop timed out | Inspect the structured outcome; physical state remains unverified |
 
 ## License
 
@@ -500,8 +500,13 @@ Apache 2.0 — see [LICENSE](LICENSE).
 
 <div align="center">
 
-**[ModelScope](https://github.com/modelscope)** · [Star](https://github.com/modelscope/leapflow/stargazers) · [Issues](https://github.com/modelscope/leapflow/issues) · [Discussions](https://github.com/modelscope/leapflow/discussions)
+**[ModelScope](https://github.com/modelscope)** · [⭐ Star us](https://github.com/modelscope/leapflow/stargazers) · [🐛 Report a bug](https://github.com/modelscope/leapflow/issues) · [💬 Discussions](https://github.com/modelscope/leapflow/discussions)
 
-*LeapFlow — Learning and Evolving from Actual Practice.*
+*✨ LeapFlow: Learning and evolving from actual practice.*
 
 </div>
+
+<p align="center">
+  <em> ❤️ Thanks for Visiting ✨ LeapFlow !</em><br><br>
+  <img src="https://visitor-badge.laobi.icu/badge?page_id=modelscope.leapflow&style=for-the-badge&color=00d4ff" alt="Views">
+</p>

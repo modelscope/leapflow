@@ -245,5 +245,3 @@ Raw captures expire in the private node cache; indices/assessments persist in
 steps 3–5, and never copy a shadow candidate into active records.
 
 </details>
-
-Declaration and refusal semantics: [operator guide](https://wangxingjun778.github.io/leapflow-web/docs/hardware/readiness-reference/#8-calibration-quickstart-operator).
