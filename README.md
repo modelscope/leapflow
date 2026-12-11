@@ -2,6 +2,8 @@
 
 # LeapFlow: Everything is a signal.
 
+**English** · [简体中文](README_zh.md)
+
 [![CI](https://github.com/modelscope/leapflow/actions/workflows/ci.yaml/badge.svg)](https://github.com/modelscope/leapflow/actions/workflows/ci.yaml)
 [![PyPI](https://img.shields.io/pypi/v/leapflow?style=flat-square)](https://pypi.org/project/leapflow/)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/downloads/)
