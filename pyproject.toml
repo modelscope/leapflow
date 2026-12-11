@@ -64,7 +64,7 @@ dev = [
     "pytest-xdist>=3.5",
     "pytest-cov>=5.0",
 ]
-hub = ["modelscope-hub>=0.4.5"]
+hub = ["modelscope-hub>=0.7.0"]
 huggingface = ["huggingface-hub>=0.20.0"]
 # Better main-content extraction for web_fetch. Optional because the stdlib
 # extractor always ships: this upgrades quality, it does not enable the feature.
