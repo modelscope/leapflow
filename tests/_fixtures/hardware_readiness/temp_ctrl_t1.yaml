@@ -1,0 +1,79 @@
+hc_version: hc.v0
+device_id: temp_ctrl_t1
+display_name: Peltier temperature controller T1
+vendor: ExampleThermal
+model: PTC-200
+location: bench-1
+halt_supported: true
+notes: >-
+  Peltier-based temperature controller with first-order thermal response. The
+  heatsink sensor has 0.5 °C absolute precision (tolerance), and the PID loop
+  settles exponentially with τ ≈ 2 s to the setpoint. Declaration via the
+  external my_cell_drivers.ptc200 driver.
+
+transport:
+  kind: python
+  config:
+    module: my_cell_drivers.ptc200
+    factory: build_transport
+    options: {endpoint: "localhost:9710", bus: i2c, device_address: 0x48}
+
+provenance:
+  source: declared
+  verified_by: "operator@lab (PID tuned, tolerance verified 2026-08-28)"
+
+channels:
+  # Readiness channel: PID loop reports stable
+  - channel_id: pid_stable
+    direction: read
+    quantity: controller_state
+    effect: read
+    description: True once the PID loop has achieved stable regulation.
+
+  # Temperature setpoint: first-order settling, tolerance-normalised
+  - channel_id: setpoint
+    direction: readwrite
+    quantity: temperature
+    unit: degC
+    effect: configure
+    verify_after_write: true
+    envelope:
+      declared: true
+      min_value: 4.0
+      max_value: 85.0
+      max_rate: 5.0
+      quantization: 0.1
+      tolerance: 0.5
+      settling_model: first_order
+      settling_tau_s: 2.0
+      settling_time_s: 3.0
+      reversible: true
+      requires_interlocks:
+        - pid_ready
+    description: >-
+      Temperature setpoint in °C. tolerance=0.5 means normalized_delta divides
+      by 0.5 (not by span 81); settling uses 5τ = 10 s (> settling_time_s 3 s,
+      so effective = 10 s). PID must be stable before commanding.
+
+  # Heatsink readback: read-only sensor with tolerance for observation scoring
+  - channel_id: heatsink_temp
+    direction: read
+    quantity: temperature
+    unit: degC
+    effect: read
+    envelope:
+      declared: true
+      min_value: -10.0
+      max_value: 100.0
+      tolerance: 0.5
+    description: >-
+      Heatsink temperature readback. tolerance=0.5 is used for
+      observation scoring: a 0.3 °C deviation scores 0.3/0.5 = 0.6
+      instead of 0.3/110 ≈ 0.003.
+
+interlocks:
+  - interlock_id: pid_ready
+    channel_id: pid_stable
+    operator: eq
+    value: true
+    description: PID controller must be stable before setpoint changes.

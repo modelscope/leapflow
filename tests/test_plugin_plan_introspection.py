@@ -1,22 +1,12 @@
 # Copyright (c) Alibaba, Inc. and its affiliates.
-"""Tests for plugin adaptive plan introspection surfaces."""
+"""Plugin command presentation; plan RPC and persistence live in journey R7."""
 
 from __future__ import annotations
 
-import pytest
-
 from leapflow.cli.commands.slash_handlers import (
-    build_plugin_payload,
     plugin_generate_start_payload,
     render_command_payload,
 )
-from leapflow.plugins.registry import ToolPluginRegistry
-from leapflow.plugins.tool_plugins.self_management import SelfManagementPlugin
-from leapflow.storage.capability_plan_store import JsonCapabilityPlanStore
-
-
-class _Ctx:
-    pass
 
 
 class _Console:
@@ -39,60 +29,7 @@ class _Console:
         self.warnings.append(value)
 
 
-def _seed_store(tmp_path):
-    store = JsonCapabilityPlanStore(tmp_path / "capability_plans.json")
-    store.add_record(
-        environment={"fingerprint_id": "env-a"},
-        requirements=[{"capability": "json.pretty"}],
-        resolutions=[
-            {"selected": {"candidate": {"plugin_id": "json", "tool_name": "json_pretty"}}}
-        ],
-        plan={
-            "plan_id": "plan-json",
-            "executable": True,
-            "steps": [{"tool_name": "json_pretty", "plugin_id": "json"}],
-        },
-        source="unit",
-        record_id="record-json",
-    )
-    return store
-
-
-@pytest.mark.asyncio
-async def test_self_management_plugin_plan_lists_records(tmp_path) -> None:
-    plugin = SelfManagementPlugin()
-    plugin.bind_runtime(capability_plan_store=_seed_store(tmp_path))
-
-    result = await plugin._plugin_plan_handler(limit=3)
-
-    assert result["ok"] is True
-    assert result["count"] == 1
-    assert result["records"][0]["record_id"] == "record-json"
-
-
-@pytest.mark.asyncio
-async def test_plugin_plan_slash_payload_delegates_to_self_management(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import leapflow.plugins as plugins_module
-
-    plugin = SelfManagementPlugin()
-    plugin.bind_runtime(capability_plan_store=_seed_store(tmp_path))
-    reg = ToolPluginRegistry()
-    reg.register(plugin)
-    reg.assemble()
-    monkeypatch.setattr(plugins_module, "_registry", reg)
-
-    payload = await build_plugin_payload(_Ctx(), "plan --latest")
-
-    assert payload["ok"] is True
-    assert payload["view"] == "plugin_plan"
-    assert payload["latest"]["record_id"] == "record-json"
-    assert payload["records"][0]["plan"]["plan_id"] == "plan-json"
-
-
-def test_render_command_payload_dispatches_plugin_views() -> None:
+def test_plugin_command_renders_registry_and_failed_generation() -> None:
     console = _Console()
     payload = {
         "ok": True,
@@ -113,6 +50,17 @@ def test_render_command_payload_dispatches_plugin_views() -> None:
 
     assert console.printed, "plugin_list should render a Rich table in daemon command path"
     assert console.systems == ["1 plugins registered"]
+    failed = {
+        "ok": False,
+        "view": "plugin_generate",
+        "error": "Generation failed: bad schema",
+        "steps": [{"name": "generate_attempt_1", "status": "failed", "detail": "bad schema"}],
+        "duration_s": 12.5,
+    }
+    rendered = len(console.printed)
+    render_command_payload(console, failed)
+    assert len(console.printed) > rendered, "Failed generation must still render stage details"
+    assert console.warnings == ["Generation failed: bad schema"]
 
 
 def test_plugin_generate_start_payload_explains_long_running_steps() -> None:
@@ -122,19 +70,3 @@ def test_plugin_generate_start_payload_explains_long_running_steps() -> None:
     assert payload["plugin_id"] == "new_sandbox_windows"
     assert payload["mode"] == "install"
     assert len(payload["steps"]) >= 4
-
-
-def test_render_command_payload_shows_generate_stage_table_on_failure() -> None:
-    console = _Console()
-    payload = {
-        "ok": False,
-        "view": "plugin_generate",
-        "error": "Generation failed: bad schema",
-        "steps": [{"name": "generate_attempt_1", "status": "failed", "detail": "bad schema"}],
-        "duration_s": 12.5,
-    }
-
-    render_command_payload(console, payload)
-
-    assert console.printed, "failed plugin_generate should still render stage details"
-    assert console.warnings == ["Generation failed: bad schema"]

@@ -860,24 +860,16 @@ def test_every_shipped_example_survives_admission() -> None:
 def test_every_documented_declaration_survives_admission(tmp_path) -> None:
     """Documentation is onboarding too, and it rots the same way examples do.
 
-    The three declarations in `docs/plugins/hardware_init_calibration.md` named
-    transport kinds that do not exist (`cli`, `leapflow_host`), so an operator who
-    copied one was refused by V4 and told nothing about a typo in the docs. Every
-    fenced `yaml` block carrying a `device_id` is a promise that the file works.
+    The three readiness declarations once named nonexistent transport kinds
+    (`cli`, `leapflow_host`), so copied examples were refused by V4. Their exact
+    YAML is retained as fixtures after documentation moved to leapflow-web, keeping
+    admission coverage independent of a separate website checkout.
     """
-    import re
     from pathlib import Path
 
-    doc = (
-        Path(__file__).resolve().parents[1]
-        / "docs"
-        / "plugins"
-        / "hardware_init_calibration.md"
-    ).read_text(encoding="utf-8")
-    declarations = [
-        block for block in re.findall(r"```yaml\n(.*?)```", doc, re.S) if "device_id:" in block
-    ]
-    assert declarations, "the doc's device declarations moved or lost their fences"
+    fixtures = Path(__file__).resolve().parent / "_fixtures" / "hardware_readiness"
+    declarations = [path.read_text(encoding="utf-8") for path in sorted(fixtures.glob("*.yaml"))]
+    assert len(declarations) == 3, "all three documented readiness declarations must be retained"
     for index, block in enumerate(declarations):
         (tmp_path / f"doc_{index}.yaml").write_text(block, encoding="utf-8")
 

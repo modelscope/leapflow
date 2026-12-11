@@ -32,6 +32,7 @@ def test_shortcut_commands_are_not_registered() -> None:
 
 @pytest.mark.asyncio
 async def test_config_slash_updates_model_and_hot_reloads(tmp_path) -> None:
+    from leapflow.config import DEFAULT_LLM_CONTEXT_LENGTH
     from leapflow.cli.context import Context
     from leapflow.cli.commands.slash_handlers import command_execute, render_config_payload
 
@@ -80,6 +81,12 @@ async def test_config_slash_updates_model_and_hot_reloads(tmp_path) -> None:
         assert daemon_detail["field"]["value"] == "3"
         assert daemon_detail["field"]["hot_reload"] == "restart-required"
         assert "restart" in daemon_detail["field"]["description"].lower()
+
+        budget = await command_execute(ctx, "config", "show llm.context_length")
+        assert budget["ok"] and budget["field"]["key"] == "llm.context_length"
+        assert budget["field"]["type"] == "int" and budget["field"]["description"]
+        assert int(budget["field"]["value"]) == ctx.settings.llm_context_length
+        assert ctx.settings.llm_context_length == DEFAULT_LLM_CONTEXT_LENGTH
 
         daemon_mutation = await command_execute(ctx, "config", "set daemon.max_concurrent_turns 4")
         assert daemon_mutation["ok"] is True
@@ -391,16 +398,6 @@ def test_profile_name_rejects_path_traversal(monkeypatch, tmp_path) -> None:
         _build_settings_from_env()
 
     assert not (tmp_path.parent / "escape").exists()
-
-
-def test_context_length_is_exposed_in_config_reference() -> None:
-    from leapflow.config import DEFAULT_LLM_CONTEXT_LENGTH
-
-    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
-
-    assert "llm.context_length" in readme
-    assert str(DEFAULT_LLM_CONTEXT_LENGTH) in readme
-    assert "Runtime context budget" in readme
 
 
 def test_build_visual_components_degrades_without_credentials(

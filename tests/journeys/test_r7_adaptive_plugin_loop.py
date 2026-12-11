@@ -17,7 +17,7 @@ import pytest
 
 from tests._harness.cassette_proxy import ScriptedTurn, answer, scripted, tool_call
 from tests._harness.journey import JourneyFactory
-from tests._harness.leapd import await_for
+from tests._harness.leapd import await_for, start_leapd
 from tests._harness.media_replay import bind_media_response
 
 SUBJECT_PATHS = (
@@ -149,11 +149,23 @@ async def test_r7_adaptive_plugin_closed_loop(journeys: JourneyFactory) -> None:
         ),
         tool_call("plugin_generate", proposal_id="CURRENT_PROPOSAL"),
         tool_call("plugin_install", proposal_id="CURRENT_PROPOSAL", version_label="r7"),
-        ScriptedTurn(tool_calls=({"name": "skill_activate", "arguments": {
-            "name": "r7-workflow", "instruction": "Format the original sample JSON."}},)),
-        ScriptedTurn(tool_calls=tuple(
-            {"name": "tool_describe", "arguments": {"tool_name": name}}
-            for name in (TOOL_NAME, "plugin_propose"))),
+        ScriptedTurn(
+            tool_calls=(
+                {
+                    "name": "skill_activate",
+                    "arguments": {
+                        "name": "r7-workflow",
+                        "instruction": "Format the original sample JSON.",
+                    },
+                },
+            )
+        ),
+        ScriptedTurn(
+            tool_calls=tuple(
+                {"name": "tool_describe", "arguments": {"tool_name": name}}
+                for name in (TOOL_NAME, "plugin_propose")
+            )
+        ),
         ScriptedTurn(
             tool_calls=(
                 {"name": TOOL_NAME, "arguments": {"text": '{"b":2,"a":1}'}},
@@ -180,7 +192,9 @@ async def test_r7_adaptive_plugin_closed_loop(journeys: JourneyFactory) -> None:
     with journey.phase("baseline: plugin is absent"):
         assert PLUGIN_ID not in await _plugin_ids(client)
 
-    with journey.phase("one operation: acquire, approve, reactivate and use the missing dependency"):
+    with journey.phase(
+        "one operation: acquire, approve, reactivate and use the missing dependency"
+    ):
         events = await _drive_with_auto_approval(
             client,
             '/r7-workflow Format {"b":2,"a":1}; resolve its declared dependency and continue this task.',
@@ -199,13 +213,19 @@ async def test_r7_adaptive_plugin_closed_loop(journeys: JourneyFactory) -> None:
         proposal = detail["execution"]["result"]
         assert proposal["ok"] and proposal["resolution"]["unmet"], proposal
         assert proposal["lifecycle_proposal_id"] and proposal["proposal"]["plugin_id"] == PLUGIN_ID
-        generated = next(event for event in events
-            if event.type == "tool_complete" and event.content == "plugin_generate")
+        generated = next(
+            event
+            for event in events
+            if event.type == "tool_complete" and event.content == "plugin_generate"
+        )
         assert generated.metadata.get("ok") is True, generated.metadata
         detail = await client.session_execution_detail(
             SESSION, generated.metadata["idempotency_key"], workspace_root=str(workspace)
         )
-        assert detail["execution"]["result"]["lifecycle_proposal_id"] == proposal["lifecycle_proposal_id"]
+        assert (
+            detail["execution"]["result"]["lifecycle_proposal_id"]
+            == proposal["lifecycle_proposal_id"]
+        )
         installed = next(
             event
             for event in events
@@ -221,11 +241,18 @@ async def test_r7_adaptive_plugin_closed_loop(journeys: JourneyFactory) -> None:
             lambda: _plugin_ids(client), timeout_s=10.0, what="installed plugin visible in registry"
         )
 
-        reactivated = next(event for event in events
-            if event.type == "tool_complete" and event.content == "skill_activate")
+        reactivated = next(
+            event
+            for event in events
+            if event.type == "tool_complete" and event.content == "skill_activate"
+        )
         assert reactivated.metadata.get("ok") is True, reactivated.metadata
         completed_tools = [event.content for event in events if event.type == "tool_complete"]
-        assert completed_tools.index("plugin_install") < completed_tools.index("skill_activate") < completed_tools.index(TOOL_NAME)
+        assert (
+            completed_tools.index("plugin_install")
+            < completed_tools.index("skill_activate")
+            < completed_tools.index(TOOL_NAME)
+        )
         assert any(
             event.type == "tool_complete"
             and event.content == TOOL_NAME
@@ -246,18 +273,71 @@ async def test_r7_adaptive_plugin_closed_loop(journeys: JourneyFactory) -> None:
         noop = detail["execution"]["result"]
         assert noop["ok"] and noop["action"] == "no_op" and noop["next_actions"] == [], noop
         assert sum(event.type == "approval_request" for event in events) == 1, events
-        assert sum(event.type == "tool_complete" and event.content == "plugin_generate" for event in events) == 1
-        assert sum(event.type == "tool_complete" and event.content == "plugin_install" for event in events) == 1
+        assert (
+            sum(
+                event.type == "tool_complete" and event.content == "plugin_generate"
+                for event in events
+            )
+            == 1
+        )
+        assert (
+            sum(
+                event.type == "tool_complete" and event.content == "plugin_install"
+                for event in events
+            )
+            == 1
+        )
+
+    with journey.phase("introspection: real decisions reach the command RPC"):
+        history = await client.command_execute("plugin plan", "--limit 50", session_id=SESSION)
+        latest = await client.command_execute("plugin plan", "--latest", session_id=SESSION)
+        assert history.get("ok") and history["view"] == "plugin_plan", history
+        assert latest.get("ok") and latest["latest"] == history["records"][0], latest
+        assert latest["records"] == [latest["latest"]]
+        resolutions = [
+            resolution
+            for record in history["records"]
+            for resolution in record.get("resolutions", [])
+        ]
+        assert any(
+            resolution["requirement"]["capability"] == TOOL_NAME and resolution["unmet"]
+            for resolution in resolutions
+        ), resolutions
+        assert any(
+            (resolution.get("selected") or {}).get("candidate", {}).get("tool_name") == TOOL_NAME
+            and not resolution["unmet"]
+            for resolution in resolutions
+        ), resolutions
+
+    with journey.phase(
+        "restart: installation and decision history persist without another acquisition"
+    ):
+        journey.daemon.stop()
+        restarted = start_leapd(
+            root=journey.daemon.data_dir.parent,
+            llm_base_url=journey.proxy.base_url,
+            llm_model=journey.daemon.env["LEAPFLOW_LLM_MODEL"],
+            profile=journey.daemon.profile,
+            extra_env={"LEAPFLOW_HARDWARE_ENABLED": "0"},
+        )
+        journey.daemon.process = restarted.process
+        fresh = restarted.client()
+        restored = await fresh.command_execute("plugin plan", "--limit 50", session_id=SESSION)
+        assert restored.get("ok"), restored
+        # Background trajectory evaluation may use the same provider during shutdown.
+        # Unchanged durable decisions, not total inference count, rule out reacquisition.
+        assert restored["records"] == history["records"], restored
+        assert PLUGIN_ID in await _plugin_ids(fresh)
 
     with journey.phase("disable: registry strategy removes the plugin from selection"):
-        disabled = await client.command_execute(
+        disabled = await fresh.command_execute(
             "plugin disable",
             PLUGIN_ID,
             session_id=SESSION,
-            on_stream_event=lambda event: _approve_event(client, event),
+            on_stream_event=lambda event: _approve_event(fresh, event),
         )
         assert disabled.get("ok") is True, f"disable failed: {disabled}"
-        assert PLUGIN_ID not in await _plugin_ids(client)
+        assert PLUGIN_ID not in await _plugin_ids(fresh)
 
     journey.finish()
 

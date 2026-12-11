@@ -334,9 +334,11 @@ class TestBuildNativeToolAssistantMessage:
         msg = _build_native_tool_assistant_message([call])
         assert msg["role"] == "assistant"
         assert msg["content"] == ""
+        assert "reasoning_content" not in msg
         assert len(msg["tool_calls"]) == 1
         tc = msg["tool_calls"][0]
         assert tc["id"] == "tc-1"
+        assert tc["type"] == "function"
         assert tc["function"]["name"] == "shell"
         assert json.loads(tc["function"]["arguments"]) == {"command": "ls"}
 

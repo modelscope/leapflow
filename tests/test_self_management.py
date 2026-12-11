@@ -1605,6 +1605,8 @@ class TestPluginInstallPath:
             )
             assert install["ok"], install
             assert install["version"] == "v0"
+            assert version_store.active(plugin_id)["version"] == "v0"
+            assert version_store.source_for(plugin_id, "v0").read_text(encoding="utf-8") == source("v0")
             assert (await get_registry().tool_handlers[tool_name](message="x"))["version"] == "v0"
 
             (install_dir / f"{plugin_id}.py").write_text(source("v1"), encoding="utf-8")
@@ -1622,6 +1624,8 @@ class TestPluginInstallPath:
             rollback = await self_mgmt_plugin._plugin_rollback_handler(plugin_id=plugin_id, version="v0")
             assert rollback["ok"], rollback
             assert rollback["version"] == "v0"
+            assert (install_dir / f"{plugin_id}.py").read_text(encoding="utf-8") == source("v0")
+            assert version_store.active(plugin_id)["metadata"]["rollback"] is True
             assert (await get_registry().tool_handlers[tool_name](message="x"))["version"] == "v0"
             assert outbox.events[-1][0].event_type == "plugin.rolled_back"
             assert outbox.events[-1][1] is True
