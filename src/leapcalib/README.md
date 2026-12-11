@@ -246,4 +246,4 @@ steps 3–5, and never copy a shadow candidate into active records.
 
 </details>
 
-Declaration and refusal semantics: [operator guide](../../docs/plugins/hardware_init_calibration.md#8-calibration-quickstart-operator).
+Declaration and refusal semantics: [operator guide](https://wangxingjun778.github.io/leapflow-web/docs/hardware/readiness-reference/#8-calibration-quickstart-operator).

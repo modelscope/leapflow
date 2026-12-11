@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import FrozenInstanceError, dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Sequence
 
 import pytest
 
+from leapflow.analysis.environment_probe import EnvironmentProbe
 from leapflow.domain.adaptation_verdict import AdaptationVerdict
 from leapflow.domain.capability_requirement import CapabilityRequirement
 from leapflow.domain.environment_fingerprint import EnvironmentFingerprint
@@ -91,6 +93,61 @@ class _Plugin:
 
     def bind_runtime(self, **deps: Any) -> None:
         return None
+
+
+def test_declared_environment_is_stable_and_changes_resolution(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    (tmp_path / "src").mkdir()
+    manifest = PlatformManifest(
+        PlatformID.DARWIN_15, "15.0", frozenset({Capability.FILE_OPS, Capability.SHELL_EXEC})
+    )
+    environment = EnvironmentProbe(("pyproject.toml", "package.json", "src")).probe(
+        platform_manifest=manifest,
+        workspace_root=tmp_path,
+    )
+    reordered = EnvironmentFingerprint.from_platform_manifest(
+        manifest,
+        workspace_root=str(tmp_path),
+        workspace_markers=("src", "pyproject.toml"),
+        metadata=dict(environment.metadata),
+    )
+    assert environment.fingerprint_id == reordered.fingerprint_id
+    assert environment.workspace_markers == ("pyproject.toml", "src")
+    assert environment.supports_capability(Capability.SHELL_EXEC)
+    assert environment.supports_all(["file.ops", "shell.exec"])
+    with pytest.raises(FrozenInstanceError):
+        environment.platform_id = "mutated"  # type: ignore[misc]
+    requirement = _req("shell.run", required_platform_capabilities=["shell.exec"])
+    candidate = _candidate(
+        "shell", "run", provides=("shell.run",), requires_platform=("shell.exec",)
+    )
+    resolver = CapabilityResolver()
+    assert not resolver.resolve_one(
+        requirement, (candidate,), ResolverContext(environment=environment)
+    ).unmet
+    changed = _env(Capability.FILE_OPS)
+    assert changed.fingerprint_id != environment.fingerprint_id
+    assert resolver.resolve_one(
+        requirement, (candidate,), ResolverContext(environment=changed)
+    ).unmet
+
+
+def test_requirements_preserve_declared_approval_and_serialization() -> None:
+    requirement = CapabilityRequirement.create(
+        "json.pretty",
+        "explicit_request",
+        evidence="operator asked for JSON formatting",
+        required_platform_capabilities=["file.ops"],
+        approval_mode="autonomous_allowed",
+        metadata={"source": "component"},
+        requirement_id="req-json",
+    )
+    assert requirement.capability == "json.pretty"
+    assert requirement.required_platform_capabilities == ("file.ops",)
+    assert requirement.allows_autonomous_approval
+    assert requirement.to_dict()["metadata"] == {"source": "component"}
+    with pytest.raises(ValueError, match="capability is required"):
+        CapabilityRequirement.create("", "explicit_request")
 
 
 def test_live_acquisition_gate_resolves_against_current_registry() -> None:
@@ -211,9 +268,7 @@ def test_tie_can_be_resolved_by_optional_arbiter() -> None:
         _candidate("b", "tool_b", provides=("json.pretty",)),
     )
 
-    resolution = CapabilityResolver(
-        policy=GreedyPolicy(arbiter=_TieArbiter("tool_b"))
-    ).resolve_one(
+    resolution = CapabilityResolver(policy=GreedyPolicy(arbiter=_TieArbiter("tool_b"))).resolve_one(
         req,
         candidates,
         ResolverContext(environment=_env(Capability.FILE_OPS)),

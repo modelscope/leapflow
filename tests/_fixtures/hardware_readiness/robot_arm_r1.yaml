@@ -1,0 +1,54 @@
+hc_version: hc.v0
+device_id: robot_arm_r1
+display_name: Bench robot arm R1
+vendor: ExampleRobotics
+model: RA-6
+location: bench-3
+halt_supported: true
+notes: >-
+  Six-axis arm. Joints must be homed before any motion command; homing establishes
+  the absolute joint origin the motion channels are expressed against.
+
+transport:
+  kind: python
+  # Homing sequence, DH parameters, and the homing routine itself live in the
+  # driver module named below (or in an out-of-tree transport) -- never in the
+  # HCP core declaration. See section 6.
+  config:
+    module: my_cell_drivers.robotctl   # any importable module on PYTHONPATH
+    factory: build_transport           # defaults to build_transport
+    options: {endpoint: "robotctl", home_command: "home --all"}
+
+channels:
+  # Readiness channel: readable boolean the interlock points at.
+  - channel_id: homed_state
+    direction: read
+    quantity: homing_state
+    effect: read
+    description: True once the arm has completed its homing routine.
+
+  # Motion channel: refuses to be commanded until 'homed' holds.
+  - channel_id: joint_shoulder
+    direction: readwrite
+    quantity: angle
+    unit: deg
+    effect: actuate
+    verify_after_write: true
+    envelope:
+      declared: true
+      min_value: -170.0
+      max_value: 170.0
+      max_rate: 45.0
+      quantization: 0.01
+      settling_time_s: 0.5
+      reversible: true
+      requires_interlocks:
+        - homed
+    description: Shoulder joint angle. Homing must complete before commanding it.
+
+interlocks:
+  - interlock_id: homed
+    channel_id: homed_state
+    operator: eq
+    value: true
+    description: The arm must complete homing before any joint is commanded.

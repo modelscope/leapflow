@@ -13,168 +13,98 @@ from __future__ import annotations
 import pytest
 
 from leapflow.platform.adapters.mock import MockExecutionAdapter, MockPerceptionAdapter
-from leapflow.skills.semantic_adapter import SemanticAdapter
+from leapflow.plugins.tool_plugins.desktop_semantic import DesktopSemanticPlugin
+
+pytestmark = pytest.mark.component
 
 
-def _adapter() -> SemanticAdapter:
-    return SemanticAdapter(
-        perception=MockPerceptionAdapter(),
-        execution=MockExecutionAdapter(),
-        settle_delay=0.0,
-    )
+def _desktop() -> tuple[DesktopSemanticPlugin, MockExecutionAdapter]:
+    execution = MockExecutionAdapter()
+    plugin = DesktopSemanticPlugin()
+    plugin.bind_runtime(perception=MockPerceptionAdapter(), execution=execution)
+    assert plugin.active
+    return plugin, execution
 
 
-@pytest.mark.asyncio
-async def test_list_windows_supplies_pid_and_window_id() -> None:
-    adapter = _adapter()
-    result = await adapter.list_windows({})
-    assert result["ok"] is True
-    record = result["windows"][0]
-    assert isinstance(record["pid"], int) and isinstance(record["window_id"], int)
+async def test_window_discovery_observation_and_actions_share_the_driver_target() -> None:
+    plugin, execution = _desktop()
+    tools = plugin.get_semantic_handlers()
+    windows = await tools["list_windows"]({})
+    assert windows["ok"]
+    window = windows["windows"][0]
+    target = {"pid": window["pid"], "window_id": window["window_id"]}
+    assert all(isinstance(value, int) for value in target.values())
+    observed = await tools["observe_ui"](target)
+    assert observed["ok"]
+    assert (observed["pid"], observed["window_id"]) == (target["pid"], target["window_id"])
+    assert [element["element_index"] for element in observed["elements"]] == [0, 1, 2, 3]
+    assert observed["elements"][3]["selected"] is True
+    text = await tools["read_text"]({"element_index": 2})
+    assert text["ok"] and text["text"] == "hello"
+    clicked = await tools["click"]({"element_index": 0})
+    assert clicked["ok"] and "state_after" in clicked
+    action = next(record for record in execution.history if record["type"] == "ui_action")
+    assert action["node_id"] == "s00000001:0" and action["action"] == "press"
+    scrolled = await tools["scroll"]({"direction": "up", "amount": 5})
+    assert scrolled["ok"]
+    scroll = next(record for record in execution.history if record["type"] == "scroll")
+    assert scroll["node_id"] == "" and scroll["direction"] == "up" and scroll["amount"] == 5
+    assert (scroll["pid"], scroll["window_id"]) == (target["pid"], target["window_id"])
+    met = await tools["wait_until"]({"condition": "Save", "timeout": 1, "poll_interval": 0.5})
+    assert met["ok"] and met["met"]
 
 
-@pytest.mark.asyncio
-async def test_observe_ui_requires_window_target() -> None:
-    adapter = _adapter()
-    result = await adapter.observe_ui({})
-    assert result["ok"] is False
-    assert result["error"] == "missing_window_target"
-    assert "list_windows" in result["suggestion"]
+async def test_missing_and_stale_targets_explain_how_to_recover_without_actions() -> None:
+    plugin, execution = _desktop()
+    tools = plugin.get_semantic_handlers()
+    for name, params in (
+        ("observe_ui", {}),
+        ("scroll", {"direction": "down"}),
+        ("wait_until", {"condition": "Save"}),
+    ):
+        missing = await tools[name](params)
+        assert not missing["ok"] and missing["error"] == "missing_window_target", name
+        if name == "observe_ui":
+            assert "list_windows" in missing["suggestion"]
+    screenshot = await tools["screenshot"]({})
+    assert not screenshot["ok"] and screenshot["failure_code"] == "window_target_required"
+    assert screenshot["retryable"] is False
+    missing = await tools["click"]({"element_index": 0})
+    assert not missing["ok"] and missing["error"] == "no_snapshot"
+    assert execution.history == []
+    observed = await tools["observe_ui"]({"pid": 100, "window_id": 1})
+    assert observed["ok"]
+    stale = await tools["click"]({"element_index": 99})
+    assert not stale["ok"] and stale["error"] == "element_not_found: 99"
+    assert "observe_ui" in stale["suggestion"]
+    assert not any(record["type"] == "ui_action" for record in execution.history)
 
 
-@pytest.mark.asyncio
-async def test_screenshot_requires_a_known_window_target() -> None:
-    adapter = _adapter()
-    result = await adapter.screenshot({})
-    assert result["ok"] is False
-    assert result["failure_code"] == "window_target_required"
-    assert result["retryable"] is False
-
-
-@pytest.mark.asyncio
-async def test_observe_ui_indexes_elements() -> None:
-    adapter = _adapter()
-    observed = await adapter.observe_ui({"pid": 100, "window_id": 1})
-    assert observed["ok"] is True
-    assert (observed["pid"], observed["window_id"]) == (100, 1)
-    indices = [el["element_index"] for el in observed["elements"]]
-    assert indices == [0, 1, 2, 3]
-    tab = observed["elements"][3]
-    assert tab["selected"] is True  # driver state fields reach the model
-
-
-@pytest.mark.asyncio
-async def test_click_addresses_element_by_index_via_token() -> None:
-    adapter = _adapter()
-    await adapter.observe_ui({"pid": 100, "window_id": 1})
-    clicked = await adapter.click({"element_index": 0})
-    assert clicked["ok"] is True
-    assert "state_after" in clicked
-
-    execution: MockExecutionAdapter = adapter._execution  # type: ignore[assignment]
-    record = next(r for r in execution.history if r["type"] == "ui_action")
-    assert record["node_id"] == "s00000001:0"  # element_token, not a selector
-    assert record["action"] == "press"
-
-
-@pytest.mark.asyncio
-async def test_actions_without_snapshot_return_guidance() -> None:
-    adapter = _adapter()
-    result = await adapter.click({"element_index": 0})
-    assert result["ok"] is False and result["error"] == "no_snapshot"
-
-    stale = await adapter.observe_ui({"pid": 100, "window_id": 1})
-    assert stale["ok"] is True
-    missing = await adapter.click({"element_index": 99})
-    assert missing["ok"] is False
-    assert missing["error"] == "element_not_found: 99"
-    assert "observe_ui" in missing["suggestion"]
-
-
-@pytest.mark.asyncio
-async def test_scroll_requires_window_target() -> None:
-    adapter = _adapter()
-    result = await adapter.scroll({"direction": "down"})
-    assert result["ok"] is False and result["error"] == "missing_window_target"
-
-
-@pytest.mark.asyncio
-async def test_scroll_carries_window_pid_for_keystroke_path() -> None:
-    adapter = _adapter()
-    await adapter.observe_ui({"pid": 100, "window_id": 1})
-    result = await adapter.scroll({"direction": "up", "amount": 5})
-    assert result["ok"] is True
-
-    execution: MockExecutionAdapter = adapter._execution  # type: ignore[assignment]
-    record = next(r for r in execution.history if r["type"] == "scroll")
-    assert record["node_id"] == ""  # no element target — keystroke path
-    assert record["direction"] == "up" and record["amount"] == 5
-    assert (record["pid"], record["window_id"]) == (100, 1)  # driver requires pid
-
-
-@pytest.mark.asyncio
-async def test_wait_until_falls_back_to_last_snapshot_target() -> None:
-    adapter = _adapter()
-    missing = await adapter.wait_until({"condition": "Save"})
-    assert missing["ok"] is False and missing["error"] == "missing_window_target"
-
-    await adapter.observe_ui({"pid": 100, "window_id": 1})
-    met = await adapter.wait_until(
-        {"condition": "Save", "timeout": 1, "poll_interval": 0.5}
-    )
-    assert met["ok"] is True and met["met"] is True
-
-
-@pytest.mark.asyncio
-async def test_switch_app_uses_launch_response_target() -> None:
-    adapter = _adapter()
-    result = await adapter.switch_app({"app_id": "com.mock.app"})
-    assert result["ok"] is True
-    assert (result["pid"], result["window_id"]) == (100, 1)
-
-    execution: MockExecutionAdapter = adapter._execution  # type: ignore[assignment]
-    activation = next(r for r in execution.history if r["type"] == "activate_app")
-    assert activation["pid"] == 100
-
-
-@pytest.mark.asyncio
-async def test_list_apps_filters_locally() -> None:
-    adapter = _adapter()
-    everything = await adapter.list_apps({})
-    assert [r["name"] for r in everything["apps"]] == ["Mock App"]
-
-    none_match = await adapter.list_apps({"filter": "absent"})
+async def test_app_discovery_activation_and_typing_use_registered_handlers() -> None:
+    plugin, execution = _desktop()
+    tools = plugin.get_semantic_handlers()
+    everything = await tools["list_apps"]({})
+    assert [app["name"] for app in everything["apps"]] == ["Mock App"]
+    none_match = await tools["list_apps"]({"filter": "absent"})
     assert none_match["apps"] == []
-
-    running = await adapter.list_apps({"running_only": True})
-    assert [r["bundle_id"] for r in running["apps"]] == ["com.mock.app"]
-
-
-@pytest.mark.asyncio
-async def test_type_text_has_no_method_knob() -> None:
-    adapter = _adapter()
-    result = await adapter.type_text({"text": "hello"})
-    assert result["ok"] is True
-
-    execution: MockExecutionAdapter = adapter._execution  # type: ignore[assignment]
-    record = next(r for r in execution.history if r["type"] == "type_text")
+    running = await tools["list_apps"]({"running_only": True})
+    app_id = running["apps"][0]["bundle_id"]
+    assert [app["bundle_id"] for app in running["apps"]] == ["com.mock.app"]
+    switched = await tools["switch_app"]({"app_id": app_id})
+    assert switched["ok"] and (switched["pid"], switched["window_id"]) == (100, 1)
+    activation = next(record for record in execution.history if record["type"] == "activate_app")
+    assert activation["pid"] == switched["pid"]
+    typed = await tools["type_text"]({"text": "hello"})
+    assert typed["ok"]
+    record = next(record for record in execution.history if record["type"] == "type_text")
     assert record == {"type": "type_text", "text": "hello"}
 
 
-@pytest.mark.asyncio
-async def test_describe_element_resolves_semantics_for_policy() -> None:
-    adapter = _adapter()
-    assert adapter.describe_element({"element_index": 0}) == ""  # no snapshot yet
-
-    await adapter.observe_ui({"pid": 100, "window_id": 1})
+async def test_observation_supplies_human_readable_targets_to_the_policy_describer() -> None:
+    plugin, _ = _desktop()
+    adapter = plugin._adapter
+    assert adapter.describe_element({"element_index": 0}) == ""
+    await plugin.get_semantic_handlers()["observe_ui"]({"pid": 100, "window_id": 1})
     assert adapter.describe_element({"element_index": 0}) == "Button Save"
     assert adapter.describe_element({"element_index": 99}) == ""
     assert adapter.describe_element({}) == ""
-
-
-@pytest.mark.asyncio
-async def test_read_text_reads_from_snapshot() -> None:
-    adapter = _adapter()
-    await adapter.observe_ui({"pid": 100, "window_id": 1})
-    result = await adapter.read_text({"element_index": 2})
-    assert result["ok"] is True and result["text"] == "hello"

@@ -1,0 +1,57 @@
+hc_version: hc.v0
+device_id: depth_cam_d1
+display_name: Depth camera D1
+vendor: ExampleVision
+model: DC-2
+location: cell-1
+halt_supported: false
+notes: >-
+  Structured-light depth camera. A captured frame is only metrically meaningful
+  after intrinsic + extrinsic (hand-eye) calibration has been performed and a human
+  has recorded it. Ships unverified: the capture channel is admitted only once a
+  verifier is recorded out of band.
+
+transport:
+  kind: python
+  # Intrinsic/extrinsic/hand-eye calibration algorithms, the camera-matrix format,
+  # and convergence criteria all live in the driver module -- not in the HCP
+  # core. See section 6.
+  config:
+    module: my_cell_drivers.depthcamctl
+    factory: build_transport
+    options: {endpoint: "depthcamctl", calibrate_command: "calibrate --hand-eye"}
+
+provenance:
+  source: declared
+  # verified_by is intentionally empty here. It is stamped out of band from
+  # verified.json (device_id -> verifier) so the confirmation is not self-attested;
+  # until then, V7 admission demotes 'capture' to read-only.
+  verified_by: ""
+
+channels:
+  # Readiness channel: readable boolean the interlock points at.
+  - channel_id: calibrated
+    direction: read
+    quantity: calibration_state
+    effect: read
+    description: True once intrinsic + hand-eye calibration has completed.
+
+  # Capture channel: refuses to fire until calibration holds, and is admitted
+  # writable only once the device is verified.
+  - channel_id: capture
+    direction: readwrite
+    quantity: frame_request
+    effect: actuate
+    envelope:
+      declared: true
+      reversible: true
+      requires_interlocks:
+        - calibrated
+    description: Trigger a depth-frame capture. Requires completed calibration.
+
+interlocks:
+  - interlock_id: calibrated
+    channel_id: calibrated
+    operator: eq
+    value: true
+    description: Calibration must complete before a capture is trusted.

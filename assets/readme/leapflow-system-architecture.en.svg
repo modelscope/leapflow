@@ -1,0 +1,285 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1880" height="1456" viewBox="0 0 1880 1456" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">
+<defs>
+<marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#52606d"/></marker>
+<marker id="ahl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#25505c"/></marker>
+<marker id="ahc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7b2d26"/></marker>
+</defs>
+<rect width="1880" height="1456" fill="#ffffff"/>
+<text x="40" y="50" font-size="32" font-weight="700" fill="#1f2933" text-anchor="start" font-family="'Source Serif 4','Source Serif Pro',Georgia,'Songti SC','Noto Serif CJK SC',serif">LeapFlow System Architecture</text>
+<text x="40" y="76" font-size="14.5" font-weight="400" fill="#1f2933" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Everything is a signal · Physical RSI Infrastructure</text>
+<line x1="1280" y1="44" x2="1308" y2="44" stroke="#52606d" stroke-width="1.4"/>
+<text x="1314" y="48" font-size="12" font-weight="400" fill="#52606d" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Hot path (one turn)</text>
+<line x1="1444" y1="44" x2="1472" y2="44" stroke="#25505c" stroke-width="1.3" stroke-dasharray="6 5"/>
+<text x="1478" y="48" font-size="12" font-weight="400" fill="#52606d" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Cold path (learning / feedback)</text>
+<text x="40" y="160" font-size="13" font-weight="700" fill="#52606d" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Signals</text>
+<rect x="160" y="100" width="1540" height="150" rx="8" ry="8" fill="#f4f5f7" stroke="#c9ced6" stroke-width="1.0" opacity="1.0"/>
+<rect x="172" y="112" width="498" height="126" rx="6" ry="6" fill="#ffffff" stroke="#d5dae0" stroke-width="1.0" opacity="1.0"/>
+<text x="186" y="134" font-size="12.6" font-weight="700" fill="#52606d" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Virtual signals</text>
+<rect x="186" y="144" width="224" height="36" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="298.0" y="165.47199999999998" font-size="12.4" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">OS / filesystem events</text>
+<rect x="424" y="144" width="224" height="36" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="536.0" y="165.33312" font-size="11.904" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Clipboard · UI · window focus</text>
+<rect x="186" y="188" width="224" height="36" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="298.0" y="209.33312" font-size="11.904" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">IM: Feishu / DingTalk / Slack</text>
+<rect x="424" y="188" width="224" height="36" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="536.0" y="209.47199999999998" font-size="12.4" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Web / computer-use actions</text>
+<rect x="681" y="112" width="498" height="126" rx="6" ry="6" fill="#ffffff" stroke="#d5dae0" stroke-width="1.0" opacity="1.0"/>
+<text x="695" y="134" font-size="12.6" font-weight="700" fill="#52606d" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Physical signals</text>
+<rect x="695" y="144" width="224" height="36" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="807.0" y="165.47199999999998" font-size="12.4" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Robot arms / mobile platforms</text>
+<rect x="933" y="144" width="224" height="36" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="1045.0" y="165.47199999999998" font-size="12.4" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Instruments · lab equipment</text>
+<rect x="695" y="188" width="224" height="36" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="807.0" y="209.47199999999998" font-size="12.4" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">IoT devices · sensor networks</text>
+<rect x="933" y="188" width="224" height="36" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="1045.0" y="209.1997952" font-size="11.42784" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Consumer AI devices · terminals</text>
+<rect x="1190" y="112" width="498" height="126" rx="6" ry="6" fill="#ffffff" stroke="#d5dae0" stroke-width="1.0" opacity="1.0"/>
+<text x="1204" y="134" font-size="12.6" font-weight="700" fill="#52606d" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Human signals</text>
+<rect x="1204" y="144" width="224" height="36" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="1316.0" y="165.33312" font-size="11.904" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Demo videos / teach recordings</text>
+<rect x="1442" y="144" width="224" height="36" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="1554.0" y="165.47199999999998" font-size="12.4" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">TUI / CLI commands</text>
+<rect x="1204" y="188" width="224" height="36" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="1316.0" y="209.47199999999998" font-size="12.4" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">IM messages</text>
+<rect x="1442" y="188" width="224" height="36" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="1554.0" y="209.33312" font-size="11.904" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Approval and explicit feedback</text>
+<text x="40" y="332" font-size="13" font-weight="700" fill="#52606d" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Ingestion</text>
+<rect x="160" y="282" width="1540" height="140" rx="8" ry="8" fill="#f4f5f7" stroke="#c9ced6" stroke-width="1.0" opacity="1.0"/>
+<rect x="172" y="294" width="363" height="66" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="353.5" y="320.74" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">ActiveSignalSource</text>
+<text x="353.5" y="340.608" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Resource source · EffectScope / PluginFiber</text>
+<rect x="553" y="294" width="363" height="66" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="734.5" y="320.74" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">SignalSource</text>
+<text x="734.5" y="340.608" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Stateless transform → InteractionSignal</text>
+<rect x="934" y="294" width="363" height="66" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="1115.5" y="320.74" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Gateway Adapter</text>
+<text x="1115.5" y="340.608" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">BackendEvent → normalized domain event</text>
+<rect x="1315" y="294" width="363" height="66" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="1496.5" y="320.74" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">HardwareObservationProducer</text>
+<text x="1496.5" y="340.608" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Periodic sampling · FrameHub / readings</text>
+<rect x="172" y="368" width="1516" height="24" rx="4" ry="4" fill="#ffffff" stroke="none" opacity="1.0"/>
+<text x="930" y="385" font-size="12.6" font-weight="400" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">EventNormalizer → SystemEvent (single ingress · typing · priority · reorder buffer)</text>
+<rect x="172" y="396" width="1516" height="24" rx="4" ry="4" fill="#ffffff" stroke="none" opacity="1.0"/>
+<text x="930" y="413" font-size="12.6" font-weight="400" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Routing: privacy admission · memory deduplication · display SNR gate · hardware classes · private RECORD receipt</text>
+<text x="40" y="514" font-size="13" font-weight="700" fill="#52606d" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Bus / state</text>
+<rect x="160" y="464" width="1540" height="112" rx="8" ry="8" fill="#f4f5f7" stroke="#c9ced6" stroke-width="1.0" opacity="1.0"/>
+<rect x="172" y="476" width="288" height="88" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="316.0" y="506.396" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">EventBus</text>
+<text x="316.0" y="526.264" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Publish / subscribe</text>
+<text x="316.0" y="540.952" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Slow-subscriber isolation · reordering</text>
+<rect x="478" y="476" width="288" height="88" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="622.0" y="506.396" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Layered memory</text>
+<text x="622.0" y="526.264" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Episodic → Working</text>
+<text x="622.0" y="540.952" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">→ Semantic promotion</text>
+<rect x="784" y="476" width="288" height="88" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="928.0" y="506.396" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">SignalBuffer + Keyframe</text>
+<text x="928.0" y="526.264" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Temporal anchors</text>
+<text x="928.0" y="540.952" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Bind to keyframes</text>
+<rect x="1090" y="476" width="288" height="88" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="1234.0" y="506.396" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">FrameHub</text>
+<text x="1234.0" y="526.264" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Multi-camera frame synchronization</text>
+<text x="1234.0" y="540.952" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Bounded previews</text>
+<rect x="1396" y="476" width="288" height="88" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="1540.0" y="506.396" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">DuckDB state / indexes</text>
+<text x="1540.0" y="526.264" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Sessions · skills · evolution · plugins</text>
+<text x="1540.0" y="540.952" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Files and caches stored separately</text>
+<text x="40" y="654" font-size="13" font-weight="700" fill="#52606d" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Context</text>
+<rect x="160" y="614" width="1540" height="128" rx="8" ry="8" fill="#ffffff" stroke="#9aa5b1" stroke-width="1.3" opacity="1.0"/>
+<rect x="172" y="626" width="236" height="74" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="290.0" y="656.7399999999999" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">① Filter</text>
+<text x="290.0" y="676.608" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Relevance · denoising</text>
+<path d="M409,663 L419,663" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="419.0,663.0 411.0,667.0 411.0,659.0" fill="#52606d"/>
+<rect x="426" y="626" width="236" height="74" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="544.0" y="649.396" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">② Compress</text>
+<text x="544.0" y="669.264" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Summarize / Drop</text>
+<text x="544.0" y="683.952" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Append-only frozen segments</text>
+<path d="M663,663 L673,663" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="673.0,663.0 665.0,667.0 665.0,659.0" fill="#52606d"/>
+<rect x="680" y="626" width="236" height="74" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="798.0" y="649.396" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">③ Store</text>
+<text x="798.0" y="669.264" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Multilayer memory</text>
+<text x="798.0" y="683.952" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Single source of truth</text>
+<path d="M917,663 L927,663" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="927.0,663.0 919.0,667.0 919.0,659.0" fill="#52606d"/>
+<rect x="934" y="626" width="236" height="74" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="1052.0" y="649.396" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">④ Retrieve</text>
+<text x="1052.0" y="669.264" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Goal-dependent retrieval</text>
+<text x="1052.0" y="683.952" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">BM25 tool retrieval</text>
+<path d="M1171,663 L1181,663" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="1181.0,663.0 1173.0,667.0 1173.0,659.0" fill="#52606d"/>
+<rect x="1188" y="626" width="236" height="74" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="1306.0" y="649.396" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">⑤ Assemble</text>
+<text x="1306.0" y="669.264" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">PromptAssemblyPlan</text>
+<text x="1306.0" y="683.952" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">PCD: progressive disclosure</text>
+<path d="M1425,663 L1435,663" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="1435.0,663.0 1427.0,667.0 1427.0,659.0" fill="#52606d"/>
+<rect x="1442" y="626" width="236" height="74" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="1560.0" y="649.396" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">⑥ Cache</text>
+<text x="1560.0" y="669.264" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Byte stability</text>
+<text x="1560.0" y="683.952" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Prefix commitment</text>
+<text x="930" y="722" font-size="12" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Volatile context isolated (_volatile_context) · cache hits: per turn / cumulative / steady state · frozen resume prefix</text>
+<text x="40" y="830" font-size="13" font-weight="700" fill="#2f5d3a" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">OODA decision</text>
+<text x="40" y="847" font-size="13" font-weight="700" fill="#2f5d3a" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">loop</text>
+<rect x="160" y="764" width="1540" height="170" rx="8" ry="8" fill="#eef4ee" stroke="#2f5d3a" stroke-width="1.8" opacity="1.0"/>
+<text x="178" y="789" font-size="13.6" font-weight="700" fill="#2f5d3a" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">OODA Decision Loop</text>
+<text x="334.352" y="789" font-size="11.4" font-weight="400" fill="#52606d" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Observe → Orient → Decide → Act | one loop for run / run_stream | OutputSink = BufferSink | StreamSink</text>
+<rect x="172" y="798" width="496" height="40" rx="6" ry="6" fill="#ffffff" stroke="#a9c2ab" stroke-width="1.1" opacity="1.0"/>
+<text x="420.0" y="812.3149504" font-size="10.9707264" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">PromptAssembler</text>
+<text x="420.0" y="830.005603584" font-size="9.2012544" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Prompt assembly · context-plan execution</text>
+<rect x="680" y="798" width="496" height="40" rx="6" ry="6" fill="#ffffff" stroke="#a9c2ab" stroke-width="1.1" opacity="1.0"/>
+<text x="928.0" y="812.3149504" font-size="10.9707264" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">CalibrationManager</text>
+<text x="928.0" y="830.005603584" font-size="9.2012544" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Budget calibration · prefix commitment · thresholds</text>
+<rect x="1188" y="798" width="496" height="40" rx="6" ry="6" fill="#ffffff" stroke="#a9c2ab" stroke-width="1.1" opacity="1.0"/>
+<text x="1436.0" y="812.3149504" font-size="10.9707264" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">SkillDispatcher</text>
+<text x="1436.0" y="830.005603584" font-size="9.2012544" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Skill matching · teach commands · evolution actions</text>
+<rect x="172" y="844" width="496" height="40" rx="6" ry="6" fill="#ffffff" stroke="#a9c2ab" stroke-width="1.1" opacity="1.0"/>
+<text x="420.0" y="858.3149504" font-size="10.9707264" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">SessionPersistence</text>
+<text x="420.0" y="876.005603584" font-size="9.2012544" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Session I/O · message persistence</text>
+<rect x="680" y="844" width="496" height="40" rx="6" ry="6" fill="#ffffff" stroke="#a9c2ab" stroke-width="1.1" opacity="1.0"/>
+<text x="928.0" y="858.3149504" font-size="10.9707264" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">LearningBridge</text>
+<text x="928.0" y="876.005603584" font-size="9.2012544" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Episode persistence · capability observation · co-evolution</text>
+<rect x="1188" y="844" width="496" height="40" rx="6" ry="6" fill="#ffffff" stroke="#a9c2ab" stroke-width="1.1" opacity="1.0"/>
+<text x="1436.0" y="858.3149504" font-size="10.9707264" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">ToolDispatchEngine</text>
+<text x="1436.0" y="876.005603584" font-size="9.2012544" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Tool execution · concurrency · guardrails · catalog</text>
+<rect x="172" y="890" width="496" height="38" rx="6" ry="6" fill="#ffffff" stroke="#a9c2ab" stroke-width="1.1" opacity="1.0"/>
+<text x="420.0" y="903.56465828864" font-size="10.110621450239998" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Planner / task_planning</text>
+<text x="420.0" y="920.2603642630145" font-size="8.479876055039998" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Task graphs · plans · scheduling</text>
+<rect x="680" y="890" width="496" height="38" rx="6" ry="6" fill="#ffffff" stroke="#a9c2ab" stroke-width="1.1" opacity="1.0"/>
+<text x="928.0" y="903.56465828864" font-size="10.110621450239998" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">RecoveryCoordinator</text>
+<text x="928.0" y="920.2603642630145" font-size="8.479876055039998" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">FailureEnvelope → Decision → Strategy</text>
+<rect x="1188" y="890" width="496" height="38" rx="6" ry="6" fill="#ffffff" stroke="#a9c2ab" stroke-width="1.1" opacity="1.0"/>
+<text x="1436.0" y="903.56465828864" font-size="10.110621450239998" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">ApprovalOrchestrator</text>
+<text x="1436.0" y="920.2603642630145" font-size="8.479876055039998" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Risk classification · progressive trust · interaction requests</text>
+<text x="40" y="1008" font-size="13" font-weight="700" fill="#52606d" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Actions</text>
+<rect x="160" y="964" width="1540" height="104" rx="8" ry="8" fill="#f4f5f7" stroke="#c9ced6" stroke-width="1.0" opacity="1.0"/>
+<rect x="172" y="976" width="288" height="80" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="316.0" y="1002.396" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Built-in tools</text>
+<text x="316.0" y="1022.264" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">code · file · shell</text>
+<text x="316.0" y="1036.952" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">web · git · test</text>
+<rect x="478" y="976" width="288" height="80" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="622.0" y="1002.396" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Skills</text>
+<text x="622.0" y="1022.264" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">SKILL.md · MCP</text>
+<text x="622.0" y="1036.952" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Generated skills · node skills</text>
+<rect x="784" y="976" width="288" height="80" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="928.0" y="1002.396" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Plugins</text>
+<text x="928.0" y="1022.264" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Protocol · Fiber</text>
+<text x="928.0" y="1036.952" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Sandbox · marketplace</text>
+<rect x="1090" y="976" width="288" height="80" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="1234.0" y="1002.396" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Outbound gateway</text>
+<text x="1234.0" y="1022.264" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">IM sends · callbacks</text>
+<text x="1234.0" y="1036.952" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Session isolation</text>
+<rect x="1396" y="976" width="288" height="80" rx="6" ry="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.1" opacity="1.0"/>
+<text x="1540.0" y="1002.396" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Hardware tools</text>
+<text x="1540.0" y="1022.264" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">hw_* · hw_skill_*</text>
+<text x="1540.0" y="1036.952" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Approval gating</text>
+<text x="40" y="1168" font-size="13" font-weight="700" fill="#7b2d26" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Hardware</text>
+<text x="40" y="1185" font-size="13" font-weight="700" fill="#7b2d26" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">protocols /</text>
+<text x="40" y="1202" font-size="13" font-weight="700" fill="#7b2d26" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">access</text>
+<rect x="160" y="1098" width="1540" height="184" rx="8" ry="8" fill="#f8f1ee" stroke="#7b2d26" stroke-width="1.8" opacity="1.0"/>
+<text x="178" y="1123" font-size="13.6" font-weight="700" fill="#7b2d26" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Hardware Protocols &amp; Access</text>
+<text x="397.9999999999999" y="1123" font-size="11.4" font-weight="400" fill="#52606d" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Host governance → cross-node data → node execution → device descriptions → southbound adapters</text>
+<rect x="172" y="1134" width="288" height="86" rx="6" ry="6" fill="#ffffff" stroke="#c89a91" stroke-width="1.1" opacity="1.0"/>
+<text x="316.0" y="1163.396" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Host governance</text>
+<text x="316.0" y="1183.264" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">HardwareTools / SkillService</text>
+<text x="316.0" y="1197.952" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">WriteGovernor · ExecutionPermit</text>
+<path d="M461,1177 L471,1177" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="471.0,1177.0 463.0,1181.0 463.0,1173.0" fill="#52606d"/>
+<rect x="478" y="1134" width="288" height="86" rx="6" ry="6" fill="#ffffff" stroke="#c89a91" stroke-width="1.1" opacity="1.0"/>
+<text x="622.0" y="1163.396" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">LHP data plane</text>
+<text x="622.0" y="1183.264" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">JSON Lines · hello negotiation</text>
+<text x="622.0" y="1197.952" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">1 MiB frames · typed error codes</text>
+<path d="M767,1177 L777,1177" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="777.0,1177.0 769.0,1181.0 769.0,1173.0" fill="#52606d"/>
+<rect x="784" y="1134" width="288" height="86" rx="6" ry="6" fill="#ffffff" stroke="#c89a91" stroke-width="1.1" opacity="1.0"/>
+<text x="928.0" y="1163.396" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Node runtime (S1.5)</text>
+<text x="928.0" y="1183.264" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">LhpNodeServer → SkillRuntime</text>
+<text x="928.0" y="1197.952" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">WriteAuthority · HardwareRegistry</text>
+<path d="M1073,1177 L1083,1177" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="1083.0,1177.0 1075.0,1181.0 1075.0,1173.0" fill="#52606d"/>
+<rect x="1090" y="1134" width="288" height="86" rx="6" ry="6" fill="#ffffff" stroke="#c89a91" stroke-width="1.1" opacity="1.0"/>
+<text x="1234.0" y="1156.0520000000001" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">HCP descriptions</text>
+<text x="1234.0" y="1175.92" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">context.py: devices · transport.py:</text>
+<text x="1234.0" y="1190.6080000000002" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">operations</text>
+<text x="1234.0" y="1205.296" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Six methods · WriteOutcome</text>
+<path d="M1379,1177 L1389,1177" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="1389.0,1177.0 1381.0,1181.0 1381.0,1173.0" fill="#52606d"/>
+<rect x="1396" y="1134" width="288" height="86" rx="6" ry="6" fill="#ffffff" stroke="#c89a91" stroke-width="1.1" opacity="1.0"/>
+<text x="1540.0" y="1163.396" font-size="12.8" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Transports / drivers</text>
+<text x="1540.0" y="1183.264" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">transports/ factory table</text>
+<text x="1540.0" y="1197.952" font-size="10.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">drivers/ · ROS 2 · robot arms</text>
+<rect x="172" y="1230" width="1516" height="40" rx="6" ry="6" fill="#ffffff" stroke="#c89a91" stroke-width="1.0" opacity="1.0"/>
+<text x="930" y="1255" font-size="12.2" font-weight="400" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Control: S2 events → S1.5 skills (policy tick: 50 Hz default, subject to admission) → S1 device / driver cycle | no universal rate guarantee; halt bypasses approval</text>
+<text x="40" y="1362" font-size="13" font-weight="700" fill="#25505c" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Learning</text>
+<rect x="160" y="1312" width="1540" height="124" rx="8" ry="8" fill="#eef3f4" stroke="#25505c" stroke-width="1.2" stroke-dasharray="7 5" opacity="1.0"/>
+<rect x="172" y="1324" width="492" height="100" rx="6" ry="6" fill="#ffffff" stroke="#d5dae0" stroke-width="1.0" opacity="1.0"/>
+<text x="186" y="1346" font-size="12.6" font-weight="700" fill="#25505c" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Evidence</text>
+<rect x="184" y="1362" width="150" height="50" rx="6" ry="6" fill="#ffffff" stroke="#9db3b9" stroke-width="1.1" opacity="1.0"/>
+<text x="259.0" y="1375.58186112" font-size="10.262937599999999" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Execution evidence</text>
+<text x="259.0" y="1392.513410816" font-size="8.6704128" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">ActionRecorder</text>
+<text x="259.0" y="1404.305172224" font-size="8.6704128" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Session boundary</text>
+<rect x="340" y="1362" width="150" height="50" rx="6" ry="6" fill="#ffffff" stroke="#9db3b9" stroke-width="1.1" opacity="1.0"/>
+<text x="415.0" y="1381.3518144" font-size="10.69056" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Teleoperation episode</text>
+<text x="415.0" y="1398.7805119999998" font-size="9.03168" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">episode.record</text>
+<rect x="496" y="1362" width="150" height="50" rx="6" ry="6" fill="#ffffff" stroke="#9db3b9" stroke-width="1.1" opacity="1.0"/>
+<text x="571.0" y="1381.22064" font-size="11.136" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Demonstration videos</text>
+<text x="571.0" y="1399.1671999999999" font-size="9.408" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">learn_from_media</text>
+<rect x="678" y="1324" width="492" height="100" rx="6" ry="6" fill="#ffffff" stroke="#d5dae0" stroke-width="1.0" opacity="1.0"/>
+<text x="692" y="1346" font-size="12.6" font-weight="700" fill="#25505c" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Learn</text>
+<rect x="690" y="1362" width="150" height="50" rx="6" ry="6" fill="#ffffff" stroke="#9db3b9" stroke-width="1.1" opacity="1.0"/>
+<text x="765.0" y="1375.2930832896" font-size="9.852420096" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Analysis / fusion /</text>
+<text x="765.0" y="1387.90418101248" font-size="9.852420096" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">distillation</text>
+<text x="765.0" y="1404.35846872064" font-size="8.323596288" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">MHMS-SF</text>
+<rect x="846" y="1362" width="150" height="50" rx="6" ry="6" fill="#ffffff" stroke="#9db3b9" stroke-width="1.1" opacity="1.0"/>
+<text x="921.0" y="1375.58186112" font-size="10.262937599999999" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Media drafts</text>
+<text x="921.0" y="1392.513410816" font-size="8.6704128" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Understand / align → draft</text>
+<text x="921.0" y="1404.305172224" font-size="8.6704128" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">SKILL.md + task.json</text>
+<rect x="1002" y="1362" width="150" height="50" rx="6" ry="6" fill="#ffffff" stroke="#9db3b9" stroke-width="1.1" opacity="1.0"/>
+<text x="1077.0" y="1381.084" font-size="11.6" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Teacher grading</text>
+<text x="1077.0" y="1399.57" font-size="9.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">TrajectoryGrader</text>
+<rect x="1184" y="1324" width="492" height="100" rx="6" ry="6" fill="#ffffff" stroke="#d5dae0" stroke-width="1.0" opacity="1.0"/>
+<text x="1198" y="1346" font-size="12.6" font-weight="700" fill="#25505c" text-anchor="start" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Evolve</text>
+<rect x="1196" y="1362" width="150" height="50" rx="6" ry="6" fill="#ffffff" stroke="#9db3b9" stroke-width="1.1" opacity="1.0"/>
+<text x="1271.0" y="1375.58186112" font-size="10.262937599999999" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Capability gaps</text>
+<text x="1271.0" y="1392.513410816" font-size="8.6704128" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Live resolution → governed</text>
+<text x="1271.0" y="1404.305172224" font-size="8.6704128" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">change</text>
+<rect x="1352" y="1362" width="150" height="50" rx="6" ry="6" fill="#ffffff" stroke="#9db3b9" stroke-width="1.1" opacity="1.0"/>
+<text x="1427.0" y="1381.084" font-size="11.6" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Verify / clean up</text>
+<text x="1427.0" y="1399.57" font-size="9.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Deferred sweep</text>
+<rect x="1508" y="1362" width="150" height="50" rx="6" ry="6" fill="#ffffff" stroke="#9db3b9" stroke-width="1.1" opacity="1.0"/>
+<text x="1583.0" y="1381.084" font-size="11.6" font-weight="600" fill="#1f2933" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Ledger / trust</text>
+<text x="1583.0" y="1399.57" font-size="9.8" font-weight="400" fill="#52606d" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">Traceable causality</text>
+<path d="M421,250 L421,276" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="421.0,276.0 417.0,268.0 425.0,268.0" fill="#52606d"/>
+<path d="M930,250 L930,276" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="930.0,276.0 926.0,268.0 934.0,268.0" fill="#52606d"/>
+<path d="M1439,250 L1439,276" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="1439.0,276.0 1435.0,268.0 1443.0,268.0" fill="#52606d"/>
+<path d="M353,360 L353,364" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="353.0,364.0 349.0,356.0 357.0,356.0" fill="#52606d"/>
+<path d="M734,360 L734,364" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="734.0,364.0 730.0,356.0 738.0,356.0" fill="#52606d"/>
+<path d="M1115,360 L1115,364" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="1115.0,364.0 1111.0,356.0 1119.0,356.0" fill="#52606d"/>
+<path d="M1496,360 L1496,364" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="1496.0,364.0 1492.0,356.0 1500.0,356.0" fill="#52606d"/>
+<path d="M930,392 L930,392" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<path d="M930,420 L930,470" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="930.0,470.0 926.0,462.0 934.0,462.0" fill="#52606d"/>
+<path d="M930,564 L930,608" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="930.0,608.0 926.0,600.0 934.0,600.0" fill="#52606d"/>
+<path d="M930,726 L930,758" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="930.0,758.0 926.0,750.0 934.0,750.0" fill="#52606d"/>
+<path d="M930,934 L930,970" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="930.0,970.0 926.0,962.0 934.0,962.0" fill="#52606d"/>
+<path d="M930,1056 L930,1092" fill="none" stroke="#52606d" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="930.0,1092.0 926.0,1084.0 934.0,1084.0" fill="#52606d"/>
+<path d="M930,1282 L930,1308" fill="none" stroke="#25505c" stroke-width="1.3" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polygon points="930.0,1308.0 926.0,1300.0 934.0,1300.0" fill="#25505c"/>
+<path d="M1700,1016 L1750,1016 L1750,1374 L1702,1374" fill="none" stroke="#25505c" stroke-width="1.2" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polygon points="1702.0,1374.0 1710.0,1370.0 1710.0,1378.0" fill="#25505c"/>
+<text x="1742" y="1210" font-size="11.2" fill="#7b8794" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" transform="rotate(-90 1742 1210)">Execution evidence · observations · episodes</text>
+<path d="M1700,1336 L1820,1336 L1820,850 L1702,850" fill="none" stroke="#25505c" stroke-width="1.2" stroke-linejoin="round" stroke-dasharray="6 5"/>
+<polygon points="1702.0,850.0 1710.0,846.0 1710.0,854.0" fill="#25505c"/>
+<text x="1832" y="1120" font-size="11.2" fill="#7b8794" text-anchor="middle" font-family="'Helvetica Neue',Helvetica,Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" transform="rotate(-90 1832 1120)">Skills · knowledge · trust · selection feedback</text>
+</svg>

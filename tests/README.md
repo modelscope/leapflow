@@ -5,7 +5,7 @@
 **Mock layer** (`tests/*.py`) — Fast, hermetic unit/component tests. No network, no LLM calls. Uses `StubLLM` for deterministic responses.  
 Markers: `unit`, `component`.
 
-**Real layer** (`tests/journeys/`) — 6 coarse-grained end-to-end journeys driving a real `leapd` subprocess over RPC with the LLM boundary served by a local cassette proxy.  
+**Real layer** (`tests/journeys/`) — 8 coarse-grained end-to-end journeys driving a real `leapd` subprocess over RPC with the LLM boundary served by a local cassette proxy.
 Markers: `e2e`, `slow`.
 
 ---
@@ -20,10 +20,10 @@ Markers: `e2e`, `slow`.
 | **Re-record** | `nightly-live.yaml` → `rerecord` job | `workflow_dispatch` only | Captures real traffic into `recordings/`, opens a PR |
 | **Impact map** | `nightly-live.yaml` → `impact-map` job | Cron / dispatch | Rebuilds `tests/.impact/coverage_map.json`, opens a PR |
 
-Neither offline lane selects tests. The always-on tiers cannot be selected away
-and already dominate the run (~14s of ~18s), so scoping the mock layer would save
-only a few seconds — not worth any risk of under-selecting. The **live** lane does
-select, because there each journey costs real tokens.
+Neither offline lane selects tests: both the mock layer and the journeys run in
+full. Runtime depends on installed optional dependencies, machine, and worker
+count; measure it locally instead of treating historical timings as a budget.
+The **live** lane selects because each journey costs real tokens.
 
 Only the two live-provider jobs need credentials — see [Credentials](#credentials).
 The PR and main gates are fully offline by design.
@@ -45,6 +45,38 @@ The PR and main gates are fully offline by design.
 | `make sync-fixtures` | Derive mock-layer response shapes from recordings |
 
 ---
+
+## Scenario Ownership and Consolidation
+
+Prefer one connected scenario for one behavior: admission → decision → persistence
+→ restart → user-visible result. Keep focused tests when they protect algorithms,
+malformed input, privacy, recovery strategy isolation, budgets, cache stability,
+or session isolation that a journey cannot enumerate economically.
+
+| Behavior | Canonical coverage |
+|----------|--------------------|
+| Capability evidence, deduplication, redaction, recurrence, and gap proposals | `test_capability_observation.py` |
+| Capability plans, dependency ordering, corrupt history, restart, and monitor payloads | `test_capability_plan.py` |
+| Environment declarations and live candidate resolution | `test_capability_resolver.py` |
+| Exported adaptive mutation API and selection deltas | `test_adaptive_plugin_loop.py` (one install/remove lifecycle) |
+| Governed plugin acquisition, plan command RPC, restart, and disable | `journeys/test_r7_adaptive_plugin_loop.py` |
+| Plugin version snapshots and rollback | `test_self_management.py::TestPluginInstallPath::test_plugin_versions_and_rollback` |
+| Signal admission through monitor, EventBridge, notifications, and metrics | `test_signal_noise.py` |
+| Overflow accounting and reorder delivery | `test_signal_buffer_overflow.py`, `test_reorder_buffer_capacity.py` |
+| Desktop discovery → observation → action through current plugin handlers | `test_semantic_adapter.py`, `test_semantic_schema.py` |
+| Native assistant-message construction, including thinking continuation | `test_engine_message_helpers.py::TestBuildNativeToolAssistantMessage` |
+| Context-budget discovery and defaults through the config command | `test_cli_entrypoint.py::test_config_slash_updates_model_and_hot_reloads` (replaces README prose assertions) |
+
+The standalone observation-store, gap-detector, plan-store, adaptation-producer,
+requirement/environment, plugin-version-store, monitor-noise, and DeepSeek message
+modules are consolidated into these owners. Tests of the deprecated
+`skills.tool_executor.ExecutionToolset` are removed; desktop scenarios exercise
+`DesktopSemanticPlugin` instead. The exported `AdaptivePluginLoop.run()` contract
+remains covered locally because daemon acquisition uses a different entry point.
+
+Add cross-process assertions as phases in the existing eight journeys; do not
+increase their case budget, parameterize them, or mock internal wiring. Keep
+external simulations inside the harness or declared adapter boundaries.
 
 ## Harness (`tests/_harness/`)
 
@@ -344,10 +376,10 @@ tests/mock_signals/
 # Default test gate (what CI runs)
 make test
 
-# Mock layer only (fast, ~18s)
+# Mock layer only (offline)
 make test-unit
 
-# Real journeys only (~7s, offline)
+# Real journeys and invariant guards (offline)
 make test-e2e
 
 # Change-scoped mock layer (local convenience during development)
@@ -356,4 +388,16 @@ make test-impact BASE=origin/main
 # Rebuild the offline replay store after changing journey logic
 make seed-cassettes
 make sync-fixtures
+
+# Existing environments can run directly without uv.
+.venv/bin/python -m compileall -q tests
+.venv/bin/python -m pytest tests --collect-only -q
+.venv/bin/python -m pytest tests -m "not e2e and not live" -q -n 4 --basetemp=/tmp/lf-tests-$$
+LEAPFLOW_TEST_LLM_MODE=replay .venv/bin/python -m pytest tests/journeys tests/regression -q
 ```
+
+Parallel mock execution requires the declared `dev` extra (`pytest-xdist`).
+Drop `-n 4` for serial execution. The short, disposable `--basetemp` avoids
+macOS Unix-socket path limits in subprocess tests; pytest clears this directory,
+so never point it at existing data. Import checks must use pytest's configured
+`PYTHONPATH=src:tests:tools/piper` so shared test fixtures resolve correctly.

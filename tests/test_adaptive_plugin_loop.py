@@ -1,9 +1,10 @@
 # Copyright (c) Alibaba, Inc. and its affiliates.
-"""Tests for adaptive plugin closed-loop orchestration."""
+"""Exported mutation API lifecycle; daemon acquisition is covered by journey R7."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Mapping
 
 import pytest
@@ -19,6 +20,8 @@ from leapflow.plugins.adaptive_loop import (
 from leapflow.plugins.protocol import ToolMetadata
 from leapflow.plugins.registry import ToolPluginRegistry
 from leapflow.storage.capability_plan_store import JsonCapabilityPlanStore
+
+pytestmark = pytest.mark.component
 
 
 async def _handler(**kwargs: Any) -> dict[str, Any]:
@@ -95,7 +98,7 @@ def _tool(name: str, *, provides: tuple[str, ...]) -> ToolMetadata:
 
 
 @pytest.mark.asyncio
-async def test_adaptive_loop_installs_then_re_resolves(tmp_path) -> None:
+async def test_mutation_api_records_install_and_removal_selection_deltas(tmp_path: Path) -> None:
     registry = ToolPluginRegistry()
     registry.assemble()
     plugin = _Plugin("json_loop", [_tool("json_pretty_loop", provides=("json.pretty",))])
@@ -129,17 +132,6 @@ async def test_adaptive_loop_installs_then_re_resolves(tmp_path) -> None:
     assert [record["phase"] for record in records] == ["after_install", "before"]
     assert records[0]["mutation"]["action"] == "install"
 
-
-@pytest.mark.asyncio
-async def test_adaptive_loop_remove_changes_selection(tmp_path) -> None:
-    registry = ToolPluginRegistry()
-    plugin = _Plugin("json_loop", [_tool("json_pretty_loop", provides=("json.pretty",))])
-    registry.register(plugin)
-    registry.assemble()
-    actor = _InstallingActor(registry, plugin)
-    store = JsonCapabilityPlanStore(tmp_path / "capability_plans.json")
-    loop = AdaptivePluginLoop(registry=registry, plan_store=store, lifecycle_actor=actor)
-
     request = AdaptiveLoopRequest(
         environment=_env(),
         requirements=(_req("json.pretty"),),
@@ -155,3 +147,11 @@ async def test_adaptive_loop_remove_changes_selection(tmp_path) -> None:
     assert result.after is not None
     assert result.after.resolutions[0].selected is None
     assert result.selected_delta["removed"] == {"json.pretty": "json_pretty_loop"}
+    assert actor.calls == [("install", "json_loop"), ("remove", "json_loop")]
+    records = JsonCapabilityPlanStore(tmp_path / "capability_plans.json").list_records()
+    assert [record["phase"] for record in records] == [
+        "after_remove",
+        "before",
+        "after_install",
+        "before",
+    ]
