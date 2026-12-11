@@ -2,8 +2,6 @@
 
 # LeapFlow: Everything is a signal.
 
-LeapFlow is a signal-driven agent framework for coding, desktop workflows, and physical tasks. Virtual signals (IM, OS events, web) and physical signals (arms, cameras, instruments, IoT) enter one pipeline for observation, context, decision, and action. Demonstrations and execution evidence support reusable skills, knowledge, and governed capability improvements.
-
 [![CI](https://github.com/modelscope/leapflow/actions/workflows/ci.yaml/badge.svg)](https://github.com/modelscope/leapflow/actions/workflows/ci.yaml)
 [![PyPI](https://img.shields.io/pypi/v/leapflow?style=flat-square)](https://pypi.org/project/leapflow/)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/downloads/)
@@ -21,10 +19,14 @@ LeapFlow is a signal-driven agent framework for coding, desktop workflows, and p
 
 <div align="center">
 
-🛰️ **One Signal Space** &nbsp;•&nbsp; 🧩 **Plugin Protocols** &nbsp;•&nbsp; 🧠 **Adaptive-Depth OODA**<br>
-⚡ **Prefix-Cache Stability** &nbsp;•&nbsp; 🦾 **Physical AI and Hardware** &nbsp;•&nbsp; 🔁 **Learn & Evolve**
+🛰️ **One Signal Space** &nbsp;•&nbsp; 🦾 **Physical RSI** &nbsp;•&nbsp; 🧩 **Plugin Protocols**<br>
+💻 **Coding and Office Agents** &nbsp;•&nbsp; 🔌 **App and IM Bridges** &nbsp;•&nbsp; 🔁 **Learn & Evolve**
 
 </div>
+
+LeapFlow is **Physical RSI (recursive self-improvement) infrastructure**: virtual signals (IM, OS events, web) and physical signals (arms, cameras, instruments, IoT) enter one pipeline for observation, context, decision, and action, and every demonstration and execution outcome returns as evidence for reusable skills, distilled knowledge, and governed capability upgrades.
+
+The same runtime doubles as a desktop agent for coding, office and document work, and third-party apps (Feishu, DingTalk, Telegram, Slack), so software and physical tasks share one loop, one memory, and one approval model.
 
 ---
 
@@ -135,7 +137,7 @@ Signals pass through ingestion and normalization, shared state, and the context 
 
 Six responsibilities stay separated: signal sources and normalization, state and context, decision and recovery, actions and hardware, learning and evolution, presentation and operations. Cognition and execution orchestration run in one loop; device and node access stays in the governed hardware layer. The figure is a responsibility map, not exact invocation order or a timing guarantee.
 
-**Physical Recursive Self-Improvement (RSI)** connects execution, evidence-based learning, and governed capability updates. Skills, knowledge, and causal records make improvements reusable and inspectable; effectiveness and autonomy still require task- and device-specific validation.
+**Physical RSI** connects execution, evidence-based learning, and governed capability updates. Skills, knowledge, and causal records make improvements reusable and inspectable; effectiveness and autonomy still require task- and device-specific validation.
 
 ### Everything is a Plugin
 
@@ -207,7 +209,7 @@ A published draft pairs readable `SKILL.md` with digest-bound `task.json`: inten
 /teach stop
 ```
 
-CLI entry: `leap teach "open Safari and bookmark this page"`. Pause, resume, discard, and noise-marking controls are in the [reference](#learn--evolve-reference).
+CLI entry: `leap teach "open Safari and bookmark this page"`. Pause, resume, discard, and noise-marking controls are listed in [Advanced usage](#advanced-usage).
 
 **Review, then explicitly request reuse:**
 
@@ -234,8 +236,6 @@ leap board evolution
 The daemon seals new evidence for the named session and queues durable teacher work. Grading can run while capability proposals are disabled. Enable proposals explicitly with `leap config set evolution.enabled true` (default `false`); task relevance, live resolution, policy, validation, approval, and lifecycle still govern changes.
 
 Task progress distinguishes committed stages from verified outcomes. Completed tool calls or motion do not prove whole-task success; fresh measurements or appropriate independent observations must support required conditions.
-
-More: [Learn & Evolve reference](#learn--evolve-reference).
 
 ### Physical AI
 
@@ -374,60 +374,7 @@ These checks do not contact an endpoint without an explicit bounded fixture. Evi
 
 ## Reference
 
-### TUI Commands
-
-| Command | Purpose |
-|---|---|
-| `/teach` / `/skill` | Demonstrations, skill drafts, and review |
-| `/cancel` · `/skip` · `/pause` · `/resume` · `/queue` · `/drop` | Task and queue control |
-| `/status` / `/tool` | Runtime status and tool discovery |
-| `/config` / `/model` / `/usage` | Settings, active model, and token/context usage |
-| `/board` / `/gateway` | Monitoring and platform connections |
-| `/orient` | Adaptive-depth execution and re-entries |
-
-### Learn & Evolve Reference
-
-<details>
-<summary>Media, live teaching, and evidence evaluation</summary>
-
-| Media option | Meaning |
-|---|---|
-| `--goal TEXT` | Ground the demonstrated task intent |
-| `--skill NAME` | Name a new draft or target an existing skill |
-| `--workcell NODE/CELL` | Advisory alignment to a workcell |
-| `--trajectory ID` | Exact caller-owned retained **media** ID, in both CLI and TUI |
-
-CLI `--from-video PATH_OR_URL` is repeatable; TUI `/teach import` accepts multiple sources. `LEAPFLOW_LEARNING_MEDIA_IMPORT` configures import budgets: defaults are four sources, 512 MiB and 600 seconds per source. Review unresolved conditions in published drafts.
-
-Live controls: `/teach stop`, `/teach pause`, `/teach resume`, `/teach discard`, `/teach skip [n]`, `/teach status`, and `/annotate TEXT`.
-
-Robot teaching uses explicitly configured physical modes:
-
-```text
-/teach start "pick and place" --mode=teleop --leader=leader_arm --follower=follower_arm
-/teach start "pick and place" --mode=kinesthetic --device=follower_arm
-```
-
-A stopped physical teaching session returns a trajectory ID for `leap relearn TRAJECTORY_ID`; this is distinct from retained-media import. `robot.episode_export_dir` optionally exports stopped teleop trajectories.
-
-`leap evolve --session ID [--reason LABEL] [--wait [--timeout SECONDS]] [--json]` requires a running daemon. `--wait` waits for terminal teacher work (default 180 seconds); `--json` emits machine-readable results. A completed grading job is not proof of task success or authorization to change capabilities.
-
-</details>
-
-### CLI and Configuration
-
-| Command | Purpose |
-|---|---|
-| `leap` / `leap "question"` | Interactive / one-shot entry |
-| `leap teach` / `leap run` / `leap skills` | Record/import, execute, and manage skills |
-| `leap evolve --session ID` / `leap relearn ID` | Session evidence grading / physical trajectory reprocessing |
-| `leap board` / `leap board status\|stop [--all]` | Open / manage board servers |
-| `leap hw list\|serve\|stop\|verify\|estop\|…` | Device/node operations |
-| `leap daemon start\|stop\|restart\|status` | Shared daemon lifecycle |
-| `leap config list\|set\|show` / `leap config llm services` | Settings / specialist declarations |
-| `leap doctor` / `leap host doctor` | System / native-backend diagnostics |
-
-Use each command's `--help` for full options. `/config` mirrors shell configuration and reloads supported active-session settings; restart-required fields are reported as such.
+### Configuration
 
 | Setting | Default / role |
 |---|---|
@@ -460,6 +407,69 @@ All execution failures enter one recovery decision path. Unknown, partial, or co
 LeapBoard ships in the base install. Vendor SDKs and ROS 2 are separate node-local prerequisites; `rclpy` comes from the ROS distribution, not a pip extra.
 
 Adaptive-depth execution adjusts disclosure and reasoning to task evidence while reusing the cached prompt prefix across turns. Workflow Copilot remains a preview: predictions are computed internally; the display overlay is pending.
+
+## Advanced usage
+
+<details>
+<summary>CLI built-in commands</summary>
+
+| Command | Purpose |
+|---|---|
+| `leap` / `leap "question"` | Interactive / one-shot entry |
+| `leap teach` / `leap run` / `leap skills` | Record/import, execute, and manage skills |
+| `leap evolve --session ID` / `leap relearn ID` | Session evidence grading / physical trajectory reprocessing |
+| `leap board` / `leap board status\|stop [--all]` | Open / manage board servers |
+| `leap hw list\|serve\|stop\|verify\|estop\|…` | Device/node operations |
+| `leap daemon start\|stop\|restart\|status` | Shared daemon lifecycle |
+| `leap config list\|set\|show` / `leap config llm services` | Settings / specialist declarations |
+| `leap doctor` / `leap host doctor` | System / native-backend diagnostics |
+
+Use each command's `--help` for full options.
+
+</details>
+
+<details>
+<summary>TUI built-in commands</summary>
+
+| Command | Purpose |
+|---|---|
+| `/teach` / `/skill` | Demonstrations, skill drafts, and review |
+| `/cancel` · `/skip` · `/pause` · `/resume` · `/queue` · `/drop` | Task and queue control |
+| `/status` / `/tool` | Runtime status and tool discovery |
+| `/config` / `/model` / `/usage` | Settings, active model, and token/context usage |
+| `/board` / `/gateway` | Monitoring and platform connections |
+| `/orient` | Adaptive-depth execution and re-entries |
+
+`/config` mirrors shell configuration and reloads supported active-session settings; restart-required fields are reported as such.
+
+</details>
+
+<details>
+<summary>Teaching, media import, and evaluation options</summary>
+
+| Media option | Meaning |
+|---|---|
+| `--goal TEXT` | Ground the demonstrated task intent |
+| `--skill NAME` | Name a new draft or target an existing skill |
+| `--workcell NODE/CELL` | Advisory alignment to a workcell |
+| `--trajectory ID` | Exact caller-owned retained **media** ID, in both CLI and TUI |
+
+CLI `--from-video PATH_OR_URL` is repeatable; TUI `/teach import` accepts multiple sources. `LEAPFLOW_LEARNING_MEDIA_IMPORT` configures import budgets: defaults are four sources, 512 MiB and 600 seconds per source. Review unresolved conditions in published drafts.
+
+Live controls: `/teach stop`, `/teach pause`, `/teach resume`, `/teach discard`, `/teach skip [n]`, `/teach status`, and `/annotate TEXT`.
+
+Robot teaching uses explicitly configured physical modes:
+
+```text
+/teach start "pick and place" --mode=teleop --leader=leader_arm --follower=follower_arm
+/teach start "pick and place" --mode=kinesthetic --device=follower_arm
+```
+
+A stopped physical teaching session returns a trajectory ID for `leap relearn TRAJECTORY_ID`; this is distinct from retained-media import. `robot.episode_export_dir` optionally exports stopped teleop trajectories.
+
+`leap evolve --session ID [--reason LABEL] [--wait [--timeout SECONDS]] [--json]` requires a running daemon. `--wait` waits for terminal teacher work (default 180 seconds); `--json` emits machine-readable results. A completed grading job is not proof of task success or authorization to change capabilities.
+
+</details>
 
 ## Development
 
