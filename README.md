@@ -89,7 +89,7 @@ Set your endpoint and an available model; replace the placeholders:
 /config llm set --base-url https://api.openai.com/v1 --model YOUR_MODEL --api-key YOUR_API_KEY
 ```
 
-Credentials are stored in the local secret vault. OpenAI-compatible endpoints include OpenAI, DashScope, and DeepSeek; native Anthropic Messages support requires `pip install 'leapflow[anthropic]'` and an appropriate endpoint.
+Credentials are stored in the local secret vault. Both transports ship in the base install: OpenAI-compatible endpoints (OpenAI, DashScope, DeepSeek) and native Anthropic Messages; the endpoint decides which format is used.
 
 <details>
 <summary>Secure shell setup</summary>
@@ -397,7 +397,6 @@ All execution failures enter one recovery decision path. Unknown, partial, or co
 
 | Install extra | Purpose |
 |---|---|
-| `leapflow[anthropic]` | Native Anthropic Messages provider |
 | `leapflow[web]` | Enhanced page-content extraction |
 | `leapflow[leapcalib]` / `leapflow[vision]` | Numerical calibration / OpenCV previews |
 | `leapflow[robot]` | Robot/policy-learning dependencies |

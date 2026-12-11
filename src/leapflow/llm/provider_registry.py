@@ -295,15 +295,16 @@ class LLMProviderRegistry:
 
         self.register(OpenAICompatiblePlugin())
 
-        # Anthropic: optional — gracefully degrade when SDK is absent.
+        # Anthropic: degrade gracefully when the SDK is absent from this
+        # environment (a trimmed or vendored install).
         try:
             from leapflow.llm._anthropic_plugin import AnthropicPlugin
 
             self.register(AnthropicPlugin())
         except ImportError:
             logger.debug(
-                "llm_registry: anthropic SDK not installed, "
-                "AnthropicPlugin skipped (install with 'pip install anthropic')"
+                "llm_registry: anthropic SDK unavailable, "
+                "AnthropicPlugin skipped"
             )
         except Exception as exc:
             logger.warning(

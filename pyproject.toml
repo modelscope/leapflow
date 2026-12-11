@@ -21,6 +21,10 @@ classifiers = [
 ]
 dependencies = [
     "openai>=1.40",
+    # Native Anthropic Messages API provider. Part of the base install: an
+    # Anthropic-compatible endpoint should not need a second install step, and
+    # the plugin still degrades gracefully when the SDK is absent.
+    "anthropic>=0.39",
     # Declared explicitly rather than relied on through openai: web_fetch imports
     # it directly, so a transitive-only dependency would break the moment openai
     # changed its own HTTP client.
@@ -62,11 +66,6 @@ dev = [
 ]
 hub = ["modelscope-hub>=0.4.5"]
 huggingface = ["huggingface-hub>=0.20.0"]
-# Native Anthropic Messages API provider. Optional: the core install uses the
-# OpenAI-compatible transport by default; this extra enables AnthropicChat for
-# endpoints that speak the Anthropic wire format (api.anthropic.com, DeepSeek
-# /anthropic compat endpoint, etc.).
-anthropic = ["anthropic>=0.39"]
 # Better main-content extraction for web_fetch. Optional because the stdlib
 # extractor always ships: this upgrades quality, it does not enable the feature.
 web = ["trafilatura>=2.2"]

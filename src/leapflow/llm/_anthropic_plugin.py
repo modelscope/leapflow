@@ -18,7 +18,7 @@ from leapflow.llm.base import LLMProvider
 from leapflow.llm.anthropic_provider import AnthropicChat, is_anthropic_available  # noqa: F401
 
 if not is_anthropic_available():
-    raise ImportError("anthropic SDK is not installed")
+    raise ImportError("anthropic SDK is not available in this environment")
 
 
 class AnthropicPlugin:

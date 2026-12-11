@@ -257,8 +257,8 @@ class AnthropicChat(LLMProvider):
     ) -> None:
         if not _ANTHROPIC_AVAILABLE:
             raise ImportError(
-                "anthropic SDK is not installed. "
-                "Install it with: pip install anthropic"
+                "anthropic SDK is not available in this environment. It ships "
+                "with the leapflow base install; reinstall leapflow to restore it."
             )
 
         client_kwargs: Dict[str, Any] = {

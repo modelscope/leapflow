@@ -1584,6 +1584,7 @@ name = "leapflow"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
+    { name = "anthropic" },
     { name = "async-timeout", marker = "python_full_version < '3.11'" },
     { name = "cryptography" },
     { name = "duckdb" },
@@ -1604,9 +1605,6 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
-anthropic = [
-    { name = "anthropic" },
-]
 benchmark = [
     { name = "gymnasium" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -1663,7 +1661,7 @@ web = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.9" },
-    { name = "anthropic", marker = "extra == 'anthropic'", specifier = ">=0.39" },
+    { name = "anthropic", specifier = ">=0.39" },
     { name = "async-timeout", marker = "python_full_version < '3.11'", specifier = ">=5.0" },
     { name = "cryptography", specifier = ">=42.0" },
     { name = "cua-sandbox", marker = "python_full_version >= '3.11' and python_full_version < '3.14' and extra == 'leapspace'" },
@@ -1707,7 +1705,7 @@ requires-dist = [
     { name = "trafilatura", marker = "extra == 'web'", specifier = ">=2.2" },
     { name = "watchdog", specifier = ">=3.0" },
 ]
-provides-extras = ["dev", "hub", "huggingface", "anthropic", "web", "leapspace", "leapcalib", "vision", "robot", "benchmark"]
+provides-extras = ["dev", "hub", "huggingface", "web", "leapspace", "leapcalib", "vision", "robot", "benchmark"]
 
 [[package]]
 name = "lxml"
