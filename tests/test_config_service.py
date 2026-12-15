@@ -54,6 +54,31 @@ def config_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 # ═══════════════════════════════════════════════════════════════════
 
 
+def test_runtime_budgets_are_discoverable_validated_and_layered(config_env) -> None:
+    settings, service = config_env
+    import leapflow.config as config
+    from leapflow.hardware.registry import HardwareSettings
+    from leapflow.hardware.observability.runtime import RuntimeMonitorSettings
+
+    spec = service.describe("hardware.runtime")
+    assert spec.description and spec.hot_reload == "restart-required"
+    mutation = service.set("hardware.runtime", '{"cadence_s": 1, "observer_workers": 1, "render_ms": 12, "media_bytes_s": 524288}')
+    assert mutation.ok
+    assert yaml.safe_load(mutation.path.read_text())["hardware"]["runtime"]
+    config._settings_instance = None
+    loaded = config.get_settings()
+    budgets = RuntimeMonitorSettings.parse(loaded.hardware_runtime)
+    assert budgets.cadence_s == 1 and budgets.render_ms == 12 and budgets.media_bytes_s == 524288
+    registry = HardwareSettings.from_settings(loaded)
+    assert registry.hardware_runtime == loaded.hardware_runtime
+    before = mutation.path.read_text()
+    for invalid in ('{"observer_workers": 3}', '{"cadence_s": 0}', '{"render_ms": NaN}',
+                    '{"capture_fps": 30}', '{"max_groups": 1.5}', '{"media_bytes_s": 1048577}', '[]'):
+        with pytest.raises(ValueError):
+            service.set("hardware.runtime", invalid)
+        assert mutation.path.read_text() == before
+
+
 class TestNormalizeKey:
     """Test env-var and underscore-to-dot key normalization."""
 

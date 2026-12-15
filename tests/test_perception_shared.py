@@ -493,7 +493,12 @@ def test_a_consented_frame_rides_beside_the_result_as_an_attachment() -> None:
     assert share_frame(result, consent=True) == "frame f1, 200x150"
     assert "image" not in result["result"] and "image" in original  # the payload was copied
     (attachment,) = result[ATTACHMENTS_FIELD]
-    assert attachment == {"mime": "image/jpeg", "data": "QUJD", "label": "frame f1, 200x150"}
+    assert attachment == {"mime": "image/jpeg", "data": "QUJD", "label": "frame f1, 200x150",
+                          "observation": {"frame_id": "f1", "source": ""}}
+    # Additive attribution leaves the existing image-channel fields unchanged;
+    # missing device/channel identity remains unknown, not an invented source.
+    assert {key: attachment[key] for key in ("mime", "data", "label")} == {
+        "mime": "image/jpeg", "data": "QUJD", "label": "frame f1, 200x150"}
 
 
 def test_without_consent_the_frame_is_dropped_never_inlined() -> None:

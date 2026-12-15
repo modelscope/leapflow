@@ -485,6 +485,7 @@ async def export_snapshot_result(
                 "error": str(exc), "failure": asdict(exc.failure),
                 "failure_code": exc.failure.code, "retryable": False,
                 "next_step": exc.failure.next_step}
+    result["evidence"] = {"status": "retained", **asdict(reference)}
     if share_frames and reference.kind == "image":
         from leapflow.hardware.skill_results import share_frame
         result["result"] = snapshot

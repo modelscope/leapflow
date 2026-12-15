@@ -1072,3 +1072,80 @@ def test_preview_options_reject_non_numbers_and_negative_values() -> None:
         "fps": "nan", "max_width": "-5", "quality": "not-a-number",
     })
     assert options == {"fps": 0.0, "max_width": 0, "quality": 0}
+
+
+def test_runtime_url_preserves_owner_scope_without_changing_legacy_urls() -> None:
+    from urllib.parse import parse_qs, urlparse
+
+    url = launcher.build_view_url("localhost", 9000, "t", template="runtime",
+        session_id="client a", workspace_root="/work/a & b", runtime_key="opaque-key")
+    params = parse_qs(urlparse(url).query)
+    assert params == {"token": ["t"], "template": ["runtime"], "session_id": ["client a"],
+                      "workspace_root": ["/work/a & b"], "runtime_key": ["opaque-key"]}
+    assert launcher.build_view_url("localhost", 9000, "t") == "http://localhost:9000/?token=t"
+
+
+async def test_runtime_websockets_isolate_two_workspaces_and_cleanup_tabs() -> None:
+    import asyncio
+    from aiohttp import WSServerHandshakeError
+    from aiohttp.test_utils import TestClient, TestServer
+
+    class Client:
+        calls: list[dict[str, Any]] = []
+
+        async def hardware_runtime_snapshot(self, **params: Any) -> dict[str, Any]:
+            self.calls.append(params)
+            sid = params["session_id"]
+            if params["runtime_key"] != f"key-{sid}" or params["workspace_root"] != f"/work/{sid}":
+                return {"ok": False, "code": "scope_denied"}
+            return {"ok": True, "schema_version": 1, "session_id": sid, "run_id": f"run-{sid}",
+                    "generation": f"gen-{sid}", "sequence": len(self.calls), "sources": [],
+                    "references": [{"source": f"arm-{sid}.joint"}]}
+
+        async def subscribe_notifications(self) -> Any:
+            await asyncio.Event().wait()
+            yield {}
+
+    backend = Client()
+    server = DashboardServer(client=backend, token="t")
+    server._runtime._interval = 0.1
+    async with TestClient(TestServer(server.build_app())) as browser:
+        def params(sid: str) -> dict[str, str]:
+            return {"token": "t", "template": "runtime", "session_id": sid,
+                    "workspace_root": f"/work/{sid}", "runtime_key": f"key-{sid}"}
+
+        a, b, a_tab = await asyncio.gather(*(browser.ws_connect("/ws", params=params(sid))
+                                            for sid in ("a", "b", "a")))
+        legacy = await browser.ws_connect("/ws", params={"token": "t"})
+        first = await asyncio.gather(*(ws.receive_json(timeout=1) for ws in (a, b, a_tab)))
+        assert [m["payload"]["session_id"] for m in first] == ["a", "b", "a"]
+        assert "run-b" not in repr(first[0]) and "run-a" not in repr(first[1])
+        assert len(server._runtime._groups) == 2
+        assert len(backend.calls) == 2  # same scope shares its initial request
+        assert [q.maxsize for sid, q in server._hub._subscribers.items()
+                if server._hub._scopes[sid] is not None] == [1, 1, 1]
+        bad = params("b")
+        bad["runtime_key"] = "key-a"
+        with pytest.raises(WSServerHandshakeError) as exc:
+            await browser.ws_connect("/ws", params=bad)
+        assert exc.value.status == 403
+        response = await browser.get("/api/view", params=bad)
+        assert response.status == 403 and "run-b" not in await response.text()
+        response = await browser.get("/api/view", params=params("a"))
+        assert response.status == 200 and "run-b" not in await response.text()
+        server._hub.broadcast({"type": "monitor.finding", "payload": {"other_task": "secret"}})
+        assert (await legacy.receive_json(timeout=1))["type"] == "monitor.finding"
+        for ws in (a, b, a_tab):
+            message = await ws.receive_json(timeout=1)
+            assert message["type"] in {"runtime.snapshot", "view.resync"}
+            assert "secret" not in repr(message)
+        await a.close()
+        await a_tab.close()
+        await b.close()
+        await legacy.close()
+        for _ in range(100):
+            if not server._runtime._groups and server._hub.subscriber_count == 0:
+                break
+            await asyncio.sleep(0.01)
+        assert not server._runtime._groups and server._hub.subscriber_count == 0
+        assert not server._preview_viewers

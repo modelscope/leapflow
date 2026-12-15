@@ -664,6 +664,30 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
             counts = payload.get("counts") or {}
             assert int(counts.get("series") or 0) >= 1, counts
 
+        with journey.phase("runtime: named-session cached snapshots preserve task and watch ownership"):
+            before = journey.proxy.stats.call_count
+            opened = await client.command_execute("board", "runtime", SESSION, workspace_root=str(workspace))
+            assert opened["ok"] and opened["runtime_key"] and "watch_id" not in opened, opened
+            args = {"session_id": SESSION, "workspace_root": str(workspace), "runtime_key": opened["runtime_key"],
+                    "sources": [f"{DEVICE_ID}.{SENSOR}"]}
+            first = await client.hardware_runtime_snapshot(**args)
+            assert first["ok"] and first["session_id"] == SESSION, first
+            assert len(json.dumps(first).encode()) <= 32 * 1024
+            assert first["sources"][0]["source"] == f"{DEVICE_ID}.{SENSOR}"
+            assert first["sources"][0]["attribution"] == "infrastructure"
+            await asyncio.sleep(.25)
+            second = await client.hardware_runtime_snapshot(**args, after=first["sequence"])
+            assert second["ok"] and second["generation"] == first["generation"]
+            assert second["generated_at"] > first["generated_at"]
+            assert second["sources"][0]["reading"]["sequence"] > first["sources"][0]["reading"]["sequence"]
+            denied = await client.hardware_runtime_snapshot(**{**args, "workspace_root": str(workspace / "other")})
+            assert not denied["ok"] and denied["code"] == "scope_mismatch"
+            assert journey.proxy.stats.call_count == before  # no observation-generated provider turn
+            current_watches = await client.watch_list()
+            assert {(w["watch_id"], w["domain"]) for w in current_watches} == {
+                (w["watch_id"], w["domain"]) for w in watches}  # existing watches, no new producer
+            assert not any(w.get("state") in {"paused", "cancelled"} for w in current_watches)
+
         with journey.phase("batch: one planning round selects and approves one simulated program"):
             before = journey.proxy.stats.call_count
             transport = registry.get_open_transport(ARM_ID)

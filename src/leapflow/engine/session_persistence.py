@@ -163,6 +163,9 @@ class SessionPersistence:
             skill_invocation=invocation, skill_outcome=skill_outcome,
         )
         engine._last_turn_outcome = outcome
+        from leapflow.hardware.observability.runtime import finish_runtime
+
+        finish_runtime(engine, status)
         engine._wm.remember_chat(build_assistant_message(answer), turn_id=turn_id, kind="final")
         from dataclasses import asdict
 
@@ -488,6 +491,9 @@ class SessionPersistence:
 
         if not self._engine._current_session_id:
             self._engine._current_session_id = _uuid.uuid4().hex[:16]
+        from leapflow.hardware.observability.runtime import begin_runtime
+
+        begin_runtime(self._engine)
         if (
             not self._engine._conversation_store
             or not self._engine._settings.session_persistence_enabled

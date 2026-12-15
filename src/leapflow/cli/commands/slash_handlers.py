@@ -2733,6 +2733,10 @@ async def _execute_board_open(
     drill-down target for the lenses that have one; the client turns them into the
     matching query parameters.
     """
+    if template == "runtime":
+        # The daemon's named-session command seam mints Runtime browser scope.
+        # In-process state cannot be disclosed by a separate Board/daemon process.
+        return {"ok": False, "message": "Open /board runtime from a daemon-backed task session."}
     session_watch_id = ""
     if monitors is not None:
         try:

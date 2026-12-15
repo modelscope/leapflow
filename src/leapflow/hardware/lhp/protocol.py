@@ -121,6 +121,8 @@ CAP_SKILL_PLAN_CANCEL_V1 = "skill.plan.cancel.v1"
 """Connection-scoped pure planning cancellation; never cancels actuator writes."""
 CAP_SKILL_V1 = "skill.v1"
 """Node-local skills: the node plans and executes whole tasks under one run permit."""
+CAP_FRAME_OBSERVE_V1 = "frame.observe.v1"
+"""Optional cache-only read_frame: no device open, capture or connection hold."""
 CAP_FRAME_FRESHNESS_V1 = "frame.freshness.v1"
 """``read_frame`` honours ``min_sequence`` and ``max_age_ms``.
 
@@ -253,6 +255,7 @@ def response_error(response: Mapping[str, Any]) -> tuple[str, str] | None:
 __all__ = [
     "CAP_CONTROL_V1",
     "CAP_FRAME_FRESHNESS_V1",
+    "CAP_FRAME_OBSERVE_V1",
     "CAP_SKILL_V1",
     "CAP_SKILL_PLAN_CANCEL_V1",
     "CAP_PERMIT_V1",

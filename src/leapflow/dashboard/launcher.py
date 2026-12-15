@@ -138,6 +138,9 @@ def build_view_url(
     template: str = "",
     device: str = "",
     channel: str = "",
+    session_id: str = "",
+    workspace_root: str = "",
+    runtime_key: str = "",
 ) -> str:
     """Build a token-scoped URL that selects a board template and optional target.
 
@@ -153,7 +156,9 @@ def build_view_url(
     wrong page.
     """
     url = build_url(bind, port, token)
-    for key, value in (("template", template), ("device", device), ("channel", channel)):
+    for key, value in (("template", template), ("device", device), ("channel", channel),
+                       ("session_id", session_id), ("workspace_root", workspace_root),
+                       ("runtime_key", runtime_key)):
         if value:
             url += f"&{key}={quote(str(value), safe='')}"
     return url

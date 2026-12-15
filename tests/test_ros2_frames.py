@@ -190,6 +190,26 @@ def test_raw_16bit_depth_is_stretched_into_a_visible_grayscale_preview() -> None
     assert image.getpixel((1, 0)) > 200  # the farthest point maps near white
 
 
+def test_observer_depth_pseudocolor_declares_measured_range_and_missing_zero() -> None:
+    from leapflow.hardware.ros2_image import encode_depth_preview
+
+    row = b"".join(value.to_bytes(2, "little") * 16 for value in (0, 1000, 2000, 3000)) + bytes(4)
+    msg = _raw("16UC1", 64, 16, row * 16, step=len(row))
+    preview = encode_depth_preview(msg, depth_scale_m=.001, quality=100)
+    assert preview.metadata["depth_max_m"] == 3 and preview.metadata["depth_min_m"] == 0
+    assert preview.metadata["depth_zero"] == "missing"
+    image = Image.open(io.BytesIO(preview.data)).convert("RGB")
+    assert max(image.getpixel((8, 8))) < 10  # zero is missing, not near depth
+    near, far = image.getpixel((24, 8)), image.getpixel((56, 8))
+    assert near[1] > 240 and near[2] > 240 and near[0] < 10
+    assert far[0] > 240 and far[1] < 10 and far[2] < 10
+    empty = encode_depth_preview(_raw("16UC1", 2, 1, bytes(4), step=4), depth_scale_m=.001)
+    assert empty.metadata["depth_max_m"] is None
+    for scale in (0, float("nan")):
+        with pytest.raises(ImageConversionError):
+            encode_depth_preview(msg, depth_scale_m=scale)
+
+
 def test_an_unsupported_encoding_is_a_typed_conversion_error() -> None:
     with pytest.raises(ImageConversionError, match="yuv422"):
         encode_preview(_raw("yuv422", 2, 1, bytes(4), step=4))

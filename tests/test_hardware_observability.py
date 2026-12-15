@@ -1091,3 +1091,336 @@ def test_historical_advisory_events_notify_once_without_claiming_current_health(
     quiet = asyncio.run(producer.observe(_producer_ctx(_WALL + 2)))
     assert all(f.severity.value == "info" for f in quiet)
     assert "unknown" in quiet[0].title.lower()
+
+
+# Runtime snapshots are independent of condition-deduplicated Findings.
+class _RuntimeRegistry:
+    def __init__(self, channels: int = 2) -> None:
+        from leapflow.hardware.context import Channel, HardwareContext
+        self.device = HardwareContext(device_id="arm", device_class="robot",
+            channels=tuple(Channel(f"joint.{i}", quantity="angle", unit="rad", sample_rate_hz=5)
+                           for i in range(channels)))
+        self.sequence = 1
+
+    def contexts(self) -> tuple[Any, ...]:
+        return (self.device,)
+
+    def latest_sample(self, device: str, channel: str) -> Any:
+        from leapflow.hardware.transport import Reading
+        return Reading(device, channel, self.sequence, sequence=self.sequence)
+
+    def channel_history(self, *_: Any, **__: Any) -> Any:
+        raise AssertionError("Runtime must not load history per tick")
+
+    async def transport(self, *_: Any) -> Any:
+        raise AssertionError("Runtime must not open or probe a device")
+
+
+def _runtime_engine(session: str = "s1", run: str = "r1") -> Any:
+    return SimpleNamespace(_current_session_id=session, _current_turn_id=run)
+
+
+def test_runtime_cached_excursions_vectors_and_reception_clocks_are_bounded() -> None:
+    from leapflow.hardware.context import Channel, HardwareContext
+    from leapflow.hardware.observability.runtime import build_runtime_snapshot
+    from leapflow.hardware.stream import ReadingRing
+    from leapflow.hardware.transport import Reading
+
+    mono = time.monotonic()
+    ring = ReadingRing(capacity=256)
+    for index, value in enumerate(([1, -3], [99, 10], [2, 4])):
+        ring.record(Reading("arm", "joints", value, monotonic_at=mono - .1 + index * .01,
+                            observed_at=42, sequence=index + 1))
+
+    class Registry:
+        def contexts(self) -> tuple:
+            return (HardwareContext(device_id="arm", device_class="robot", channels=(
+                Channel("joints", quantity="angle", unit="rad", representation="vector", sample_rate_hz=100),)),)
+
+        def latest_sample(self, *_: Any) -> Any:
+            return ring.latest
+
+        def cached_samples(self, *_: Any, limit: int) -> tuple:
+            assert limit == 128
+            return ring.window(limit)
+
+    result = build_runtime_snapshot(Registry(), _runtime_engine(), session_id="s1")
+    row = result["sources"][0]
+    assert row["value"] == [2, 4] and row["chart_timebase"] == "local_reception"
+    points = row["cached_points"]
+    assert len(points) <= 2 and all(abs(point["x"] - result["generated_at"]) <= 4 for point in points)
+    assert max(point["values"]["0"]["hi"] for point in points) == 99
+    assert min(point["values"]["1"]["lo"] for point in points) == -3
+    assert row["state"] == "available" and row["attribution"] == "infrastructure"
+    ring.record(Reading("arm", "joints", [float("nan")] * 1000, monotonic_at=mono,
+                        quality="stale", sequence=4))
+    row = build_runtime_snapshot(Registry(), _runtime_engine(), session_id="s1")["sources"][0]
+    assert len(row["value"]) == 12 and all(value is None for value in row["value"])
+    assert len(row["cached_points"][-1]["values"]) <= 12
+
+
+async def test_runtime_retention_expires_without_viewers_despite_wall_clock_correction(monkeypatch: Any) -> None:
+    import asyncio
+    import time
+    from leapflow.hardware.observability import runtime
+
+    monkeypatch.setattr(runtime, "REFERENCE_TTL_S", .02)
+    engine = _runtime_engine()
+    projection = runtime.projection_for(engine)
+    for index in range(100):
+        projection.image({"source": "camera.rgb", "frame_id": str(index)}, tool_call_id=str(index),
+                         mime="image/jpeg", data="already-shared", presentation="included_in_context")
+    assert len(projection._reference_deadlines) <= runtime.MAX_REFERENCES
+    assert len(projection._image_deadlines) <= runtime.MAX_IMAGES
+    projection.finish("completed")
+    handle = projection._expiry_handle
+    assert handle is not None and not handle.cancelled()
+    wall = time.time()
+    monkeypatch.setattr(runtime.time, "time", lambda: wall - 10000)
+    await asyncio.sleep(.05)
+    assert not projection.images and not projection.references
+    assert not projection._reference_deadlines and not projection._image_deadlines
+    assert projection._expiry_handle is None
+    assert projection.statistics.snapshot(time.monotonic())["sample_count"] == 1
+
+
+async def test_runtime_run_replacement_and_session_disposal_retire_owned_references() -> None:
+    from leapflow.hardware.observability.runtime import discard_runtime, projection_for
+
+    engine = _runtime_engine()
+    first = projection_for(engine)
+    first.image({"source": "camera.rgb", "frame_id": "one"}, tool_call_id="call",
+                mime="image/jpeg", data="shared", presentation="included_in_context")
+    old_timer = first._expiry_handle
+    engine._current_turn_id = "new-run"
+    second = projection_for(engine)
+    assert second is not first and not first.images and not first.references
+    assert old_timer.cancelled() and first._expiry_handle is None
+    second.image({"source": "camera.rgb", "frame_id": "two"}, tool_call_id="call",
+                 mime="image/jpeg", data="shared", presentation="included_in_context")
+    timer = second._expiry_handle
+    discard_runtime(engine)
+    assert timer.cancelled() and not second.images and not second.references
+    assert engine._runtime_projection is None and engine._runtime_view_key is None
+
+
+def test_runtime_exact_image_references_are_bounded_isolated_and_never_substituted() -> None:
+    from leapflow.engine.tools.tool_attachments import ToolAttachment
+    from leapflow.hardware.observability.runtime import (
+        MAX_IMAGE_CHARS, REFERENCE_TTL_S, build_runtime_snapshot, projection_for, record_image_presentations,
+    )
+    engine, other = _runtime_engine(), _runtime_engine("s2", "r2")
+    for index in range(5):
+        image = ToolAttachment(str(index), "hw_skill_run", "image/jpeg", "exact" + str(index),
+            observation={"source": "node/cell/camera", "frame_id": "f" + str(index), "observed_at": 123.0})
+        record_image_presentations(engine, [(image, "included_in_context")])
+    projection = projection_for(engine)
+    assert len(projection.images) == 2
+    assert [item[2] for item in projection.images.values()] == ["exact3", "exact4"]
+    snapshot = build_runtime_snapshot(None, engine, session_id="s1", after=999)
+    assert [r["frame_id"] for r in snapshot["consumed_images"]] == ["f3", "f4"]
+    assert "exact3" not in repr(snapshot) and "exact4" not in repr(snapshot)
+    assert not projection_for(other).images
+    giant = ToolAttachment("large", "hw_skill_run", "image/jpeg", "x" * (MAX_IMAGE_CHARS + 1),
+        observation={"source": "node/cell/camera", "frame_id": "large"})
+    record_image_presentations(engine, [(giant, "included_in_context")])
+    assert len(projection.images) == 2 and projection.references[-1]["thumbnail_status"] == "unavailable"
+    record_image_presentations(engine, [(giant, "omitted")])
+    assert projection.references[-1]["state"] == "observed"
+    assert projection.references[-1]["thumbnail_status"] == "not_presented"
+    projection.expire(time.time() + REFERENCE_TTL_S + 1)
+    assert not projection.images and not projection.references
+    engine._current_turn_id = "r3"
+    assert projection_for(engine).generation != projection.generation
+    assert not projection_for(engine).images
+
+
+def test_runtime_payload_bound_is_reapplied_after_daemon_enrichment() -> None:
+    import json
+    from leapflow.hardware.observability.runtime import build_runtime_snapshot, fit_runtime_snapshot, MAX_PAYLOAD_BYTES
+    snapshot = build_runtime_snapshot(_RuntimeRegistry(12), _runtime_engine(), session_id="s1")
+    for row in snapshot["sources"]:
+        row["media"] = {"note": "\u754c" * 500}
+    fit_runtime_snapshot(snapshot)
+    assert len(json.dumps(snapshot).encode()) <= MAX_PAYLOAD_BYTES
+    assert snapshot["sources_omitted"] > 0
+
+
+def test_runtime_current_samples_advance_without_findings_or_acquisition() -> None:
+    from leapflow.hardware.observability.runtime import build_runtime_snapshot
+    registry, engine = _RuntimeRegistry(), _runtime_engine()
+    first = build_runtime_snapshot(registry, engine, session_id="s1")
+    registry.sequence = 2
+    second = build_runtime_snapshot(registry, engine, session_id="s1", after=first["sequence"])
+    assert first["sources"][0]["value"] == 1
+    assert second["sources"][0]["value"] == 2
+    assert second["sources"][0]["state"] == "available"
+    assert second["sources"][0]["attribution"] == "infrastructure"
+    assert second["sequence"] == first["sequence"]  # delivery is not acquisition
+    assert second["statistics"]["latency"]["p95_ms"] is None
+
+
+def test_runtime_routing_is_not_consumption_and_tool_results_are_compact() -> None:
+    from leapflow.hardware.observability.runtime import (
+        build_runtime_snapshot, record_routed_signals, record_tool_observations,
+    )
+    registry, engine = _RuntimeRegistry(), _runtime_engine()
+    event = {"device_id": "arm", "channel_id": "joint.0", "observed_at": time.time()}
+    record_routed_signals(engine, [event])
+    first = build_runtime_snapshot(registry, engine, session_id="s1")
+    assert first["sources"][0]["state"] == "available"  # no exact cached sample match
+    assert first["sources"][0]["task_state"] == "observed"
+    assert first["references"][0]["consumed_at"] is None
+    result = {"ok": True, "reading": {**event, "sequence": 77}, "data_b64": "x" * 100000}
+    record_tool_observations(engine, result, tool_call_id="read-1", phase="inspect")
+    second = build_runtime_snapshot(registry, engine, session_id="s1", after=first["sequence"])
+    assert second["sources"][0]["state"] == "available"  # sample 77 is not the latest sample
+    assert second["sources"][0]["task_state"] == "consumed"
+    assert second["sources"][0]["last_consumed"]["sample_sequence"] == 77
+    assert len(second["references"]) == 1
+    reference = second["references"][0]
+    assert reference["basis"] == "tool_result" and reference["sample_sequence"] == 77
+    assert reference["phase"] == "inspect" and reference["tool_call_id"] == "read-1"
+    assert reference["latency_ms"] is None and reference["clock_relation"] == "unknown"
+    assert "data_b64" not in repr(second)
+    assert result["data_b64"] == "x" * 100000  # no result mutation
+
+
+def test_runtime_reference_byte_source_and_lifetime_bounds() -> None:
+    import json
+    from leapflow.hardware.observability.runtime import (
+        MAX_PAYLOAD_BYTES as RUNTIME_BYTES, MAX_REFERENCES, MAX_SOURCES,
+        REFERENCE_TTL_S, build_runtime_snapshot, projection_for, record_tool_observations,
+    )
+    registry, engine = _RuntimeRegistry(30), _runtime_engine()
+    for sequence in range(MAX_REFERENCES * 3):
+        record_tool_observations(engine, {"device_id": "arm", "channel_id": "joint.0",
+            "value": 1, "sequence": sequence, "frame_id": "\u754c" * 2000})
+    projection = projection_for(engine)
+    assert len(projection.references) == MAX_REFERENCES
+    snapshot = build_runtime_snapshot(registry, engine, session_id="s1")
+    assert len(snapshot["sources"]) <= MAX_SOURCES
+    assert snapshot["sources_omitted"] == 30 - MAX_SOURCES
+    assert len(json.dumps(snapshot).encode()) <= RUNTIME_BYTES
+    assert projection.counts["consumed"] == MAX_REFERENCES * 3  # cumulative, not history
+    projection.expire(time.time() + REFERENCE_TTL_S + 1)
+    assert not projection.references
+    assert projection.counts["consumed"] == MAX_REFERENCES * 3
+
+
+def test_runtime_run_change_resets_generation_and_never_replays_previous_task() -> None:
+    from leapflow.hardware.observability.runtime import (
+        build_runtime_snapshot, finish_runtime, record_tool_observations,
+    )
+    engine, registry = _runtime_engine(), _RuntimeRegistry()
+    record_tool_observations(engine, {"device_id": "arm", "channel_id": "joint.0", "value": 1})
+    first = build_runtime_snapshot(registry, engine, session_id="s1")
+    finish_runtime(engine, "completed")
+    finish_runtime(engine, "completed")
+    done = build_runtime_snapshot(registry, engine, session_id="s1")
+    assert done["statistics"]["sample_count"] == 1
+    assert done["statistics"]["counts"]["completed"] == 1
+    engine._current_turn_id = "r2"
+    mismatch = build_runtime_snapshot(registry, engine, session_id="s1", run_id="r1")
+    assert mismatch["code"] == "run_changed"
+    second = build_runtime_snapshot(registry, engine, session_id="s1", after=first["sequence"])
+    assert second["generation"] != first["generation"]
+    assert second["resync"] is True and not second["references"]
+    assert second["sources"][0]["state"] == "available"
+
+
+def test_runtime_hooks_contain_observer_failures_and_reject_failed_reads() -> None:
+    from leapflow.hardware.observability.runtime import record_tool_observations, projection_for
+    engine = _runtime_engine()
+    record_tool_observations(engine, {"ok": False, "device_id": "arm", "channel_id": "joint.0", "value": 0})
+    assert not projection_for(engine).references
+
+    class BrokenEngine:
+        @property
+        def _current_session_id(self) -> str:
+            raise RuntimeError("observer unavailable")
+
+    record_tool_observations(BrokenEngine(), {"value": 1})  # no exception on execution path
+
+
+def test_runtime_latest_sample_attribution_is_exact_and_keeps_consumed_reference() -> None:
+    from dataclasses import replace
+    from leapflow.hardware.observability.runtime import build_runtime_snapshot, record_tool_observations
+    from leapflow.hardware.transport import Reading
+    engine, registry = _runtime_engine(), _RuntimeRegistry(1)
+    sample = Reading("arm", "joint.0", 1, sequence=7, acquisition_epoch="boot1")
+    registry.latest_sample = lambda *_: sample
+    record_tool_observations(engine, {"reading": sample.to_dict()}, tool_call_id="t1")
+    first = build_runtime_snapshot(registry, engine, session_id="s1")
+    assert first["sources"][0]["state"] == "consumed"
+    sample = replace(sample, sequence=8, value=2)
+    second = build_runtime_snapshot(registry, engine, session_id="s1", after=first["sequence"])
+    assert second["sources"][0]["state"] == "available"
+    assert second["sources"][0]["attribution"] == "infrastructure"
+    assert second["sources"][0]["last_consumed"]["sample_sequence"] == 7
+    assert not second["references"]  # reference persists even after delta acknowledgement
+    sample = replace(sample, sequence=7, acquisition_epoch="boot2")
+    assert build_runtime_snapshot(registry, engine, session_id="s1")["sources"][0]["state"] == "available"
+
+
+def test_runtime_measured_statistics_windows_cumulative_phases_and_bounds() -> None:
+    from leapflow.hardware.observability.runtime_stats import RuntimeStatistics, MAX_BUCKETS, MAX_PHASES
+    stats = RuntimeStatistics(0)
+    for tick in range(1000):
+        stats.evidence("arm.joint", "consumed", "inspect" if tick < 10 else "move", tick * 2)
+        stats.execution(12.0, "completed", tick * 2)
+    stats.finish("completed", 2000)
+    stats.finish("failed", 2000)
+    result = stats.snapshot(2000)
+    assert len(stats.buckets) <= MAX_BUCKETS
+    assert result["counts"]["consumed"] == 1000
+    assert result["counts"]["tool_completed"] == 1000
+    assert result["sample_count"] == 1 and result["counts"]["completed"] == 1
+    assert result["windows"]["30"]["counts"]["consumed"] == 15
+    assert result["windows"]["300"]["counts"]["consumed"] == 150
+    assert sum(p["duration_s"] for p in result["phases"]) == 2000
+    assert result["latency"]["sample_count"] == 1000
+    assert result["latency"]["p50_ms"] == 20 and result["latency"]["p95_ms"] == 20
+    assert "bin-upper estimates" in result["latency"]["basis"]
+    assert stats.snapshot(2001) is result  # ten-second statistics cache
+    assert stats.snapshot(2400)["windows"]["30"]["sample_count"] == 0
+    bounded = RuntimeStatistics(0)
+    for tick in range(1000):
+        bounded.evidence(str(tick % 50), "consumed", str(tick), tick)
+    assert len(bounded.phase_counts) <= 12
+    assert len(bounded.phases) <= MAX_PHASES
+    assert all(len(rows) <= MAX_PHASES for rows in bounded.phase_counts.values())
+
+
+def test_runtime_acquisition_rate_requires_comparable_source_intervals() -> None:
+    from dataclasses import replace
+    from leapflow.hardware.observability.runtime import RuntimeProjection
+    from leapflow.hardware.transport import Reading
+    projection = RuntimeProjection("s1", "r1")
+    sample = Reading("arm", "joint", 1, sequence=1, acquisition_at=10, acquisition_epoch="boot1", rate_timebase="unavailable")
+    assert projection.acquisition_rate("arm.joint", sample) is None
+    sample = replace(sample, sequence=11, acquisition_at=12)
+    assert projection.acquisition_rate("arm.joint", sample) == 5
+    assert projection.acquisition_rate("arm.joint", sample) == 5  # repeated preview is not acquisition
+    assert projection.acquisition_rate("arm.joint", replace(sample, acquisition_epoch="boot2")) is None
+    assert projection.acquisition_rate("arm.joint", replace(sample, acquisition_at=None, acquisition_epoch="")) is None
+    assert projection.acquisition_rate("arm.joint", replace(sample, sequence_scope="device")) is None
+
+
+def test_runtime_failure_contains_nested_readback_and_statistics_payload_fit() -> None:
+    import json
+    from leapflow.hardware.observability.runtime import (
+        MAX_PAYLOAD_BYTES as RUNTIME_BYTES, build_runtime_snapshot, record_tool_observations, projection_for,
+    )
+    engine, registry = _runtime_engine(), _RuntimeRegistry(12)
+    record_tool_observations(engine, {"ok": False, "reading": {"device_id": "arm", "channel_id": "joint.0", "value": 1}})
+    assert not projection_for(engine).references
+    for i in range(1000):
+        record_tool_observations(engine, {"device_id": "arm", "channel_id": f"joint.{i % 12}", "value": 1}, phase=str(i) + "界" * 159)
+    full = projection_for(engine).statistics.snapshot(time.monotonic())
+    before = len(full["source_phases"])
+    reply = build_runtime_snapshot(registry, engine, session_id="s1")
+    assert len(json.dumps(reply).encode()) <= RUNTIME_BYTES
+    assert len(full["source_phases"]) == before  # fitting never truncates the cumulative cache
+    selected = build_runtime_snapshot(registry, engine, session_id="s1", sources=["arm.joint.0"])
+    assert all(r["source"] == "arm.joint.0" for r in selected["statistics"]["source_phases"])

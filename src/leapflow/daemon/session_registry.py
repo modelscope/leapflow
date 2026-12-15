@@ -173,6 +173,9 @@ class SessionRegistry:
 
     def _dispose(self, context: SessionExecutionContext) -> None:
         """Track bounded finalization cleanup when an idle engine leaves the registry."""
+        from leapflow.hardware.observability.runtime import discard_runtime
+
+        discard_runtime(context.engine)
         drain = getattr(context.engine, "drain_background", None)
         if callable(drain):
             task = asyncio.create_task(drain(timeout=0.1))

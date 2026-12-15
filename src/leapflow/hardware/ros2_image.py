@@ -15,6 +15,7 @@ passed through untouched whenever it already fits the requested width.
 from __future__ import annotations
 
 import io
+import math
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
@@ -103,6 +104,40 @@ def encode_preview(msg: Any, *, max_width: int = 0, quality: int = 0) -> Encoded
     return EncodedPreview(output.getvalue(), image.width, image.height, _stamped(msg, source))
 
 
+def encode_depth_preview(msg: Any, *, depth_scale_m: float, max_width: int = 640,
+                         quality: int = 60) -> EncodedPreview:
+    """Metric pseudocolor of an already-acquired raw plane, for observers only.
+
+    The SDK's histogram colorizer has no fixed metric legend. Derive a separate
+    linear display without changing it, camera options, or the task's images.
+    Zero depth is missing (black); the measured source maximum defines the range.
+    """
+    if str(getattr(msg, "encoding", "")).lower() not in _DEPTH16_ENCODINGS:
+        raise ImageConversionError("metric depth preview requires a raw 16-bit plane")
+    if not math.isfinite(depth_scale_m) or depth_scale_m <= 0:
+        raise ImageConversionError("metric depth preview has no valid declared scale")
+    if int(msg.width) * int(msg.height) > 2 * 1024 * 1024:
+        raise ImageConversionError("observer depth raster exceeds memory budget")
+    deep = _decode_raw(msg).convert("I")
+    _, peak = deep.getextrema()
+    intensity = _bounded(deep, max_width).point(lambda value: value * (255 / peak if peak else 0)).convert("L")
+    anchors = ((0, 0, 255), (0, 255, 255), (255, 255, 0), (255, 0, 0))
+    colors = [(0, 0, 0)]
+    for index in range(1, 256):
+        position = index * 3 / 255
+        segment = min(2, int(position))
+        weight = position - segment
+        colors.append(tuple(round(a + (b - a) * weight) for a, b in zip(anchors[segment], anchors[segment + 1])))
+    image = Image.merge("RGB", tuple(intensity.point([color[channel] for color in colors]) for channel in range(3)))
+    output = io.BytesIO()
+    image.save(output, format="JPEG", quality=min(100, max(1, int(quality or _DEFAULT_QUALITY))))
+    return EncodedPreview(output.getvalue(), image.width, image.height, _stamped(msg, {
+        "encoding": str(msg.encoding), "source_width": deep.width, "source_height": deep.height,
+        "depth_scale_m": depth_scale_m, "depth_min_m": 0.0 if peak else None,
+        "depth_max_m": peak * depth_scale_m if peak else None,
+        "color_map": "blue-cyan-yellow-red", "depth_zero": "missing"}))
+
+
 def _decode_raw(msg: Any) -> Image.Image:
     encoding = str(msg.encoding).lower()
     size = (int(msg.width), int(msg.height))
@@ -175,5 +210,6 @@ __all__ = [
     "EncodedPreview",
     "ImageConversionError",
     "encode_preview",
+    "encode_depth_preview",
     "frame_message_type",
 ]

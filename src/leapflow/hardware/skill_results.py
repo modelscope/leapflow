@@ -615,8 +615,18 @@ def share_frame(result: dict[str, Any], *, consent: bool) -> str:
     label = str(image.get("label") or "") or (
         f"frame {payload.get('frame')}, {payload.get('width')}x{payload.get('height')}"
     )
+    observation = {key: payload[key] for key in ("device_id", "channel_id", "observed_at", "capture_id",
+                   "camera", "valid_for_s", "acquisition_epoch", "sequence") if key in payload}
+    observation["frame_id"] = str(payload.get("frame") or "")
+    workcell = str(result.get("workcell") or "")
+    # A camera role in a skill snapshot is not a declared HCP channel.
+    observation["source"] = f"{workcell}/{payload.get('camera')}" if workcell and payload.get("camera") else ""
+    retained = result.get("evidence")
+    if isinstance(retained, Mapping) and retained.get("status") == "retained":
+        observation["observation_id"] = retained.get("observation_id")
     result[ATTACHMENTS_FIELD] = [
-        {"mime": str(image.get("mime") or ""), "data": str(image.get("data") or ""), "label": label}
+        {"mime": str(image.get("mime") or ""), "data": str(image.get("data") or ""), "label": label,
+         "observation": observation}
     ]
     return label
 

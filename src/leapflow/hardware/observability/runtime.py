@@ -1,0 +1,559 @@
+# Copyright (c) Alibaba, Inc. and its affiliates.
+"""Bounded task evidence and cache-only Runtime snapshots.
+
+No transport, persistence or event-bus work belongs here. A projection is owned by
+one session engine, not the template or hardware registry. Hooks retain references
+only; their failure cannot change execution. Availability is never consumption.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import time
+import uuid
+from collections import Counter, deque
+from dataclasses import dataclass, fields
+from itertools import islice
+from typing import Any, Callable, Mapping, Sequence
+
+from leapflow.hardware.observability.runtime_stats import RuntimeStatistics
+
+SCHEMA_VERSION = 1
+MAX_SOURCES = 12
+MAX_REFERENCES = 64
+MAX_PAYLOAD_BYTES = 32 * 1024
+MAX_IMAGES = 2
+MAX_IMAGE_CHARS = (700 * 1024 + 2) // 3 * 4
+REFERENCE_TTL_S = 600.0
+_MAX_TEXT = 160
+
+
+@dataclass(frozen=True)
+class RuntimeMonitorSettings:
+    """Presentation-only budgets; hard protocol/work ceilings cannot be raised."""
+
+    cadence_s: float = 0.5
+    rpc_timeout_s: float = 2.0
+    max_groups: int = 16
+    observer_channels: int = 12
+    observer_workers: int = 2
+    observer_frame_bytes: int = 100 * 1024
+    media_bytes_s: int = 1024 * 1024
+    observer_decoded_pixels: int = 2 * 1024 * 1024
+    work_ms: float = 50.0
+    confirm_samples: int = 4
+    recovery_s: float = 30.0
+    render_ms: float = 20.0
+    statistics_s: float = 10.0
+
+    @classmethod
+    def parse(cls, raw: Any = "{}") -> RuntimeMonitorSettings:
+        data = json.loads(raw or "{}") if isinstance(raw, str) else raw
+        if not isinstance(data, Mapping) or set(data) - {f.name for f in fields(cls)}:
+            raise ValueError("Runtime budgets must be an object with declared fields.")
+        bounds = {"cadence_s": (.1, 10), "rpc_timeout_s": (.1, 10), "max_groups": (1, 16),
+                  "observer_channels": (1, 12), "observer_workers": (1, 2),
+                  "observer_frame_bytes": (1024, 100 * 1024), "media_bytes_s": (1024, 1024 * 1024),
+                  "observer_decoded_pixels": (1, 2 * 1024 * 1024),
+                  "work_ms": (1, 1000), "confirm_samples": (1, 100), "recovery_s": (1, 600),
+                  "render_ms": (1, 1000), "statistics_s": (1, 60)}
+        defaults = cls()
+        for key, value in data.items():
+            lo, hi = bounds[key]
+            if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+                    or not lo <= value <= hi or (isinstance(getattr(defaults, key), int) and not isinstance(value, int))):
+                raise ValueError(f"Runtime {key} must be between {lo} and {hi} with the declared numeric type.")
+        return cls(**data)
+
+    def browser_budget(self) -> dict[str, float]:
+        return {"render_ms": self.render_ms, "statistics_s": self.statistics_s}
+
+
+def _text(value: Any) -> str:
+    return str(value or "")[:_MAX_TEXT]
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def _value(value: Any) -> Any:
+    """Only compact measured values; never nested payloads, images or raw buffers."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value[:_MAX_TEXT]
+    if isinstance(value, (list, tuple)):
+        return [_number(item) for item in value[:MAX_SOURCES]]
+    if isinstance(value, Mapping):
+        return {_text(key): _number(item) for key, item in islice(value.items(), MAX_SOURCES)}
+    return _number(value)
+
+
+def _cached_points(registry: Any, device: str, channel: str, *, now: float, mono: float) -> list[dict[str, Any]]:
+    """Preserve cached excursions between deliveries, using local reception time.
+
+    At most 128 retained samples and two two-second buckets. Remote acquisition
+    clocks never become aligned wall times here; this is explicitly reception.
+    """
+    read = getattr(registry, "cached_samples", None)
+    if not callable(read):
+        return []
+    buckets: dict[float, dict[str, Any]] = {}
+    for sample in islice(read(device, channel, limit=128), 128):
+        at = _number(getattr(sample, "monotonic_at", None))
+        if at is None or not 0 <= mono - at <= 2:
+            continue
+        bucket = math.floor((now - mono + at) / 2) * 2
+        point = buckets.setdefault(bucket, {"x": bucket, "values": {}})
+        value = _value(sample.value)
+        components = enumerate(value) if isinstance(value, list) else value.items() if isinstance(value, dict) else [("", value)]
+        for component, item in components:
+            key = str(component)
+            cell = point["values"].setdefault(key, {"y": None, "lo": None, "hi": None})
+            item = _number(item) if sample.quality == "ok" else None
+            cell["y"] = item
+            if item is not None:
+                cell["lo"] = item if cell["lo"] is None else min(cell["lo"], item)
+                cell["hi"] = item if cell["hi"] is None else max(cell["hi"], item)
+    return [buckets[key] for key in sorted(buckets)[-2:]]
+
+
+class RuntimeProjection:
+    """One active run, bounded recent references and cumulative evidence counts."""
+
+    def __init__(self, session_id: str, run_id: str) -> None:
+        self.session_id = session_id
+        self.run_id = run_id
+        self.generation = uuid.uuid4().hex
+        self.started_at = time.time()
+        self.started_mono = time.monotonic()
+        self.sequence = 0
+        self.references: deque[dict[str, Any]] = deque(maxlen=MAX_REFERENCES)
+        # References to already-shared strings, never encoding or image I/O in a hook.
+        self.images: dict[str, tuple[float, str, str, dict[str, Any]]] = {}
+        self._reference_deadlines: dict[int, float] = {}
+        self._image_deadlines: dict[str, float] = {}
+        self._expiry_handle: asyncio.TimerHandle | None = None
+        self.image_cleanup: Callable[[str], None] | None = None
+        self.counts: Counter[str] = Counter()
+        self.source_counts: dict[str, Counter[str]] = {}
+        self.phase = "execution"
+        self.status = "running"
+        self.finished_mono: float | None = None
+        self.statistics = RuntimeStatistics(self.started_mono)
+        self.acquisition_baselines: dict[str, tuple[int, float, str, float | None]] = {}
+
+    def record(self, evidence: Mapping[str, Any], *, state: str, basis: str,
+               phase: str = "", tool_call_id: str = "") -> None:
+        device = _text(evidence.get("device_id") or evidence.get("device"))
+        channel = _text(evidence.get("channel_id") or evidence.get("channel"))
+        source = _text(evidence.get("source")) or (f"{device}.{channel}" if device and channel else "")
+        if not source or state not in {"observed", "consumed"} or self.finished_mono is not None:
+            return
+        if source not in self.source_counts and len(self.source_counts) >= MAX_SOURCES:
+            self.counts["sources_omitted"] += 1
+            return
+        now = time.time()
+        self.statistics.evidence(source, state, _text(phase), time.monotonic())
+        self.phase = self.statistics.phase
+        self.expire(now)
+        self.sequence += 1
+        row = {
+            "sequence": self.sequence, "session_id": self.session_id,
+            "task_id": self.run_id, "run_id": self.run_id,
+            "source": source, "node_id": _text(evidence.get("node_id")),
+            "device_id": device, "channel_id": channel, "state": state,
+            "basis": basis, "phase": _text(phase) or self.phase,
+            "sample_sequence": evidence.get("sequence") if type(evidence.get("sequence")) is int else None,
+            "sequence_scope": _text(evidence.get("sequence_scope")),
+            "image_presentation": "not_established",
+            "frame_id": _text(evidence.get("frame_id") or evidence.get("observation_id")),
+            "acquired_at": _number(evidence.get("observed_at") or evidence.get("timestamp")),
+            "acquisition_epoch": _text(evidence.get("acquisition_epoch")),
+            "consumed_at": now if state == "consumed" else None,
+            "routed_at": now, "tool_call_id": _text(tool_call_id),
+            # No cross-machine latency is inferred from remote timestamps.
+            "latency_ms": None, "clock_relation": "unknown",
+        }
+        if len(self.references) == MAX_REFERENCES:
+            self._reference_deadlines.pop(self.references[0]["sequence"], None)
+        self.references.append(row)
+        self._reference_deadlines[self.sequence] = time.monotonic() + REFERENCE_TTL_S
+        self._schedule_expiry()
+        self.counts[state] += 1
+        self.source_counts.setdefault(source, Counter())[state] += 1
+
+    def expire(self, now: float) -> None:
+        while self.references and now - self.references[0]["routed_at"] > REFERENCE_TTL_S:
+            self._reference_deadlines.pop(self.references.popleft()["sequence"], None)
+        for key, item in tuple(self.images.items()):
+            if now - item[0] > REFERENCE_TTL_S:
+                self.images.pop(key, None)
+                self._image_deadlines.pop(key, None)
+
+    def _schedule_expiry(self) -> None:
+        """One idle timer, no polling/encoding, even after the last viewer closes."""
+        deadlines = (*self._reference_deadlines.values(), *self._image_deadlines.values())
+        if self._expiry_handle is not None or not deadlines:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # synchronous owners still expire on reads; no background thread
+        self._expiry_handle = loop.call_later(max(0.001, min(deadlines) - time.monotonic()), self._expire_retained)
+
+    def _expire_retained(self) -> None:
+        self._expiry_handle = None
+        now = time.monotonic()
+        # Retention uses monotonic time: a wall-clock correction cannot prolong it.
+        while self.references and self._reference_deadlines.get(self.references[0]["sequence"], 0) <= now:
+            self._reference_deadlines.pop(self.references.popleft()["sequence"], None)
+        for key, deadline in tuple(self._image_deadlines.items()):
+            if deadline <= now:
+                self.images.pop(key, None)
+                self._image_deadlines.pop(key, None)
+        self._schedule_expiry()
+
+    def dispose(self) -> None:
+        """Release only observer references; never task/control/capture ownership."""
+        if self._expiry_handle is not None:
+            self._expiry_handle.cancel()
+            self._expiry_handle = None
+        self.images.clear()
+        self.references.clear()
+        self._reference_deadlines.clear()
+        self._image_deadlines.clear()
+        self.acquisition_baselines.clear()
+        cleanup, self.image_cleanup = self.image_cleanup, None
+        if cleanup is not None:
+            try:
+                cleanup(self.generation)
+            except Exception:  # noqa: BLE001 - observer cleanup cannot fail a turn
+                pass
+
+    def image(self, evidence: Mapping[str, Any], *, tool_call_id: str, mime: str,
+              data: str, presentation: str) -> None:
+        """Record exact task attachment presentation, not proof of provider receipt."""
+        if not evidence.get("frame_id") or not evidence.get("source"):
+            return
+        before = self.sequence
+        shown = presentation in {"included_in_context", "already_in_context"}
+        self.record(evidence, state="consumed" if shown else "observed", basis="tool_attachment",
+                    tool_call_id=tool_call_id)
+        if self.sequence == before:
+            return
+        row = self.references[-1]
+        row["image_presentation"] = presentation
+        row["image_reference"] = f"{self.generation}:{self.sequence}"
+        row["camera"] = _text(evidence.get("camera"))
+        row["capture_id"] = _text(evidence.get("capture_id"))
+        row["observation_id"] = _text(evidence.get("observation_id"))
+        for key in ("depth_scale_m", "depth_min_m", "depth_max_m"):
+            if _number(evidence.get(key)) is not None:
+                row[key] = _number(evidence[key])
+        if evidence.get("color_map"):
+            row["color_map"] = _text(evidence["color_map"])
+        # Omitted/text-only attachments are references, not task-consumed imagery.
+        if presentation not in {"included_in_context", "already_in_context"}:
+            row["thumbnail_status"] = "not_presented"
+            return
+        if not isinstance(data, str) or len(data) > MAX_IMAGE_CHARS or mime not in {
+                "image/jpeg", "image/png", "image/webp"}:
+            row["thumbnail_status"] = "unavailable"
+            return
+        row["thumbnail_status"] = "retained"
+        self.images[row["image_reference"]] = (row["routed_at"], mime, data, row.copy())
+        self._image_deadlines[row["image_reference"]] = time.monotonic() + REFERENCE_TTL_S
+        while len(self.images) > MAX_IMAGES:
+            key = next(iter(self.images))
+            self.images.pop(key)
+            self._image_deadlines.pop(key, None)
+
+    def finish(self, status: str) -> None:
+        if self.finished_mono is None:
+            self.status = status
+            self.finished_mono = time.monotonic()
+            self.counts[status if status in {"completed", "failed", "cancelled"} else "unknown"] += 1
+            self.statistics.finish(status, self.finished_mono)
+
+    def acquisition_rate(self, source: str, sample: Any) -> float | None:
+        """Sequence intervals only, within one declared timebase/epoch.
+
+        A delivery gap does not certify sample loss. Remote arrival clocks are
+        not acquisition clocks, and repeated cached samples are not new samples.
+        """
+        if sample is None or getattr(sample, "sequence_scope", "") != "channel":
+            return None
+        sequence = getattr(sample, "sequence", None)
+        epoch = str(getattr(sample, "acquisition_epoch", "") or "")
+        at = _number(getattr(sample, "acquisition_at", None)) if epoch else None
+        if at is None and getattr(sample, "rate_timebase", "") == "local":
+            at = _number(getattr(sample, "monotonic_at", None))
+            epoch = "local"
+        if type(sequence) is not int or sequence <= 0 or at is None:
+            return None
+        previous = self.acquisition_baselines.get(source)
+        if previous and previous[:3] == (sequence, at, epoch):
+            return previous[3]
+        rate = None
+        if previous and previous[2] == epoch and sequence > previous[0] and at > previous[1]:
+            rate = (sequence - previous[0]) / (at - previous[1])
+        if source in self.acquisition_baselines or len(self.acquisition_baselines) < MAX_SOURCES:
+            self.acquisition_baselines[source] = (sequence, at, epoch, rate)
+        return rate
+
+
+def projection_for(engine: Any) -> RuntimeProjection | None:
+    """Resolve only this engine's run; never share a shallow-cloned projection."""
+    session = str(getattr(engine, "_current_session_id", "") or "")
+    run = str(getattr(engine, "_current_turn_id", "") or "")
+    if not session or not run:
+        return None
+    current = getattr(engine, "_runtime_projection", None)
+    if not isinstance(current, RuntimeProjection) or (current.session_id, current.run_id) != (session, run):
+        if isinstance(current, RuntimeProjection):
+            current.dispose()
+        current = RuntimeProjection(session, run)
+        engine._runtime_projection = current
+    return current
+
+
+def discard_runtime(engine: Any) -> None:
+    """Session disposal seam, containing optional observation failures."""
+    try:
+        current = getattr(engine, "_runtime_projection", None)
+        if isinstance(current, RuntimeProjection):
+            current.dispose()
+        engine._runtime_projection = None
+        engine._runtime_view_key = None
+    except Exception:  # noqa: BLE001 - observation cleanup cannot fail session disposal
+        return
+
+
+def begin_runtime(engine: Any) -> None:
+    """Initialize the run clock at the existing session-entry seam, once per run."""
+    try:
+        projection_for(engine)
+    except Exception:  # noqa: BLE001 - optional observation cannot fail a turn
+        return
+
+
+def record_routed_signals(engine: Any, events: Sequence[Mapping[str, Any]]) -> None:
+    """Context insertion is routed evidence, not confirmation of provider input."""
+    try:
+        projection = projection_for(engine)
+        if projection is not None:
+            for event in events[-5:]:
+                projection.record(event, state="observed", basis="signal_context")
+    except Exception:  # noqa: BLE001 - optional observation cannot fail a turn
+        return
+
+
+def record_tool_observations(engine: Any, result: Mapping[str, Any], *,
+                             tool_call_id: str = "", phase: str = "") -> None:
+    """Record structured observations returned to the task, without copying results.
+
+    This certifies task tool-result consumption, not that a model saw image bytes.
+    Preview and model-frame references remain separate at the presentation seam.
+    """
+    try:
+        projection = projection_for(engine)
+        if projection is None or result.get("ok") is False:
+            return
+        candidates: list[Mapping[str, Any]] = []
+        if result.get("ok") is not False and ("value" in result or "observed_at" in result):
+            candidates.append(result)
+        for key in ("readback", "reading", "frame", "observation"):
+            item = result.get(key)
+            if isinstance(item, Mapping):
+                candidates.append(item)
+        observations = result.get("observations")
+        if isinstance(observations, (tuple, list)):
+            candidates.extend(item for item in observations[:MAX_SOURCES] if isinstance(item, Mapping))
+        for item in candidates:
+            projection.record(item, state="consumed", basis="tool_result",
+                              tool_call_id=tool_call_id, phase=phase)
+    except Exception:  # noqa: BLE001 - optional observation cannot fail a turn
+        return
+
+
+def record_image_presentations(engine: Any, presentations: Sequence[tuple[Any, str]]) -> None:
+    """Thin presentation seam; retain bounded references, no encoding, I/O or persistence."""
+    try:
+        projection = projection_for(engine)
+        if projection is not None:
+            for attachment, status in presentations[-MAX_REFERENCES:]:
+                projection.image(attachment.observation, tool_call_id=attachment.tool_call_id,
+                                 mime=attachment.mime, data=attachment.data, presentation=status)
+    except Exception:  # noqa: BLE001 - optional evidence cannot fail a turn
+        return
+
+
+def record_execution_latency(engine: Any, started_mono: float, status: str) -> None:
+    """Measured tool duration at its owning seam, never remote sensor latency."""
+    try:
+        projection = projection_for(engine)
+        if projection is not None:
+            now = time.monotonic()
+            projection.statistics.execution((now - started_mono) * 1000, status, now)
+    except Exception:  # noqa: BLE001 - optional observation cannot fail a turn
+        return
+
+
+def _matches_sample(reference: Mapping[str, Any], reading: Mapping[str, Any]) -> bool:
+    """Cumulative source use is not evidence for a different/latest sample."""
+    acquired = reference.get("acquired_at")
+    if acquired is None or acquired != reading.get("observed_at"):
+        return False
+    if reference.get("sample_sequence") is not None and reference["sample_sequence"] != reading.get("sequence"):
+        return False
+    epoch = reference.get("acquisition_epoch")
+    return not epoch or epoch == reading.get("acquisition_epoch")
+
+
+def finish_runtime(engine: Any, status: str) -> None:
+    try:
+        projection = projection_for(engine)
+        if projection is not None:
+            projection.finish(status)
+    except Exception:  # noqa: BLE001 - optional observation cannot fail a turn
+        return
+
+
+def build_runtime_snapshot(registry: Any, engine: Any, *, session_id: str,
+                           run_id: str = "", sources: Sequence[str] = (),
+                           after: int = 0) -> dict[str, Any]:
+    """Bulk compact read of existing declarations/rings; no history or device I/O."""
+    started = time.monotonic()
+    projection = projection_for(engine)
+    active_run = str(getattr(engine, "_current_turn_id", "") or "")
+    if run_id and run_id != active_run:
+        return {"ok": False, "code": "run_changed", "schema_version": SCHEMA_VERSION,
+                "session_id": session_id, "run_id": active_run,
+                "error": "The selected run ended. Reopen /board runtime from this session to follow its current run; task execution is unaffected."}
+    now, mono = time.time(), time.monotonic()
+    if projection:
+        outcome = getattr(engine, "_last_turn_outcome", None)
+        if outcome is not None and getattr(outcome, "turn_id", "") == active_run:
+            projection.finish(str(outcome.status))
+        projection.expire(now)
+    selected = set(str(source) for source in sources[:MAX_SOURCES])
+    rows: list[dict[str, Any]] = []
+    omitted = 0
+    contexts = registry.contexts() if registry is not None else ()
+    for context in islice(contexts, 64):
+        for channel in islice(context.channels, 64):
+            source = f"{context.device_id}.{channel.channel_id}"
+            if selected and source not in selected:
+                continue
+            if len(rows) >= MAX_SOURCES:
+                omitted += 1
+                continue
+            # Cached scalar samples only. Frame bytes travel on the media path.
+            sample = registry.latest_sample(context.device_id, channel.channel_id) if not channel.is_media else None
+            reading = sample.to_dict() if sample is not None else {}
+            envelope = channel.envelope
+            counts = projection.source_counts.get(source, {}) if projection else {}
+            age = max(0.0, mono - sample.monotonic_at) if sample is not None else None
+            evidence = [r for r in projection.references if r["source"] == source] if projection else []
+            consumed = next((r.copy() for r in reversed(evidence) if r["state"] == "consumed"), None)
+            exact = [r for r in evidence if _matches_sample(r, reading)]
+            state = "consumed" if any(r["state"] == "consumed" for r in exact) else "observed" if exact else "available"
+            stale_s = max(2.0, 3.0 / channel.sample_rate_hz) if channel.sample_rate_hz > 0 else None
+            availability = "unavailable" if sample is None or reading.get("quality") != "ok" else (
+                "stale" if stale_s is not None and age is not None and age > stale_s else "available")
+            rows.append({
+                "source": source, "device_id": _text(context.device_id),
+                "channel_id": _text(channel.channel_id),
+                "node_id": _text(getattr(context, "location", "")),
+                "machine": _text(getattr(context, "display_name", "")) or _text(context.device_id),
+                "device_class": _text(context.device_class),
+                "quantity": _text(channel.quantity), "unit": _text(channel.unit),
+                "representation": _text(channel.representation),
+                "declared_hz": _number(channel.sample_rate_hz),
+                "limits": {"min": _number(envelope.min_value), "max": _number(envelope.max_value)},
+                "reading": {key: reading.get(key) for key in (
+                    "observed_at", "sequence", "quality", "sequence_scope", "acquisition_at", "acquisition_epoch")},
+                "value": _value(reading.get("value")), "age_s": age,
+                "cached_points": _cached_points(registry, context.device_id, channel.channel_id, now=now, mono=mono)
+                                 if not channel.is_media else [],
+                "chart_timebase": "local_reception", "cached_sample_limit": 128,
+                "state": state, "task_state": "consumed" if counts.get("consumed") else "observed" if counts else "unknown",
+                "counts": dict(counts), "attribution": "task_evidence" if exact else "infrastructure",
+                "last_consumed": consumed, "availability": availability,
+                "acquired_hz": projection.acquisition_rate(source, sample) if projection and availability == "available" else None,
+                "consumed_hz": projection.statistics.consumption_rate(source, mono) if projection else None,
+                "rate_window_s": 30, "phase": projection.phase if projection else "",
+                "media_status": "cache_reference_only" if channel.is_media else "not_media",
+            })
+    references = []
+    if projection:
+        references = [row.copy() for row in projection.references if row["sequence"] > after
+                      and (not selected or row["source"] in selected)]
+    sequence = projection.sequence if projection else 0
+    snapshot: dict[str, Any] = {
+        "ok": True, "schema_version": SCHEMA_VERSION,
+        "scope": {"session_id": session_id, "run_id": active_run},
+        "session_id": session_id, "run_id": active_run,
+        "generation": projection.generation if projection else "idle",
+        "sequence": sequence, "generated_at": now,
+        "resync": bool(after > sequence or (references and after and references[0]["sequence"] > after + 1)),
+        "status": projection.status if projection else "idle", "phase": projection.phase if projection else "",
+        "elapsed_s": max(0.0, (projection.finished_mono or time.monotonic()) - projection.started_mono) if projection else None,
+        "sources": rows, "sources_omitted": omitted, "references": references,
+        "consumed_images": [dict(row, thumbnail_status="retained" if row.get("image_reference") in projection.images
+                                 else "unavailable")
+                            for row in list(projection.references)[-MAX_REFERENCES:]
+                            if row.get("image_reference") and row["state"] == "consumed"
+                            and (not selected or row["source"] in selected)][-MAX_IMAGES:]
+                           if projection else [],
+        "statistics": dict(projection.statistics.snapshot(mono)) if projection else {
+            "counts": {}, "sample_count": 0, "latency": {"sample_count": 0, "p50_ms": None, "p95_ms": None}},
+
+        "observer": {"snapshot_ms": (time.monotonic() - started) * 1000, "fidelity": "cached",
+                     "media_bytes": 0},
+    }
+    return fit_runtime_snapshot(snapshot, selected=selected)
+
+
+def fit_runtime_snapshot(snapshot: dict[str, Any], *, selected: set[str] | None = None,
+                         max_bytes: int = MAX_PAYLOAD_BYTES) -> dict[str, Any]:
+    """Reapply the wire cap after optional daemon enrichment/redaction."""
+    # Do not mutate cached cumulative aggregates while fitting this wire response.
+    max_bytes = min(MAX_PAYLOAD_BYTES, max(1024, int(max_bytes)))
+    statistics = snapshot["statistics"] = dict(snapshot.get("statistics", {}))
+    statistics["windows"] = dict(statistics.get("windows", {}))
+    statistics["source_phases"] = [row.copy() for row in statistics.get("source_phases", ())
+                                   if not selected or row["source"] in selected]
+    statistics["phases"] = [row.copy() for row in statistics.get("phases", ())]
+    # Exact wire bound, including UTF-8 and escaped text. Shed observer evidence only.
+    while len(json.dumps(snapshot, ensure_ascii=True, allow_nan=False).encode()) > max_bytes:
+        if snapshot.get("references"):
+            snapshot["references"].pop(0)
+            snapshot["resync"] = True
+        elif statistics["source_phases"]:
+            statistics["source_phases"].pop(0)
+            statistics["source_phases_omitted"] = statistics.get("source_phases_omitted", 0) + 1
+        elif snapshot.get("sources"):
+            snapshot["sources"].pop()
+            snapshot["sources_omitted"] = snapshot.get("sources_omitted", 0) + 1
+        elif statistics["phases"]:
+            statistics["phases"].pop(0)
+            statistics["phases_omitted"] = statistics.get("phases_omitted", 0) + 1
+        elif snapshot.get("consumed_images"):
+            snapshot["consumed_images"].pop(0)
+        elif statistics["windows"]:
+            statistics["windows"].pop(next(iter(statistics["windows"])))
+            statistics["windows_omitted"] = statistics.get("windows_omitted", 0) + 1
+        else:
+            return {key: snapshot[key] for key in (
+                "ok", "schema_version", "scope", "session_id", "run_id", "generation",
+                "sequence", "generated_at", "status", "phase", "elapsed_s") if key in snapshot} | {
+                    "sources": [], "references": [], "consumed_images": [], "resync": True,
+                    "fidelity": "reduced", "statistics": {},
+                    "notice": "Observer payload reduced to fit the telemetry budget; task execution is unaffected."}
+    return snapshot

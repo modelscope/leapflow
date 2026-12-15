@@ -37,7 +37,8 @@ typed error it would have seen locally.
 Size note (over 800 lines): socket and direct dispatch share one connection identity,
 write authority and lease owner. Authority, sessions and planning are delegated;
 keeping the remaining handlers here prevents divergent authorization or teardown
-between the two entry points, including canonical declaration review evidence.
+between the two entry points, including canonical declaration review evidence and
+cache-only frame dispatch that cannot acquire the connection's capture hold.
 """
 
 from __future__ import annotations
@@ -75,6 +76,7 @@ from leapflow.hardware.lhp.planning_requests import PlanningRequests
 from leapflow.hardware.lhp.protocol import (
     CAP_CONTROL_V1,
     CAP_FRAME_FRESHNESS_V1,
+    CAP_FRAME_OBSERVE_V1,
     CAP_PERMIT_V1,
     CAP_SKILL_V1,
     CAP_SKILL_PLAN_CANCEL_V1,
@@ -307,6 +309,8 @@ class LhpNodeServer:
         caps.append(CAP_CONTROL_V1)
         if protocol >= 2:
             caps.append(CAP_FRAME_FRESHNESS_V1)
+            if callable(getattr(self._registry, "get_open_transport", None)):
+                caps.append(CAP_FRAME_OBSERVE_V1)
         if self._skill_runtime is not None:
             caps.extend((CAP_SKILL_V1, CAP_SKILL_PLAN_CANCEL_V1))
         result: dict[str, Any] = {
@@ -398,12 +402,32 @@ class LhpNodeServer:
         quality = optional_int(params, "quality", upper=100)
         fps = optional_float(params, "fps", upper=MAX_FRAME_RATE_HZ)
         freshness = freshness_bounds(params)
-        frame = await self._read_held_frame(
-            device_id,
-            channel_id,
-            {"max_width": max_width, "quality": quality, "fps": fps},
-            freshness,
-        )
+        cache_only = params.get("cache_only", False)
+        if type(cache_only) is not bool:
+            raise LhpProtocolError("cache_only must be boolean", code=ERR_BAD_REQUEST)
+        if cache_only:
+            getter = getattr(self._registry, "get_open_transport", None)
+            if not callable(getter):
+                raise LhpProtocolError("Cache-only frames unsupported", code=ERR_UNSUPPORTED_CAPABILITY)
+            transport = getter(device_id)
+            if not getattr(transport, "frame_observe_supported", False):
+                raise LhpProtocolError("Transport cache-only frames unsupported", code=ERR_UNSUPPORTED_CAPABILITY)
+            if self._registry.device_io(device_id).locked():
+                raise TransportError("Task device I/O is busy", failure_code="observer_busy")
+            # No connection hold or release: observing cannot extend capture ownership.
+            if freshness:
+                # Cache-only observation cannot wait for acquisition or certify a
+                # remote arrival clock as acquisition time. Never drop caller bounds.
+                raise LhpProtocolError("Cache-only observation cannot establish requested freshness",
+                                       code=ERR_UNSUPPORTED_CAPABILITY)
+            frame = await self._registry.preview_broker.observed_frame(device_id, channel_id, max_width=max_width or 640)
+        else:
+            frame = await self._read_held_frame(
+                device_id,
+                channel_id,
+                {"max_width": max_width, "quality": quality, "fps": fps},
+                freshness,
+            )
         verify_reading_identity(frame, device_id, channel_id)
         data = getattr(frame, "data", None)
         if not isinstance(data, (bytes, bytearray)) or not data:

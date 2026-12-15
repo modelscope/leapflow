@@ -13,7 +13,10 @@ gating exists to protect. Productive turn-cap extension remains part of this
 shared evaluation path, before its terminal verdict is handed to the loop.
 Scoped inference receipts are attached at the same execution boundary so
 cancellation and transcript persistence cannot diverge between loop modes.
+Image presentation remains a thin hook into the bounded hardware projection;
+attachment selection and provider capability resolution stay owned here.
 Verified-plan lineage uses that same boundary and remains advisory metadata.
+Runtime duration counters reuse its monotonic clock and cannot change the verdict.
 Replay projects consultation identity separately from durable private receipts
 so ordinary result compaction cannot erase the LLM's explicit reference.
 Attachment inference shares live caller accounting, with description reuse
@@ -28,6 +31,8 @@ Governed installation extends only the installing turn's allowed catalog with ne
 handlers; recovery feedback and audit remain on this single dispatch boundary.
 Video-task presentation captures exact returned producer metadata here before
 attachment retirement; acquisition and reasoning remain outside dispatch.
+Runtime captures compact task-result references at this same boundary; its
+bounded projection does not encode media, perform I/O, or alter dispatch outcomes.
 """
 
 from __future__ import annotations
@@ -719,7 +724,7 @@ class ToolDispatchEngine:
                 llm, model, hint=sees_images, registry=registry,
                 call_provider=engine._learning_bridge.call_primary,
             )
-        await present_attachments(
+        presentations = await present_attachments(
             messages,
             attachments,
             keep=int(getattr(engine._settings, "agent_tool_images_kept", 2)),
@@ -728,6 +733,9 @@ class ToolDispatchEngine:
             call_provider=engine._learning_bridge.call_primary,
             description_cache=self._description_cache,
         )
+        from leapflow.hardware.observability.runtime import record_image_presentations
+
+        record_image_presentations(engine, presentations)
 
     async def _execute_tool_batch(
         self,
@@ -1205,6 +1213,11 @@ class ToolDispatchEngine:
             result["failure_code"] = "tool_cancelled"
             raise
         finally:
+            from leapflow.hardware.observability.runtime import record_execution_latency
+
+            record_execution_latency(self._engine, started_mono,
+                "completed" if completed and result.get("ok") is not False else
+                "cancelled" if result.get("failure_code") == "tool_cancelled" else "failed")
             if invoker is not None:
                 invoker.close()
             reset_tool_context(token)
@@ -1224,6 +1237,10 @@ class ToolDispatchEngine:
         self._engine._skill_dispatcher.capture_execution_images(context=context, scope=scope,
             call=tool_call, result=result, attachments=attachments,
             started_mono=started_mono, tool_call_id=tool_call_id)
+        from leapflow.hardware.observability.runtime import record_tool_observations
+
+        record_tool_observations(self._engine, result, tool_call_id=tool_call_id,
+            phase=context.task_subtask_id if context else "")
         if attachments:
             self._attachments[tool_call_id] = attachments
         return result

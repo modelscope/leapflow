@@ -32,8 +32,8 @@ import logging
 import math
 import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Mapping
 
 from leapflow.hardware.transport import FrameReading, FrameTransport, TransportError
 from leapflow.hardware.vision.frames import accepts_keyword as _accepts_keyword
@@ -70,6 +70,51 @@ class _Lease:
     last_capture_age_ms: float = 0.0
 
 
+@dataclass
+class _ObserverPressure:
+    """Cost/queue hysteresis confined to cached image derivation."""
+
+    budget_s: float = .05
+    confirm_samples: int = 4
+    recovery_s: float = 30
+    level: int = 0
+    slow: int = 0
+    headroom_since: float | None = None
+    work_ms: float = 0
+
+    @property
+    def fidelity(self) -> str:
+        return ("balanced", "economy", "last")[self.level]
+
+    def idle(self, now: float) -> None:
+        """Idle status reads do not erase measured codec pressure or its cost."""
+        if self.headroom_since is None:
+            self.headroom_since = now
+        if self.level and now - self.headroom_since >= self.recovery_s:
+            self.level -= 1
+            self.slow = 0
+            self.headroom_since = now
+
+    def observe(self, now: float, elapsed: float, *, busy: bool = False) -> None:
+        self.work_ms = elapsed * 1000
+        if busy or elapsed > self.budget_s:
+            self.headroom_since = None
+            self.slow += 1
+            if self.slow >= self.confirm_samples:
+                self.level = min(2, self.level + 1)
+                self.slow = 0
+        else:
+            self.slow = 0
+            if elapsed < self.budget_s / 2:
+                if self.headroom_since is None:
+                    self.headroom_since = now
+                if self.level and now - self.headroom_since >= self.recovery_s:
+                    self.level -= 1
+                    self.headroom_since = now
+            else:
+                self.headroom_since = None
+
+
 class PreviewBroker:
     """Serves frames from media channels, releasing devices that nobody is watching."""
 
@@ -81,6 +126,13 @@ class PreviewBroker:
         max_fps: float = 0.0,
         max_width: int = 0,
         quality: int = 0,
+        observer_channels: int = 12,
+        observer_workers: int = 2,
+        observer_frame_bytes: int = 100 * 1024,
+        observer_decoded_pixels: int = 2 * 1024 * 1024,
+        observer_work_ms: float = 50,
+        observer_confirm_samples: int = 4,
+        observer_recovery_s: float = 30,
     ) -> None:
         self._registry = registry
         self._idle_timeout_s = max(1.0, float(idle_timeout_s))
@@ -90,6 +142,17 @@ class PreviewBroker:
         self._leases: dict[tuple[str, str], _Lease] = {}
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._sweeper: asyncio.Task[None] | None = None
+        self._observer_channels = max(1, min(12, int(observer_channels)))
+        self._observer_workers = max(1, min(2, int(observer_workers)))
+        self._observer_frame_bytes = max(1024, min(100 * 1024, int(observer_frame_bytes)))
+        self._observer_decoded_pixels = max(1, int(observer_decoded_pixels))
+        self._closed = False
+        self._observer_frames: dict[tuple[str, str], tuple[float, tuple[int, int], FrameReading]] = {}
+        self._observer_pending: dict[tuple[str, str], asyncio.Task[FrameReading]] = {}
+        self._observer_profiles: dict[tuple[str, str], dict[str, int]] = {}
+        self._observer_pressure = _ObserverPressure(max(.001, observer_work_ms / 1000),
+            max(1, observer_confirm_samples), max(1, observer_recovery_s))
+        self._observer_started: dict[tuple[str, str], float] = {}
 
     async def frame(
         self,
@@ -268,6 +331,199 @@ class PreviewBroker:
             if not stop.is_set():
                 await self.release(device_id, channel_id, viewer_id=viewer_id, reason="stream_closed")
 
+    async def observed_frame(self, device_id: str, channel_id: str, *, max_width: int = 640) -> FrameReading:
+        """Shared cache-only derivation; never a preview lease or device claim.
+
+        One pending job per channel, a global admission cap, one common profile,
+        and an expiring byte-bounded latest slot. Task I/O takes precedence.
+        """
+        if self._closed:
+            raise TransportError("Observer is closed", failure_code="observer_closed")
+        now = time.monotonic()
+        self._expire_observed(now)
+        key = (device_id, channel_id)
+        profiles = self._observer_profiles.get(key, {})
+        width = min(profiles.values(), default=320 if max_width <= 320 else 640)
+        if self._observer_pressure.level:
+            width = min(320, width)
+        width = self._bounded_width(width) or width
+        profile = (width, self._bounded_quality(60))
+        held = self._observer_frames.get(key)
+        interval = 0.5 if width <= 320 else 0.2
+        if self._observer_pressure.level == 2:
+            if held is not None:
+                return held[2]
+            raise TransportError("Observer retains last image under pressure", failure_code="observer_busy")
+        if held and held[1] == profile and now - held[0] < interval:
+            return held[2]
+        task = self._observer_pending.get(key)
+        if task is None:
+            if (len(self._observer_pending) >= self._observer_workers
+                    or (key not in self._observer_frames and len(self._observer_frames.keys() | self._observer_pending.keys()) >= self._observer_channels)):
+                self._observer_pressure.observe(now, 0, busy=True)
+                raise TransportError("Observer capacity is busy", failure_code="observer_busy")
+            self._observer_started[key] = now
+            task = asyncio.create_task(self._derive_observed(key, profile))
+            self._observer_pending[key] = task
+            task.add_done_callback(lambda done: self._observed_done(key, done))
+        return await asyncio.shield(task)
+
+    async def observed_attachment(self, image_reference: str, mime: str, data: str,
+                                  metadata: Mapping[str, Any]) -> FrameReading:
+        """A shared thumbnail of exact already-presented bytes, with the same admission cap."""
+        if self._closed:
+            raise TransportError("Observer is closed", failure_code="observer_closed")
+        self._expire_observed(time.monotonic())
+        key, profile = ("runtime_attachment", image_reference), (320, self._bounded_quality(60))
+        held = self._observer_frames.get(key)
+        if held is not None and time.monotonic() - held[0] <= self._idle_timeout_s:
+            return held[2]
+        self._observer_frames.pop(key, None)
+        if self._observer_pressure.level == 2:
+            raise TransportError("Observer retains last image under pressure", failure_code="observer_busy")
+        task = self._observer_pending.get(key)
+        if task is None:
+            if (len(self._observer_pending) >= self._observer_workers
+                    or len(self._observer_frames.keys() | self._observer_pending.keys()) >= self._observer_channels):
+                self._observer_pressure.observe(time.monotonic(), 0, busy=True)
+                raise TransportError("Observer capacity is busy", failure_code="observer_busy")
+            self._observer_started[key] = time.monotonic()
+            task = asyncio.create_task(self._derive_attachment(key, profile, mime, data, metadata))
+            self._observer_pending[key] = task
+            task.add_done_callback(lambda done: self._observed_done(key, done))
+        return await asyncio.shield(task)
+
+    def discard_observed_attachments(self, generation: str) -> None:
+        """Retire one disposed run's thumbnails without touching shared capture."""
+        prefix = generation + ":"
+        for key in self._observer_frames.keys() | self._observer_pending.keys():
+            if key[0] != "runtime_attachment" or not key[1].startswith(prefix):
+                continue
+            self._observer_frames.pop(key, None)
+            pending = self._observer_pending.get(key)
+            if pending is not None:
+                # A running codec can drain, but must not repopulate retired state.
+                pending.add_done_callback(lambda _, retired=key: self._observer_frames.pop(retired, None))
+
+    async def _derive_attachment(self, key: tuple[str, str], profile: tuple[int, int],
+                                 mime: str, data: str, metadata: Mapping[str, Any]) -> FrameReading:
+        import base64
+
+        def derive() -> FrameReading:
+            frame = FrameReading(str(metadata.get("device_id") or ""), str(metadata.get("channel_id") or ""),
+                base64.b64decode(data, validate=True), media_type=mime,
+                observed_at=float(metadata.get("acquired_at") or 0),
+                metadata={"frame_id": metadata["frame_id"], "image_reference": key[1],
+                          **{name: metadata[name] for name in ("depth_scale_m", "depth_min_m", "depth_max_m", "color_map")
+                             if name in metadata}})
+            return self._resize_observed(frame, profile)
+
+        frame = await asyncio.to_thread(derive)
+        if frame.size_bytes > self._observer_frame_bytes:
+            raise TransportError("Exact thumbnail exceeds observer budget", failure_code="frame_too_large")
+        self._observer_frames[key] = (time.monotonic(), profile, frame)
+        self._ensure_sweeper()
+        return frame
+
+    async def _derive_observed(self, key: tuple[str, str], profile: tuple[int, int]) -> FrameReading:
+        frame = await asyncio.wait_for(self._registry.read_frame(*key, cache_only=True,
+            max_width=profile[0], quality=profile[1]), timeout=2.0)
+        if frame.width > profile[0] or frame.size_bytes > self._observer_frame_bytes:
+            frame = await asyncio.to_thread(self._resize_observed, frame, profile)
+        if frame.media_type != "image/jpeg" or frame.size_bytes > self._observer_frame_bytes:
+            raise TransportError("Cached image exceeds observer budget", failure_code="frame_too_large")
+        self._observer_frames[key] = (time.monotonic(), profile, frame)
+        self._ensure_sweeper()
+        return frame
+
+    def _resize_observed(self, frame: FrameReading, profile: tuple[int, int]) -> FrameReading:
+        """Derive only the observer image, away from device I/O and capture settings."""
+        import io
+        from PIL import Image
+
+        with Image.open(io.BytesIO(frame.data)) as image:
+            # Encoded-byte bounds do not bound a compressed raster's decoded RSS.
+            # This refusal degrades the observer only, never the task attachment.
+            if image.width * image.height > self._observer_decoded_pixels:
+                raise TransportError("Cached raster exceeds observer memory budget", failure_code="observer_raster_too_large")
+            ratio = min(1.0, profile[0] / image.width, profile[0] / image.height)
+            target = (max(1, round(image.width * ratio)), max(1, round(image.height * ratio)))
+            # A square thumbnail hint may force full JPEG decoding for a wide
+            # source. Give the decoder its aspect-correct observer raster first.
+            image.draft("RGB", target)
+            image.thumbnail(target)
+            with image.convert("RGB") as rgb, io.BytesIO() as output:
+                rgb.save(output, format="JPEG", quality=profile[1])
+                return replace(frame, data=output.getvalue(), media_type="image/jpeg", width=image.width, height=image.height)
+
+    def _expire_observed(self, now: float) -> None:
+        for key, held in tuple(self._observer_frames.items()):
+            if now - held[0] >= self._idle_timeout_s:
+                self._observer_frames.pop(key, None)
+
+    def observer_status(self) -> dict[str, Any]:
+        """No device access or task metrics; idle queue headroom permits gradual recovery."""
+        now = time.monotonic()
+        self._expire_observed(now)
+        if not self._observer_pending:
+            self._observer_pressure.idle(now)
+        return {"fidelity": self._observer_pressure.fidelity,
+                "derivation_ms": round(self._observer_pressure.work_ms, 3),
+                "pending_codecs": len(self._observer_pending),
+                "cached_frames": len(self._observer_frames),
+                "retained_bytes": sum(held[2].size_bytes for held in self._observer_frames.values()),
+                "pressure_basis": "cached derivation time and observer queue only"}
+
+    def _observed_done(self, key: tuple[str, str], task: asyncio.Task[FrameReading]) -> None:
+        now = time.monotonic()
+        started = self._observer_started.pop(key, now)
+        self._observer_pressure.observe(now, max(0, now - started))
+        if self._observer_pending.get(key) is task:
+            self._observer_pending.pop(key, None)
+        if not task.cancelled():
+            task.exception()  # consume failures even when the last caller was cancelled
+
+    async def observed_stream(self, device_id: str, channel_id: str, *, viewer_id: str,
+                              max_width: int = 640, fps: float = 5.0,
+                              scope_check: Callable[[], None] | None = None) -> AsyncIterator[FrameReading]:
+        """Latest-only observer stream; last subscriber drops only monitor state."""
+        context = self._registry.context(device_id)
+        channel = context.channel(channel_id) if context is not None else None
+        if channel is None or not channel.is_media:
+            raise TransportError("No declared frame channel", failure_code="unknown_channel")
+        key = (device_id, channel_id)
+        if key not in self._observer_profiles and len(self._observer_profiles) >= self._observer_channels:
+            raise TransportError("Observer channel capacity is busy", failure_code="observer_busy")
+        profiles = self._observer_profiles.setdefault(key, {})
+        if len(profiles) >= 32:
+            raise TransportError("Observer viewer capacity is busy", failure_code="observer_busy")
+        profiles[viewer_id] = 320 if max_width <= 320 else 640
+        cadence = self._effective_fps(channel, min(5.0, max(0.1, float(fps))))
+        interval = 1.0 / cadence if cadence > 0 else 0.5
+        previous = ""
+        try:
+            while True:
+                if scope_check is not None:
+                    scope_check()
+                try:
+                    frame = await self.observed_frame(device_id, channel_id, max_width=max_width)
+                    if frame.frame_id != previous:
+                        previous = frame.frame_id
+                        yield frame
+                except TransportError as exc:
+                    if exc.failure_code != "observer_busy":
+                        raise
+                await asyncio.sleep(max(interval, .5 if self._observer_pressure.level else .2))
+        finally:
+            profiles.pop(viewer_id, None)
+            if not profiles:
+                self._observer_profiles.pop(key, None)
+                self._observer_frames.pop(key, None)
+                # Pending codec work is bounded and may drain, never cancelled task work.
+                task = self._observer_pending.get(key)
+                if task is not None:
+                    task.add_done_callback(lambda _: self._observer_frames.pop(key, None) if key not in self._observer_profiles else None)
+
     async def observe(self, device_id: str, channel_id: str, *, viewer_id: str = "") -> None:
         """Register a scalar preview owner without opening/reading its transport."""
         context = self._registry.context(device_id)
@@ -370,15 +626,16 @@ class PreviewBroker:
         )
 
     def _ensure_sweeper(self) -> None:
-        if self._sweeper is None or self._sweeper.done():
+        if not self._closed and (self._sweeper is None or self._sweeper.done()):
             self._sweeper = asyncio.create_task(self._sweep(), name="hw-preview-sweeper")
 
     async def _sweep(self) -> None:
         """Release devices nobody has asked about. Runs only while leases exist."""
         try:
-            while self._leases:
+            while self._leases or self._observer_frames:
                 await asyncio.sleep(_SWEEP_INTERVAL_S)
                 cutoff = time.monotonic() - self._idle_timeout_s
+                self._expire_observed(time.monotonic())
                 for key, lease in list(self._leases.items()):
                     stale = [
                         viewer for viewer, seen_at in lease.viewers.items() if seen_at <= cutoff
@@ -420,9 +677,16 @@ class PreviewBroker:
 
     async def close(self) -> None:
         """Release every preview. Registered as a teardown effect; never raises."""
+        self._closed = True
         sweeper, self._sweeper = self._sweeper, None
         if sweeper is not None:
             sweeper.cancel()
+            await asyncio.gather(sweeper, return_exceptions=True)
+        pending = list(self._observer_pending.values())
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        self._observer_frames.clear()
+        self._observer_profiles.clear()
         for key in list(self._leases):
             try:
                 await self._release(key, reason="broker_close")
