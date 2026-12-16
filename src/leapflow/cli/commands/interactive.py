@@ -1797,7 +1797,7 @@ async def cmd_interactive_daemon(
             console.success(f"Resumed session {active_session_id}")
         else:
             console.warning(f"Session '{resume_id}' not found; starting a new session.")
-            active_session_id = ""
+            active_session_id = uuid.uuid4().hex[:16]
 
     try:
         _apply_daemon_runtime_metadata(await bridge.call(

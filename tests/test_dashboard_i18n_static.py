@@ -7,6 +7,7 @@ use t()/tx()/fmt() instead of hardcoded English in render paths.
 """
 from __future__ import annotations
 
+import json
 import re
 
 from pathlib import Path
@@ -151,3 +152,30 @@ def test_every_board_template_literal_is_translated_in_every_locale() -> None:
                     f"{path.stem}/{locale}: {len(missing)} untranslated, e.g. {missing[:3]}"
                 )
     assert not problems, "board literals with no translation:\n  " + "\n  ".join(problems)
+
+
+def test_runtime_translation_rows_cover_all_locales_and_preserve_parameters() -> None:
+    source = _source()
+    # Semicolons are valid prose inside translations; terminate at the array end.
+    raw = re.split(r"\n\s*];", source.split("const RUNTIME_TRANSLATIONS = ", 1)[1], maxsplit=1)[0] + "\n]"
+    rows = json.loads(re.sub(r",\s*]", "]", raw))
+    assert len(rows) >= 90
+    assert len({row[0] for row in rows}) == len(rows)
+    for key, *translations in rows:
+        assert len(translations) == 5, key
+        parameters = sorted(re.findall(r"\{(\w+)\}", key))
+        for translated in translations:
+            assert translated.strip(), key
+            assert sorted(re.findall(r"\{(\w+)\}", translated)) == parameters, key
+    keys = {row[0] for row in rows}
+    runtime = (_APP_JS.parent / "runtime.js").read_text(encoding="utf-8")
+    for key in re.findall(r'\b(?:t|fmt)\("([^"\n]+)"', runtime):
+        assert key in keys, f"Runtime label has no complete translation row: {key}"
+    assert "t: runtimeText" in source
+    assert 'if (current.template !== "runtime") fetchView();' in source
+    assert "window.LeapRuntime.localize()" in source
+    assert "title.dataset.i18n = t0" in source
+    navigation = source[source.index("function renderNav(meta)"):source.index("async function postAction(action)")]
+    assert "a.dataset.i18n = label" in navigation
+    assert "a.textContent = t(label)" in navigation
+    assert "a.textContent = name" not in navigation

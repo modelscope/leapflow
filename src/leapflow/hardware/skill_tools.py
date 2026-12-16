@@ -37,6 +37,8 @@ Explicit consultation lineage is recorded at the verified-plan boundary, sharing
 its terminal/cancellation path without introducing an execution or approval path.
 Bounded run bookkeeping retains only frozen lineage identity for later status
 observations, never an owning engine, sink, captured context, or extra sampler.
+Runtime feedback forwards existing status replies through the caller's turn-bound
+context; it does not retain that context or add a node-side polling owner.
 """
 
 from __future__ import annotations
@@ -318,10 +320,14 @@ class SkillService:
                     raise SkillRefusal(FAILURE_INVALID_REQUEST, "Skill does not declare non-leased read evidence_media")
                 if not self._share_frames or not isinstance(self._evidence_sink, SessionEvidenceSink):
                     raise SkillRefusal(FAILURE_INVALID_REQUEST, "Evidence export needs hardware.share_frames and a bound session evidence sink")
+            self._publish_runtime(target.node_id, {"workcell": target.workcell, "skill_id": skill,
+                                                  "status": "planning"})
             planned = await self._plan(target, request, kwargs.get("approved_plan"))
         except SkillRefusal as refusal:
             return refusal_result(refusal.failure_code, refusal.message, skill=skill)
         result = await self._run(target, request, planned, started_at=started_at)
+        self._qualify_attachments(target.node_id, result)
+        self._publish_runtime(target.node_id, {**result, "workcell": target.workcell, "skill_id": skill})
         context = current_tool_context()
         if context is not None and context.skill_invocation is not None and context.skill_invocation.task_digest:
             result["task_association"] = {"invocation_id": context.skill_invocation.invocation_id,
@@ -551,7 +557,10 @@ class SkillService:
             except SkillRefusal as refusal:
                 unavailable.append(unavailable_entry(node_id, refusal))
                 continue
-            runs.extend(self._view(node_id, run) for run in runs_of(reply))
+            for run in runs_of(reply):
+                if run_id and run.get("run_id") == run_id:
+                    self._publish_runtime(node_id, run)
+                runs.append(self._view(node_id, run))
         result: dict[str, Any] = {"ok": True, "runs": runs}
         if unavailable:
             result["unavailable"] = unavailable
@@ -726,6 +735,7 @@ class SkillService:
         tracked = self._track(
             target, as_mapping(started.get("run")), as_mapping(started.get("lease"))
         )
+        self._publish_runtime(target.node_id, as_mapping(started.get("run")))
         self._audit_record("skill_run", target.qualified, skill_ref, f"started {tracked.run_id}")
         if self._audit is not None and PERMIT_PARAM in params:
             self._audit.record(action="skill_permit", device=target.qualified, channel=skill_ref,
@@ -877,8 +887,54 @@ class SkillService:
         except _WIRE_ERRORS as exc:
             logger.warning("skill run %s: status failed: %s", tracked.run_id[:8], exc)
             return None
-        found = runs_of(reply)
-        return dict(found[0]) if found else None
+        found = [run for run in runs_of(reply) if run.get("run_id") == tracked.run_id]
+        if not found:
+            return None
+        run = dict(found[0])
+        self._publish_runtime(tracked.node_id, run)
+        return run
+
+    @staticmethod
+    def _host_observation(node: Any, item: Mapping[str, Any]) -> dict[str, Any]:
+        observation = dict(item)
+        device = str(item.get("device_id") or "")
+        if node is not None and device:
+            observation["device_id"] = node.host_device_id(device)
+            source = str(item.get("source") or "")
+            if source == device or source == f"{device}.{item.get('channel_id') or ''}":
+                observation["source"] = observation["device_id"] + (
+                    f".{item['channel_id']}" if item.get("channel_id") else "")
+        return observation
+
+    def _qualify_attachments(self, node_id: str, result: dict[str, Any]) -> None:
+        """Namespace frame evidence at the existing host attachment boundary."""
+        try:
+            node = next((node for node in self._nodes() if node.node_id == node_id), None)
+            for attachment in (result.get("_attachments") or ())[:64]:
+                if isinstance(attachment, dict) and isinstance(attachment.get("observation"), Mapping):
+                    attachment["observation"] = self._host_observation(node, attachment["observation"])
+        except Exception:  # noqa: BLE001 - optional references cannot fail a physical task
+            logger.debug("skill frame namespace unavailable", exc_info=True)
+
+    def _publish_runtime(self, node_id: str, run: Mapping[str, Any]) -> None:
+        """Forward existing node feedback to the caller; no observer RPC or capture."""
+        context = current_tool_context()
+        if context is None or context.report_runtime is None:
+            return
+        try:
+            node = next((node for node in self._nodes() if node.node_id == node_id), None)
+            evidence = as_mapping(run.get("evidence"))
+            runtime = as_mapping(run.get("runtime")) or as_mapping(evidence.get("runtime"))
+            observations = []
+            for item in (runtime.get("observations") or ())[:64]:
+                observations.append(self._host_observation(node, as_mapping(item)))
+            workcell = str(run.get("workcell") or "")
+            if not workcell.startswith(f"{node_id}/"):
+                workcell = f"{node_id}/{workcell}"
+            context.report_runtime({**run, "workcell": workcell,
+                                    "progress": runtime.get("progress"), "observations": observations})
+        except Exception:  # noqa: BLE001 - feedback cannot fail a physical task
+            logger.debug("skill runtime feedback unavailable", exc_info=True)
 
     async def _stop_run(self, tracked: _HostRun, link: _Link, reason: str) -> list[dict[str, Any]]:
         """Ask the node to stop the run; the stopped runs it answered with (none if unconfirmed)."""

@@ -1145,6 +1145,7 @@ class ToolDispatchEngine:
             return None
         from functools import partial
         from leapflow.tools.execution_context import ToolExecutionContext, user_named_paths
+        from leapflow.hardware.observability.runtime import record_runtime_update
 
         try:
             from leapflow.tools.shell_tools import _approval_gate
@@ -1172,6 +1173,8 @@ class ToolDispatchEngine:
             task_effect_guard=partial(self._engine._skill_dispatcher.guard_task_effect,
                 subtask_id=task_subtask_id, tool_call_id=tool_call_id),
             user_named_paths=user_named_paths(contract.original_request),
+            report_runtime=partial(record_runtime_update, self._engine,
+                run_id=str(self._engine._current_turn_id or ""), tool_call_id=tool_call_id),
             report_progress=(self._engine._active_frame.output_sink.emit_thinking
                              if self._engine._active_frame is not None and self._engine._active_frame.output_sink is not None else None),
         )

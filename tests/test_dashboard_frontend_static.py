@@ -343,7 +343,12 @@ def test_runtime_incremental_renderer_and_bounds_execute() -> None:
     if node is None:
         pytest.skip("Node.js is required for Runtime execution")
     source = (_STATIC / "runtime.js").read_text(encoding="utf-8")
+    app = _app()
+    translations = app[app.index("const I18N ="):app.index("function applyLocale()")]
     script = r"""
+const supportedLocales = ['en', 'zh', 'fr', 'es', 'ar', 'ru'];
+let locale = 'en';
+""" + translations + r"""
 const assert = require('node:assert/strict');
 const timers = new Set();
 global.setInterval = fn => { timers.add(fn); return fn; };
@@ -369,6 +374,7 @@ class Element {
   get firstChild() { return this.children[0]; }
   get parentNode() { return this.parent; }
   querySelector(selector) { return walk(this).slice(1).find(e => e.cls.split(' ').includes(selector.slice(1))) || null; }
+  querySelectorAll() { return walk(this).slice(1).filter(e => e.dataset.i18n !== undefined); }
   addEventListener(k, v) { this.events[k] = v; }
 }
 function walk(n) { return [n, ...n.children.flatMap(walk)]; }
@@ -389,7 +395,7 @@ assert.equal(wide.last.x, 956); // plot geometry follows width, text stays unifo
 assert.ok(drawn.excursions);
 let selected = '', paused = false;
 const deps = {el:(tag, cls) => new Element(tag, cls), svgEl:tag => new Element(tag), token:'test',
-  scope:() => ({session_id:'s1'}), selectSources:v => { selected = v; }, pause:v => { paused = v; }};
+  scope:() => ({session_id:'s1',workspace_root:'/w1',runtime_key:'key'}), selectSources:v => { selected = v; }, pause:v => { paused = v; }};
 const snapshot = (time, generation = 'g1', value = 1) => ({ok:true,session_id:'s1',run_id:'r1',generation,
   generated_at:time,delivered_at:time,status:'running',sources:[{source:'arm.joint',device_id:'arm',channel_id:'joint',
     quantity:'angle',unit:'rad',value,age_s:0.1,media_status:'not_media',availability:'available',state:'available'}],
@@ -415,7 +421,7 @@ assert.equal(bins.length,3);
 assert.deepEqual(bins.map(e=>e.children[1].children[0].style.width),['100%','50%','0%']);
 assert.equal(bins[0].attributes['aria-label'],'≤ 10 ms: 2 samples');
 assert.match(find('runtime-latency').children[1].textContent,/n = 3 · p50 10.0 · p95 20.0/);
-const summary = find('runtime-assessment-controls').children[0].children[0];
+const summary = walk(find('runtime-assessment-controls')).find(e => e.tag === 'select');
 summary.value='30'; summary.events.change();
 bins = walk(root).filter(e=>e.cls.split(' ').includes('runtime-latency-bin'));
 assert.equal(bins.length,1); assert.equal(bins[0].children[1].children[0].style.width,'100%');
@@ -448,6 +454,10 @@ const thumbnail = find('runtime-consumed-thumbnail');
 const url = new URL(thumbnail.src);
 assert.equal(url.pathname, '/api/media/frame'); assert.equal(url.searchParams.get('cache_only'), '1');
 assert.equal(url.searchParams.get('image_reference'), 'g2:7'); assert.equal(url.searchParams.get('frame_id'), 'v1');
+assert.equal(url.searchParams.get('workspace_root'), '/w1'); assert.equal(url.searchParams.get('runtime_key'), 'key');
+assert.equal(thumbnail.parentNode.parentNode, find('runtime-media-grid')); // exact evidence is the primary visual
+assert.equal(find('runtime-media-grid').dataset.count, '1');
+assert.match(find('runtime-media-title').textContent, /exact task-shared image/);
 LeapRuntime.update({...imageSnapshot, generated_at:216}); assert.equal(find('runtime-consumed-thumbnail'), thumbnail);
 assert.equal(thumbnail.hidden, true); // do not display a placeholder while loading
 thumbnail.events.load(); assert.equal(thumbnail.hidden, false);
@@ -457,6 +467,15 @@ for (let i = 0; i < 30; i++) {
   document.hidden = false; LeapRuntime.visibility(); assert.equal(thumbnail.hidden, false);
   assert.equal(thumbnail.src, completedURL); // loaded still never refetches on focus
 }
+const deniedTaskCameras = ['color','depth'].map(channel => ({source:'task_camera.'+channel,
+  device_id:'task_camera',channel_id:channel,media_status:'cache_reference_only',
+  media:{observe_supported:true,status:'consent_required'},availability:'consent_required'}));
+LeapRuntime.update({...imageSnapshot,sources:deniedTaskCameras,consumed_images:[
+  {...imageSnapshot.consumed_images[0],image_reference:'g2:6'},imageSnapshot.consumed_images[0]]});
+assert.equal(find('runtime-consumed-thumbnail'), thumbnail); // newest frame per source, no old-image substitution
+assert.equal(find('runtime-media-grid').children.length, 1);
+assert.equal(walk(root).filter(e=>e.tag==='canvas').length, 0); // no large blank consent-gated panels
+assert.equal(sockets, 0); assert.equal(thumbnail.hidden, false); // already-shared bytes need no new capture grant
 LeapRuntime.update({...imageSnapshot,consumed_images:[{...imageSnapshot.consumed_images[0],image_reference:'g2:8'}]});
 const failedThumbnail = find('runtime-consumed-thumbnail'); failedThumbnail.events.error();
 assert.equal(failedThumbnail.hidden, true);
@@ -513,8 +532,69 @@ assert.ok(socketURLs.every(url=>new URL(url).searchParams.get('cache_only')==='1
 assert.deepEqual(walk(root).filter(e=>e.cls==='runtime-media-title').map(e=>e.textContent),
   ['task_camera.rgb · latest cached preview','task_camera.depth · latest cached preview']);
 LeapRuntime.update({...snapshot(382,'g3'),sources:blocked});
-assert.equal(sockets,2); // unavailable panels still render without opening capture
-assert.match(find('runtime-media-status').textContent,/No existing task consent/);
+assert.equal(sockets,2); // denied previews never start a capture or occupy a visual slot
+assert.equal(find('runtime-media-grid').children.length,0);
+assert.match(find('runtime-media-grid').parentNode.querySelector('.empty-inline').textContent,/no existing task consent/);
+const shared = {...imageSnapshot.consumed_images[0],image_reference:'g3:6',frame_id:'f6'};
+LeapRuntime.update({...snapshot(384,'g3'),sources:blocked,consumed_images:[shared]});
+const primary = find('runtime-consumed-thumbnail'); primary.events.load();
+assert.equal(primary.hidden,false); assert.equal(sockets,2);
+assert.equal(find('runtime-media-grid').children.length,1); // user's real screenshot: exact frame, no gray panes
+LeapRuntime.update({...snapshot(386,'g3'),sources:authorized,consumed_images:[shared]});
+assert.equal(sockets,3); assert.equal(find('runtime-media-grid').children.length,2); // shared image + one cache slot
+assert.equal(walk(root).filter(e=>e.tag==='canvas').length,1);
+const currentURL = primary.src;
+LeapRuntime.update({...snapshot(388,'g3'),session_id:'other',consumed_images:[{...shared,image_reference:'other:1'}]});
+assert.equal(primary.src,currentURL); // another session cannot replace current-task imagery
+// Exercise the real dictionaries in all six locales, not a fake translator.
+// The exact image, selected source, paused observer and disclosure state survive.
+LeapRuntime.dispose();
+let localePause = false, localeSources = '';
+const localized = LeapRuntime.mount({data:{...snapshot(400),status:'completed',phase:'execute',
+  skill:{workcell:'piper_cell',skill_id:'pick-and-show-box',status:'succeeded',elapsed_s:15.6,progress:{completed:9,total:9,op:'verify'}},
+  sources:[{...snapshot(400).sources[0],state:'consumed',attribution:'task_evidence'}],
+  consumed_images:[{...shared,image_reference:'g1:6'}]}}, {...deps,t:runtimeText,locale:() => locale,
+    pause:v => {localePause=v;},selectSources:v => {localeSources=v;}});
+const lookup = cls => walk(localized).find(e => e.cls.split(' ').includes(cls));
+const disclosure = walk(localized).find(e => e.dataset.figure === 'C');
+assert.equal(disclosure.tag, 'details'); assert.ok(!disclosure.open);
+assert.equal(disclosure.children[0].tag, 'summary');
+disclosure.open = true; disclosure.events.toggle();
+const sameRow = lookup('runtime-utilization').children[1].children[0];
+const sameImage = lookup('runtime-consumed-thumbnail'); sameImage.events.load();
+const sameURL = sameImage.src, socketCount = sockets;
+const pauseButton = walk(localized).find(e => e.tag === 'button'); pauseButton.events.click();
+const selector = walk(localized).filter(e=>e.tag==='select')[1]; selector.value='arm.joint'; selector.events.change();
+const titles = ['Visual observation','视觉观察','Observation visuelle','Observación visual','الرصد البصري','Визуальное наблюдение'];
+for (const [index, lang] of supportedLocales.entries()) {
+  locale=lang; LeapRuntime.localize();
+  assert.equal(lookup('runtime-panel-title').textContent, 'A · '+titles[index]);
+  assert.equal(sameRow.children[2].textContent, runtimeText('available')+' · '+runtimeText('consumed')+' · '+runtimeText('task_evidence'));
+  assert.match(lookup('runtime-task').textContent, /pick-and-show-box/);
+  assert.ok(lookup('runtime-task').textContent.includes(runtimeText('succeeded')));
+  for (const [status, label] of [['planning','Planning'],['succeeded','Succeeded'],['halted','Halted'],['escalated','Escalated']]) {
+    assert.equal(runtimeText(status), t(label));
+    assert.notEqual(runtimeText(status), status);
+  }
+  assert.equal(runtimeText('custom.phase'), 'custom.phase');
+  assert.equal(pauseButton.textContent, t('Resume visualization'));
+  assert.equal(selector.children[0].textContent, t('All selected sources'));
+  assert.equal(disclosure.open,true); assert.equal(selector.value,'arm.joint');
+  assert.equal(localePause,true); assert.equal(localeSources,'arm.joint');
+  assert.equal(lookup('runtime-utilization').children[1].children[0], sameRow);
+  assert.equal(lookup('runtime-consumed-thumbnail'),sameImage); assert.equal(sameImage.src,sameURL);
+  assert.equal(sockets,socketCount); // changing locale creates no stream or acquisition
+  assert.equal(timers.size,1);
+  assert.ok(!lookup('runtime-utilization-summary').textContent.includes('{'));
+  assert.ok(!lookup('runtime-panel-title').textContent.includes('{'));
+}
+locale='zh'; LeapRuntime.localize();
+assert.match(lookup('runtime-task').textContent,/已完成 9 \/ 9 步/);
+assert.match(lookup('runtime-reference').textContent,/尚未确认模型服务已接收/);
+assert.match(lookup('runtime-utilization-summary').textContent,/1 个信号源/);
+disclosure.open=false; disclosure.events.toggle(); pauseButton.events.click();
+LeapRuntime.update({...snapshot(402),statistics:{revision:4,phases:[{phase:'inspect',duration_s:2}]}});
+assert.equal(disclosure.open,false); assert.match(lookup('runtime-utilization-summary').textContent,/1 个阶段/);
 LeapRuntime.dispose(); LeapRuntime.dispose(); assert.equal(timers.size, 0);
 """
     result = subprocess.run([node, "-"], input=script, text=True, capture_output=True,
@@ -536,6 +616,10 @@ def test_runtime_layout_is_content_sized_and_restores_mobile_figure_order() -> N
     assert ".runtime-column { display: flex; flex-direction: column;" in css
     assert ".runtime-column { display: contents; }" in css
     assert ".runtime-state-traces { display: grid;" in css
+    assert '.runtime-media-grid[data-count="1"] { grid-template-columns: minmax(0, 1fr); }' in css
+    assert ".runtime-consumed-thumbnail { display: block; width: 100%;" in css
+    assert ".runtime-consumed-thumbnail[hidden], .runtime-media-canvas[hidden] { display: none; }" in css
+    assert "width: 120px; max-height: 100px" not in css
     assert "runtime-span-" not in css
     for order, figure in enumerate("ABCDE", start=1):
         assert f'.runtime-panel[data-figure="{figure}"] {{ order: {order}; }}' in css

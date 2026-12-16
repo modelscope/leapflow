@@ -404,6 +404,8 @@ def run_view(node_id: str, run: Mapping[str, Any]) -> dict[str, Any]:
         "status": run.get("status"),
         "elapsed_s": run.get("elapsed_s"),
     }
+    if isinstance(run.get("runtime"), Mapping):
+        view["runtime"] = dict(run["runtime"])
     if run.get("stop_reason"):
         view["stop_reason"] = run["stop_reason"]
     outcome = as_mapping(run.get("outcome"))

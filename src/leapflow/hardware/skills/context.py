@@ -264,6 +264,11 @@ class RunContext:
         if not device_id:
             raise SkillError(FAILURE_SKILL_UNAVAILABLE, f"this workcell binds no {role}")
         batch = await self._registry.read_batch(device_id, tuple(channel_ids))
+        try:
+            for reading in batch.readings:
+                self.note("runtime_observations", reading.to_dict())
+        except Exception:  # noqa: BLE001 - optional feedback cannot fail a read
+            pass
         return {reading.channel_id: reading.value for reading in batch.readings}
 
     def recorded_observations(
@@ -426,7 +431,28 @@ class RunContext:
         self.evidence.setdefault("calibrations", {})[procedure_id] = recorded_at
         return recorded_at
 
+    def runtime_feedback(self) -> dict[str, Any]:
+        """Bounded metadata from this run's existing acquisitions, never sensor I/O."""
+        try:
+            observations = list(self.evidence.get("runtime_observations", {}).values())[-64:]
+            remaining = 64 - len(observations)
+            readings = list(self._motion.runtime_readings.values())[-remaining:] if remaining else []
+            return {"progress": self.evidence.get("progress", {}),
+                    "observations": observations + readings}
+        except Exception:  # noqa: BLE001 - optional metadata cannot change an outcome
+            return {}
+
     def note(self, key: str, value: Any) -> None:
+        if key == "runtime_observations" and isinstance(value, Mapping):
+            rows = self.evidence.setdefault(key, {})
+            source = str(value.get("device_id") or "")
+            if value.get("channel_id"):
+                source += f".{value['channel_id']}"
+            rows.pop(source, None)
+            rows[source] = dict(value)
+            if len(rows) > 64:
+                rows.pop(next(iter(rows)))
+            return
         self.evidence[str(key)] = value
 
 

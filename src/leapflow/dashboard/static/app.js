@@ -11,9 +11,10 @@
   const statusEl = document.getElementById("status");
   const toastsEl = document.getElementById("toasts");
   const localeEl = document.getElementById("locale-switch");
-  const storedLocale = localStorage.getItem("leapboard.locale") || "";
+  const supportedLocales = ["en", "zh", "fr", "es", "ar", "ru"];
+  const storedLocale = (localStorage.getItem("leapboard.locale") || "").toLowerCase().split(/[-_]/)[0];
   const browserLocale = (navigator.language || "en").slice(0, 2).toLowerCase();
-  let locale = storedLocale || (["en", "zh", "fr", "es", "ar", "ru"].includes(browserLocale) ? browserLocale : "en");
+  let locale = supportedLocales.includes(storedLocale) ? storedLocale : supportedLocales.includes(browserLocale) ? browserLocale : "en";
   let current = {};
   ["template", "device", "channel", "session_id", "workspace_root", "runtime_key", "run_id", "sources"].forEach((key) => { current[key] = params.get(key) || ""; });
   let _viewSocket = null, _viewSocketKey = "", _viewRetry = null;
@@ -336,6 +337,142 @@
     ar: {"Runtime": "وقت التشغيل", "Task runtime": "وقت تشغيل المهمة"},
     ru: {"Runtime": "Выполнение", "Task runtime": "Выполнение задачи"}
   };
+    // One row per label keeps all supported Runtime locales in sync. Evidence IDs
+    // and user-authored task descriptions remain verbatim; presentation is localized.
+    const RUNTIME_TRANSLATIONS = [
+      ["Signals into insight.", "从信号到洞察。", "Des signaux aux connaissances.", "De señales a conocimiento.", "من الإشارات إلى الرؤى.", "От сигналов к пониманию."],
+      ["Time window", "时间窗口", "Fenêtre temporelle", "Ventana temporal", "الفترة الزمنية", "Временное окно"],
+      ["30 seconds", "30 秒", "30 secondes", "30 segundos", "30 ثانية", "30 секунд"],
+      ["5 minutes", "5 分钟", "5 minutes", "5 minutos", "5 دقائق", "5 минут"],
+      ["10 minutes", "10 分钟", "10 minutes", "10 minutos", "10 دقائق", "10 минут"],
+      ["Source", "信号源", "Source", "Fuente", "المصدر", "Источник"],
+      ["All selected sources", "全部已选信号源", "Toutes les sources sélectionnées", "Todas las fuentes seleccionadas", "كل المصادر المحددة", "Все выбранные источники"],
+      ["Preview quality", "预览质量", "Qualité de l’aperçu", "Calidad de vista previa", "جودة المعاينة", "Качество предпросмотра"],
+      ["Balanced · 640 px / 5 FPS", "均衡 · 640 px / 5 FPS", "Équilibré · 640 px / 5 FPS", "Equilibrado · 640 px / 5 FPS", "متوازن · 640 px / 5 FPS", "Баланс · 640 px / 5 FPS"],
+      ["Economy · 320 px / 2 FPS", "节省资源 · 320 px / 2 FPS", "Économie · 320 px / 2 FPS", "Ahorro · 320 px / 2 FPS", "اقتصادي · 320 px / 2 FPS", "Экономия · 320 px / 2 FPS"],
+      ["Last image · no stream", "最后一帧 · 不持续传输", "Dernière image · sans flux", "Última imagen · sin transmisión", "آخر صورة · دون بث", "Последний кадр · без потока"],
+      ["Pause visualization", "暂停可视化", "Suspendre la visualisation", "Pausar visualización", "إيقاف العرض مؤقتًا", "Приостановить визуализацию"],
+      ["Resume visualization", "恢复可视化", "Reprendre la visualisation", "Reanudar visualización", "استئناف العرض", "Возобновить визуализацию"],
+      ["Display controls never pause the task.", "显示控制不会暂停任务。", "Ces commandes ne suspendent jamais la tâche.", "Estos controles nunca pausan la tarea.", "أدوات العرض لا توقف المهمة.", "Управление отображением не приостанавливает задачу."],
+      ["{code} · {title}", "{code} · {title}", "{code} · {title}", "{code} · {title}", "{code} · {title}", "{code} · {title}"],
+      ["Fig. {code}. {caption}", "图 {code}：{caption}", "Fig. {code}. {caption}", "Fig. {code}. {caption}", "شكل {code}. {caption}", "Рис. {code}. {caption}"],
+      ["Visual observation", "视觉观察", "Observation visuelle", "Observación visual", "الرصد البصري", "Визуальное наблюдение"],
+      ["Exact task-shared images update when the task publishes a frame. Separate previews use existing caches only; no capture is started here.", "任务发布图像时更新其共享的原始画面。独立预览仅使用已有缓存；此处不会启动采集。", "Les images exactes partagées sont mises à jour quand la tâche publie un cadre. Les aperçus utilisent uniquement les caches existants ; aucune capture n’est lancée ici.", "Las imágenes exactas compartidas se actualizan cuando la tarea publica un fotograma. Las vistas previas solo usan cachés existentes; aquí no se inicia captura.", "تُحدَّث صور المهمة الأصلية عند نشر إطار. المعاينات تستخدم الذاكرة المؤقتة الموجودة فقط؛ لا يبدأ التقاط هنا.", "Точные изображения обновляются при публикации кадра задачей. Предпросмотр использует только существующий кеш; захват здесь не запускается."],
+      ["Robot state", "机器人状态", "État du robot", "Estado del robot", "حالة الروبوت", "Состояние робота"],
+      ["Measured joint/state channels with their declared limits. Different units use separate axes; cached axes use local reception time.", "实测关节与状态通道及其声明限值。不同单位使用独立坐标轴；缓存曲线以本机接收时间为基准。", "Canaux articulaires et d’état mesurés avec leurs limites déclarées. Axes séparés par unité ; temps de réception local pour les données en cache.", "Canales articulares y de estado medidos con sus límites declarados. Ejes separados por unidad; los datos en caché usan la hora de recepción local.", "قنوات المفاصل والحالة المقاسة وحدودها المعلنة. لكل وحدة محور منفصل؛ بيانات الذاكرة المؤقتة تستخدم وقت الاستلام المحلي.", "Измеренные каналы суставов и состояния с заявленными пределами. Для разных единиц — отдельные оси; кеш использует местное время получения."],
+      ["No measured robot-state channels are declared.", "尚未声明实测机器人状态通道。", "Aucun canal d’état mesuré du robot n’est déclaré.", "No hay canales medidos de estado del robot declarados.", "لا توجد قنوات معلنة لحالة الروبوت المقاسة.", "Измеренные каналы состояния робота не заявлены."],
+      ["Signal utilization", "信号利用", "Utilisation des signaux", "Utilización de señales", "استخدام الإشارات", "Использование сигналов"],
+      ["Available ≠ observed/routed ≠ consumed. Counts describe task evidence, not visualization or hardware drops.", "可用 ≠ 已观察或路由 ≠ 已消费。计数反映任务证据，而非可视化次数或硬件丢帧。", "Disponible ≠ observé/acheminé ≠ consommé. Les compteurs décrivent les preuves de la tâche, pas l’affichage ni les pertes matérielles.", "Disponible ≠ observado/enrutado ≠ consumido. Los conteos describen evidencia de la tarea, no visualización ni pérdidas de hardware.", "متاح ≠ مرصود/موجَّه ≠ مستخدَم. الأعداد تصف أدلة المهمة، لا العرض أو فقدان بيانات العتاد.", "Доступно ≠ наблюдалось/направлено ≠ использовано. Счётчики отражают доказательства задачи, а не отображение или потери оборудования."],
+      ["{count} sources · {phaseCount} phases", "{count} 个信号源 · {phaseCount} 个阶段", "{count} sources · {phaseCount} phases", "{count} fuentes · {phaseCount} fases", "{count} مصادر · {phaseCount} مراحل", "Источников: {count} · этапов: {phaseCount}"],
+      ["Source / machine", "信号源 / 主机", "Source / machine", "Fuente / máquina", "المصدر / الجهاز", "Источник / машина"],
+      ["Task phase", "任务阶段", "Phase de la tâche", "Fase de la tarea", "مرحلة المهمة", "Этап задачи"],
+      ["Attribution", "证据归属", "Attribution", "Atribución", "الإسناد", "Принадлежность"],
+      ["Acquired Hz", "采集频率 (Hz)", "Acquisition (Hz)", "Adquisición (Hz)", "الالتقاط (Hz)", "Получение (Hz)"],
+      ["Consumed Hz", "消费频率 (Hz)", "Consommation (Hz)", "Consumo (Hz)", "الاستخدام (Hz)", "Использование (Hz)"],
+      ["Age (s)", "数据年龄 (s)", "Âge (s)", "Antigüedad (s)", "عمر البيانات (s)", "Возраст (s)"],
+      ["Source × task phase · observed / consumed", "信号源 × 任务阶段 · 已观察 / 已消费", "Source × phase · observé / consommé", "Fuente × fase · observado / consumido", "المصدر × المرحلة · مرصود / مستخدَم", "Источник × этап · наблюдалось / использовано"],
+      ["Host / controller", "主机 / 控制器", "Hôte / contrôleur", "Host / controlador", "المضيف / المتحكم", "Хост / контроллер"],
+      ["Infrastructure observations unless task use is established. Machine identity comes from declared metadata.", "未确认被任务使用时，仅作为基础设施观测。主机身份来自声明的元数据。", "Observations d’infrastructure tant que l’usage par la tâche n’est pas établi. L’identité provient des métadonnées déclarées.", "Observaciones de infraestructura mientras no se establezca uso en la tarea. La identidad procede de metadatos declarados.", "رصد البنية التحتية ما لم يثبت استخدام المهمة. هوية الجهاز تأتي من البيانات المعلنة.", "Наблюдения инфраструктуры, пока использование задачей не подтверждено. Идентификатор машины берётся из заявленных метаданных."],
+      ["No cached host/controller metrics are available. No shell or SSH polling is performed.", "没有可用的主机或控制器指标缓存。不会通过 shell 或 SSH 轮询。", "Aucune métrique hôte/contrôleur en cache. Aucun sondage shell ou SSH.", "No hay métricas de host/controlador en caché. No se sondea mediante shell ni SSH.", "لا تتوفر مقاييس مخزنة للمضيف أو المتحكم. لا يُجرى استطلاع عبر shell أو SSH.", "Кешированные метрики хоста/контроллера отсутствуют. Опрос через shell или SSH не выполняется."],
+      ["Task assessment", "任务评估", "Évaluation de la tâche", "Evaluación de la tarea", "تقييم المهمة", "Оценка задачи"],
+      ["Measured outcomes and durations with explicit sample counts; one attempt is not an established success rate.", "展示实测结果、耗时与明确的样本数；单次尝试不能代表已确立的成功率。", "Résultats et durées mesurés avec effectifs explicites ; une tentative n’établit pas un taux de réussite.", "Resultados y duraciones medidos con conteos explícitos; un intento no establece una tasa de éxito.", "نتائج ومدد مقاسة مع أعداد عينات واضحة؛ محاولة واحدة لا تثبت معدل نجاح.", "Измеренные результаты и длительности с явным числом выборок; одна попытка не устанавливает процент успеха."],
+      ["Summary", "统计范围", "Synthèse", "Resumen", "الملخص", "Сводка"],
+      ["Current run", "当前运行", "Exécution actuelle", "Ejecución actual", "التنفيذ الحالي", "Текущий запуск"],
+      ["Evidence details", "证据详情", "Détails des preuves", "Detalles de evidencia", "تفاصيل الأدلة", "Подробности доказательств"],
+      ["Known fresh sensor samples", "已知新鲜传感器样本", "Échantillons récents connus", "Muestras recientes conocidas", "عينات حديثة معروفة", "Известные свежие выборки датчиков"],
+      ["Sensor sample availability", "传感器样本可用性", "Disponibilité des échantillons", "Disponibilidad de muestras", "توافر عينات المستشعر", "Доступность выборок датчиков"],
+      ["fraction", "比例", "proportion", "proporción", "نسبة", "доля"],
+      ["value", "数值", "valeur", "valor", "قيمة", "значение"],
+      ["now", "现在", "maintenant", "ahora", "الآن", "сейчас"],
+      ["Visualization paused", "可视化已暂停", "Visualisation suspendue", "Visualización pausada", "العرض متوقف مؤقتًا", "Визуализация приостановлена"],
+      ["Tab hidden", "标签页已隐藏", "Onglet masqué", "Pestaña oculta", "علامة التبويب مخفية", "Вкладка скрыта"],
+      ["Delivery age {age} s", "距接收 {age} s", "Reçu il y a {age} s", "Recibido hace {age} s", "منذ الاستلام {age} s", "С момента получения {age} s"],
+      ["cached", "缓存", "en cache", "en caché", "مخزّن", "кеш"],
+      ["balanced", "均衡", "équilibré", "equilibrado", "متوازن", "баланс"],
+      ["economy", "节省资源", "économie", "ahorro", "اقتصادي", "экономия"],
+      ["last", "最后一帧", "dernière image", "última imagen", "آخر صورة", "последний кадр"],
+      ["Observer: node {fidelity} {node} ms · Board {board} ms · render {render} ms", "观察器：节点 {fidelity} {node} ms · 面板 {board} ms · 渲染 {render} ms", "Observateur : nœud {fidelity} {node} ms · Board {board} ms · rendu {render} ms", "Observador: nodo {fidelity} {node} ms · Board {board} ms · renderizado {render} ms", "المراقب: عقدة {fidelity} {node} ms · اللوحة {board} ms · العرض {render} ms", "Наблюдатель: узел {fidelity} {node} ms · Board {board} ms · отрисовка {render} ms"],
+      ["Attempt outcomes", "尝试结果", "Résultats des tentatives", "Resultados de intentos", "نتائج المحاولات", "Результаты попыток"],
+      ["This interval has no measured outcome aggregate.", "此时间段没有实测结果统计。", "Aucun résultat mesuré agrégé sur cet intervalle.", "No hay resultados medidos agregados en este intervalo.", "لا توجد نتائج مقاسة مجمّعة لهذه الفترة.", "Для этого интервала нет агрегированных измеренных результатов."],
+      ["n = {count} attempts", "n = {count} 次尝试", "n = {count} tentatives", "n = {count} intentos", "n = {count} محاولات", "n = {count} попыток"],
+      ["Completed", "已完成", "Terminé", "Completado", "مكتمل", "Завершено"],
+      ["Failed", "失败", "Échoué", "Fallido", "فشل", "Ошибка"],
+      ["Canceled", "已取消", "Annulé", "Cancelado", "ملغى", "Отменено"],
+      ["Unknown", "未知", "Inconnu", "Desconocido", "غير معروف", "Неизвестно"],
+      ["Idle", "空闲", "Inactif", "Inactivo", "خامل", "Ожидание"],
+      ["Running", "运行中", "En cours", "En ejecución", "قيد التنفيذ", "Выполняется"],
+      ["Planning", "规划中", "Planification", "Planificación", "قيد التخطيط", "Планирование"],
+      ["Succeeded", "已成功", "Réussi", "Exitoso", "نجح", "Успешно"],
+      ["Halted", "已停止", "Arrêté", "Detenido", "متوقف", "Остановлено"],
+      ["Escalated", "需人工处理", "Intervention requise", "Requiere intervención", "يتطلب تدخلاً", "Требуется вмешательство"],
+      ["Evolution", "演化", "Évolution", "Evolución", "التطور", "Эволюция"],
+      ["Generic", "概览", "Vue générale", "Vista general", "نظرة عامة", "Обзор"],
+      ["Hardware", "硬件", "Matériel", "Hardware", "الأجهزة", "Оборудование"],
+      ["Pending", "等待中", "En attente", "Pendiente", "قيد الانتظار", "В очереди"],
+      ["Waiting for approval", "等待审批", "En attente d’approbation", "Esperando aprobación", "بانتظار الموافقة", "Ожидание подтверждения"],
+      ["Available", "可用", "Disponible", "Disponible", "متاح", "Доступно"],
+      ["Observed", "已观察", "Observé", "Observado", "مرصود", "Наблюдалось"],
+      ["Consumed", "已消费", "Consommé", "Consumido", "مستخدَم", "Использовано"],
+      ["Stale", "已过期", "Périmé", "Obsoleto", "قديم", "Устарело"],
+      ["Unavailable", "不可用", "Indisponible", "No disponible", "غير متاح", "Недоступно"],
+      ["Task evidence", "任务证据", "Preuves de la tâche", "Evidencia de la tarea", "أدلة المهمة", "Доказательства задачи"],
+      ["Task dependency", "任务依赖", "Dépendance de la tâche", "Dependencia de la tarea", "اعتماد المهمة", "Зависимость задачи"],
+      ["Infrastructure", "基础设施", "Infrastructure", "Infraestructura", "البنية التحتية", "Инфраструктура"],
+      ["Included in context", "已加入上下文", "Inclus dans le contexte", "Incluido en el contexto", "مضمّن في السياق", "Включено в контекст"],
+      ["Already in context", "已在上下文中", "Déjà dans le contexte", "Ya en el contexto", "موجود في السياق", "Уже в контексте"],
+      ["Not included", "未加入上下文", "Non inclus", "No incluido", "غير مضمّن", "Не включено"],
+      ["Phase durations · s", "阶段耗时 · s", "Durées des phases · s", "Duraciones de fases · s", "مدد المراحل · s", "Длительность этапов · s"],
+      ["No measured phase transitions are available.", "没有实测阶段转换记录。", "Aucune transition de phase mesurée.", "No hay transiciones de fase medidas.", "لا تتوفر انتقالات مراحل مقاسة.", "Нет измеренных переходов между этапами."],
+      ["Tool execution duration · ms", "工具执行耗时 · ms", "Durée d’exécution des outils · ms", "Duración de ejecución de herramientas · ms", "مدة تنفيذ الأدوات · ms", "Длительность выполнения инструментов · ms"],
+      ["No measured tool durations. Sensor-to-model and cross-machine latency remain unknown.", "没有实测工具耗时。传感器到模型及跨主机延迟仍未知。", "Aucune durée d’outil mesurée. Les latences capteur-modèle et intermachines restent inconnues.", "No hay duraciones de herramientas medidas. Las latencias sensor-modelo y entre máquinas siguen desconocidas.", "لا توجد مدد أدوات مقاسة. زمن المستشعر إلى النموذج وبين الأجهزة غير معروف.", "Длительности инструментов не измерены. Задержки от датчика до модели и между машинами неизвестны."],
+      ["{label}: {count} samples", "{label}：{count} 个样本", "{label} : {count} échantillons", "{label}: {count} muestras", "{label}: {count} عينات", "{label}: {count} выборок"],
+      ["tool execution duration; same-process monotonic clock; percentiles are bin-upper estimates", "工具执行耗时；同一进程的单调时钟；分位数为分箱上界估计", "durée d’exécution ; horloge monotone du même processus ; percentiles estimés par borne supérieure", "duración de ejecución; reloj monótono del mismo proceso; percentiles estimados por límite superior", "مدة التنفيذ؛ ساعة رتيبة في العملية نفسها؛ النسب المئوية تقديرات للحدود العليا", "длительность выполнения; монотонные часы одного процесса; процентили оценены по верхним границам интервалов"],
+      ["{source} · exact task-shared image", "{source} · 任务共享原始图像", "{source} · image exacte partagée", "{source} · imagen exacta compartida", "{source} · صورة المهمة الأصلية", "{source} · точное изображение задачи"],
+      ["Exact task-context image {frame}", "任务上下文原始图像 {frame}", "Image exacte du contexte {frame}", "Imagen exacta del contexto {frame}", "صورة سياق المهمة الأصلية {frame}", "Точное изображение контекста {frame}"],
+      ["acquired", "采集于", "acquis à", "adquirido a las", "التقط في", "получено в"],
+      ["provider receipt not established", "尚未确认模型服务已接收", "réception par le fournisseur non établie", "recepción del proveedor no establecida", "استلام مزود النموذج غير مثبت", "получение провайдером не подтверждено"],
+      ["exact thumbnail unavailable (no substitution)", "原始图像不可用（不以其他图像替代）", "image exacte indisponible (sans substitution)", "imagen exacta no disponible (sin sustitución)", "الصورة الأصلية غير متاحة (دون استبدال)", "точное изображение недоступно (без подмены)"],
+      ["No task-shared image is retained yet; separate camera previews have no existing task consent. Images appear here when the task shares them.", "尚无保留的任务共享图像；独立相机预览没有当前任务授权。任务共享图像后会在此显示。", "Aucune image partagée conservée ; les aperçus n’ont pas de consentement de tâche existant. Les images apparaissent lors de leur partage.", "Aún no hay imágenes compartidas retenidas; las vistas previas no tienen consentimiento de tarea existente. Aparecerán al compartirse.", "لم تُحفظ صورة مشتركة بعد؛ معاينات الكاميرا لا تملك موافقة المهمة الحالية. تظهر الصور عندما تشاركها المهمة.", "Общих изображений пока нет; для предпросмотра камер нет согласия текущей задачи. Изображения появятся после публикации задачей."],
+      ["No exact task-shared image or supported task-owned preview cache is available yet.", "尚无任务共享原始图像或支持的任务预览缓存。", "Aucune image exacte partagée ni cache d’aperçu de tâche disponible.", "Aún no hay imagen exacta compartida ni caché de vista previa de tarea compatible.", "لا تتوفر صورة أصلية مشتركة أو ذاكرة معاينة مدعومة للمهمة بعد.", "Точное изображение задачи или поддерживаемый кеш предпросмотра пока недоступны."],
+      ["{source} · latest cached preview", "{source} · 最新缓存预览", "{source} · dernier aperçu en cache", "{source} · última vista previa en caché", "{source} · أحدث معاينة مخزنة", "{source} · последний кешированный предпросмотр"],
+      ["Cached media unavailable.", "缓存媒体不可用。", "Média en cache indisponible.", "Medio en caché no disponible.", "الوسائط المخزنة غير متاحة.", "Кешированные медиа недоступны."],
+      ["Cache stream closed; telemetry remains available.", "缓存流已关闭；遥测仍可用。", "Flux du cache fermé ; télémétrie toujours disponible.", "Flujo de caché cerrado; la telemetría sigue disponible.", "أُغلق بث الذاكرة المؤقتة؛ القياسات ما زالت متاحة.", "Поток кеша закрыт; телеметрия доступна."],
+      ["Frame {frame} · acquired {time}", "帧 {frame} · 采集于 {time}", "Image {frame} · acquise à {time}", "Fotograma {frame} · adquirido a las {time}", "إطار {frame} · التقط في {time}", "Кадр {frame} · получен в {time}"],
+      ["Depth · {min}—{max} m", "深度 · {min}—{max} m", "Profondeur · {min}—{max} m", "Profundidad · {min}—{max} m", "العمق · {min}—{max} m", "Глубина · {min}—{max} m"],
+      ["Cached image could not be decoded.", "无法解码缓存图像。", "Impossible de décoder l’image en cache.", "No se pudo decodificar la imagen en caché.", "تعذر فك ترميز الصورة المخزنة.", "Не удалось декодировать кешированное изображение."],
+      ["No existing task consent. Request preview through the existing approval path.", "没有当前任务授权。请通过现有审批流程申请预览。", "Aucun consentement de tâche existant. Demandez l’aperçu via le processus d’approbation habituel.", "No hay consentimiento de tarea existente. Solicite vista previa por el proceso habitual.", "لا توجد موافقة مهمة حالية. اطلب المعاينة عبر مسار الموافقة المعتاد.", "Нет согласия текущей задачи. Запросите предпросмотр через обычный процесс подтверждения."],
+      ["Waiting for task-owned cached frame…", "等待任务图像缓存…", "En attente d’une image de tâche en cache…", "Esperando un fotograma de tarea en caché…", "بانتظار إطار مخزّن للمهمة…", "Ожидание кешированного кадра задачи…"],
+      ["Cache-only imagery unsupported or unavailable. Use the existing explicit preview path to request capture.", "仅缓存图像不受支持或不可用。请通过现有显式预览流程申请采集。", "Images en cache seules non prises en charge ou indisponibles. Demandez une capture via l’aperçu explicite habituel.", "Imágenes solo en caché no compatibles o no disponibles. Solicite captura mediante la vista previa explícita habitual.", "صور الذاكرة المؤقتة غير مدعومة أو غير متاحة. اطلب الالتقاط عبر مسار المعاينة الصريح المعتاد.", "Режим только кеша не поддерживается или недоступен. Запросите захват через обычный явный предпросмотр."],
+      ["device RGB-D capture {frame} ({age} s since receipt; channel preview not certified)", "设备 RGB-D 采集 {frame}（接收后 {age} s；未确认该通道预览）", "capture RGB-D {frame} (reçue il y a {age} s ; aperçu du canal non certifié)", "captura RGB-D {frame} ({age} s desde recepción; vista del canal no certificada)", "التقاط RGB-D {frame} (منذ الاستلام {age} s؛ معاينة القناة غير مثبتة)", "захват RGB-D {frame} ({age} s после получения; предпросмотр канала не подтверждён)"],
+      ["{count} additional channels exceed the visible limit; retained task channels are in the Source selector.", "另有 {count} 个通道超出显示上限；保留的任务通道可在信号源选择器中查看。", "{count} canaux supplémentaires dépassent la limite visible ; les canaux conservés figurent dans le sélecteur de sources.", "{count} canales adicionales superan el límite visible; los canales retenidos están en el selector de fuentes.", "{count} قنوات إضافية تتجاوز حد العرض؛ قنوات المهمة المحفوظة في محدد المصادر.", "Ещё {count} каналов превышают предел отображения; сохранённые каналы задачи доступны в списке источников."],
+      ["Runtime unavailable; task execution is unaffected.", "运行监测不可用；任务执行不受影响。", "Suivi indisponible ; l’exécution de la tâche n’est pas affectée.", "Monitoreo no disponible; la ejecución no se ve afectada.", "الرصد غير متاح؛ تنفيذ المهمة لا يتأثر.", "Мониторинг недоступен; выполнение задачи не затронуто."],
+      ["Session {session} / run {run} · {status} · phase {phase} · elapsed {elapsed} s", "会话 {session} / 运行 {run} · {status} · 阶段 {phase} · 已用时 {elapsed} s", "Session {session} / exécution {run} · {status} · phase {phase} · durée {elapsed} s", "Sesión {session} / ejecución {run} · {status} · fase {phase} · transcurrido {elapsed} s", "جلسة {session} / تنفيذ {run} · {status} · مرحلة {phase} · المدة {elapsed} s", "Сеанс {session} / запуск {run} · {status} · этап {phase} · прошло {elapsed} s"],
+      ["{completed} / {total} steps completed · {op}", "已完成 {completed} / {total} 步 · {op}", "{completed} / {total} étapes terminées · {op}", "{completed} / {total} pasos completados · {op}", "اكتملت {completed} / {total} خطوات · {op}", "Завершено {completed} / {total} шагов · {op}"],
+      ["node elapsed {elapsed} s", "节点已用时 {elapsed} s", "durée du nœud {elapsed} s", "tiempo del nodo {elapsed} s", "مدة العقدة {elapsed} s", "время узла {elapsed} s"],
+      ["Waiting for task-dependent observations…", "等待任务依赖的观测…", "En attente d’observations liées à la tâche…", "Esperando observaciones de la tarea…", "بانتظار رصد مرتبط بالمهمة…", "Ожидание наблюдений, необходимых задаче…"],
+      ["Observer payload reduced to fit the telemetry budget; task execution is unaffected.", "已缩减观测数据以符合遥测预算；任务执行不受影响。", "Données réduites pour respecter le budget télémétrique ; la tâche n’est pas affectée.", "Datos reducidos para cumplir el presupuesto de telemetría; la tarea no se ve afectada.", "خُفّضت بيانات الرصد ضمن ميزانية القياس؛ تنفيذ المهمة لا يتأثر.", "Данные сокращены до бюджета телеметрии; выполнение задачи не затронуто."],
+      ["The selected run ended. Reopen /board runtime from this session to follow its current run; task execution is unaffected.", "所选运行已结束。请在此会话重新打开 /board runtime 以跟踪当前运行；任务执行不受影响。", "L’exécution sélectionnée est terminée. Rouvrez /board runtime dans cette session pour suivre l’exécution actuelle ; la tâche n’est pas affectée.", "La ejecución seleccionada terminó. Reabra /board runtime desde esta sesión para seguir la actual; la tarea no se ve afectada.", "انتهى التنفيذ المحدد. أعد فتح /board runtime من هذه الجلسة لمتابعة التنفيذ الحالي؛ المهمة لا تتأثر.", "Выбранный запуск завершён. Откройте /board runtime в этом сеансе для текущего запуска; выполнение задачи не затронуто."],
+      ["Session not loaded; reopen /board runtime in the original TUI.", "会话未加载；请在原 TUI 重新打开 /board runtime。", "Session non chargée ; rouvrez /board runtime dans le TUI d’origine.", "Sesión no cargada; reabra /board runtime en el TUI original.", "الجلسة غير محملة؛ أعد فتح /board runtime من الواجهة الأصلية.", "Сеанс не загружен; откройте /board runtime в исходном TUI."],
+      ["Workspace mismatch; open the Board from the original workspace.", "工作区不匹配；请在原工作区打开面板。", "Espace de travail différent ; ouvrez le panneau dans celui d’origine.", "Espacio de trabajo distinto; abra el panel desde el original.", "مساحة العمل مختلفة؛ افتح اللوحة من المساحة الأصلية.", "Рабочая область отличается; откройте панель из исходной области."],
+      ["Runtime access expired; reopen /board runtime in the original TUI.", "监测授权已失效；请在原 TUI 重新打开 /board runtime。", "Accès expiré ; rouvrez /board runtime dans le TUI d’origine.", "Acceso vencido; reabra /board runtime en el TUI original.", "انتهى إذن الرصد؛ أعد فتح /board runtime من الواجهة الأصلية.", "Доступ истёк; откройте /board runtime в исходном TUI."],
+      ["The run changed; reopen /board runtime in the original TUI.", "运行已切换；请在原 TUI 重新打开 /board runtime。", "Exécution modifiée ; rouvrez /board runtime dans le TUI d’origine.", "La ejecución cambió; reabra /board runtime en el TUI original.", "تغيّر التنفيذ؛ أعد فتح /board runtime من الواجهة الأصلية.", "Запуск изменился; откройте /board runtime в исходном TUI."],
+    ];
+    const RUNTIME_LABELS = {
+      idle: "Idle", running: "Running", planning: "Planning", succeeded: "Succeeded",
+      halted: "Halted", escalated: "Escalated", pending: "Pending", waiting_approval: "Waiting for approval",
+      completed: "Completed", failed: "Failed", cancelled: "Canceled", canceled: "Canceled", unknown: "Unknown",
+      available: "Available", observed: "Observed", consumed: "Consumed", stale: "Stale", unavailable: "Unavailable",
+      consent_required: "consent required", task_evidence: "Task evidence", task_dependency: "Task dependency",
+      infrastructure: "Infrastructure", included_in_context: "Included in context", already_in_context: "Already in context", not_included: "Not included",
+      session_not_found: "Session not loaded; reopen /board runtime in the original TUI.",
+      scope_mismatch: "Workspace mismatch; open the Board from the original workspace.",
+      scope_denied: "Runtime access expired; reopen /board runtime in the original TUI.",
+      runtime_unavailable: "Runtime unavailable; task execution is unaffected.",
+      run_changed: "The run changed; reopen /board runtime in the original TUI."
+    };
+    supportedLocales.forEach((lang, index) => {
+      RUNTIME_TRANSLATIONS.forEach(([key, ...translations]) => { I18N_RUNTIME[lang][key] = index ? translations[index - 1] : key; });
+    });
   Object.keys(I18N).concat(Object.keys(I18N_PATCH), Object.keys(I18N_LIVE), Object.keys(I18N_TEMPLATES), Object.keys(I18N_PROVENANCE), Object.keys(I18N_RUNTIME))
     .filter((lang, at, all) => all.indexOf(lang) === at)
     .forEach((lang) => {
@@ -349,6 +486,7 @@
     });
 
   function t(key) { return (I18N[locale] && I18N[locale][key]) || (I18N.en && I18N.en[key]) || key; }
+    function runtimeText(key) { return t(Object.hasOwn(RUNTIME_LABELS, key) ? RUNTIME_LABELS[key] : key); }
   function tx(value) { return typeof value === "string" ? t(value) : value; }
   function fmt(key, vars) {
     return t(key).replace(/\{(\w+)\}/g, (_m, name) => (vars && vars[name] != null ? String(vars[name]) : ""));
@@ -358,7 +496,13 @@
     document.documentElement.lang = locale === "zh" ? "zh-CN" : locale;
     document.documentElement.dir = locale === "ar" ? "rtl" : "ltr";
     if (localeEl) localeEl.value = locale;
-    document.querySelectorAll("[data-i18n]").forEach((node) => { node.textContent = t(node.dataset.i18n); });
+    document.querySelectorAll("[data-i18n]").forEach((node) => {
+      if (node.closest(".runtime-monitor")) return;
+      node.textContent = t(node.dataset.i18n);
+    });
+    if (localeEl) localeEl.setAttribute("aria-label", t("Language"));
+    if (window.LeapRuntime) window.LeapRuntime.localize();
+    if (current.template) document.title = t(current.template === "runtime" ? "Task runtime" : current.template) + " · LeapBoard";
   }
 
   function setConnectionStatus(key) {
@@ -580,7 +724,9 @@
     names.forEach((name) => {
       const a = el("a", name === active ? "active" : "");
       a.href = "#";
-      a.textContent = name;
+      const label = name.charAt(0).toUpperCase() + name.slice(1);
+      a.dataset.i18n = label;
+      a.textContent = t(label);
       a.addEventListener("click", (ev) => {
         ev.preventDefault();
         // Choosing a lens clears any drilled-in target. ``current`` is merged rather
@@ -725,7 +871,7 @@
     gauge: (p) => renderGaugeValue(p.label || "Gauge", p.data),
     evolutionLive: renderEvolutionLive,
     runtime: (p) => window.LeapRuntime.mount(p, {
-      el, svgEl, token: TOKEN, scope: () => current,
+      el, svgEl, t: runtimeText, locale: () => locale === "zh" ? "zh-CN" : locale, token: TOKEN, scope: () => current,
       selectSources: (sources) => { current.sources = sources; connectWS(); },
       pause: (paused) => { _runtimePaused = paused; connectWS(); },
     }),
@@ -1726,7 +1872,9 @@
 
   const RENDERERS = {
     Page: (n) => { const d = el("div", "page");
-      const t0 = (n.props && n.props.title); if (t0) d.appendChild(el("div", "page-title", esc(tx(t0))));
+      const t0 = (n.props && n.props.title); if (t0) {
+          const title = el("div", "page-title", esc(tx(t0))); title.dataset.i18n = t0; d.appendChild(title);
+        }
       return renderChildren(n, d); },
     Section: (n) => { const p = n.props || {}; const d = el("section", "section");
       if (p.title) d.appendChild(el("div", "section-title", esc(tx(p.title))));
@@ -1850,7 +1998,7 @@
       figSeq = 0; tblSeq = 0;
       (spec.root || []).forEach((n) => rootEl.appendChild(renderNode(n)));
       if (!(spec.root || []).length) rootEl.appendChild(el("div", "empty", esc(t("No content yet."))));
-      document.title = spec.title ? spec.title + " \u00b7 LeapBoard" : "LeapBoard";
+      document.title = spec.title ? t(spec.title) + " \u00b7 LeapBoard" : "LeapBoard";
     } finally {
       _carryPreviews = null;
       // A preview the new spec no longer asks for has nowhere to live; stop it rather than
@@ -2022,7 +2170,7 @@
       locale = localeEl.value || "en";
       localStorage.setItem("leapboard.locale", locale);
       applyLocale();
-      fetchView();
+      if (current.template !== "runtime") fetchView();
     });
   }
 

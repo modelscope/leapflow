@@ -1580,7 +1580,8 @@ class RuntimeLeapService:
                     denied_sources.add(row["source"])
                     row.update(value=None, reading={}, cached_points=[], age_s=None, acquired_hz=None,
                                consumed_hz=None, availability="consent_required", last_consumed=None,
-                               counts={}, state="available", task_state="unknown", attribution="unknown")
+                               counts={}, state="available", task_state="unknown", attribution="unknown",
+                               device_capture={}, device_capture_age_s=None)
                 if row.get("media_status") != "not_media":
                     try:
                         transport = hardware.get_open_transport(row["device_id"])
@@ -1589,11 +1590,35 @@ class RuntimeLeapService:
                         supported = False
                     row["media"] = {"observe_supported": supported,
                                     "status": "consent_required" if consent else "cached" if supported else "unsupported"}
-            snapshot["references"] = [r for r in snapshot.get("references", ()) if r["source"] not in denied_sources]
-            snapshot["consumed_images"] = [r for r in snapshot.get("consumed_images", ()) if r["source"] not in denied_sources]
+            # Retained references may be outside the twelve visible channels. Check
+            # their declarations too, using existing grants only, never a new prompt.
+            checked = {r["source"] for r in snapshot.get("sources", ())}
+            denied_devices = {r["device_id"] for r in snapshot.get("sources", ())
+                              if r["source"] in denied_sources}
+            for reference in snapshot.get("references", ()):
+                if reference.get("image_reference") or reference["source"] in checked:
+                    continue  # exact task attachments already passed session-owned sharing
+                checked.add(reference["source"])
+                device, channel = reference["device_id"], reference["channel_id"]
+                context = hardware.context(device) if hardware is not None else None
+                channels = [channel] if channel else [c.channel_id for c in context.channels[:64]
+                                                     if c.is_media] if context else []
+                for channel_id in channels:
+                    consent = await _consent_for_observation(self.context, hardware, device, channel_id,
+                                                            session_id=session_id, existing_only=True) if hardware is not None else None
+                    if consent is not None:
+                        denied_sources.add(reference["source"])
+                        if not reference["channel_id"]:
+                            denied_devices.add(device)
+                        break
+            snapshot["references"] = [r for r in snapshot.get("references", ())
+                if r.get("image_reference") or (r["source"] not in denied_sources
+                    and (r.get("channel_id") or r.get("device_id") not in denied_devices))]
+            snapshot["consumed_images"] = [r for r in snapshot.get("consumed_images", ())
+                                         if r.get("image_reference")]
             if snapshot.get("statistics"):
                 snapshot["statistics"]["source_phases"] = [r for r in snapshot["statistics"].get("source_phases", ())
-                                                           if r["source"] not in denied_sources]
+                    if r["source"] not in denied_sources and r["source"] not in denied_devices]
             current, denial = self._runtime_scope_engine(session_id, workspace_root, runtime_key)
             if denial is not None or current is not engine or str(getattr(engine, "_current_turn_id", "")) != bound_run:
                 return denial or {"ok": False, "code": "run_changed"}
@@ -2094,7 +2119,7 @@ class RuntimeLeapService:
     ) -> dict[str, Any]:
         from leapflow.cli.commands.slash_handlers import build_status_payload, command_execute
         if f"{name} {args}".strip() == "board runtime":
-            return self._open_runtime_board(session_id, workspace_root)
+            return await self._open_runtime_board(session_id, workspace_root)
         if name == "status":
             engine = self._active_engine(session_id) if session_id else None
             if engine is not None and str(getattr(engine, "_current_session_id", "") or "") != session_id:
@@ -2129,20 +2154,58 @@ class RuntimeLeapService:
             return await command_execute(self.context, name, args, session_id=session_id, workspace_root=root)
         return await command_execute(self.context, name, args, session_id=session_id)
 
-    def _open_runtime_board(self, session_id: str, workspace_root: str) -> dict[str, Any]:
-        """Mint observation scope at the existing trusted command boundary.
+    async def _open_runtime_board(self, session_id: str, workspace_root: str) -> dict[str, Any]:
+        """Bind the owning client's session and mint its Board observation scope.
 
-        No session resume, execution slot, analysis watch, or device approval occurs.
-        Reopening shares the same bearer so existing tabs retain their scope.
+        Fresh clients have no engine until their first task. This trusted command
+        may initialize their idle session or restore persisted history after unload;
+        snapshot/media requests remain read-only. Live turns never acquire an
+        execution slot or session lock. Reopening preserves existing tabs' bearer.
         """
         import secrets
         import time
 
+        from leapflow.daemon.session_registry import WorkspaceMismatchError
+
+        session_id = str(session_id or "").strip()
+        if not session_id or not workspace_root:
+            return {"ok": False, "code": "scope_required",
+                    "error": "The TUI must supply its own session and workspace to open Runtime."}
+        requested = Path(workspace_root).expanduser().resolve()
+        ctx = self.context
+        base = getattr(ctx, "engine", None)
+        if base is None:
+            return {"ok": False, "code": "runtime_unavailable",
+                    "error": "leapd is still initializing; retry /board runtime once it is ready."}
         registry = self._session_coordinator.registry
-        owned = registry.get(session_id) if registry is not None and session_id else None
-        if (owned is None or not workspace_root
-                or Path(workspace_root).expanduser().resolve() != owned.workspace_root):
-            return {"ok": False, "error": "Open /board runtime from the task's original session and workspace."}
+        owned = registry.get(session_id) if registry is not None else None
+        persisted_root = persisted_session_workspace(base, session_id) if owned is None else ""
+        expected = owned.workspace_root if owned is not None else (
+            Path(persisted_root).expanduser().resolve() if persisted_root else requested)
+        if requested != expected:
+            return {"ok": False, "code": "workspace_mismatch",
+                    "error": str(WorkspaceMismatchError(session_id, expected, requested))}
+        try:
+            if owned is None:
+                if persisted_root:
+                    restored = await self.session_resume(session_id)
+                    if not restored.get("found"):
+                        return {"ok": False, "code": "session_unavailable",
+                                "error": "The named session's history could not be restored. "
+                                         "Check leapd's log and retry /board runtime."}
+                    owned = self._session_coordinator.registry.get(session_id)
+                else:
+                    owned = await self._ensure_session_registry(base).acquire(session_id, requested)
+            else:
+                owned.touch()
+        except WorkspaceMismatchError as exc:
+            return {"ok": False, "code": "workspace_mismatch", "error": str(exc)}
+        except RuntimeError as exc:
+            logger.warning("daemon: Runtime session initialization failed", exc_info=True)
+            return {"ok": False, "code": "session_unavailable", "error": str(exc)}
+        if owned is None:
+            return {"ok": False, "code": "session_unavailable",
+                    "error": "The named session could not be restored; retry /board runtime."}
         engine = self._active_engine(session_id)
         if engine is not owned.engine or str(getattr(engine, "_current_session_id", "")) != session_id:
             return {"ok": False, "error": "The named task session is no longer active."}

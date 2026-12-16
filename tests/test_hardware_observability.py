@@ -1300,7 +1300,10 @@ def test_runtime_reference_byte_source_and_lifetime_bounds() -> None:
     assert len(projection.references) == MAX_REFERENCES
     snapshot = build_runtime_snapshot(registry, engine, session_id="s1")
     assert len(snapshot["sources"]) <= MAX_SOURCES
-    assert snapshot["sources_omitted"] == 30 - MAX_SOURCES
+    assert [row["source"] for row in snapshot["sources"]] == ["arm.joint.0"]
+    assert snapshot["sources_omitted"] == 0  # unrelated declarations are not task dependencies
+    capped = build_runtime_snapshot(registry, _runtime_engine("s2", "r2"), session_id="s2")
+    assert len(capped["sources"]) == MAX_SOURCES and capped["sources_omitted"] == 30 - MAX_SOURCES
     assert len(json.dumps(snapshot).encode()) <= RUNTIME_BYTES
     assert projection.counts["consumed"] == MAX_REFERENCES * 3  # cumulative, not history
     projection.expire(time.time() + REFERENCE_TTL_S + 1)
@@ -1356,7 +1359,7 @@ def test_runtime_latest_sample_attribution_is_exact_and_keeps_consumed_reference
     sample = replace(sample, sequence=8, value=2)
     second = build_runtime_snapshot(registry, engine, session_id="s1", after=first["sequence"])
     assert second["sources"][0]["state"] == "available"
-    assert second["sources"][0]["attribution"] == "infrastructure"
+    assert second["sources"][0]["attribution"] == "task_dependency"
     assert second["sources"][0]["last_consumed"]["sample_sequence"] == 7
     assert not second["references"]  # reference persists even after delta acknowledgement
     sample = replace(sample, sequence=7, acquisition_epoch="boot2")
@@ -1387,7 +1390,7 @@ def test_runtime_measured_statistics_windows_cumulative_phases_and_bounds() -> N
     bounded = RuntimeStatistics(0)
     for tick in range(1000):
         bounded.evidence(str(tick % 50), "consumed", str(tick), tick)
-    assert len(bounded.phase_counts) <= 12
+    assert len(bounded.phase_counts) == 50  # evidence retention is independent of twelve visible charts
     assert len(bounded.phases) <= MAX_PHASES
     assert all(len(rows) <= MAX_PHASES for rows in bounded.phase_counts.values())
 
@@ -1424,3 +1427,75 @@ def test_runtime_failure_contains_nested_readback_and_statistics_payload_fit() -
     assert len(full["source_phases"]) == before  # fitting never truncates the cumulative cache
     selected = build_runtime_snapshot(registry, engine, session_id="s1", sources=["arm.joint.0"])
     assert all(r["source"] == "arm.joint.0" for r in selected["statistics"]["source_phases"])
+
+
+def test_runtime_node_feedback_is_live_bounded_and_bound_to_original_turn() -> None:
+    from leapflow.hardware.observability.runtime import (
+        build_runtime_snapshot, projection_for, record_runtime_update, finish_runtime,
+    )
+    engine, registry = _runtime_engine(), _RuntimeRegistry(30)
+    update = {"run_id": "node-run", "skill_id": "motion.sequence", "status": "running",
+              "progress": {"completed": 1, "total": 9, "step": 2, "op": "gripper"},
+              "observations": [{"device_id": "arm", "channel_id": f"joint.{i}",
+                                "value": i + 100, "observed_at": 123, "sequence": 1,
+                                "quality": "ok"} for i in range(30)]}
+    record_runtime_update(engine, update, run_id="r1")
+    projection = projection_for(engine)
+    first = build_runtime_snapshot(registry, engine, session_id="s1")
+    assert first["skill"]["progress"]["completed"] == 1
+    assert len(projection.live_readings) == 30 and len(first["source_catalog"]) == 30
+    assert first["sources"][0]["source"] == "arm.joint.29"
+    assert first["sources"][0]["reading_basis"] == "node_skill_feedback"
+    assert first["sources"][0]["value"] == 129 and first["sources"][0]["state"] == "observed"
+    assert first["sources"][0]["acquired_hz"] is None
+    received = projection.live_readings["arm.joint.29"]["received_mono"]
+    sequence = projection.sequence
+    record_runtime_update(engine, update, run_id="r1")
+    assert projection.sequence == sequence
+    assert projection.live_readings["arm.joint.29"]["received_mono"] == received
+    selected = build_runtime_snapshot(registry, engine, session_id="s1", sources=["arm.joint.29"])
+    assert len(selected["sources"]) == 1 and selected["sources"][0]["value"] == 129
+    finish_runtime(engine, "completed")
+    record_runtime_update(engine, {**update, "status": "failed"}, run_id="r1")
+    assert projection.skill["status"] == "running"
+    engine._current_turn_id = "r2"
+    record_runtime_update(engine, update, run_id="r1")
+    assert not projection_for(engine).skill
+
+
+def test_runtime_camera_device_capture_never_certifies_unacquired_planes() -> None:
+    from leapflow.hardware.context import Channel, HardwareContext
+    from leapflow.hardware.observability.runtime import build_runtime_snapshot, projection_for, record_runtime_update
+    engine = _runtime_engine()
+    registry = _RuntimeRegistry()
+    cameras = [HardwareContext(device_id=device, device_class="camera", channels=(
+        Channel("rgb", representation="frame"), Channel("infrared", representation="frame")))
+        for device in ("node__wrist", "node__overhead")]
+    registry.contexts = lambda: (*cameras, registry.device)
+    record_runtime_update(engine, {"skill_id": "perceive.survey", "status": "running", "observations": [
+        {"device_id": camera.device_id, "source": camera.device_id, "frame_id": f"f{index}",
+         "observed_at": 123, "quality": "ok", "acquisition_kind": "rgbd"}
+        for index, camera in enumerate(cameras)]}, run_id="r1")
+    projection_for(engine).image({"device_id": "node__wrist", "source": "node/cell/camera.wrist",
+        "frame_id": "exact"}, tool_call_id="call", mime="image/jpeg", data="shared",
+        presentation="included_in_context")
+    snapshot = build_runtime_snapshot(registry, engine, session_id="s1", sources=["node__wrist.rgb"])
+    row = snapshot["sources"][0]
+    assert row["device_capture"]["frame_id"] == "f0"
+    assert row["availability"] == "unavailable" and not row["reading"]["quality"]
+    assert row["attribution"] == "task_dependency"
+    assert snapshot["consumed_images"][0]["frame_id"] == "exact"
+    assert all(r["device_id"] == "node__wrist" for r in snapshot["references"])
+    full = build_runtime_snapshot(registry, engine, session_id="s1")
+    assert len(full["sources"]) == 4 and all(r["device_class"] == "camera" for r in full["sources"])
+
+
+def test_runtime_statistics_invalidates_cached_snapshot_on_new_evidence() -> None:
+    from leapflow.hardware.observability.runtime_stats import RuntimeStatistics
+    stats = RuntimeStatistics(0)
+    initial = stats.snapshot(1)
+    stats.evidence("arm.gripper", "observed", "move", 2)
+    changed = stats.snapshot(2)
+    assert changed is not initial and changed["counts"]["observed"] == 1
+    stats.execution(12, "completed", 3)
+    assert stats.snapshot(3)["latency"]["sample_count"] == 1

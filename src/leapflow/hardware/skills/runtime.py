@@ -450,9 +450,17 @@ class SkillRuntime:
         )
         planned = await skill.plan(ctx, arguments)
         if isinstance(planned, SkillOutcome):
-            return planned
-        outcome = await skill.execute(ctx, planned)
-        return replace(outcome, evidence={**dict(outcome.evidence), **ctx.evidence})
+            outcome = planned
+        else:
+            outcome = await skill.execute(ctx, planned)
+        outcome = replace(outcome, evidence={**dict(outcome.evidence), **ctx.evidence})
+        enriched = replace(outcome, evidence={**dict(outcome.evidence), "runtime": ctx.runtime_feedback()})
+        if skill.spec.bounded_planning:
+            try:
+                self._settings.planning.check_size({"outcome": enriched.answered_by(skill.spec).to_dict()})
+            except SkillError:
+                return outcome  # optional telemetry never consumes the planning response budget
+        return enriched
 
     # ── Execute ──
 
@@ -537,6 +545,7 @@ class SkillRuntime:
             plan=plan,
         )
         run.motion = ctx.motion
+        run.runtime_feedback = ctx.runtime_feedback
         for device in run.devices:
             self._held[device] = run.run_id
         self._runs[run.run_id] = run

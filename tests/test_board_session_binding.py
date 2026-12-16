@@ -313,6 +313,128 @@ async def test_runtime_board_mints_only_named_workspace_scope_and_reuses_tabs(tm
     assert registry.active_count() == 2
 
 
+@pytest.mark.parametrize("initialized", [False, True])
+async def test_runtime_board_opens_two_fresh_clients_before_any_task(
+    tmp_path: Any, monkeypatch: Any, initialized: bool,
+) -> None:
+    from leapflow.daemon.service import RuntimeLeapService
+
+    settings = SimpleNamespace(llm_context_length=100, workspace_root=tmp_path)
+    base = _Engine("", [])
+    base._settings = settings
+    monkeypatch.setattr("leapflow.engine.session.session_factory.build_session_engine",
+                        lambda base, *, session_id, working_memory, workspace_root: _Engine(session_id, []))
+    service = RuntimeLeapService(settings)
+    service._ctx = SimpleNamespace(engine=base, settings=settings, _hardware_registry=None)
+    if initialized:
+        service._ensure_session_registry(base)
+    # Browser observation cannot create either client's session or bearer.
+    assert (await service.hardware_runtime_snapshot(session_id="fresh-a",
+            workspace_root=str(tmp_path / "a")))["code"] == "session_not_found"
+    first, second = await asyncio.gather(
+        service.command_execute("board", "runtime", "fresh-a", str(tmp_path / "a")),
+        service.command_execute("board runtime", "", "fresh-b", str(tmp_path / "b")))
+    registry = service._session_coordinator.registry
+    assert registry.active_count() == 2
+    assert first["ok"] and second["ok"]
+    assert first["runtime_key"] != second["runtime_key"]
+    for reply, sid, workspace in ((first, "fresh-a", tmp_path / "a"),
+                                  (second, "fresh-b", tmp_path / "b")):
+        assert reply["session_id"] == sid
+        assert reply["workspace_root"] == str(workspace.resolve())
+        assert "watch_id" not in reply
+        owned = registry.get(sid)
+        assert owned.engine.turn_count == 0 and not owned.lock.locked()
+        snapshot = await service.hardware_runtime_snapshot(session_id=sid,
+            workspace_root=reply["workspace_root"], runtime_key=reply["runtime_key"])
+        assert snapshot["ok"] and snapshot["status"] == "idle" and snapshot["run_id"] == ""
+        assert snapshot["session_id"] == sid
+        # The next task uses the same engine and workspace, not a Board-only session.
+        assert await registry.acquire(sid, workspace) is owned
+    assert base._current_session_id == "" and base.turn_count == 0
+    assert (await service.hardware_runtime_snapshot(session_id="fresh-b",
+            workspace_root=second["workspace_root"], runtime_key=first["runtime_key"]))["code"] == "scope_denied"
+
+
+async def test_runtime_board_restores_named_history_after_daemon_restart(tmp_path: Any) -> None:
+    from leapflow.daemon.service import RuntimeLeapService
+
+    settings = SimpleNamespace(workspace_root=tmp_path)
+    loads = []
+
+    class Engine(_Engine):
+        def load_session(self, sid: str) -> bool:
+            loads.append(sid)
+            self._wm = _Wm([{"role": "user", "content": "retained task"}])
+            return True
+
+    store = SimpleNamespace(get_session=lambda sid: SimpleNamespace(cwd=str(tmp_path))
+                            if sid == "retained" else None)
+    base = _Engine("", [])
+    base._settings, base._conversation_store = settings, store
+    service = RuntimeLeapService(settings)
+    service._ctx = SimpleNamespace(engine=base, settings=settings, _conversation_store=store,
+                                   _hardware_registry=None)
+    # Replacing the registry models a daemon restart, with only persisted history left.
+    keys = []
+    for _ in range(2):
+        registry = SessionRegistry(base_engine=base,
+            build_engine=lambda b, sid, wm, root: Engine(sid, []), build_working_memory=lambda: None)
+        service._session_coordinator._session_registry = registry
+        reply = await service.command_execute("board", "runtime", "retained", str(tmp_path))
+        assert reply["ok"] and reply["session_id"] == "retained"
+        owned = registry.get("retained")
+        assert owned.engine._wm.as_chat_messages()[0]["content"] == "retained task"
+        assert not owned.lock.locked()
+        again = await service.command_execute("board", "runtime", "retained", str(tmp_path))
+        assert again["runtime_key"] == reply["runtime_key"]
+        keys.append(reply["runtime_key"])
+        snapshot = await service.hardware_runtime_snapshot(session_id="retained",
+            workspace_root=str(tmp_path), runtime_key=reply["runtime_key"])
+        assert snapshot["ok"] and snapshot["status"] == "idle"
+        assert snapshot["run_id"] == ""  # Do not invent live task evidence after restart.
+    assert loads == ["retained", "retained"] and keys[0] != keys[1]
+    assert (await service.hardware_runtime_snapshot(session_id="retained",
+            workspace_root=str(tmp_path), runtime_key=keys[0]))["code"] == "scope_denied"
+
+
+async def test_runtime_board_rejects_persisted_cross_workspace_resume_before_loading(tmp_path: Any) -> None:
+    from leapflow.daemon.service import RuntimeLeapService
+
+    base = _Engine("", [])
+    base._conversation_store = SimpleNamespace(get_session=lambda sid: SimpleNamespace(cwd=str(tmp_path / "a")))
+    service = RuntimeLeapService(SimpleNamespace())
+    service._ctx = SimpleNamespace(engine=base)
+    reply = await service.command_execute("board", "runtime", "retained", str(tmp_path / "b"))
+    assert not reply["ok"] and reply["code"] == "workspace_mismatch"
+    assert "--resume" in reply["error"] and str(tmp_path / "a") in reply["error"]
+    assert "runtime_key" not in reply
+    assert service._session_coordinator.registry is None
+
+
+async def test_runtime_board_reopens_its_unloaded_idle_session(tmp_path: Any) -> None:
+    from leapflow.daemon.service import RuntimeLeapService
+
+    base = _Engine("", [])
+    registry = _registry(base)
+    service = RuntimeLeapService(SimpleNamespace())
+    service._ctx = SimpleNamespace(engine=base, _hardware_registry=None)
+    service._session_coordinator._session_registry = registry
+    await registry.acquire("other-client", tmp_path / "other")
+    first = await service.command_execute("board", "runtime", "idle-client", str(tmp_path))
+    previous = registry.get("idle-client")
+    previous.last_active -= registry._idle_ttl_s + 1
+    registry._evict_idle()
+    assert registry.get("idle-client") is None
+    assert (await service.hardware_runtime_snapshot(session_id="idle-client",
+            workspace_root=str(tmp_path), runtime_key=first["runtime_key"]))["code"] == "session_not_found"
+    second = await service.command_execute("board", "runtime", "idle-client", str(tmp_path))
+    assert second["ok"] and second["session_id"] == first["session_id"]
+    assert second["runtime_key"] != first["runtime_key"]
+    assert registry.get("idle-client") is not previous
+    assert registry.get("other-client").workspace_root == (tmp_path / "other").resolve()
+
+
 async def _runtime_fixture_client(*, legacy: bool = False, cached_size: tuple[int, int] = (320, 180)) -> Any:
     """Hermetic production-server fixture for browser and scoped media contract checks."""
     import base64
@@ -547,6 +669,45 @@ async def test_runtime_private_cached_extrema_are_redacted_without_existing_cons
             assert source["acquired_hz"] is None and source["consumed_hz"] is None
             assert not source["counts"] and source["last_consumed"] is None
         assert not snapshot["references"] and not snapshot["statistics"]["source_phases"]
+    finally:
+        await fixture.broker.close()
+
+
+async def test_runtime_redacts_hidden_private_references_but_keeps_shared_attachment() -> None:
+    from dataclasses import replace
+    from leapflow.hardware.observability.runtime import record_runtime_update
+    from leapflow.hardware.context import Channel
+
+    fixture = await _runtime_fixture_client()
+    hardware = fixture.broker._registry
+    owned = fixture.runtime_service._session_coordinator._session_registry.get("s1")
+    fixture.runtime_service.context._approval_orchestrator = None
+    arm = hardware.context("arm")
+    hardware.devices[hardware.devices.index(arm)] = replace(arm, channels=tuple(
+        Channel(f"joint.{i}", privacy="personal" if i == 0 else "none") for i in range(15)))
+    record_runtime_update(owned.engine, {"observations": [
+        {"device_id": "arm", "channel_id": f"joint.{i}", "value": i, "observed_at": 123,
+         "quality": "ok"} for i in range(15)]}, run_id="r1")
+    camera = hardware.context("s1_camera")
+    hardware.devices[hardware.devices.index(camera)] = replace(camera,
+        channels=tuple(replace(c, privacy="personal") for c in camera.channels))
+    record_runtime_update(owned.engine, {"skill_id": "perceive.survey", "observations": [
+        {"device_id": "s1_camera", "frame_id": "private-capture", "observed_at": 123,
+         "quality": "ok", "acquisition_kind": "rgbd"},
+        {"device_id": "s1_camera", "channel_id": "depth", "value": 1, "observed_at": 123}]}, run_id="r1")
+    try:
+        # Explicit selection must preserve the existing consent redaction.
+        snapshot = await fixture.hardware_runtime_snapshot(session_id="s1", workspace_root="/tmp/runtime-s1",
+            runtime_key="fixture-s1", sources=["arm.joint.0"])
+        assert snapshot["ok"] and all(r["device_id"] == "arm" for r in snapshot["sources"])
+        full = await fixture.hardware_runtime_snapshot(session_id="s1", workspace_root="/tmp/runtime-s1",
+            runtime_key="fixture-s1")
+        assert not any(r["source"] == "arm.joint.0" for r in full["sources"])
+        assert not any(r["source"] == "arm.joint.0" for r in full["references"])
+        assert not any(r["frame_id"] == "private-capture" for r in full["references"])
+        assert not any(r["channel_id"] == "depth" for r in full["references"])
+        assert any(r["image_reference"] for r in full["references"] if r.get("image_reference"))
+        assert full["consumed_images"][0]["frame_id"] == "consumed-s1"
     finally:
         await fixture.broker.close()
 

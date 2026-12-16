@@ -79,7 +79,7 @@ class RuntimeStatistics:
     def evidence(self, source: str, state: str, phase: str, now: float) -> None:
         source = str(source or "")[:160]
         if (self.finished_mono is not None or state not in {"observed", "consumed"} or not source
-                or (source not in self.phase_counts and len(self.phase_counts) >= 12)):
+                or (source not in self.phase_counts and len(self.phase_counts) >= 64)):
             return
         self.transition(phase, now)
         bucket = self._bucket(now)
@@ -87,6 +87,7 @@ class RuntimeStatistics:
         bucket["counts"][state] += 1
         self.counts[state] += 1
         self.phase_counts.setdefault(source, {}).setdefault(self.phase, Counter())[state] += 1
+        self.revision += 1
 
     def execution(self, duration_ms: float, status: str, now: float) -> None:
         if not math.isfinite(duration_ms) or duration_ms < 0 or self.finished_mono is not None:
@@ -98,6 +99,7 @@ class RuntimeStatistics:
         key = "tool_" + (status if status in _OUTCOMES else "unknown")
         bucket["counts"][key] += 1
         self.counts[key] += 1
+        self.revision += 1
 
     def finish(self, status: str, now: float) -> None:
         if self.finished_mono is not None:

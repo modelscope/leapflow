@@ -22,6 +22,7 @@ from leapflow.hardware.observability.runtime_stats import RuntimeStatistics
 SCHEMA_VERSION = 1
 MAX_SOURCES = 12
 MAX_REFERENCES = 64
+MAX_TRACKED_SOURCES = MAX_REFERENCES
 MAX_PAYLOAD_BYTES = 32 * 1024
 MAX_IMAGES = 2
 MAX_IMAGE_CHARS = (700 * 1024 + 2) // 3 * 4
@@ -146,6 +147,8 @@ class RuntimeProjection:
         self.finished_mono: float | None = None
         self.statistics = RuntimeStatistics(self.started_mono)
         self.acquisition_baselines: dict[str, tuple[int, float, str, float | None]] = {}
+        self.live_readings: dict[str, dict[str, Any]] = {}
+        self.skill: dict[str, Any] = {}
 
     def record(self, evidence: Mapping[str, Any], *, state: str, basis: str,
                phase: str = "", tool_call_id: str = "") -> None:
@@ -154,7 +157,7 @@ class RuntimeProjection:
         source = _text(evidence.get("source")) or (f"{device}.{channel}" if device and channel else "")
         if not source or state not in {"observed", "consumed"} or self.finished_mono is not None:
             return
-        if source not in self.source_counts and len(self.source_counts) >= MAX_SOURCES:
+        if source not in self.source_counts and len(self.source_counts) >= MAX_TRACKED_SOURCES:
             self.counts["sources_omitted"] += 1
             return
         now = time.time()
@@ -228,6 +231,8 @@ class RuntimeProjection:
         self._reference_deadlines.clear()
         self._image_deadlines.clear()
         self.acquisition_baselines.clear()
+        self.live_readings.clear()
+        self.skill.clear()
         cleanup, self.image_cleanup = self.image_cleanup, None
         if cleanup is not None:
             try:
@@ -373,12 +378,75 @@ def record_tool_observations(engine: Any, result: Mapping[str, Any], *,
                 candidates.append(item)
         observations = result.get("observations")
         if isinstance(observations, (tuple, list)):
-            candidates.extend(item for item in observations[:MAX_SOURCES] if isinstance(item, Mapping))
+            candidates.extend(item for item in observations[:MAX_TRACKED_SOURCES] if isinstance(item, Mapping))
         for item in candidates:
             projection.record(item, state="consumed", basis="tool_result",
                               tool_call_id=tool_call_id, phase=phase)
     except Exception:  # noqa: BLE001 - optional observation cannot fail a turn
         return
+
+
+def record_runtime_update(engine: Any, update: Mapping[str, Any], *, run_id: str,
+                          tool_call_id: str = "") -> None:
+    """Project existing skill.status feedback into its original turn only."""
+    try:
+        if str(getattr(engine, "_current_turn_id", "")) != run_id:
+            return
+        projection = projection_for(engine)
+        if projection is None or projection.finished_mono is not None:
+            return
+        skill = {key: _text(update[key]) for key in ("run_id", "workcell", "skill_id", "status", "summary") if key in update}
+        skill["elapsed_s"] = _number(update.get("elapsed_s"))
+        progress = update.get("progress")
+        if isinstance(progress, Mapping):
+            skill["progress"] = {key: _number(progress.get(key)) for key in ("completed", "total", "step")}
+            skill["progress"]["op"] = _text(progress.get("op"))
+        if projection.skill != skill:
+            projection.skill = skill
+            phase = skill.get("skill_id", "")
+            if phase:
+                projection.statistics.transition(phase, time.monotonic())
+                projection.phase = projection.statistics.phase
+        observations = update.get("observations")
+        for item in islice(observations if isinstance(observations, (list, tuple)) else (), MAX_TRACKED_SOURCES):
+            if not isinstance(item, Mapping):
+                continue
+            device, channel = _text(item.get("device_id")), _text(item.get("channel_id"))
+            source = _text(item.get("source")) or (f"{device}.{channel}" if channel else device)
+            if not device or not (channel or item.get("frame_id")):
+                continue
+            previous = projection.live_readings.get(source)
+            reading = {key: item.get(key) for key in ("device_id", "channel_id", "frame_id", "observed_at", "sequence", "quality",
+                       "acquisition_at", "acquisition_epoch", "sequence_scope", "quantity", "unit", "acquisition_kind")}
+            reading["value"] = _value(item.get("value"))
+            if previous is not None and all(previous.get(key) == value for key, value in reading.items()):
+                continue  # repeated status delivery is not a new acquisition
+            if source not in projection.live_readings and len(projection.live_readings) >= MAX_TRACKED_SOURCES:
+                continue
+            projection.record(item, state="observed", basis="node_skill_feedback", phase=skill.get("skill_id", ""),
+                              tool_call_id=tool_call_id)
+            projection.live_readings.pop(source, None)
+            projection.live_readings[source] = {**reading, "received_mono": time.monotonic()}
+    except Exception:  # noqa: BLE001 - feedback must never change a physical outcome
+        return
+
+
+def _runtime_channels(registry: Any, projection: RuntimeProjection | None,
+                      selected: set[str]) -> list[tuple[Any, Any]]:
+    """Task evidence selects declarations before the presentation cap is applied."""
+    used = set(projection.source_counts) if projection else set()
+    media_devices = {r["device_id"] for r in projection.references
+                     if r.get("frame_id") and r.get("device_id")} if projection else set()
+    channels = [(ctx, ch) for ctx in islice(registry.contexts() if registry else (), 64)
+                for ch in islice(ctx.channels, 64)
+                if (f"{ctx.device_id}.{ch.channel_id}" in selected if selected else
+                    not used and not (projection and projection.skill) or f"{ctx.device_id}.{ch.channel_id}" in used
+                    or ch.is_media and ctx.device_id in media_devices)]
+    if used and not selected:
+        recent = {source: index for index, source in enumerate(projection.live_readings)}
+        channels.sort(key=lambda pair: (not pair[1].is_media,
+            -recent.get(f"{pair[0].device_id}.{pair[1].channel_id}", -1)))
+    return channels
 
 
 def record_image_presentations(engine: Any, presentations: Sequence[tuple[Any, str]]) -> None:
@@ -424,6 +492,59 @@ def finish_runtime(engine: Any, status: str) -> None:
         return
 
 
+def _runtime_source(registry: Any, projection: RuntimeProjection | None, context: Any,
+                    channel: Any, *, now: float, mono: float) -> dict[str, Any]:
+    source = f"{context.device_id}.{channel.channel_id}"
+    sample = registry.latest_sample(context.device_id, channel.channel_id) if not channel.is_media else None
+    feedback = projection.live_readings.get(source) if projection else None
+    capture = projection.live_readings.get(context.device_id) if projection and channel.is_media else None
+    reading = feedback if feedback is not None else sample.to_dict() if sample is not None else {}
+    envelope = channel.envelope
+    evidence = [r for r in projection.references if r["source"] == source or (
+        channel.is_media and r["device_id"] == context.device_id and not r["channel_id"])] if projection else []
+    counts = Counter(r["state"] for r in evidence) if channel.is_media else (
+        projection.source_counts.get(source, {}) if projection else {})
+    age = max(0.0, mono - feedback["received_mono"]) if feedback else (
+        max(0.0, mono - sample.monotonic_at) if sample is not None else None)
+    consumed = next((r.copy() for r in reversed(evidence) if r["state"] == "consumed"), None)
+    exact = [r for r in evidence if _matches_sample(r, reading)]
+    state = "consumed" if any(r["state"] == "consumed" for r in exact) else "observed" if exact else "available"
+    stale_s = max(2.0, 3.0 / channel.sample_rate_hz) if channel.sample_rate_hz > 0 else None
+    availability = "unavailable" if not reading or reading.get("quality") != "ok" else (
+        "stale" if stale_s is not None and age is not None and age > stale_s else "available")
+    return {
+        "source": source, "device_id": _text(context.device_id), "channel_id": _text(channel.channel_id),
+        "node_id": _text(getattr(context, "location", "")),
+        "machine": _text(getattr(context, "display_name", "")) or _text(context.device_id),
+        "device_class": _text(context.device_class), "quantity": _text(channel.quantity), "unit": _text(channel.unit),
+        "representation": _text(channel.representation), "declared_hz": _number(channel.sample_rate_hz),
+        "limits": {"min": _number(envelope.min_value), "max": _number(envelope.max_value)},
+        "reading": {key: reading.get(key) for key in (
+            "observed_at", "sequence", "quality", "sequence_scope", "acquisition_at", "acquisition_epoch")},
+        "value": _value(reading.get("value")), "age_s": age,
+        "cached_points": _cached_points(registry, context.device_id, channel.channel_id, now=now, mono=mono)
+                         if not channel.is_media and not feedback else [],
+        "chart_timebase": "local_reception", "cached_sample_limit": 128,
+        "reading_basis": "node_skill_feedback" if feedback else "registry_cache",
+        "state": state, "task_state": "consumed" if counts.get("consumed") else "observed" if counts else "unknown",
+        "counts": dict(counts), "attribution": "task_evidence" if exact else "task_dependency" if evidence else "infrastructure",
+        "last_consumed": consumed, "availability": availability,
+        "device_capture": {key: capture.get(key) for key in ("frame_id", "observed_at", "acquisition_kind")}
+                          if capture else {},
+        "device_capture_age_s": max(0.0, mono - capture["received_mono"]) if capture else None,
+        "acquired_hz": projection.acquisition_rate(source, sample) if projection and not feedback and availability == "available" else None,
+        "consumed_hz": projection.statistics.consumption_rate(source, mono) if projection else None,
+        "rate_window_s": 30, "phase": projection.phase if projection else "",
+        "media_status": "cache_reference_only" if channel.is_media else "not_media",
+    }
+
+
+def _selected_reference(row: Mapping[str, Any], selected: set[str]) -> bool:
+    return not selected or row["source"] in selected or (
+        not row.get("channel_id") and bool(row.get("device_id"))
+        and any(source.startswith(f"{row['device_id']}.") for source in selected))
+
+
 def build_runtime_snapshot(registry: Any, engine: Any, *, session_id: str,
                            run_id: str = "", sources: Sequence[str] = (),
                            after: int = 0) -> dict[str, Any]:
@@ -444,56 +565,14 @@ def build_runtime_snapshot(registry: Any, engine: Any, *, session_id: str,
     selected = set(str(source) for source in sources[:MAX_SOURCES])
     rows: list[dict[str, Any]] = []
     omitted = 0
-    contexts = registry.contexts() if registry is not None else ()
-    for context in islice(contexts, 64):
-        for channel in islice(context.channels, 64):
-            source = f"{context.device_id}.{channel.channel_id}"
-            if selected and source not in selected:
-                continue
-            if len(rows) >= MAX_SOURCES:
-                omitted += 1
-                continue
-            # Cached scalar samples only. Frame bytes travel on the media path.
-            sample = registry.latest_sample(context.device_id, channel.channel_id) if not channel.is_media else None
-            reading = sample.to_dict() if sample is not None else {}
-            envelope = channel.envelope
-            counts = projection.source_counts.get(source, {}) if projection else {}
-            age = max(0.0, mono - sample.monotonic_at) if sample is not None else None
-            evidence = [r for r in projection.references if r["source"] == source] if projection else []
-            consumed = next((r.copy() for r in reversed(evidence) if r["state"] == "consumed"), None)
-            exact = [r for r in evidence if _matches_sample(r, reading)]
-            state = "consumed" if any(r["state"] == "consumed" for r in exact) else "observed" if exact else "available"
-            stale_s = max(2.0, 3.0 / channel.sample_rate_hz) if channel.sample_rate_hz > 0 else None
-            availability = "unavailable" if sample is None or reading.get("quality") != "ok" else (
-                "stale" if stale_s is not None and age is not None and age > stale_s else "available")
-            rows.append({
-                "source": source, "device_id": _text(context.device_id),
-                "channel_id": _text(channel.channel_id),
-                "node_id": _text(getattr(context, "location", "")),
-                "machine": _text(getattr(context, "display_name", "")) or _text(context.device_id),
-                "device_class": _text(context.device_class),
-                "quantity": _text(channel.quantity), "unit": _text(channel.unit),
-                "representation": _text(channel.representation),
-                "declared_hz": _number(channel.sample_rate_hz),
-                "limits": {"min": _number(envelope.min_value), "max": _number(envelope.max_value)},
-                "reading": {key: reading.get(key) for key in (
-                    "observed_at", "sequence", "quality", "sequence_scope", "acquisition_at", "acquisition_epoch")},
-                "value": _value(reading.get("value")), "age_s": age,
-                "cached_points": _cached_points(registry, context.device_id, channel.channel_id, now=now, mono=mono)
-                                 if not channel.is_media else [],
-                "chart_timebase": "local_reception", "cached_sample_limit": 128,
-                "state": state, "task_state": "consumed" if counts.get("consumed") else "observed" if counts else "unknown",
-                "counts": dict(counts), "attribution": "task_evidence" if exact else "infrastructure",
-                "last_consumed": consumed, "availability": availability,
-                "acquired_hz": projection.acquisition_rate(source, sample) if projection and availability == "available" else None,
-                "consumed_hz": projection.statistics.consumption_rate(source, mono) if projection else None,
-                "rate_window_s": 30, "phase": projection.phase if projection else "",
-                "media_status": "cache_reference_only" if channel.is_media else "not_media",
-            })
+    channels = _runtime_channels(registry, projection, selected)
+    omitted = max(0, len(channels) - MAX_SOURCES)
+    for context, channel in channels[:MAX_SOURCES]:
+        rows.append(_runtime_source(registry, projection, context, channel, now=now, mono=mono))
     references = []
     if projection:
         references = [row.copy() for row in projection.references if row["sequence"] > after
-                      and (not selected or row["source"] in selected)]
+                      and _selected_reference(row, selected)]
     sequence = projection.sequence if projection else 0
     snapshot: dict[str, Any] = {
         "ok": True, "schema_version": SCHEMA_VERSION,
@@ -503,13 +582,16 @@ def build_runtime_snapshot(registry: Any, engine: Any, *, session_id: str,
         "sequence": sequence, "generated_at": now,
         "resync": bool(after > sequence or (references and after and references[0]["sequence"] > after + 1)),
         "status": projection.status if projection else "idle", "phase": projection.phase if projection else "",
+        "skill": dict(projection.skill) if projection else {},
+        "source_scope": "task_dependencies" if projection and (projection.skill or projection.source_counts) else "infrastructure",
         "elapsed_s": max(0.0, (projection.finished_mono or time.monotonic()) - projection.started_mono) if projection else None,
         "sources": rows, "sources_omitted": omitted, "references": references,
+        "source_catalog": [_text(f"{ctx.device_id}.{ch.channel_id}") for ctx, ch in channels[:MAX_TRACKED_SOURCES]],
         "consumed_images": [dict(row, thumbnail_status="retained" if row.get("image_reference") in projection.images
                                  else "unavailable")
                             for row in list(projection.references)[-MAX_REFERENCES:]
                             if row.get("image_reference") and row["state"] == "consumed"
-                            and (not selected or row["source"] in selected)][-MAX_IMAGES:]
+                            and _selected_reference(row, selected)][-MAX_IMAGES:]
                            if projection else [],
         "statistics": dict(projection.statistics.snapshot(mono)) if projection else {
             "counts": {}, "sample_count": 0, "latency": {"sample_count": 0, "p50_ms": None, "p95_ms": None}},
@@ -528,7 +610,7 @@ def fit_runtime_snapshot(snapshot: dict[str, Any], *, selected: set[str] | None 
     statistics = snapshot["statistics"] = dict(snapshot.get("statistics", {}))
     statistics["windows"] = dict(statistics.get("windows", {}))
     statistics["source_phases"] = [row.copy() for row in statistics.get("source_phases", ())
-                                   if not selected or row["source"] in selected]
+                                   if _selected_reference(row, selected or set())]
     statistics["phases"] = [row.copy() for row in statistics.get("phases", ())]
     # Exact wire bound, including UTF-8 and escaped text. Shed observer evidence only.
     while len(json.dumps(snapshot, ensure_ascii=True, allow_nan=False).encode()) > max_bytes:
@@ -546,6 +628,8 @@ def fit_runtime_snapshot(snapshot: dict[str, Any], *, selected: set[str] | None 
             statistics["phases_omitted"] = statistics.get("phases_omitted", 0) + 1
         elif snapshot.get("consumed_images"):
             snapshot["consumed_images"].pop(0)
+        elif snapshot.get("source_catalog"):
+            snapshot["source_catalog"].pop()
         elif statistics["windows"]:
             statistics["windows"].pop(next(iter(statistics["windows"])))
             statistics["windows_omitted"] = statistics.get("windows_omitted", 0) + 1

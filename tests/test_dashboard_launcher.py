@@ -101,6 +101,91 @@ def test_ensure_server_reuses_token_valid_server(
     assert launcher.ensure_server(settings) is valid
 
 
+def _concurrent_board_launcher(runtime_dir: str, start: Any, output: Any) -> None:
+    """Exercise the real lifecycle lock from independently spawned TUI-like clients."""
+    import os
+    import time
+
+    settings = _settings(Path(runtime_dir))
+    launcher.server_running = launcher.load_state
+    launcher.server_is_stale = lambda state: state.get("revision") == "old"
+
+    def retire(settings: Any) -> None:
+        output.put(("retired", os.getpid()))
+        launcher.clear_state(settings)
+
+    def spawn(settings: Any, **kwargs: Any) -> dict[str, Any]:
+        output.put(("spawned", os.getpid()))
+        time.sleep(0.2)  # Deterministically expose a second unprotected launcher.
+        state = {"pid": os.getpid(), "token": "verified", "revision": "current", "port": 8765}
+        launcher.write_state(settings, state)
+        return state
+
+    launcher._retire_stale_server = retire
+    launcher._spawn_verified_server = spawn
+    output.put(("ready", os.getpid()))
+    if not start.wait(10):
+        return
+    try:
+        output.put(("result", launcher.ensure_server(settings)))
+    except Exception as exc:
+        output.put(("error", str(exc)))
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_concurrent_processes_share_one_verified_board(tmp_path: Path, stale: bool) -> None:
+    import multiprocessing
+
+    settings = _settings(tmp_path)
+    if stale:
+        launcher.write_state(settings, {"pid": 1, "token": "old", "revision": "old"})
+    context = multiprocessing.get_context("spawn")
+    start, output = context.Event(), context.Queue()
+    clients = [context.Process(target=_concurrent_board_launcher,
+               args=(str(tmp_path), start, output)) for _ in range(2)]
+    try:
+        for client in clients:
+            client.start()
+        assert [output.get(timeout=15)[0] for _ in clients] == ["ready", "ready"]
+        start.set()
+        events = [output.get(timeout=15) for _ in range(4)]
+        for client in clients:
+            client.join(timeout=15)
+            assert client.exitcode == 0
+        assert [kind for kind, _ in events].count("spawned") == 1
+        assert [kind for kind, _ in events].count("retired") == 1
+        replies = [value for kind, value in events if kind == "result"]
+        assert len(replies) == 2 and replies[0] == replies[1] == launcher.load_state(settings)
+    finally:
+        for client in clients:
+            if client.is_alive():
+                client.terminate()
+            if client.pid is not None:
+                client.join(timeout=5)
+        output.close()
+
+
+def test_board_startup_lock_is_bounded_and_released_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _settings(tmp_path)
+    with launcher._server_lifecycle_lock(settings, wait_s=1):
+        with pytest.raises(TimeoutError, match="retry /board runtime"):
+            launcher.ensure_server(settings, wait_s=0.01)
+    monkeypatch.setattr(launcher, "server_running", lambda settings: None)
+    monkeypatch.setattr(launcher, "_retire_stale_server", lambda settings: None)
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("failed startup")
+
+    monkeypatch.setattr(launcher, "_spawn_verified_server", fail)
+    with pytest.raises(RuntimeError, match="failed startup"):
+        launcher.ensure_server(settings)
+    state = {"pid": 2, "token": "verified"}
+    monkeypatch.setattr(launcher, "_spawn_verified_server", lambda *a, **k: state)
+    assert launcher.ensure_server(settings, wait_s=0.01) is state
+
+
 def test_open_in_browser_handles_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(launcher.webbrowser, "open", lambda url, new=0: True)
     assert launcher.open_in_browser("http://x") is True
@@ -861,7 +946,7 @@ async def test_the_level_endpoint_requires_a_token_and_a_target() -> None:
 # escape was knowing to kill the process.
 
 
-def test_a_stale_board_is_retired_and_respawned(monkeypatch) -> None:
+def test_a_stale_board_is_retired_and_respawned(monkeypatch, tmp_path) -> None:
     from leapflow.dashboard import launcher
 
     state = {"port": 9911, "bind": "127.0.0.1", "token": "old"}
@@ -877,14 +962,14 @@ def test_a_stale_board_is_retired_and_respawned(monkeypatch) -> None:
         lambda *a, **k: spawned.append(True) or {"port": 9912, "token": "new"},
     )
 
-    result = launcher.ensure_server(SimpleNamespace(dashboard_bind="127.0.0.1", dashboard_port=9911))
+    result = launcher.ensure_server(_settings(tmp_path))
 
     assert retired == [True], "a stale server must be retired, not reused"
     assert spawned == [True]
     assert result["token"] == "new"
 
 
-def test_a_current_board_is_reused(monkeypatch) -> None:
+def test_a_current_board_is_reused(monkeypatch, tmp_path) -> None:
     """The common path must not pay for the check with a restart."""
     from leapflow.dashboard import launcher
 
@@ -898,7 +983,7 @@ def test_a_current_board_is_reused(monkeypatch) -> None:
         lambda settings: pytest.fail("a current server must not be retired"),
     )
 
-    result = launcher.ensure_server(SimpleNamespace(dashboard_bind="127.0.0.1", dashboard_port=9911))
+    result = launcher.ensure_server(_settings(tmp_path))
 
     assert result["token"] == "live"
 
