@@ -7,6 +7,7 @@ use t()/tx()/fmt() instead of hardcoded English in render paths.
 """
 from __future__ import annotations
 
+import json
 import re
 
 from pathlib import Path
@@ -18,19 +19,14 @@ def _source() -> str:
     return _APP_JS.read_text(encoding="utf-8")
 
 
-def test_signal_timeline_dynamic_text_uses_i18n_helpers() -> None:
+def test_provenance_ages_and_stale_build_use_i18n_helpers() -> None:
     src = _source()
 
-    assert 'fmt("seconds ago"' in src
-    assert 'fmt("minutes ago"' in src
-    assert 'fmt("hours ago"' in src
-    assert 't("All")' in src
-    assert 'fmt("Showing {shown} of {total} recent events."' in src
-    assert 'fmt("Showing {shown} of {total} {family} events."' in src
+    for unit in ("seconds", "minutes", "hours"):
+        assert f'fmt("{unit} ago"' in src
     assert 'badge.textContent = "\\u26a0 " + t("stale build")' in src
     assert 'badge.textContent = "\\u26a0 stale build"' not in src
     assert '+ "s ago"' not in src
-    assert 'footer.textContent = "Showing " +' not in src
 
 
 def test_tables_and_chart_labels_route_through_translation() -> None:
@@ -46,30 +42,23 @@ def test_connection_status_updates_data_i18n_and_text_together() -> None:
     assert "function setConnectionStatus(key)" in src
     assert "statusEl.dataset.i18n = key" in src
     assert "statusEl.textContent = t(key)" in src
-    assert 'ws.onopen = () => { setConnectionStatus("live"); };' in src
-    assert 'ws.onclose = () => { setConnectionStatus("reconnecting…");' in src
+    opened = src[src.index("ws.onopen = () => {"):src.index("ws.onclose = () => {")]
+    closed = src[src.index("ws.onclose = () => {"):src.index("ws.onmessage = (ev) => {")]
+    assert 'setConnectionStatus("live");' in opened
+    assert 'setConnectionStatus("reconnecting…");' in closed
+    assert "if (_viewSocket !== ws) return;" in opened
+    assert "if (_viewSocket !== ws || _pageLeaving) return;" in closed
     assert 'statusEl.textContent = t("live")' not in src
     assert 'statusEl.textContent = t("reconnecting…")' not in src
 
 
-def test_i18n_patch_covers_supported_locales_and_signal_keys() -> None:
+def test_i18n_patch_covers_supported_locales_and_retained_hardware_keys() -> None:
     src = _source()
 
     for lang in ("en", "zh", "fr", "es", "ar", "ru"):
         assert f"    {lang}: {{" in src
     for key in (
-        "Noise suppressed",
-        "Stream events",
-        "Active watches",
-        "Watch portfolio",
-        "Signal health summary",
-        "Trigger coverage",
         "stale_build_title",
-        "signal.family.clipboard",
-        # The physical bench board. Its family key is derived from the ``hw.`` event
-        # prefix rather than enumerated anywhere, so a missing translation here is
-        # the only way the omission ever shows.
-        "signal.family.hw",
         "Physical bench",
         "Envelope conformance",
         "Sampling health",
@@ -82,15 +71,10 @@ def test_i18n_patch_covers_supported_locales_and_signal_keys() -> None:
         assert key in src
 
 
-def test_every_locale_translates_the_hardware_family() -> None:
-    """Six-language coverage is a product requirement, not a best effort.
-
-    Checked per locale rather than once across the file, because a single occurrence
-    satisfies a substring search while leaving five languages falling back to the
-    English key.
-    """
+def test_removed_page_translations_are_not_shipped() -> None:
     src = _source()
-    assert src.count('"signal.family.hw"') == 6
+    for key in ("signal.family.", "Signal flow", "Sub-Agent Monitor", "Delegation overview", "Watch portfolio", "Trigger coverage"):
+        assert key not in src
 
 
 # ════════════════════════════════════════════════════════════════
@@ -146,17 +130,7 @@ def _template_literals(node: object, found: set[str]) -> None:
 
 
 def test_every_board_template_literal_is_translated_in_every_locale() -> None:
-    """The gap the old i18n test could not see.
-
-    ``test_i18n_patch_covers_supported_locales_and_signal_keys`` checks signal keys, so
-    it stayed green while five of seven boards rendered English in every language:
-    capability at 0 of 31 strings, hardware at 14 of 44, finance at 3 of 18. A lens
-    added after the translation tables were written simply was not translated, and
-    nothing anywhere said so.
-
-    Asserted per template *and* per locale, because a single total would let one
-    language lag behind the rest unnoticed.
-    """
+    """Check each remaining template and locale, including dynamically discovered lenses."""
     import yaml
 
     tables = _translation_tables()
@@ -178,3 +152,30 @@ def test_every_board_template_literal_is_translated_in_every_locale() -> None:
                     f"{path.stem}/{locale}: {len(missing)} untranslated, e.g. {missing[:3]}"
                 )
     assert not problems, "board literals with no translation:\n  " + "\n  ".join(problems)
+
+
+def test_runtime_translation_rows_cover_all_locales_and_preserve_parameters() -> None:
+    source = _source()
+    # Semicolons are valid prose inside translations; terminate at the array end.
+    raw = re.split(r"\n\s*];", source.split("const RUNTIME_TRANSLATIONS = ", 1)[1], maxsplit=1)[0] + "\n]"
+    rows = json.loads(re.sub(r",\s*]", "]", raw))
+    assert len(rows) >= 90
+    assert len({row[0] for row in rows}) == len(rows)
+    for key, *translations in rows:
+        assert len(translations) == 5, key
+        parameters = sorted(re.findall(r"\{(\w+)\}", key))
+        for translated in translations:
+            assert translated.strip(), key
+            assert sorted(re.findall(r"\{(\w+)\}", translated)) == parameters, key
+    keys = {row[0] for row in rows}
+    runtime = (_APP_JS.parent / "runtime.js").read_text(encoding="utf-8")
+    for key in re.findall(r'\b(?:t|fmt)\("([^"\n]+)"', runtime):
+        assert key in keys, f"Runtime label has no complete translation row: {key}"
+    assert "t: runtimeText" in source
+    assert 'if (current.template !== "runtime") fetchView();' in source
+    assert "window.LeapRuntime.localize()" in source
+    assert "title.dataset.i18n = t0" in source
+    navigation = source[source.index("function renderNav(meta)"):source.index("async function postAction(action)")]
+    assert "a.dataset.i18n = label" in navigation
+    assert "a.textContent = t(label)" in navigation
+    assert "a.textContent = name" not in navigation

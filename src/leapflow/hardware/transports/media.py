@@ -94,6 +94,7 @@ class MediaTransport:
 
     kind = "media"
     frame_reads_concurrent = True
+    frame_observe_supported = True
     """Readers share one latest-frame grabber behind the transport's own lock."""
 
     def __init__(self, config: Mapping[str, Any] | None = None) -> None:
@@ -245,6 +246,7 @@ class MediaTransport:
         fps: float = 0.0,
         min_sequence: int = 0,
         after_monotonic: float | None = None,
+        cache_only: bool = False,
     ) -> FrameReading:
         """Capture one frame, starting the backend on first use and leaving it running.
 
@@ -263,6 +265,13 @@ class MediaTransport:
         it started.
         """
         self._require_open(channel_id)
+        if cache_only:
+            frame = self._last_frame
+            if (frame is None or frame.channel_id != channel_id or frame.sequence < min_sequence
+                    or (after_monotonic is not None and frame.monotonic_at <= after_monotonic)):
+                raise TransportError("No already-acquired media frame", failure_code="frame_cache_unavailable")
+            # Never restart FFmpeg or change its capture/encoding profile for an observer.
+            return frame
         async with self._lock:
             return await self._capture_locked(
                 channel_id,

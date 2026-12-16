@@ -48,6 +48,8 @@ splitting them would hand that state across modules and let one command be
 checked against a different snapshot than the one it is sent with. Pure
 computations (``grasp_path``, ``reach``, ``reach_envelope``) already live outside;
 the envelope method below only resolves this run's declaration snapshot.
+Bounded Runtime metadata retains the feedback already read on this same path;
+it introduces no acquisition, control loop, or additional owning component.
 """
 
 from __future__ import annotations
@@ -200,6 +202,7 @@ class GovernedMotion:
         self._dh_chain: DhChain | None = None
         self._chain_loaded = False
         self._geometry: MotionGeometry | None = None
+        self.runtime_readings: dict[str, dict[str, Any]] = {}
         tcp = frames.transform("tcp")
         self._flange_tcp = tcp if tcp is not None else Transform()
 
@@ -912,6 +915,17 @@ class GovernedMotion:
         deadline = self._clock() + budget
         while True:
             batch = await self._registry.read_batch(device_id, wanted)
+            # Retain only the feedback this governed run already acquired. No
+            # observer read or control operation is introduced here.
+            try:
+                for reading in batch.readings:
+                    key = f"{device_id}.{reading.channel_id}"
+                    self.runtime_readings.pop(key, None)
+                    self.runtime_readings[key] = reading.to_dict()
+                    if len(self.runtime_readings) > 64:
+                        self.runtime_readings.pop(next(iter(self.runtime_readings)))
+            except Exception:  # noqa: BLE001 - optional telemetry cannot fail motion
+                pass
             values = {
                 reading.channel_id: reading.value
                 for reading in batch.readings

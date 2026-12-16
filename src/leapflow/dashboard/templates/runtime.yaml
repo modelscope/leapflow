@@ -1,0 +1,17 @@
+# Runtime reuses the ViewSpec Custom renderer and the existing scoped /ws stream.
+template: runtime
+version: 1
+title: "Task runtime"
+domain: hardware
+meta:
+  title: "Runtime"
+  description: "Task-scoped cached observations, measured evidence and resource trends."
+layout:
+  - type: Page
+    props:
+      title: "Task runtime"
+    children:
+      - type: Custom
+        props:
+          render: runtime
+          bind: runtime

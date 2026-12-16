@@ -324,6 +324,8 @@ class Settings:
     hardware_advisory_limits: str = ""
     # JSON operational observation policy; never changes writes or task accuracy.
     hardware_observation: str = "{}"
+    # Runtime visualization only; never production sampling or safety policy.
+    hardware_runtime: str = "{}"
     # LHP edge-node process log (`leap hw serve`). With a file the node appends and
     # size-rotates it itself (max_mb x backups), so restarts keep earlier runs and
     # the disk stays bounded; empty writes to stderr only. Read at node start.
@@ -1635,6 +1637,9 @@ def _build_settings_from_env(
     hardware_observation = os.getenv("LEAPFLOW_HARDWARE_OBSERVATION", "{}").strip()
     from leapflow.hardware.observation import ObservationSettings
     ObservationSettings.parse(hardware_observation)
+    hardware_runtime = os.getenv("LEAPFLOW_HARDWARE_RUNTIME", "{}").strip()
+    from leapflow.hardware.observability.runtime import RuntimeMonitorSettings
+    RuntimeMonitorSettings.parse(hardware_runtime)
     hardware_node_log_file = os.getenv("LEAPFLOW_HARDWARE_NODE_LOG_FILE", "").strip()
     hardware_node_log_level = (
         os.getenv("LEAPFLOW_HARDWARE_NODE_LOG_LEVEL", "INFO").strip() or "INFO"
@@ -2239,6 +2244,7 @@ def _build_settings_from_env(
         hardware_alert_policies=hardware_alert_policies,
         hardware_advisory_limits=hardware_advisory_limits,
         hardware_observation=hardware_observation,
+        hardware_runtime=hardware_runtime,
         hardware_node_log_file=hardware_node_log_file,
         hardware_node_log_level=hardware_node_log_level,
         hardware_node_log_max_mb=hardware_node_log_max_mb,

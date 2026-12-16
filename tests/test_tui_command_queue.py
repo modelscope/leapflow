@@ -1624,6 +1624,35 @@ async def test_process_loop_runs_submitted_commands_serially() -> None:
     assert status.counts[-1] == (0, 0)
 
 
+@pytest.mark.asyncio
+async def test_runtime_board_opens_during_task_without_queue_or_status_changes() -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    handled = []
+
+    async def on_input(text: str) -> None:
+        handled.append(text)
+        entered.set()
+        await release.wait()
+
+    app, _, status = _make_app(on_input=on_input)
+    active = TuiCommand.create(command_id=99, text="physical task").mark_running()
+    app._active_command = active
+    app.agent_running = True
+    result = app.submit_text("/board runtime")
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        assert result.status is TuiCommandStatus.DONE
+        assert handled == ["/board runtime"] and app._pending_input.qsize() == 0
+        assert app.active_command is active and app.agent_running
+        assert status.counts == []
+        for text in ("/board", "/board stop", "/board preview", "/board runtime extra"):
+            assert app.submit_text(text).status is TuiCommandStatus.QUEUED
+        assert app._pending_input.qsize() == 4
+    finally:
+        release.set()
+        await asyncio.gather(*app._side_tasks)
+
+
 # ── /clear screen clearing (renderer-owned) ──────────────────────────
 
 

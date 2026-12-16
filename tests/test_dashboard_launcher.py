@@ -101,6 +101,91 @@ def test_ensure_server_reuses_token_valid_server(
     assert launcher.ensure_server(settings) is valid
 
 
+def _concurrent_board_launcher(runtime_dir: str, start: Any, output: Any) -> None:
+    """Exercise the real lifecycle lock from independently spawned TUI-like clients."""
+    import os
+    import time
+
+    settings = _settings(Path(runtime_dir))
+    launcher.server_running = launcher.load_state
+    launcher.server_is_stale = lambda state: state.get("revision") == "old"
+
+    def retire(settings: Any) -> None:
+        output.put(("retired", os.getpid()))
+        launcher.clear_state(settings)
+
+    def spawn(settings: Any, **kwargs: Any) -> dict[str, Any]:
+        output.put(("spawned", os.getpid()))
+        time.sleep(0.2)  # Deterministically expose a second unprotected launcher.
+        state = {"pid": os.getpid(), "token": "verified", "revision": "current", "port": 8765}
+        launcher.write_state(settings, state)
+        return state
+
+    launcher._retire_stale_server = retire
+    launcher._spawn_verified_server = spawn
+    output.put(("ready", os.getpid()))
+    if not start.wait(10):
+        return
+    try:
+        output.put(("result", launcher.ensure_server(settings)))
+    except Exception as exc:
+        output.put(("error", str(exc)))
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_concurrent_processes_share_one_verified_board(tmp_path: Path, stale: bool) -> None:
+    import multiprocessing
+
+    settings = _settings(tmp_path)
+    if stale:
+        launcher.write_state(settings, {"pid": 1, "token": "old", "revision": "old"})
+    context = multiprocessing.get_context("spawn")
+    start, output = context.Event(), context.Queue()
+    clients = [context.Process(target=_concurrent_board_launcher,
+               args=(str(tmp_path), start, output)) for _ in range(2)]
+    try:
+        for client in clients:
+            client.start()
+        assert [output.get(timeout=15)[0] for _ in clients] == ["ready", "ready"]
+        start.set()
+        events = [output.get(timeout=15) for _ in range(4)]
+        for client in clients:
+            client.join(timeout=15)
+            assert client.exitcode == 0
+        assert [kind for kind, _ in events].count("spawned") == 1
+        assert [kind for kind, _ in events].count("retired") == 1
+        replies = [value for kind, value in events if kind == "result"]
+        assert len(replies) == 2 and replies[0] == replies[1] == launcher.load_state(settings)
+    finally:
+        for client in clients:
+            if client.is_alive():
+                client.terminate()
+            if client.pid is not None:
+                client.join(timeout=5)
+        output.close()
+
+
+def test_board_startup_lock_is_bounded_and_released_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _settings(tmp_path)
+    with launcher._server_lifecycle_lock(settings, wait_s=1):
+        with pytest.raises(TimeoutError, match="retry /board runtime"):
+            launcher.ensure_server(settings, wait_s=0.01)
+    monkeypatch.setattr(launcher, "server_running", lambda settings: None)
+    monkeypatch.setattr(launcher, "_retire_stale_server", lambda settings: None)
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("failed startup")
+
+    monkeypatch.setattr(launcher, "_spawn_verified_server", fail)
+    with pytest.raises(RuntimeError, match="failed startup"):
+        launcher.ensure_server(settings)
+    state = {"pid": 2, "token": "verified"}
+    monkeypatch.setattr(launcher, "_spawn_verified_server", lambda *a, **k: state)
+    assert launcher.ensure_server(settings, wait_s=0.01) is state
+
+
 def test_open_in_browser_handles_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(launcher.webbrowser, "open", lambda url, new=0: True)
     assert launcher.open_in_browser("http://x") is True
@@ -861,7 +946,7 @@ async def test_the_level_endpoint_requires_a_token_and_a_target() -> None:
 # escape was knowing to kill the process.
 
 
-def test_a_stale_board_is_retired_and_respawned(monkeypatch) -> None:
+def test_a_stale_board_is_retired_and_respawned(monkeypatch, tmp_path) -> None:
     from leapflow.dashboard import launcher
 
     state = {"port": 9911, "bind": "127.0.0.1", "token": "old"}
@@ -877,14 +962,14 @@ def test_a_stale_board_is_retired_and_respawned(monkeypatch) -> None:
         lambda *a, **k: spawned.append(True) or {"port": 9912, "token": "new"},
     )
 
-    result = launcher.ensure_server(SimpleNamespace(dashboard_bind="127.0.0.1", dashboard_port=9911))
+    result = launcher.ensure_server(_settings(tmp_path))
 
     assert retired == [True], "a stale server must be retired, not reused"
     assert spawned == [True]
     assert result["token"] == "new"
 
 
-def test_a_current_board_is_reused(monkeypatch) -> None:
+def test_a_current_board_is_reused(monkeypatch, tmp_path) -> None:
     """The common path must not pay for the check with a restart."""
     from leapflow.dashboard import launcher
 
@@ -898,7 +983,7 @@ def test_a_current_board_is_reused(monkeypatch) -> None:
         lambda settings: pytest.fail("a current server must not be retired"),
     )
 
-    result = launcher.ensure_server(SimpleNamespace(dashboard_bind="127.0.0.1", dashboard_port=9911))
+    result = launcher.ensure_server(_settings(tmp_path))
 
     assert result["token"] == "live"
 
@@ -1072,3 +1157,80 @@ def test_preview_options_reject_non_numbers_and_negative_values() -> None:
         "fps": "nan", "max_width": "-5", "quality": "not-a-number",
     })
     assert options == {"fps": 0.0, "max_width": 0, "quality": 0}
+
+
+def test_runtime_url_preserves_owner_scope_without_changing_legacy_urls() -> None:
+    from urllib.parse import parse_qs, urlparse
+
+    url = launcher.build_view_url("localhost", 9000, "t", template="runtime",
+        session_id="client a", workspace_root="/work/a & b", runtime_key="opaque-key")
+    params = parse_qs(urlparse(url).query)
+    assert params == {"token": ["t"], "template": ["runtime"], "session_id": ["client a"],
+                      "workspace_root": ["/work/a & b"], "runtime_key": ["opaque-key"]}
+    assert launcher.build_view_url("localhost", 9000, "t") == "http://localhost:9000/?token=t"
+
+
+async def test_runtime_websockets_isolate_two_workspaces_and_cleanup_tabs() -> None:
+    import asyncio
+    from aiohttp import WSServerHandshakeError
+    from aiohttp.test_utils import TestClient, TestServer
+
+    class Client:
+        calls: list[dict[str, Any]] = []
+
+        async def hardware_runtime_snapshot(self, **params: Any) -> dict[str, Any]:
+            self.calls.append(params)
+            sid = params["session_id"]
+            if params["runtime_key"] != f"key-{sid}" or params["workspace_root"] != f"/work/{sid}":
+                return {"ok": False, "code": "scope_denied"}
+            return {"ok": True, "schema_version": 1, "session_id": sid, "run_id": f"run-{sid}",
+                    "generation": f"gen-{sid}", "sequence": len(self.calls), "sources": [],
+                    "references": [{"source": f"arm-{sid}.joint"}]}
+
+        async def subscribe_notifications(self) -> Any:
+            await asyncio.Event().wait()
+            yield {}
+
+    backend = Client()
+    server = DashboardServer(client=backend, token="t")
+    server._runtime._interval = 0.1
+    async with TestClient(TestServer(server.build_app())) as browser:
+        def params(sid: str) -> dict[str, str]:
+            return {"token": "t", "template": "runtime", "session_id": sid,
+                    "workspace_root": f"/work/{sid}", "runtime_key": f"key-{sid}"}
+
+        a, b, a_tab = await asyncio.gather(*(browser.ws_connect("/ws", params=params(sid))
+                                            for sid in ("a", "b", "a")))
+        legacy = await browser.ws_connect("/ws", params={"token": "t"})
+        first = await asyncio.gather(*(ws.receive_json(timeout=1) for ws in (a, b, a_tab)))
+        assert [m["payload"]["session_id"] for m in first] == ["a", "b", "a"]
+        assert "run-b" not in repr(first[0]) and "run-a" not in repr(first[1])
+        assert len(server._runtime._groups) == 2
+        assert len(backend.calls) == 2  # same scope shares its initial request
+        assert [q.maxsize for sid, q in server._hub._subscribers.items()
+                if server._hub._scopes[sid] is not None] == [1, 1, 1]
+        bad = params("b")
+        bad["runtime_key"] = "key-a"
+        with pytest.raises(WSServerHandshakeError) as exc:
+            await browser.ws_connect("/ws", params=bad)
+        assert exc.value.status == 403
+        response = await browser.get("/api/view", params=bad)
+        assert response.status == 403 and "run-b" not in await response.text()
+        response = await browser.get("/api/view", params=params("a"))
+        assert response.status == 200 and "run-b" not in await response.text()
+        server._hub.broadcast({"type": "monitor.finding", "payload": {"other_task": "secret"}})
+        assert (await legacy.receive_json(timeout=1))["type"] == "monitor.finding"
+        for ws in (a, b, a_tab):
+            message = await ws.receive_json(timeout=1)
+            assert message["type"] in {"runtime.snapshot", "view.resync"}
+            assert "secret" not in repr(message)
+        await a.close()
+        await a_tab.close()
+        await b.close()
+        await legacy.close()
+        for _ in range(100):
+            if not server._runtime._groups and server._hub.subscriber_count == 0:
+                break
+            await asyncio.sleep(0.01)
+        assert not server._runtime._groups and server._hub.subscriber_count == 0
+        assert not server._preview_viewers

@@ -333,6 +333,13 @@ _FIELD_DESCRIPTIONS = {
         "until it recovers, 0 keeps paging). Persists evidence before gating; "
         "valid hot reload preserves cooldowns and counters. Recovery is silent."
     ),
+    "hardware.runtime": (
+        "JSON visualization-only budgets: cadence_s (0.5), rpc_timeout_s (2), max_groups (16), "
+        "observer_channels (12), observer_workers (2), observer_frame_bytes (102400), "
+        "observer_decoded_pixels (2097152), work_ms (50), confirm_samples (4), recovery_s (30), "
+        "render_ms (20), statistics_s (10). Existing hard ceilings cannot be raised. "
+        "Never changes device sampling, task admission or motion. Requires Board/node restart."
+    ),
     "hardware.observation": (
         "JSON report-only policy with defaults and exact overrides (device_id/channel_id). "
         "soft_min/soft_max and margin_floor/margin_max are in channel units; confirm_s/recover_s "
@@ -1002,6 +1009,9 @@ class ConfigService:
         if normalized == "monitor.delivery":
             from leapflow.monitor.delivery import DeliveryConfig
             DeliveryConfig.parse(coerced)
+        if normalized == "hardware.runtime":
+            from leapflow.hardware.observability.runtime import RuntimeMonitorSettings
+            RuntimeMonitorSettings.parse(coerced)
         if normalized == "hardware.observation":
             from leapflow.hardware.observation import ObservationSettings
             policy = ObservationSettings.parse(coerced)

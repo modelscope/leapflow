@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 import math
 import os
@@ -82,15 +83,10 @@ _MONITOR_EVENTS = frozenset({
     EVENT_WATCH_STATE,
     EVENT_ERROR,
     EVENT_HEARTBEAT,
-    "signal.stream",
     # Presentation-only increment for the hidden evolution_live lens. The daemon
     # publishes it after buffering the trace and from the event loop, never inline
     # with a registry/trust mutation.
     "evolution.presentation",
-    # Subagent lifecycle events for the Sub-Agent Monitor panel.
-    "subagent.started",
-    "subagent.completed",
-    "subagent.failed",
 })
 # Only these RPCs may be triggered by browser actions (least privilege).
 #
@@ -128,6 +124,7 @@ class DashboardServer:
         port: int = 8765,
         templates: Optional[TemplateLibrary] = None,
         owner: str = "",
+        settings: Any = None,
     ) -> None:
         self._client = client
         self._token = token
@@ -135,6 +132,16 @@ class DashboardServer:
         self._port = port
         self._owner = owner
         self._hub = ViewHub()
+        from leapflow.dashboard.runtime import MediaDeliveryBudget, RuntimeSampler
+
+        from leapflow.hardware.observability.runtime import RuntimeMonitorSettings
+
+        self._runtime_budgets = RuntimeMonitorSettings.parse(getattr(settings, "hardware_runtime", "{}"))
+        budgets = self._runtime_budgets
+        self._runtime_media = MediaDeliveryBudget(rate=budgets.media_bytes_s)
+        self._runtime = RuntimeSampler(client, self._hub, interval=budgets.cadence_s,
+            timeout=budgets.rpc_timeout_s, max_groups=budgets.max_groups,
+            pressure_samples=budgets.confirm_samples, recovery_s=budgets.recovery_s)
         # A Board generation must never combine old Python with files changed underneath it.
         # Templates and static assets are frozen in this process; a changed source tree gets
         # a new revision, which the launcher replaces before serving the next Board entry.
@@ -253,6 +260,7 @@ class DashboardServer:
         if self._index_snapshot:
             response = web.Response(text=self._index_snapshot, content_type="text/html")
             response.headers["Cache-Control"] = "no-store"
+            response.headers["Referrer-Policy"] = "no-referrer"
             return response
         return web.Response(text="<h1>LeapFlow dashboard</h1>", content_type="text/html")
 
@@ -266,10 +274,8 @@ class DashboardServer:
         data = self._static_assets.get(name)
         if data is None:
             return web.Response(status=404, text="asset not found")
-        content_type = {
-            "app.js": "application/javascript",
-            "styles.css": "text/css",
-        }.get(name, "application/octet-stream")
+        content_type = ("application/javascript" if name.endswith(".js") else
+                        "text/css" if name.endswith(".css") else "application/octet-stream")
         return web.Response(
             body=data,
             content_type=content_type,
@@ -289,7 +295,30 @@ class DashboardServer:
         })
         request_id = uuid.uuid4().hex
         try:
-            spec = await self._builder.build(intent, self._provider)
+            if intent.template == "runtime":
+                from leapflow.dashboard.runtime import RuntimeScope
+
+                try:
+                    scope = RuntimeScope.from_params(request.query)
+                except ValueError as exc:
+                    snapshot = {"ok": False, "code": "scope_required", "error": str(exc)}
+                else:
+                    snapshot = await self._runtime.acquire(scope)
+                    await self._runtime.release(scope)
+                    if snapshot.get("code") in {"scope_denied", "scope_mismatch", "session_not_found"}:
+                        return web.json_response({"error": "Runtime scope is not authorized or has expired. Reopen /board runtime from the owning task session; task execution is unaffected."}, status=403)
+                snapshot["browser_budget"] = self._runtime_budgets.browser_budget()
+                if snapshot.get("code") == "rpc_unavailable":
+                    try:
+                        spec = await asyncio.wait_for(self._builder.runtime_fallback_view(
+                            self._provider, device_id=intent.device), timeout=2.0)
+                    except Exception:  # noqa: BLE001 - legacy panels are optional observer data
+                        spec = self._builder.runtime_view(snapshot)
+                        spec.setdefault("meta", {})["runtime_fidelity"] = "reduced"
+                else:
+                    spec = self._builder.runtime_view(snapshot)
+            else:
+                spec = await self._builder.build(intent, self._provider)
         except Exception:  # noqa: BLE001 - a view failure must not become a blank HTTP 500 page
             logger.error("dashboard: view build failed request_id=%s", request_id, exc_info=True)
             return web.json_response(
@@ -353,24 +382,60 @@ class DashboardServer:
         return web.json_response(result)
 
     async def _handle_ws(self, request: Any) -> Any:
-        from aiohttp import web
+        from aiohttp import WSMsgType, web
+        from leapflow.dashboard.runtime import RuntimeScope
 
-        if not self._check_token(request):
+        if not self._check_token(request) or not self._check_origin(request):
             return web.Response(status=401, text="unauthorized")
+        scope = None
+        initial = None
+        if request.query.get("template") == "runtime" or request.query.get("runtime_key"):
+            try:
+                scope = RuntimeScope.from_params(request.query)
+                initial = await self._runtime.acquire(scope)
+            except ValueError as exc:
+                return web.Response(status=400, text=str(exc))
+            if not initial.get("ok"):
+                await self._runtime.release(scope)
+                return web.Response(status=403 if initial.get("code") in {
+                    "scope_denied", "scope_mismatch", "session_not_found"} else 503,
+                    text="Runtime subscription unavailable. Reopen /board runtime from the owning task session; task execution is unaffected.")
         ws = web.WebSocketResponse(heartbeat=30.0)
-        await ws.prepare(request)
         subscriber_id = uuid.uuid4().hex
-        queue = self._hub.subscribe(subscriber_id)
+        receiver = None
+        pending = None
         try:
-            while True:
-                message = await queue.get()
-                if message is None:
-                    break
-                await ws.send_json(message)
-        except (asyncio.CancelledError, ConnectionError):
+            await ws.prepare(request)
+            queue = self._hub.subscribe(subscriber_id, scope=scope, maxsize=1 if scope else None)
+            if initial is not None:
+                await asyncio.wait_for(ws.send_json({"type": "runtime.snapshot", "payload": initial}), 2.0)
+            receiver = asyncio.create_task(ws.receive())
+            while not ws.closed:
+                pending = asyncio.create_task(queue.get())
+                done, _ = await asyncio.wait((pending, receiver), return_when=asyncio.FIRST_COMPLETED)
+                if receiver in done:
+                    incoming = receiver.result()
+                    if incoming.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING, WSMsgType.ERROR}:
+                        break
+                    receiver = asyncio.create_task(ws.receive())
+                if pending in done:
+                    message = pending.result()
+                    if message is None:
+                        break
+                    await asyncio.wait_for(ws.send_json(message), 2.0)
+                else:
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
+        except (asyncio.CancelledError, ConnectionError, TimeoutError):
             pass
         finally:
+            for task in (pending, receiver):
+                if task is not None:
+                    task.cancel()
+            await asyncio.gather(*(t for t in (pending, receiver) if t), return_exceptions=True)
             self._hub.unsubscribe(subscriber_id)
+            if scope is not None:
+                await self._runtime.release(scope)
         return ws
 
     # ── Action dispatch (transport-independent, allow-listed) ────────────────
@@ -456,7 +521,13 @@ class DashboardServer:
             return web.json_response({"error": "unauthorized"}, status=401)
         device = request.query.get("device", "")
         channel = request.query.get("channel", "")
-        result = await self._fetch_frame(device, channel, **self._preview_options(request.query))
+        try:
+            scope_options = self._cached_media_scope(request.query)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc), "code": "scope_required"}, status=403)
+        result = await self._fetch_frame(device, channel, **self._preview_options(request.query), **scope_options,
+                                         frame_id=str(request.query.get("frame_id") or "")[:160],
+                                         image_reference=str(request.query.get("image_reference") or "")[:160])
         if not result.get("ok"):
             status = 403 if result.get("code") == "consent_required" else 404
             return web.json_response(
@@ -464,10 +535,20 @@ class DashboardServer:
                 status=status,
                 headers=dict(self._MEDIA_HEADERS),
             )
+        headers = dict(self._MEDIA_HEADERS)
+        if scope_options:
+            if not self._runtime_media.admit(len(result["data"]) + 512):
+                return web.json_response({"code": "observer_busy",
+                    "error": "Runtime media bandwidth is limited; retain the last image and retry later. Task execution is unaffected."},
+                    status=429, headers={**headers, "Retry-After": "1"})
+            # Still images keep their existing binary shape. Ignorable response
+            # metadata correlates exact task bytes without substituting a preview.
+            headers["X-Leapflow-Frame-Metadata"] = json.dumps(result.get("frame_metadata", {}),
+                ensure_ascii=True, allow_nan=False, separators=(",", ":"))
         return web.Response(
             body=result["data"],
             content_type=str(result.get("media_type") or "image/jpeg"),
-            headers=dict(self._MEDIA_HEADERS),
+            headers=headers,
         )
 
     async def _handle_media_ws(self, request: Any) -> Any:
@@ -483,10 +564,16 @@ class DashboardServer:
                 {"error": "device and channel are required", "code": "missing_target"}, status=404
             )
         options = self._preview_options(request.query)
+        try:
+            scope_options = self._cached_media_scope(request.query)
+        except ValueError as exc:
+            return web.Response(status=403, text=str(exc))
+        cache_only = bool(scope_options)
         ws = web.WebSocketResponse(heartbeat=30.0)
         await ws.prepare(request)
         viewer_id = uuid.uuid4().hex
-        self._preview_viewers[viewer_id] = (device, channel)
+        if not cache_only:
+            self._preview_viewers[viewer_id] = (device, channel)
         await ws.send_json({"type": "opened", "viewer_id": viewer_id})
         stream = self._client.hardware_preview_stream(
             device,
@@ -495,11 +582,13 @@ class DashboardServer:
             quality=options["quality"],
             fps=options["fps"],
             viewer_id=viewer_id,
-            session_id=self._sitting_id,
-            on_stream_event=self._forward_approval,
+            session_id=scope_options.pop("session_id", self._sitting_id),
+            on_stream_event=None if cache_only else self._forward_approval,
+            **scope_options,
         )
         pending: asyncio.Task[Any] | None = None
         receiver: asyncio.Task[Any] | None = None
+        media_reduced = False
         try:
             pending = asyncio.create_task(anext(stream))
             receiver = asyncio.create_task(ws.receive())
@@ -530,7 +619,28 @@ class DashboardServer:
                         "type": "error", "code": "empty_frame", "error": "The device returned no image data."
                     })
                     break
-                await ws.send_bytes(data)
+                if cache_only and (frame.get("session_id") != request.query.get("session_id")
+                        or (request.query.get("run_id") and frame.get("run_id") != request.query.get("run_id"))):
+                    raise ValueError("Cached frame scope mismatch")
+                if len(data) > (100 * 1024 if cache_only else 700 * 1024):
+                    raise ValueError("Frame exceeds media budget")
+                metadata = {key: frame.get(key) for key in ("frame_id", "sequence", "observed_at", "acquisition_epoch", "width", "height")}
+                metadata.update({"type": "frame.metadata", "source": f"{device}.{channel}"})
+                depth = frame.get("metadata") or {}
+                for key in ("depth_scale_m", "depth_min_m", "depth_max_m", "color_map"):
+                    if key in depth:
+                        metadata[key] = depth[key]
+                if cache_only and not self._runtime_media.admit(len(data) + 512):
+                    if not media_reduced:
+                        await asyncio.wait_for(ws.send_json({"type": "media.status", "fidelity": "last",
+                            "error": "Bandwidth-limited · retaining last image; recovery is automatic. Task execution is unaffected."}), timeout=2.0)
+                    media_reduced = True
+                    pending = asyncio.create_task(anext(stream))
+                    continue
+                media_reduced = False
+                # Ordered text/binary pair on the existing endpoint; old clients ignore text.
+                await asyncio.wait_for(ws.send_json(metadata), timeout=2.0)
+                await asyncio.wait_for(ws.send_bytes(data), timeout=2.0)
                 pending = asyncio.create_task(anext(stream))
         except asyncio.CancelledError:
             raise
@@ -557,7 +667,8 @@ class DashboardServer:
                 await stream.aclose()
             except Exception:
                 logger.debug("dashboard: failed to close daemon preview stream", exc_info=True)
-            await self._release_preview_viewer(viewer_id)
+            if not cache_only:
+                await self._release_preview_viewer(viewer_id)
             if not ws.closed:
                 await ws.close()
         return ws
@@ -592,6 +703,17 @@ class DashboardServer:
             result = {"ok": False, "code": "release_failed", "error": str(exc)}
         return dict(result or {})
 
+    @staticmethod
+    def _cached_media_scope(params: Any) -> dict[str, Any]:
+        """Selectors carry existing authority to leapd; never authorize locally."""
+        if str(params.get("cache_only") or "") not in {"1", "true"}:
+            return {}
+        from leapflow.dashboard.runtime import RuntimeScope
+
+        scope = RuntimeScope.from_params(params)
+        return {"cache_only": True, "session_id": scope.session_id, "workspace_root": scope.workspace_root,
+                "runtime_key": scope.runtime_key, "run_id": scope.run_id}
+
     async def _fetch_frame(
         self,
         device: str,
@@ -600,24 +722,28 @@ class DashboardServer:
         max_width: int = 0,
         quality: int = 0,
         fps: float = 0.0,
+        cache_only: bool = False, session_id: str = "", workspace_root: str = "", runtime_key: str = "",
+        run_id: str = "", frame_id: str = "", image_reference: str = "",
     ) -> dict[str, Any]:
         """Ask the daemon for a frame and decode it, normalising every failure.
 
         Returns ``{ok, data, media_type}`` or ``{ok: False, code, error}`` so both
         endpoints share one shape and one set of failure names.
         """
-        if not device or not channel:
+        if (not device or not channel) and not (cache_only and image_reference):
             return {"ok": False, "code": "missing_target", "error": "device and channel are required"}
         try:
-            reply = await self._client.hardware_frame(
+            reply = await asyncio.wait_for(self._client.hardware_frame(
                 device,
                 channel,
                 max_width=max_width,
                 quality=quality,
                 fps=fps,
-                session_id=self._sitting_id,
-                on_stream_event=self._forward_approval,
-            )
+                session_id=session_id if cache_only else self._sitting_id,
+                on_stream_event=None if cache_only else self._forward_approval,
+                **({"cache_only": True, "workspace_root": workspace_root, "runtime_key": runtime_key,
+                    "run_id": run_id, "frame_id": frame_id, "image_reference": image_reference} if cache_only else {}),
+            ), timeout=2.0 if cache_only else None)
         except AttributeError:
             return {
                 "ok": False,
@@ -627,6 +753,10 @@ class DashboardServer:
         except Exception as exc:  # noqa: BLE001 - a dead daemon is a message, not a traceback
             logger.debug("dashboard: frame request failed", exc_info=True)
             return {"ok": False, "code": "unavailable", "error": str(exc)}
+        if cache_only and reply.get("ok") and (reply.get("session_id") != session_id
+                or (run_id and reply.get("run_id") != run_id) or (frame_id and reply.get("frame_id") != frame_id)
+                or (image_reference and reply.get("image_reference") != image_reference)):
+            return {"ok": False, "code": "scope_denied", "error": "Cached frame scope or reference mismatch"}
         if not reply.get("ok"):
             return {
                 "ok": False,
@@ -642,7 +772,14 @@ class DashboardServer:
             }
         if not data:
             return {"ok": False, "code": "empty_frame", "error": "The device returned no image data."}
-        return {"ok": True, "data": data, "media_type": reply.get("media_type")}
+        if len(data) > (100 * 1024 if cache_only else 700 * 1024):
+            return {"ok": False, "code": "frame_too_large", "error": "Frame exceeds media budget"}
+        metadata = {key: reply.get(key) for key in (
+            "frame_id", "sequence", "observed_at", "acquisition_epoch", "width", "height", "image_reference")}
+        depth = reply.get("metadata") or {}
+        metadata.update({key: depth[key] for key in ("depth_scale_m", "depth_min_m", "depth_max_m", "color_map")
+                         if key in depth})
+        return {"ok": True, "data": data, "media_type": reply.get("media_type"), "frame_metadata": metadata}
 
     async def _handle_media_level(self, request: Any) -> Any:
         """Serve one channel reading as JSON, for a live level meter.
@@ -758,6 +895,7 @@ class DashboardServer:
                 await self._upstream_task
             except asyncio.CancelledError:
                 pass
+        await self._runtime.close()
         for viewer_id in list(self._preview_viewers):
             await self._release_preview_viewer(viewer_id)
         await self._hub.shutdown()
@@ -795,7 +933,7 @@ async def run_server(settings: Any, *, token: str, bind: str, port: int) -> int:
     templates = TemplateLibrary(override_dir=override_dir)
     server = DashboardServer(
         client=client, token=token, bind=bind, port=port, templates=templates,
-        owner=launcher.server_owner(settings),
+        owner=launcher.server_owner(settings), settings=settings,
     )
     launcher.write_state(settings, {
         "port": port,

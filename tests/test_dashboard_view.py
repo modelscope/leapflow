@@ -20,12 +20,10 @@ class _FakeProvider:
         self,
         watches: list[dict],
         findings: list[dict],
-        signal_result: dict[str, Any] | None = None,
         evolution_projection: dict[str, Any] | None = None,
     ) -> None:
         self._watches = watches
         self._findings = findings
-        self._signal_result = signal_result or {"metrics": {}, "signal_stream": []}
         self._evolution_projection = evolution_projection or {}
 
     async def watches(self) -> list[dict[str, Any]]:
@@ -34,9 +32,6 @@ class _FakeProvider:
     async def findings(self, *, watch_id: str = "", limit: int = 50) -> list[dict[str, Any]]:
         items = [f for f in self._findings if f.get("watch_id") == watch_id] if watch_id else list(self._findings)
         return items[:limit]
-
-    async def signal_metrics(self) -> dict[str, Any]:
-        return dict(self._signal_result)
 
     async def evolution_projection(self, *, session_id: str) -> dict[str, Any]:
         result = dict(self._evolution_projection)
@@ -155,7 +150,8 @@ async def test_builder_exposes_template_switcher_meta() -> None:
     builder = DashboardViewBuilder(TemplateLibrary())
     spec = await builder.build(DashboardIntent(template="finance"), _session_provider())
     assert spec["meta"]["active_template"] == "finance"
-    assert {"generic", "signals"}.issubset(set(spec["meta"]["templates"]))
+    assert {"generic", "runtime", "hardware", "capability", "evolution"}.issubset(spec["meta"]["templates"])
+    assert not {"signals", "subagents"}.intersection(spec["meta"]["templates"])
     # Hidden templates must NOT appear in the switcher, and are exposed as a
     # client-side deny list so stale/custom metadata cannot re-render them.
     assert "finance" not in spec["meta"]["templates"]
@@ -200,75 +196,22 @@ def test_evolution_live_is_hidden_and_binds_the_authoritative_snapshot() -> None
     assert not [node for node in _flatten(spec) if "action" in node]
 
 
-async def test_builder_signals_template_renders_dense_operational_layout() -> None:
-    builder = DashboardViewBuilder(TemplateLibrary())
-    provider = _FakeProvider(
-        watches=[
-            {"watch_id": "abcdef123", "name": "Session", "domain": "session", "trigger": "every 2m", "state": "armed", "finding_count": 1},
-            {"watch_id": "sig123", "name": "fs-observer", "domain": "signal", "trigger": "event:fs.*", "state": "done", "finding_count": 0},
-        ],
-        findings=[{"finding_id": "f1", "watch_id": "abcdef123", "domain": "session", "title": "analysis", "summary": "s", "severity": "notable"}],
-        signal_result={
-            "metrics": {
-                "event_subscriber_count": 6,
-                "active_trigger_count": 2,
-                "active_watch_count": 1,
-                "recent_findings_count": 1,
-                "signal_noise_suppressed": 9,
-                "signal_buffer_dropped": 3,
-                "composite_source_dropped": 4,
-                "reorder_buffer_pending": 2,
-                "debounce_stats": {"sig123": 5},
-                "trigger_stats": [{"watch_id": "sig123456", "pattern": "fs.*", "triggered": True, "last_event": "fs.modified"}],
-            },
-            "signal_stream": [
-                {"event_type": "fs.modified", "source": "fs-old", "ts": 100.0},
-                {"event_type": "gateway.message", "source": "gateway-new", "ts": 300.0},
-                {"event_type": "clipboard.change", "source": "clipboard-mid", "ts": 200.0},
-            ],
-        },
-    )
+async def test_removed_board_pages_have_no_templates_or_data_access() -> None:
+    from leapflow.dashboard.server import _MONITOR_EVENTS
+    from leapflow.dashboard.service import DaemonDataProvider, DashboardDataProvider
 
-    spec = await builder.build(DashboardIntent(template="signals"), provider)
-
-    assert spec["meta"]["active_template"] == "signals"
-    flat = _flatten(spec)
-    stats = [n for n in flat if n["type"] == "Stat"]
-    labels = {n["props"]["label"] for n in stats}
-    assert {
-        "Subscribers",
-        "Active triggers",
-        "Active watches",
-        "Stream events",
-        "Recent findings",
-        "Noise suppressed",
-        "Buffer dropped",
-        "Source dropped",
-        "Reorder pending",
-        "Debounced",
-    }.issubset(labels)
-    assert len(stats) >= 9
-    signal_widget = next(
-        n for n in flat
-        if n["type"] == "Custom" and n["props"].get("render") == "signalTimeline"
-    )
-    stream = signal_widget["props"]["data"]
-    assert signal_widget["props"]["max_items"] == 12
-    assert [item["event_type"] for item in stream] == [
-        "gateway.message",
-        "clipboard.change",
-        "fs.modified",
-    ]
-    assert [item["family"] for item in stream] == ["gateway", "clipboard", "fs"]
-    assert stream[0]["source"] == "gateway-new"
-    assert stream[0]["ts"] == 300.0
-    assert len([n for n in flat if n["type"] == "BarChart"]) >= 2
-    assert any(n["type"] == "Section" and n["props"].get("span") == 2 for n in flat)
-    trigger_table = next(
-        n for n in flat
-        if n["type"] == "Table" and any(c.get("key") == "pattern" for c in n["props"].get("columns", []))
-    )
-    assert trigger_table["props"]["data"][0]["watch"] == "sig12345"
+    library = TemplateLibrary()
+    builder = DashboardViewBuilder(library)
+    for name, method in (("signals", "signal_metrics"), ("subagents", "subagent_state")):
+        assert name not in library.names()
+        assert library.load(name) is None
+        assert not hasattr(DashboardDataProvider, method)
+        assert not hasattr(DaemonDataProvider, method)
+        spec = await builder.build(DashboardIntent(template=name), _session_provider())
+        assert spec["meta"]["active_template"] == "generic"
+        assert spec["title"] == "Session Analysis"
+    assert not {"signal.stream", "subagent.started", "subagent.completed", "subagent.failed"}.intersection(_MONITOR_EVENTS)
+    assert "evolution.presentation" in _MONITOR_EVENTS
 
 
 # -- ViewHub fan-out ----------------------------------------------------------
@@ -332,9 +275,6 @@ def _fleet_spec(inventory: dict, digest: dict | None = None) -> dict:
             if digest is None:
                 return []
             return [{"domain": "hardware", "severity": "info", "payload": digest}]
-
-        async def signal_metrics(self) -> dict:
-            return {}
 
         async def hardware_inventory(self) -> dict:
             return inventory
@@ -641,3 +581,203 @@ def test_single_watch_domains_are_unaffected():
     )
     spec = _build(provider, template="capability")
     assert spec["root"], "capability board rendered nothing"
+
+
+def test_runtime_hub_filters_before_queues_and_resync_bookkeeping() -> None:
+    hub = ViewHub(maxsize=1)
+    a = hub.subscribe("a", scope=("session-a", "run-a"))
+    b = hub.subscribe("b", scope=("session-b", "run-b"))
+    legacy = hub.subscribe("legacy")
+    private = {"type": "runtime.snapshot", "payload": {"session_id": "session-a"}}
+    assert hub.broadcast(private) == 0
+    assert hub.broadcast(private, scope=("session-a", "run-a")) == 1
+    assert a.qsize() == 1 and b.empty() and legacy.empty()
+    hub.broadcast(private, scope=("session-a", "run-a"))
+    assert hub._resync_required == {"a"}
+    assert hub.broadcast({"type": "monitor.finding"}) == 1
+    assert b.empty() and legacy.qsize() == 1
+    assert a.get_nowait() == private
+    hub.broadcast(private, scope=("session-a", "run-a"))
+    assert a.get_nowait()["type"] == "view.resync"
+    assert b.empty()
+    hub.unsubscribe("a")
+    assert "a" not in hub._scopes and "a" not in hub._resync_required
+
+
+async def test_runtime_sampler_shares_demand_bounds_work_and_releases() -> None:
+    from leapflow.dashboard.runtime import RuntimeSampler, RuntimeScope
+
+    class Client:
+        calls = 0
+        pending = 0
+        peak = 0
+
+        async def hardware_runtime_snapshot(self, **params: Any) -> dict[str, Any]:
+            self.calls += 1
+            self.pending += 1
+            self.peak = max(self.peak, self.pending)
+            try:
+                await asyncio.sleep(0.005)
+                assert params["runtime_key"] == "private-key"
+                return {"ok": True, "session_id": params["session_id"], "run_id": "run",
+                        "sequence": self.calls, "generation": "g", "sources": []}
+            finally:
+                self.pending -= 1
+
+    client, hub = Client(), ViewHub()
+    sampler = RuntimeSampler(client, hub, interval=0.1, max_groups=1)
+    scope = RuntimeScope("session", "/workspace", "private-key")
+    first, second = await asyncio.gather(sampler.acquire(scope), sampler.acquire(scope))
+    assert first == second and client.calls == 1 and client.peak == 1
+    assert "private-key" not in repr(scope) and "private-key" not in repr(first)
+    queue = hub.subscribe("viewer", scope=scope, maxsize=1)
+    await asyncio.sleep(0.22)
+    assert queue.qsize() == 1 and client.peak == 1
+    await sampler.release(scope)
+    assert len(sampler._groups) == 1
+    await sampler.release(scope)
+    calls = client.calls
+    await asyncio.sleep(0.12)
+    assert not sampler._groups and client.pending == 0 and client.calls == calls
+    assert first["session_id"] == "session"  # releasing cannot erase a returned snapshot
+    await sampler.close()
+
+
+async def test_runtime_sampler_refuses_wrong_scope_and_supports_old_daemon() -> None:
+    from leapflow.dashboard.runtime import RuntimeSampler, RuntimeScope
+
+    class WrongClient:
+        async def hardware_runtime_snapshot(self, **params: Any) -> dict[str, Any]:
+            return {"ok": True, "session_id": "another-session", "run_id": "private-run"}
+
+    scope = RuntimeScope("session", "/workspace", "key")
+    sampler = RuntimeSampler(WrongClient(), ViewHub())
+    reply = await sampler.acquire(scope)
+    assert reply["code"] == "scope_denied" and "private-run" not in repr(reply)
+    await sampler.release(scope)
+    sampler = RuntimeSampler(object(), ViewHub())
+    reply = await sampler.acquire(scope)
+    assert reply["code"] == "rpc_unavailable" and reply["fidelity"] == "reduced"
+    await sampler.release(scope)
+
+
+def test_runtime_combined_media_budget_is_bounded_and_recovers_without_queueing() -> None:
+    from leapflow.dashboard.runtime import MediaDeliveryBudget
+
+    delivery = MediaDeliveryBudget(updated=0)
+    total = 0
+    for tick in range(1001):
+        now = tick / 100
+        # Four streams and two stills all spend the same observer delivery budget.
+        for _ in range(6):
+            if delivery.admit(100 * 1024, now=now):
+                total += 100 * 1024
+        assert total <= delivery.capacity + now * delivery.rate
+        assert 0 <= delivery.credit <= delivery.capacity
+    assert not delivery.admit(delivery.capacity + 1, now=11)
+    assert not delivery.admit(-1, now=11)
+    assert delivery.admit(100 * 1024, now=12)
+    assert delivery.credit < delivery.capacity
+
+
+def test_runtime_delivery_pressure_degrades_and_recovers_gradually() -> None:
+    from leapflow.dashboard.runtime import DeliveryPressure
+
+    delivery = DeliveryPressure(interval=.5, confirm_samples=4, recovery_s=30)
+    for tick in range(3):
+        delivery.observe(now=tick, request_s=.6, lag_s=0, failed=False)
+    assert delivery.fidelity == "balanced"
+    delivery.observe(now=3, request_s=.6, lag_s=0, failed=False)
+    assert delivery.fidelity == "economy" and delivery.cadence == 1
+    for tick in range(4, 8):
+        delivery.observe(now=tick, request_s=.01, lag_s=.7, failed=False)
+    assert delivery.fidelity == "last" and delivery.cadence == 2
+    delivery.observe(now=8, request_s=.01, lag_s=0, failed=False)
+    delivery.observe(now=37, request_s=.01, lag_s=0, failed=False)
+    assert delivery.fidelity == "last"
+    delivery.observe(now=38, request_s=.01, lag_s=0, failed=False)
+    assert delivery.fidelity == "economy"
+    delivery.observe(now=67, request_s=.01, lag_s=0, failed=False)
+    assert delivery.fidelity == "economy"
+    delivery.observe(now=68, request_s=.01, lag_s=0, failed=False)
+    assert delivery.fidelity == "balanced"
+    # An isolated miss must reset recovery, not immediately change task state.
+    delivery.observe(now=69, request_s=.01, lag_s=0, failed=True)
+    assert delivery.fidelity == "balanced" and delivery.headroom_since is None
+
+
+async def test_runtime_sampler_fits_daemon_payload_and_stops_pinned_run_retry() -> None:
+    import json
+    from leapflow.dashboard.runtime import RuntimeSampler, RuntimeScope
+
+    class Client:
+        calls = 0
+        changed = False
+
+        async def hardware_runtime_snapshot(self, **params: Any) -> dict[str, Any]:
+            self.calls += 1
+            if self.changed:
+                return {"ok": False, "code": "run_changed", "session_id": "session", "run_id": "next",
+                        "error": "The selected run ended. Reopen /board runtime from this session."}
+            return {"ok": True, "session_id": "session", "run_id": "run", "generation": "g", "sequence": 1,
+                    "sources": [{"source": "scalar", "value": 1}],
+                    "references": [{"source": "scalar", "basis": "e" * 500} for _ in range(64)],
+                    "statistics": {"counts": {"completed": 1}}}
+
+    client, hub = Client(), ViewHub()
+    sampler = RuntimeSampler(client, hub, interval=.1)
+    scope = RuntimeScope("session", "/workspace", "key", "run")
+    try:
+        reply = await sampler.acquire(scope)
+        assert reply["ok"] and reply["sources"] and reply["statistics"]["counts"]["completed"] == 1
+        assert reply["resync"] and len(reply["references"]) < 64
+        assert len(json.dumps({"type": "runtime.snapshot", "payload": reply}).encode()) <= 32 * 1024
+        client.changed = True
+        async with asyncio.timeout(2):
+            await sampler._groups[scope].task
+        assert sampler._groups[scope].latest["code"] == "run_changed"
+        assert "Reopen /board runtime" in sampler._groups[scope].latest["error"]
+        calls = client.calls
+        await asyncio.sleep(.2)
+        assert client.calls == calls
+    finally:
+        await sampler.release(scope)
+
+
+async def test_runtime_view_never_invokes_an_analysis_provider() -> None:
+    builder = DashboardViewBuilder(TemplateLibrary())
+    spec = await builder.build(DashboardIntent(template="runtime"), object())
+    assert spec["title"] == "Task runtime"
+    custom = next(n for n in _flatten(spec) if n["type"] == "Custom")
+    assert custom["props"]["data"]["code"] == "scope_required"
+
+
+async def test_runtime_legacy_panels_are_readonly_and_keep_reduced_navigation() -> None:
+    class LegacyProvider:
+        calls: list[str] = []
+
+        async def hardware_inventory(self) -> dict:
+            self.calls.append("inventory")
+            return {"ok": True, "groups": [{"device_class": "camera", "devices": [
+                {"device_id": "cam", "label": "Camera", "media": 1, "preview_channel": "rgb"}]}]}
+
+        async def hardware_device(self, device_id: str) -> dict:
+            self.calls.append(device_id)
+            return {"ok": True, "device": {"device_id": device_id},
+                    "channels": [{"channel_id": "temperature", "value": 23, "unit": "°C"}],
+                    "traces": [{"label": "temperature", "points": [{"x": 1, "y": 23}]}],
+                    "previews": [{"channel_id": "rgb"}], "controls": [{"channel_id": "power"}]}
+
+    provider = LegacyProvider()
+    builder = DashboardViewBuilder()
+    spec = await builder.runtime_fallback_view(provider, device_id="cam")
+    assert provider.calls == ["inventory", "cam"]
+    assert spec["meta"]["runtime_fidelity"] == "reduced"
+    assert spec["meta"]["active_template"] == "runtime"
+    assert "do not establish use by the selected task" in repr(spec)
+    nodes = _flatten(spec)
+    assert {"Table", "Sparkline"}.issubset({node["type"] for node in nodes})
+    assert not {"MediaPreview", "Form", "HardwareControl"}.intersection(node["type"] for node in nodes)
+    buttons = [button for node in nodes for button in (node.get("props") or {}).get("row_buttons", [])]
+    assert buttons and all(button["params"]["template"] == "runtime" for button in buttons)
+    assert all("channel" not in button.get("param_from_row", {}) for button in buttons)

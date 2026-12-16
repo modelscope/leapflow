@@ -49,7 +49,7 @@ from leapflow.hardware.drivers._realsense_frames import (
     safe_timestamp,
     source_metadata,
 )
-from leapflow.hardware.ros2_image import EncodedPreview, encode_preview
+from leapflow.hardware.ros2_image import EncodedPreview, encode_depth_preview, encode_preview
 from leapflow.hardware.rgbd import CameraIntrinsics, RgbdFrame
 from leapflow.hardware.rgbd_quality import RegionDepthProcessor, RgbdProcessor
 from leapflow.hardware.rgbd_observation import ColorGeometryProcessor, GeometryProcessor
@@ -116,6 +116,7 @@ class RealSenseTransport:
 
     kind = "realsense"
     frame_reads_concurrent = True
+    frame_observe_supported = True
     """Every reader is served by the one frame hub, so reads need no device I/O lock."""
 
     def __init__(self, config: Mapping[str, Any] | None = None, *,
@@ -326,6 +327,7 @@ class RealSenseTransport:
         fps: float = 0.0,
         min_sequence: int = 0,
         after_monotonic: float | None = None,
+        cache_only: bool = False,
     ) -> FrameReading:
         """Encode one preview of the newest frameset satisfying the freshness bounds.
 
@@ -340,19 +342,29 @@ class RealSenseTransport:
             raise TransportError(
                 f"channel {channel_id!r} is not a preview channel", failure_code="unknown_channel"
             )
-        hub, frames, frameset = await self._frameset(
-            channel_id, min_sequence=min_sequence, after_monotonic=after_monotonic
-        )
+        if cache_only:
+            hub, frames = self._hub, self._frames
+            frameset = hub.peek(min_sequence=min_sequence, after_monotonic=after_monotonic) if hub else None
+            if hub is None or frames is None or frameset is None:
+                raise TransportError("No already-acquired camera frame", failure_code="frame_cache_unavailable")
+        else:
+            hub, frames, frameset = await self._frameset(
+                channel_id, min_sequence=min_sequence, after_monotonic=after_monotonic
+            )
         try:
             source = frameset.native
             if plane == PLANE_DEPTH and self._preview_depth == "aligned":
-                source = await self._aligned(hub, frames, frameset)
+                source = await self._aligned(hub, frames, frameset, observer=cache_only)
             encoded, frame_number, timestamp_ms = await hub.view(
                 frameset,
-                ("jpeg", plane, int(max_width or 0), int(quality or 0)),
+                ("observer-depth" if cache_only and plane == PLANE_DEPTH else "jpeg",
+                 plane, int(max_width or 0), int(quality or 0)),
                 lambda _: _encode(frames, source, plane, max_width, quality,
                                   encoder=self._preview_encoder,
-                                  native_depth=self._preview_depth == "native"),
+                                  native_depth=self._preview_depth == "native",
+                                  observer_depth=cache_only and plane == PLANE_DEPTH,
+                                  depth_scale_m=self._depth_scale),
+                observer=cache_only,
             )
         except TransportError:
             raise
@@ -445,9 +457,9 @@ class RealSenseTransport:
         return self._hub, self._frames
 
     @staticmethod
-    async def _aligned(hub: FrameHub, frames: RealSenseFrames, frameset: Frameset) -> Any:
+    async def _aligned(hub: FrameHub, frames: RealSenseFrames, frameset: Frameset, *, observer: bool = False) -> Any:
         """Depth aligned to colour, computed at most once per frameset for all consumers."""
-        return await hub.view(frameset, "aligned", lambda fs: frames.aligned(fs.native))
+        return await hub.view(frameset, "aligned", lambda fs: frames.aligned(fs.native), observer=observer)
 
     async def write(self, channel_id: str, value: Any) -> WriteOutcome:
         """Write optional sensor options (emitter, laser power); refuse others."""
@@ -702,11 +714,16 @@ class RealSenseTransport:
 def _encode(
     frames: RealSenseFrames, source: Any, plane: str, max_width: int, quality: int,
     *, encoder: PlaneEncoder | None = None, native_depth: bool = False,
+    observer_depth: bool = False, depth_scale_m: float = 0.0,
 ) -> tuple[EncodedPreview, int, float]:
     """One plane as a bounded JPEG, with the SDK identity of the frame it came from."""
-    image = frames.plane(source, plane, colorize_depth=not native_depth)
-    encode = encoder.encode if encoder is not None else encode_preview
-    encoded = encode(image, max_width=int(max_width or 0), quality=int(quality or 0))
+    image = frames.plane(source, plane, colorize_depth=not (native_depth or observer_depth))
+    if observer_depth:
+        encoded = encode_depth_preview(image, depth_scale_m=depth_scale_m,
+                                       max_width=int(max_width or 640), quality=int(quality or 60))
+    else:
+        encode = encoder.encode if encoder is not None else encode_preview
+        encoded = encode(image, max_width=int(max_width or 0), quality=int(quality or 0))
     return encoded, image.frame_number, image.timestamp_ms
 
 

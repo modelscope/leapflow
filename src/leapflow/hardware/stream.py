@@ -347,8 +347,9 @@ class ReadingRing:
         """Return the most recent *count* readings, oldest first."""
         if count <= 0:
             return ()
-        items = list(self._readings)
-        return tuple(items[-count:])
+        from itertools import islice
+
+        return tuple(reversed(tuple(islice(reversed(self._readings), count))))
 
     def summary(self) -> dict[str, Any]:
         """Return a compact summary suitable for disclosure to a model.

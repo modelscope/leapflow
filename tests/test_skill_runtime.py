@@ -877,7 +877,10 @@ async def test_read_skill_answers_from_plan_without_a_cached_plan(tmp_path: Path
     outcome = await runtime.plan(WORKCELL_ID, "test.where", {})
     assert isinstance(outcome, SkillOutcome) and outcome.ok
     assert outcome.result["tcp"]["z"] == pytest.approx(250.0)
-    assert outcome.evidence == {"polled": True}
+    assert outcome.evidence["polled"] is True
+    readings = outcome.evidence["runtime"]["observations"]
+    assert readings and all(row["device_id"] == piper_context().device_id for row in readings)
+    assert all(row["quality"] == "ok" for row in readings)
     assert outcome.effect == EFFECT_READ, "the host lets a batch go on after an observation"
     assert runtime.status() == ()
 

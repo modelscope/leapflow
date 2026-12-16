@@ -52,6 +52,7 @@ class SkillRun:
     stops: dict[str, dict[str, Any]] = field(default_factory=dict)
     """Per actuator, what its halt physically did (``stop_effect``, verification)."""
     motion: GovernedMotion | None = field(default=None, repr=False)
+    runtime_feedback: Callable[[], Mapping[str, Any]] | None = field(default=None, repr=False)
     task: asyncio.Task[None] | None = field(default=None, repr=False)
 
     @property
@@ -79,6 +80,11 @@ class SkillRun:
             "stop_reason": self.stop_reason,
             "outcome": None if self.outcome is None else self.outcome.to_dict(),
         }
+        if self.runtime_feedback is not None:
+            try:
+                payload["runtime"] = dict(self.runtime_feedback())
+            except Exception:  # noqa: BLE001 - observation cannot corrupt a run status
+                pass
         if self.stops:
             payload["stops"] = {device: dict(stop) for device, stop in self.stops.items()}
         return payload

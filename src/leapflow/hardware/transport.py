@@ -12,6 +12,7 @@ six methods, and swapping one for another must not reach any other module.
 
 from __future__ import annotations
 
+import hashlib
 import time
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Protocol, runtime_checkable
@@ -226,6 +227,16 @@ class FrameReading:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     @property
+    def frame_id(self) -> str:
+        """Stable acquisition identity, independent of JPEG profile or viewer."""
+        explicit = self.metadata.get("frame_id") or self.metadata.get("observation_id")
+        if explicit:
+            return str(explicit)[:160]
+        epoch = self.metadata.get("acquisition_epoch") or self.metadata.get("session_id") or ""
+        identity = f"{self.device_id}\0{self.channel_id}\0{epoch}\0{self.sequence}\0{self.observed_at!r}"
+        return hashlib.sha256(identity.encode()).hexdigest()[:32]
+
+    @property
     def size_bytes(self) -> int:
         return len(self.data)
 
@@ -246,6 +257,8 @@ class FrameReading:
             "sequence": self.sequence,
             "quality": self.quality,
             "size_bytes": self.size_bytes,
+            "frame_id": self.frame_id,
+            "acquisition_epoch": str(self.metadata.get("acquisition_epoch") or self.metadata.get("session_id") or ""),
             "metadata": dict(self.metadata),
         }
 
@@ -426,6 +439,10 @@ class FrameTransport(Protocol):
       served a stale frame.
     - ``frame_reads_concurrent = True`` -- the transport serves concurrent readers
       from one producer, so a node may read frames outside the device's I/O lock.
+    - ``frame_observe_supported = True`` plus optional ``cache_only=True`` on the
+      same method -- return an already-acquired frame without opening, waiting for
+      capture, changing profiles or taking device-I/O locks. Missing capability is
+      unavailable; callers must never fall back to active acquisition.
     """
 
     async def read_frame(

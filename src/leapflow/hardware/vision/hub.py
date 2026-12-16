@@ -47,6 +47,9 @@ FAILURE_SOURCE_CLOSED = "frame_source_closed"
 
 DEFAULT_DEPTH = 2
 """Framesets retained: the newest plus one a slow consumer may still be deriving from."""
+_OBSERVER_WORK = threading.BoundedSemaphore(2)
+"""Global admission, not just worker count: visualization never queues submissions."""
+
 DEFAULT_WORKERS = 2
 """Concurrent view computations; bounds what previews can take from a small board's CPU."""
 
@@ -78,6 +81,7 @@ class FrameHub:
         self._thread: threading.Thread | None = None
         self._executor: ThreadPoolExecutor | None = None
         self._views: dict[tuple[int, Hashable], Future[Any]] = {}
+        self._pending_task_views: set[Future[Any]] = set()
         self._closed = False
         self._sequence = max(0, int(sequence_start))
         self._failures = 0
@@ -174,7 +178,7 @@ class FrameHub:
             self.wait, min_sequence=min_sequence, after_monotonic=after_monotonic, timeout_s=timeout_s
         )
 
-    async def view(self, frameset: Frameset, key: Hashable, compute: Callable[[Frameset], T]) -> T:
+    async def view(self, frameset: Frameset, key: Hashable, compute: Callable[[Frameset], T], *, observer: bool = False) -> T:
         """Derive ``compute(frameset)`` once per (frameset, key), shared by concurrent callers.
 
         The computation runs on the hub's worker pool, holding no hub lock. A
@@ -190,7 +194,19 @@ class FrameHub:
                 )
             future = self._views.get(slot)
             if future is None:
-                future = self._executor.submit(compute, frameset)
+                if observer and (self._pending_task_views or not _OBSERVER_WORK.acquire(blocking=False)):
+                    raise TransportError("Task derivation is busy; visualization skipped", failure_code="observer_busy")
+                try:
+                    future = self._executor.submit(compute, frameset)
+                except Exception:
+                    if observer:
+                        _OBSERVER_WORK.release()
+                    raise
+                if observer:
+                    future.add_done_callback(lambda _: _OBSERVER_WORK.release())
+                else:
+                    self._pending_task_views.add(future)
+                    future.add_done_callback(self._task_view_done)
                 if any(held.sequence == frameset.sequence for held in self._ring):
                     self._views[slot] = future
                     future.add_done_callback(lambda done: self._forget_failed(slot, done))
@@ -222,6 +238,10 @@ class FrameHub:
         if after_monotonic is not None and newest.monotonic_at <= after_monotonic:
             return None
         return newest
+
+    def _task_view_done(self, future: Future[Any]) -> None:
+        with self._cond:
+            self._pending_task_views.discard(future)
 
     def _forget_failed(self, slot: tuple[int, Hashable], future: Future[Any]) -> None:
         if future.cancelled() or future.exception() is not None:

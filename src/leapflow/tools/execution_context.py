@@ -13,7 +13,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Mapping
 
 from leapflow.domain.skill_types import SkillInvocation
 
@@ -50,6 +50,7 @@ class ToolExecutionContext:
     # Caller-bound child invoker, present only while a composite tool runs.
     tool_invoker: Any = field(default=None, compare=False, hash=False, repr=False)
     report_progress: Callable[[str], Awaitable[None]] | None = field(default=None, compare=False, hash=False, repr=False)
+    report_runtime: Callable[[Mapping[str, Any]], None] | None = field(default=None, compare=False, hash=False, repr=False)
     skill_invocation: SkillInvocation | None = None
     task_subtask_id: str = ""
     # Absolute paths the user named in this turn's request: reading them is already consented.
@@ -75,6 +76,7 @@ class ToolExecutionContext:
         tool_invoker: Any = None,
         activate_skill: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         report_progress: Callable[[str], Awaitable[None]] | None = None,
+        report_runtime: Callable[[Mapping[str, Any]], None] | None = None,
         skill_invocation: SkillInvocation | None = None,
         task_subtask_id: str = "",
         task_effect_guard: Callable[[Any], dict[str, Any] | None] | None = None,
@@ -97,6 +99,7 @@ class ToolExecutionContext:
             tool_invoker=tool_invoker,
             activate_skill=activate_skill,
             report_progress=report_progress,
+            report_runtime=report_runtime,
             skill_invocation=skill_invocation,
             task_subtask_id=task_subtask_id,
             task_effect_guard=task_effect_guard,
