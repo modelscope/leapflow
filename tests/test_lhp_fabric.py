@@ -399,6 +399,47 @@ async def test_hello_advertises_identity_capabilities_and_device_count() -> None
     await client.close()
 
 
+@pytest.mark.parametrize("protocol", [1, 2])
+async def test_hello_build_identity_is_startup_pinned_authenticated_and_non_acquiring(
+    protocol: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from leapflow.utils import build_info as builds
+
+    class MetadataOnlyRegistry(StubNodeRegistry):
+        async def transport(self, device_id: str) -> Any:
+            raise AssertionError("hello must not acquire hardware")
+
+    captured = builds.BuildInfo("test", "a" * 12, "bundle:" + "b" * 64, 123, 42.0, "b" * 64)
+    server = LhpNodeServer(MetadataOnlyRegistry(), node_id="edge", token="test-token", build_info=captured)
+    host, port = await server.start(host="127.0.0.1", port=0)
+    # Even changed disk identity cannot replace what the running owner loaded.
+    def unexpected_capture() -> builds.BuildInfo:
+        raise AssertionError("hello must not recapture disk identity")
+    monkeypatch.setattr(builds, "capture_build_info", unexpected_capture)
+    reader, writer = await asyncio.open_connection(host, port)
+    try:
+        request = make_request(1, "hello", {"protocol": protocol, "token": "wrong"})
+        refused = await server.handle_request(request, via="socket")
+        assert refused["error"]["code"] == ERR_UNAUTHORIZED and "result" not in refused
+        direct = await server.handle_request(request)
+        request["params"]["token"] = "test-token"
+        writer.write(encode_frame(request))
+        await writer.drain()
+        socket = decode_frame(await reader.readline())
+        assert socket == direct and socket["result"]["build"] == captured.to_dict()
+        direct["result"]["build"]["source_sha256"] = "c" * 64
+        assert (await server.handle_request(request))["result"]["build"] == captured.to_dict()
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.stop()
+
+
+async def test_uninstrumented_hello_reports_unknown_build_identity() -> None:
+    hello = await DirectLhpClient(lhp_node_server()).connect()
+    assert hello["build"] is None
+
+
 @pytest.mark.parametrize(
     "payload,expected_code",
     [

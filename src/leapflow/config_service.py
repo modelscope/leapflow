@@ -151,6 +151,11 @@ _FIELD_DESCRIPTIONS = {
         "after `leap daemon restart` because the approval classifier is composed when "
         "the orchestrator is built."
     ),
+    "hardware.media_audio_devices": (
+        "Explicit microphone declaration ids mapped to audio_device and optional audio_output_device. "
+        "Use independent PortAudio indices or names, not FFmpeg indices. Empty leaves native voice "
+        "unavailable; configuration/discovery never opens devices. Requires daemon restart to apply."
+    ),
     "hardware.devices_dir": (
         "Directory of device declaration files for the active profile. Read once at "
         "startup, so a change needs a daemon restart."
@@ -226,8 +231,8 @@ _FIELD_DESCRIPTIONS = {
         "change needs a daemon restart."
     ),
     "hardware.media_microphones": (
-        "Enumerate microphones alongside cameras. Only an input level is exposed, never "
-        "audio. Applied at discovery, so a change needs a daemon restart."
+        "Enumerate microphones alongside cameras. Discovery opens nothing; native PCM "
+        "requires explicit realtime Start and consent. Changes need a daemon restart."
     ),
     "hardware.media_exclude_usb": (
         "Comma-separated USB identities ('vid' or 'vid:pid', hex) whose video nodes a "
@@ -722,6 +727,7 @@ _VALUE_HINTS = {
     "mcp.approval_mode": "mutating_only|always|off",
     "hardware.unverified_policy": "deny_write|prompt|allow",
     "hardware.devices_dir": "absolute path, or empty for the profile default",
+    "hardware.media_audio_devices": 'JSON object: {"declared_microphone_id": {"audio_device": 0, "audio_output_device": "Speaker name"}}',
     "hardware.providers": "comma-separated provider kinds (yaml, host, media)",
     "hardware.host_include": "comma-separated channel-id prefixes, or empty for all",
     "hardware.host_exclude": "comma-separated channel-id prefixes, or empty for none",
@@ -816,6 +822,18 @@ _PERCEPTION_SECTIONS = frozenset(
 )
 
 _EXPLICIT_SPECS = {
+    "hardware_media_audio_devices": ConfigFieldSpec(
+        "hardware.media_audio_devices", "hardware", "media_audio_devices", dict, "runtime.yaml",
+        setting_name="hardware_media_audio_devices", category="Hardware", hot_reload="restart"),
+    "realtime_stream": ConfigFieldSpec(
+        "realtime.stream", "realtime", "stream", dict, "runtime.yaml",
+        setting_name="realtime_stream", category="Realtime", hot_reload="restart",
+        description="Session media budgets, conversational model selection and compatibility ASR/TTS service ids. Software capabilities and spoken "
+                    "output are enabled by default; explicit session Start is required to open devices/models. "
+                    "Processing/retention consent is separate. Newly attached sessions use changed budgets; "
+                    "restart to disable existing attachments.",
+        value_hint='JSON object: {"enabled": true, "conversation_service": "", "asr_service": "", "tts_service": "", "muted": false}',
+    ),
     "llm_services": ConfigFieldSpec(
         "llm.services", "llm", "services", dict, "llm.yaml",
         setting_name="llm_services", scopes=("profile",),
@@ -986,6 +1004,12 @@ class ConfigService:
         if normalized == "llm.services":
             from leapflow.llm.services.config import declarations, parse_services
             coerced = declarations(parse_services(coerced))
+        if normalized == "hardware.media_audio_devices":
+            from leapflow.hardware.providers.media_provider import audio_device_mappings
+            audio_device_mappings(coerced)
+        if normalized == "realtime.stream":
+            from leapflow.domain.media_stream import MediaStreamConfig
+            MediaStreamConfig.from_json(json.dumps(coerced))
         if normalized in {
             "hardware.fleet_retry_initial_s", "hardware.fleet_retry_max_s",
             "plugin_health.error_window_s", "plugin_health.min_calls",

@@ -27,6 +27,7 @@ from leapflow.engine.context.context_disclosure import (
     build_capability_manifests,
 )
 from leapflow.engine.context.context_focus import ContextPlane
+from leapflow.engine.context.volatile_context import render_provider_context, session_observation_messages
 from leapflow.engine._message_helpers import (
     _TASK_CONTRACT_HEADING,
     _single_line_preview,
@@ -564,8 +565,10 @@ class PromptAssembler:
         Other callers retain the legacy one-step behaviour by default.
         """
         context_length = self._engine._active_context_length()
-        token_count = self._engine._context_controller.estimator.estimate_messages(messages)
-        # Raw observations are retained by source in session evidence, not adopted as findings.
+        inputs = session_observation_messages(self._engine)
+        request_messages = [*messages, *inputs] if inputs else messages
+        token_count = self._engine._context_controller.estimator.estimate_messages(request_messages)
+        # Include input cost in budgeting, but never summarize ephemeral pixels into history.
         prepared = self._engine._compressor.compress(messages, token_count=token_count)
         if getattr(self._engine._settings, "agent_compression_writeback", False) and len(prepared) < len(
             messages
@@ -575,6 +578,8 @@ class PromptAssembler:
             # reuse. The volatile notices appended below are NOT written back; the
             # recent raw tail is preserved by the compressor. Opt-in (default off).
             messages[:] = prepared
+        if inputs:
+            prepared = [*prepared, *inputs]
         prepared = self._ensure_task_contract_message(prepared)
         compression_trace = self._engine._compressor.last_trace.as_dict()
         from leapflow.learning.task_execution import TASK_DIAGNOSTICS
@@ -744,37 +749,8 @@ class PromptAssembler:
 
     def _provider_volatile_context(self, plan: PromptAssemblyPlan) -> str:
         """Render relevant plugin context without changing the stable prefix."""
-        if plan.level == DisclosureLevel.CORE:
-            return ""
-        providers = getattr(self._engine, "_volatile_context_providers", {})
-        if not providers:
-            return ""
-        disclosed_categories = {
-            manifest.category
-            for manifest in build_capability_manifests(plan.tool_definitions)
-            if manifest.category
-        }
-        sections: list[str] = []
-        for provider_id in sorted(providers):
-            provider = providers[provider_id]
-            categories = frozenset(getattr(provider, "categories", ()) or ())
-            if plan.level != DisclosureLevel.FULL and categories.isdisjoint(
-                disclosed_categories
-            ):
-                continue
-            try:
-                section = provider.render_volatile_context(
-                    session_id=str(self._engine._current_session_id or ""),
-                    disclosure_level=plan.level.value,
-                )
-            except Exception:  # noqa: BLE001 - dynamic context is never a turn gate
-                logger.debug(
-                    "volatile context provider %s failed", provider_id, exc_info=True
-                )
-                continue
-            if isinstance(section, str) and section.strip():
-                sections.append(section.strip())
-        return "\n\n".join(sections)
+        return render_provider_context(getattr(self._engine, "_volatile_context_providers", {}),
+                                       session_id=str(self._engine._current_session_id or ""), plan=plan)
 
     def _active_subagent_status_section(self, plan: PromptAssemblyPlan) -> str:
         """Render active-subagent status for the volatile prompt context.

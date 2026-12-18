@@ -20,6 +20,7 @@ cannot explain.
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, Mapping
 
@@ -67,6 +68,7 @@ class MediaContextProvider:
 
     def __init__(self, config: Mapping[str, Any] | None = None) -> None:
         self._config = dict(config or {})
+        self._audio_devices = audio_device_mappings(self._config.get("audio_devices", "{}"))
 
     def discover(self) -> tuple[HardwareContext, ...]:
         """Return a context per enumerated device. Opens nothing, never raises."""
@@ -91,6 +93,9 @@ class MediaContextProvider:
                     "spec": device.spec,
                     "input_format": device.input_format,
                     "backend": str(self._config.get("backend") or ""),
+                    # Native audio identity is explicitly selected, never inferred
+                    # from the independent FFmpeg/AVFoundation device index.
+                    **(self._audio_devices.get(device.device_id, {}) if device.kind == MICROPHONE else {}),
                 },
             ),
             channels=(_channel_for(device, fps),),
@@ -112,6 +117,28 @@ class MediaContextProvider:
                 ),
             ),
         )
+
+
+def audio_device_mappings(value: Any) -> dict[str, dict[str, int | str]]:
+    """Validate explicit declaration-to-PortAudio mappings without touching devices."""
+    if isinstance(value, str):
+        if len(value.encode("utf-8")) > 16384:
+            raise ValueError("Audio device mappings exceed the configuration budget")
+        value = json.loads(value)
+    if not isinstance(value, dict) or len(value) > 64:
+        raise ValueError("Audio devices require a bounded object keyed by declared microphone id")
+    result: dict[str, dict[str, int | str]] = {}
+    for identity, mapping in value.items():
+        if (not isinstance(identity, str) or not identity.strip() or len(identity) > 256
+                or not isinstance(mapping, dict) or "audio_device" not in mapping
+                or set(mapping) - {"audio_device", "audio_output_device"}):
+            raise ValueError("Each microphone mapping requires audio_device and optional audio_output_device")
+        for device in mapping.values():
+            if not (type(device) is int and device >= 0 or isinstance(device, str)
+                    and device.strip() and len(device) <= 256):
+                raise ValueError("Native audio identity must be a nonnegative PortAudio index or explicit name")
+        result[identity] = dict(mapping)
+    return result
 
 
 def _channel_for(device: MediaDevice, fps: float) -> Channel:

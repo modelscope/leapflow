@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Protocol, TypeVar, runtime_checkable
 
 from leapflow.hardware.lhp.protocol import FAILURE_DEVICE_BUSY
-from leapflow.hardware.transport import WriteOutcome
+from leapflow.hardware.transport import SIDE_EFFECT_COMMITTED, SIDE_EFFECT_NONE, SIDE_EFFECT_UNKNOWN, TransportStatus, WriteOutcome
 
 logger = logging.getLogger(__name__)
 _Result = TypeVar("_Result")
@@ -146,8 +146,15 @@ class ControlLoopBody:
         frequency_hz: float,
         channels: tuple[str, ...],
         comm_loss_policy: str,
+        policy: Any = None,
+        context: Any = None,
     ) -> None:
         self._registry = registry
+        self._policy = policy
+        self._context = context
+        self._sequence = 0
+        self._epoch = 0
+        self._authority_scope: tuple[str, ...] = ()
         self._operation_id = operation_id
         self._device_id = device_id
         self._mode = mode
@@ -155,6 +162,7 @@ class ControlLoopBody:
         self._channels = channels
         self._comm_loss_policy = comm_loss_policy
         self._started_at = time.monotonic()
+        self._stop_fields: dict[str, Any] = {"stop_effect": "", "stop_verified": None}
 
     @property
     def device_ids(self) -> tuple[str, ...]:
@@ -172,15 +180,18 @@ class ControlLoopBody:
             kwargs["reservation_token"] = reservation_token
         self._registry.start_control_loop(
             self._device_id,
-            _HoldPolicy(self._mode),
+            self._policy if self._policy is not None else _HoldPolicy(self._mode),
             config=ControlBusConfig(frequency_hz=self._frequency_hz),
             **kwargs,
         )
 
     async def close(self, reason: str) -> dict[str, Any]:
-        stats = self._registry.stop_control_loop(self._device_id)
+        stats = await asyncio.to_thread(self._registry.stop_control_loop, self._device_id)
+        self._stop_fields = TransportStatus.stop_fields(stats if isinstance(stats, dict) else {})
         result: dict[str, Any] = {
-            "status": "stopped",
+            "status": stats.get("status", "stopped") if isinstance(stats, dict) else "stopped",
+            **self._stop_fields,
+            "side_effect_state": SIDE_EFFECT_COMMITTED if self._stop_fields["stop_verified"] is True else SIDE_EFFECT_UNKNOWN,
             "reason": reason,
             "uptime_s": time.monotonic() - self._started_at,
         }
@@ -190,16 +201,25 @@ class ControlLoopBody:
         return result
 
     async def lose(self, reason: str) -> None:
-        self._registry.stop_control_loop(self._device_id)
-        if self._comm_loss_policy != "halt":
+        stats = await asyncio.to_thread(self._registry.stop_control_loop, self._device_id)
+        self._stop_fields = TransportStatus.stop_fields(stats if isinstance(stats, dict) else {})
+        if self._stop_fields["stop_verified"] is True:
+            return
+        if self._comm_loss_policy != "halt" and self._policy is None:
             logger.info(
                 "control: hold policy, loop stopped on %s after %s", self._device_id, reason
             )
             return
         try:
             transport = await self._registry.transport(self._device_id)
-            await transport.halt()
-            logger.warning("control: halted %s after %s", self._device_id, reason)
+            budget = self._context.degradation.safe_return_timeout_s if (
+                self._context is not None and self._context.degradation is not None) else MAX_LEASE_S
+            status = await asyncio.wait_for(transport.halt(), budget)
+            self._stop_fields = TransportStatus.stop_fields(status.to_dict()) if isinstance(status, TransportStatus) else {
+                "stop_effect": "", "stop_verified": None,
+            }
+            logger.warning("control: stop requested for %s after %s; verified=%s",
+                           self._device_id, reason, self._stop_fields["stop_verified"])
         except Exception as exc:  # noqa: BLE001 - a failed halt is logged, never raised into the watchdog
             logger.error("control: halt of %s failed: %s", self._device_id, exc, exc_info=True)
 
@@ -210,6 +230,10 @@ class ControlLoopBody:
             "frequency_hz": self._frequency_hz,
             "channels": list(self._channels),
             "comm_loss_policy": self._comm_loss_policy,
+            **self._stop_fields,
+            "receipt": self._policy.receipt() if self._policy is not None else {
+                "status": "idle", "side_effect_state": SIDE_EFFECT_NONE,
+            },
         }
 
     async def _record_verdict(self, reason: str, result: Mapping[str, Any]) -> None:
@@ -235,8 +259,11 @@ class ControlLoopBody:
             if stats:
                 detail += f"; cycles={stats.get('cycle_count', 0)}"
             verdict = OperationVerdict(
-                status=(VerdictStatus.SUCCESS if normal else VerdictStatus.INCONCLUSIVE).value,
-                confidence=0.8 if normal else 0.3,
+                status=(VerdictStatus.SUCCESS if normal and self._policy is not None
+                        and self._policy.receipt()["status"] == "settled"
+                        else VerdictStatus.INCONCLUSIVE).value,
+                confidence=0.8 if normal and self._policy is not None
+                        and self._policy.receipt()["status"] == "settled" else 0.3,
                 detail=detail,
             )
             bundle = EvidenceBundle(
@@ -635,7 +662,27 @@ class NodeSessions:
             channels=_parse_channels(params.get("channels")),
             comm_loss_policy=comm_loss,
         )
-        # Re-check after the awaited precheck: another open may have won the device.
+        # Legacy empty opens are explicitly idle, never reported as applied motion.
+        if params.get("targets") is not None or params.get("waypoints") is not None:
+            from leapflow.hardware.target_policy import prepare_position_policy
+            try:
+                body._policy = prepare_position_policy(context, params)
+                body._context = context
+                body._epoch = params.get("action_epoch", 0)
+                proof = params.get("permit")
+                if isinstance(proof, Mapping):
+                    body._authority_scope = tuple(str(proof.get(k) or "") for k in
+                                                  ("key_id", "session_id", "workspace"))
+            except (ValueError, KeyError, TypeError) as exc:
+                return _error("invalid_control_target", str(exc))
+        # Acquire on the owning event loop even when no interlock needed a read.
+        # The control thread may only use a registry-owned, already-open transport.
+        from leapflow.hardware.transport import TransportError
+        try:
+            await self._registry.transport(device_id)
+        except (TransportError, RuntimeError, ValueError) as exc:
+            return _error("control_transport_unavailable", str(exc))
+        # Re-check after acquisition: another open may have won the device.
         if self.busy_device((device_id,)):
             return _error(FAILURE_DEVICE_BUSY, self.busy_message(device_id))
         if self._registry.context(device_id) is not context:
@@ -657,9 +704,9 @@ class NodeSessions:
             try:
                 body.start(reservation_token=token)
             except (RuntimeError, ValueError) as exc:
-                return _error("control_start_failed", str(exc))
+                return {**_error("control_start_failed", str(exc)), "side_effect_state": SIDE_EFFECT_UNKNOWN}
             session = self.adopt(body, lease_s=params.get("lease_s"), connection_id=connection_id)
-            return {"ok": True, **session.lease()}
+            return {"ok": True, **session.lease(), **body.describe()["receipt"]}
         finally:
             with self._mutex:
                 if token in self._reservations:
@@ -669,16 +716,81 @@ class NodeSessions:
         session, refusal = self._owned(params, connection_id, "renew")
         if refusal is not None:
             return refusal
+        body = session.body
+        if isinstance(body, ControlLoopBody):
+            from leapflow.hardware.node_gate import control_safety_refusal
+            if body._policy is not None and body._policy.receipt().get("failure"):
+                return _error("session_halted", "failed control cannot be kept alive by renewal")
+            if body._context is not None and self._registry.context(body._device_id) is not body._context:
+                return _error("declaration_changed", "control declaration changed; close and re-admit")
+            if reason := control_safety_refusal(self._registry, body._device_id):
+                return _error("safety_denied", reason)
         session.last_renewed_at = time.monotonic()
         return {"ok": True, **session.lease()}
 
-    async def update(self, params: Mapping[str, Any], *, connection_id: str) -> dict[str, Any]:
-        """Targets/waypoints update; it also renews the lease."""
+    async def update(
+        self, params: Mapping[str, Any], *, connection_id: str,
+        authorize: Callable[[], WriteOutcome | None] | None = None,
+    ) -> dict[str, Any]:
+        """Validate before consuming authority; publish atomically, then renew."""
+        received_at = time.monotonic()
         session, refusal = self._owned(params, connection_id, "update")
         if refusal is not None:
             return refusal
+        body = session.body
+        if not isinstance(body, ControlLoopBody) or body._policy is None:
+            return _error("control_update_unsupported", "open a declared nonempty target policy first")
+        if body._policy.receipt().get("failure"):
+            return _error("session_halted", "control has an uncertain effect; verify hold and re-admit")
+        if body._authority_scope:
+            proof = params.get("permit")
+            if (not isinstance(proof, Mapping) or tuple(str(proof.get(k) or "") for k in
+                    ("key_id", "session_id", "workspace")) != body._authority_scope):
+                return _error("not_session_owner", "update permit must retain the admitted logical owner")
+        context = self._registry.context(body._device_id)
+        if context is not body._context:
+            return _error("declaration_changed", "close and re-admit against the current declaration")
+        sequence = params.get("sequence")
+        epoch = params.get("action_epoch")
+        if type(sequence) is not int or sequence <= body._sequence:
+            return _error("stale_control_update", "target sequence must increase; duplicates never execute")
+        if type(epoch) is not int or epoch != body._epoch:
+            return _error("stale_action_epoch", "target update belongs to an obsolete action epoch")
+        from leapflow.hardware.node_gate import control_safety_refusal
+        if reason := control_safety_refusal(self._registry, body._device_id):
+            return _error("safety_denied", reason)
+        try:
+            snapshot = body._policy.prepare(params, sequence=sequence, epoch=epoch, received_at=received_at)
+            if snapshot.admit_until - received_at > session.lease_s:
+                raise ValueError("update validity cannot exceed the admitted lease interval")
+        except (ValueError, TypeError) as exc:
+            return _error("invalid_control_target", str(exc))
+        precheck = await self._precheck(context)
+        if precheck is not None:
+            return precheck
+        current, refusal = self._owned(params, connection_id, "update")
+        if refusal is not None:
+            return refusal
+        if current is not session or self._registry.context(body._device_id) is not context:
+            return _error("declaration_changed", "control ownership or declaration changed")
+        if body._policy.receipt().get("failure"):
+            return _error("session_halted", "control failed during validation; verify hold and re-admit")
+        if sequence <= body._sequence:
+            return _error("stale_control_update", "a newer update was admitted during validation")
+        if time.monotonic() >= snapshot.admit_until:
+            return _error("stale_control_update", "target expired during admission; no authority consumed")
+        if reason := control_safety_refusal(self._registry, body._device_id):
+            return _error("safety_denied", reason)
+        if authorize is not None:
+            verdict = authorize()
+            if verdict is not None:
+                return verdict.to_dict()
+        body._policy.publish(snapshot)
+        body._sequence = sequence
         session.last_renewed_at = time.monotonic()
-        return {"ok": True, **session.lease()}
+        return {"ok": True, **session.lease(), "status": "accepted", "sequence": sequence,
+                "action_epoch": epoch, "side_effect_state": SIDE_EFFECT_NONE,
+                "proposal_id": snapshot.proposal_id, "observation_ids": list(snapshot.observation_ids)}
 
     async def close(self, params: Mapping[str, Any], *, connection_id: str) -> dict[str, Any]:
         control_id = str(params.get("control_id") or "")
@@ -695,12 +807,16 @@ class NodeSessions:
         stats = await session.body.close("close")
         return {"ok": True, "control_id": control_id, **stats}
 
-    async def status(self, params: Mapping[str, Any]) -> dict[str, Any]:
+    async def status(self, params: Mapping[str, Any], *, connection_id: str | None = None) -> dict[str, Any]:
+        """Caller status is owner-filtered; a node-local caller may request aggregate status."""
         device_id = str(params.get("device_id") or "")
+        control_id = str(params.get("control_id") or "")
         sessions = [
             session
             for session in self._sessions.values()
             if session.live and (not device_id or device_id in session.body.device_ids)
+            and (not control_id or session.control_id == control_id)
+            and (connection_id is None or session.connection_id == connection_id)
         ]
         return {"ok": True, "sessions": [session.to_status() for session in sessions]}
 
@@ -746,8 +862,8 @@ class NodeSessions:
             return None, _error(
                 "not_session_owner", f"only the connection that created the session may {verb} it"
             )
-        if not session.live:
-            return None, _error("session_halted", "session has already ended")
+        if not session.live or session.expires_in_s <= 0:
+            return None, _error("session_halted", "session has ended or its lease has expired")
         return session, None
 
     def _end(self, session: LeasedSession) -> None:
@@ -835,7 +951,8 @@ def _parse_channels(value: Any) -> tuple[str, ...]:
 
 
 def _error(code: str, message: str) -> dict[str, Any]:
-    return {"ok": False, "failure_code": code, "error": message}
+    return {"ok": False, "failure_code": code, "error": message,
+            "side_effect_state": SIDE_EFFECT_NONE}
 
 
 __all__ = [

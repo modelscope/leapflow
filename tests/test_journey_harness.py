@@ -41,6 +41,37 @@ from tests._harness.leapd import hermetic_env
 pytestmark = pytest.mark.component
 
 
+@pytest.mark.parametrize("mode", ["system", "explicit", "none"])
+def test_loopback_proxy_exclusion_preserves_remote_egress(monkeypatch, mode) -> None:
+    import urllib.request
+    from tests.conftest import _pin_loopback_out_of_proxies
+
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    for key in ("http", "https", "all", "no"):
+        for name in (key.upper() + "_PROXY", key + "_proxy"):
+            monkeypatch.delenv(name, raising=False)
+    system = {"http": "http://system.invalid:8080", "https": "http://system.invalid:8080"}
+    if mode == "explicit":
+        monkeypatch.setenv("https_proxy", "http://explicit.invalid:8081")
+    monkeypatch.setenv("NO_PROXY", "existing.invalid")
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: system if mode == "system" else {})
+    _pin_loopback_out_of_proxies()
+    for key in ("NO_PROXY", "no_proxy"):
+        assert {"127.0.0.1", "localhost", "::1"} <= set(os.environ[key].split(","))
+    assert "existing.invalid" in os.environ["NO_PROXY"]
+    if mode == "system":
+        assert os.environ["HTTP_PROXY"] == system["http"]
+        assert os.environ["HTTPS_PROXY"] == system["https"]
+    elif mode == "explicit":
+        assert os.environ["https_proxy"] == "http://explicit.invalid:8081"
+        assert "HTTPS_PROXY" not in os.environ
+    else:
+        assert "HTTP_PROXY" not in os.environ and "HTTPS_PROXY" not in os.environ
+    before = dict(os.environ)
+    _pin_loopback_out_of_proxies()
+    assert dict(os.environ) == before
+
+
 def _chat_body(prompt: str, *, stream: bool = True, model: str = "cassette-model") -> dict:
     return {
         "model": model,
@@ -862,6 +893,8 @@ async def test_system_lanes_isolate_interleaved_provider_calls(tmp_path, mode) -
     from leapflow.llm.openai_provider import OpenAIChat
     from tests._harness.cassette_proxy import answer
 
+    import httpx
+
     teacher = "You are a trajectory evaluator with perfect hindsight."
     script = Script.of("foreground one", "foreground two")
     script.system_turns[teacher] = [answer("teacher one"), answer("teacher two")]
@@ -883,11 +916,17 @@ async def test_system_lanes_isolate_interleaved_provider_calls(tmp_path, mode) -
                 messages = [{"role": "system", "content": system},
                             {"role": "user", "content": f"exchange {index}"}]
                 original = deepcopy(messages)
-                provider = OpenAIChat(api_key="cassette-key", base_url=proxy.base_url,
-                                      model=model, max_retries=1)
-                response = await provider.achat(messages, stream=index % 2 == 0)
-                assert response.content == expected and messages == original
-                originals.append(original)
+                # Local replay must not inherit an ambient HTTP proxy or retain
+                # SDK connections beyond the owning cassette server's lifetime.
+                async with httpx.AsyncClient(trust_env=False) as client:
+                    provider = OpenAIChat(api_key="cassette-key", base_url=proxy.base_url,
+                                          model=model, max_retries=1, async_http_client=client)
+                    try:
+                        response = await provider.achat(messages, stream=index % 2 == 0)
+                        assert response.content == expected and messages == original
+                        originals.append(original)
+                    finally:
+                        await provider.aclose()
             assert [request["messages"] for request in proxy.stats.requests] == originals
             assert proxy.stats.call_count == len(exchanges)
             assert proxy.stats.total_tokens == 80 * len(exchanges)

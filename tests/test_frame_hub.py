@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from leapflow.hardware.transport import TransportError
+from leapflow.hardware.vision.stream import FrameHubSource
 from leapflow.hardware.vision import (
     ALIGN_SOFTWARE,
     FAILURE_FRAME_TIMEOUT,
@@ -62,6 +63,104 @@ def stepped() -> Any:
         yield producer, hub
     finally:
         hub.stop()
+
+
+@pytest.mark.asyncio
+async def test_raw_session_consumers_share_owned_planes_and_keep_camera_open(stepped: Any) -> None:
+    producer, hub = stepped
+    calls = []
+    raw = bytearray(b"abcdef")
+
+    def plane(frameset):
+        calls.append(frameset.sequence)
+        return ImagePlane("color", "rgb8", 2, 1, 6, raw, frame_number=frameset.native, timestamp_ms=123)
+
+    sources = [FrameHubSource(hub, plane, plane_name="color", timeout_s=.2,
+        source_epoch="device-open", max_bytes=1024, clock_domain="camera-clock") for _ in range(2)]
+    producer.push(10)
+    first, shared = await asyncio.gather(*(source.read() for source in sources))
+    assert first.payload == shared.payload == b"abcdef" and len(calls) == 1
+    assert first.arrival_monotonic > 0 and first.source_pts == 123
+    assert first.source_timebase == .001 and first.identity_verified
+    raw[:] = b"uvwxyz"
+    assert first.payload == b"abcdef", "Borrowed device memory must not mutate admitted buffers"
+    await sources[0].aclose()
+    assert hub.running
+    producer.push(1)
+    restarted = await sources[1].read()
+    assert restarted.discontinuity == "source_restart" and restarted.source_identity != first.source_identity
+    assert restarted.payload == b"uvwxyz"
+    await sources[1].aclose()
+    assert hub.running
+
+
+@pytest.mark.asyncio
+async def test_missing_native_frame_identity_is_not_qualified_and_copy_is_bounded(stepped: Any) -> None:
+    producer, hub = stepped
+    def plane(frameset):
+        return ImagePlane("color", "rgb8", 2, 1, 6, b"abcdef")
+    source = FrameHubSource(hub, plane, plane_name="color", timeout_s=.2, source_epoch="open", max_bytes=10)
+    producer.push("native")
+    packet = await source.read()
+    assert not packet.identity_verified and packet.source_pts is None
+    bounded = FrameHubSource(hub, plane, plane_name="color", timeout_s=.2, source_epoch="small", max_bytes=2)
+    with pytest.raises(TransportError):
+        await bounded.read()
+    await source.aclose()
+    await bounded.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timestamp,domain,expected", [
+    (123.0, "timestamp_domain.hardware_clock", 123.0),
+    (0.0, "timestamp_domain.hardware_clock", 0.0),
+    (123.0, "timestamp_domain.system_time", 123.0),
+    (123.0, None, None),
+    (None, "timestamp_domain.hardware_clock", None),
+    (float("nan"), "timestamp_domain.hardware_clock", None),
+])
+async def test_native_camera_timing_survives_shared_capture_without_clock_inference(
+    stepped: Any, timestamp: float | None, domain: str | None, expected: float | None,
+) -> None:
+    from leapflow.hardware.drivers._realsense_frames import RealSenseFrames
+    from types import SimpleNamespace
+
+    producer, hub = stepped
+
+    class NativeFrame:
+        def get_width(self):
+            return 2
+        def get_height(self):
+            return 1
+        def get_data(self):
+            return b"abcdef"
+        def get_frame_number(self):
+            return 17
+        def get_timestamp(self):
+            if timestamp is None:
+                raise RuntimeError("Timestamp unavailable")
+            return timestamp
+        def get_frame_timestamp_domain(self):
+            if domain is None:
+                raise RuntimeError("Clock domain unavailable")
+            return domain
+
+    sdk_frames = SimpleNamespace(get_color_frame=NativeFrame)
+    native = RealSenseFrames(None)
+    source = FrameHubSource(hub, lambda fs: native.plane(fs.native, "color"),
+        plane_name="color", timeout_s=.2, source_epoch="capture", max_bytes=1024)
+    try:
+        producer.push(sdk_frames)
+        packet = await source.read()
+        assert packet.source_pts == expected
+        assert packet.source_timebase == (.001 if expected is not None else None)
+        assert packet.clock_domain == (f"capture:{domain}" if expected is not None else "")
+        assert packet.clock_uncertainty_s is None
+        assert packet.identity_verified and packet.arrival_monotonic > 0
+        assert packet.observed_at > 0 and packet.payload == b"abcdef"
+    finally:
+        await source.aclose()
+    assert hub.running
 
 
 def test_a_producer_is_structurally_a_frame_producer() -> None:

@@ -688,6 +688,9 @@ class Context:
             grants=JsonApprovalGrantStore(approval_layout.grants_path),
             audit=ApprovalAuditLog(approval_layout.audit_path),
         )
+        from leapflow.daemon.realtime import compose_model_camera_factory
+
+        self.model_services.bind_camera_factory(compose_model_camera_factory(self))
         self._bind_model_services(publish=False)
 
     def _bind_model_services(self, *, publish: bool = True) -> None:

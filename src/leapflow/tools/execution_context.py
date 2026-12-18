@@ -57,6 +57,8 @@ class ToolExecutionContext:
     user_named_paths: tuple[str, ...] = ()
     task_effect_guard: Callable[[Any], dict[str, Any] | None] | None = field(
         default=None, compare=False, hash=False, repr=False)
+    execution_check: Callable[[], None] | None = field(
+        default=None, compare=False, hash=False, repr=False)
 
     @classmethod
     def from_strings(
@@ -81,6 +83,7 @@ class ToolExecutionContext:
         task_subtask_id: str = "",
         task_effect_guard: Callable[[Any], dict[str, Any] | None] | None = None,
         user_named_paths: tuple[str, ...] = (),
+        execution_check: Callable[[], None] | None = None,
     ) -> "ToolExecutionContext":
         root = Path(workspace_root).expanduser().resolve()
         roots = tuple(Path(item).expanduser().resolve() for item in allowed_roots if item)
@@ -104,6 +107,7 @@ class ToolExecutionContext:
             task_subtask_id=task_subtask_id,
             task_effect_guard=task_effect_guard,
             user_named_paths=user_named_paths,
+            execution_check=execution_check,
         )
 
 
@@ -116,6 +120,13 @@ _current_context: contextvars.ContextVar[ToolExecutionContext | None] = contextv
 def current_tool_context() -> ToolExecutionContext | None:
     """Return the active tool context, if the caller installed one."""
     return _current_context.get()
+
+
+def check_current_execution() -> None:
+    """Revalidate the caller's proposal at dispatch and after asynchronous admission."""
+    context = current_tool_context()
+    if context is not None and context.execution_check is not None:
+        context.execution_check()
 
 
 def set_tool_context(ctx: ToolExecutionContext | None) -> contextvars.Token[ToolExecutionContext | None] | None:

@@ -40,8 +40,8 @@ class EventBus:
 
     def __init__(
         self,
-        immediate: EpisodicMemoryProvider,
-        working: WorkingMemoryProvider,
+        immediate: EpisodicMemoryProvider | None,
+        working: WorkingMemoryProvider | None,
         normalizer: Optional[EventNormalizer] = None,
         buffer_size: int = 50,
         flush_interval_s: float = 60.0,
@@ -226,6 +226,9 @@ class EventBus:
                 }
             return RecordAdmission(True, "admitted", scope, event_type, encoded)
 
+        # Record-only owners reuse admission without constructing agent memory.
+        if self._immediate is None or self._working is None:
+            raise RuntimeError("Ordinary event delivery requires both memory providers")
         self._ingest_to_memory(normalized)
         self._notify_subscribers(normalized)
         self._buffer_event(normalized)

@@ -30,6 +30,7 @@ from leapflow.hub.protocol import (
     Visibility,
 )
 from leapflow.hub.serializer import SkillSerializer
+from leapflow.domain.model_service import ModelArtifactSpec
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,30 @@ def _resolve_token() -> str:
     )
 
 
+def model_snapshot_operation(operation: str, spec: ModelArtifactSpec, destination: str, *, token: str = "") -> dict[str, Any]:
+    """Standalone SDK model API; dataset/skill serializers are never involved."""
+    from huggingface_hub import HfApi, snapshot_download
+    from leapflow.hub.model_artifact import selected_metadata
+
+    info = HfApi(token=token or None).model_info(spec.repository, revision=spec.revision, files_metadata=True)
+    if info.sha.lower() != spec.revision.lower():
+        raise ValueError("Hub resolved a different model revision")
+    metadata = selected_metadata(spec, [
+        {"name": item.rfilename, "size": item.size,
+         "sha256": getattr(item.lfs, "sha256", None) or ""}
+        for item in info.siblings or []
+    ])
+    if operation == "download":
+        result = snapshot_download(repo_id=spec.repository, repo_type="model", revision=spec.revision,
+                                   local_dir=destination, allow_patterns=list(spec.required_files),
+                                   max_workers=spec.max_workers, token=token or None, etag_timeout=10)
+        if Path(result).resolve() != Path(destination).resolve():
+            raise ValueError("SDK returned a different snapshot destination")
+    elif operation != "prepare":
+        raise ValueError("Unsupported model artifact operation")
+    return metadata
+
+
 class HuggingFaceBackend:
     """HubBackend implementation for HuggingFace Hub (huggingface.co).
 
@@ -93,6 +118,16 @@ class HuggingFaceBackend:
         self._api: Any = None
         self._serializer = SkillSerializer()
         self._ensure_sdk()
+
+    async def prepare_model(self, spec: ModelArtifactSpec, *, token: str = "") -> dict[str, Any]:
+        from leapflow.hub.model_artifact import run_model_worker
+
+        return await run_model_worker(self.hub_type, "prepare", spec, token=token or self._token)
+
+    async def download_model(self, spec: ModelArtifactSpec, destination: Path, *, token: str = "") -> dict[str, Any]:
+        from leapflow.hub.model_artifact import run_model_worker
+
+        return await run_model_worker(self.hub_type, "download", spec, destination, token=token or self._token)
 
     # ── SDK bootstrap ────────────────────────────────────────────────────
 

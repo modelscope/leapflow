@@ -117,6 +117,8 @@ LHP_V2_CAPABILITIES: tuple[str, ...] = (*LHP_V1_CAPABILITIES, "read_frame", "rel
 # v2 optional capability tokens negotiated at hello.
 CAP_PERMIT_V1 = "permit.v1"
 CAP_CONTROL_V1 = "control.v1"
+CAP_CONTROL_TARGETS_V1 = "control.targets.v1"
+"""Declared target application and sequence/epoch receipts within control.v1."""
 CAP_SKILL_PLAN_CANCEL_V1 = "skill.plan.cancel.v1"
 """Connection-scoped pure planning cancellation; never cancels actuator writes."""
 CAP_SKILL_V1 = "skill.v1"
@@ -254,6 +256,7 @@ def response_error(response: Mapping[str, Any]) -> tuple[str, str] | None:
 
 __all__ = [
     "CAP_CONTROL_V1",
+    "CAP_CONTROL_TARGETS_V1",
     "CAP_FRAME_FRESHNESS_V1",
     "CAP_FRAME_OBSERVE_V1",
     "CAP_SKILL_V1",

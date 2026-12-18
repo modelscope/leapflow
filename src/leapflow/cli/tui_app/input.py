@@ -115,6 +115,13 @@ _CONFIG_LLM_ACTIONS: tuple[tuple[str, str], ...] = (
 
 _CONFIG_SERVICE_ACTIONS: tuple[tuple[str, str], ...] = (
     ("show", "Show specialist declarations without endpoint calls"),
+    ("prepare", "Verify pinned hub files and installed runtime; never download"),
+    ("download", "Explicitly download/resume the selected model snapshot"),
+    ("serve", "Start this owner's pinned runtime from complete local artifacts"),
+    ("status", "Read model artifacts and exact serving ownership"),
+    ("stop", "Stop only this owner's model process after sessions close"),
+    ("enable", "Enable future service admission; never start serving"),
+    ("disable", "Revoke future admission; never stop external serving"),
     ("set", "Upsert one declaration: set <id> --file <path>"),
     ("unset", "Remove future admission: unset <id>"),
     ("check", "Validate locally; --case checks an approved fixture without execution"),

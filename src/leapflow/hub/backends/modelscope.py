@@ -23,6 +23,7 @@ from leapflow.hub.protocol import (
     Visibility,
 )
 from leapflow.hub.serializer import SkillSerializer
+from leapflow.domain.model_service import ModelArtifactSpec
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,28 @@ _SDK_INSTALL_HINT = (
     "or:\n"
     "  uv pip install modelscope-hub"
 )
+
+
+def model_snapshot_operation(operation: str, spec: ModelArtifactSpec, destination: str, *, token: str = "") -> dict[str, Any]:
+    """Use the standalone SDK's compatibility API, in strict completion mode."""
+    from modelscope_hub import HubApi
+    from modelscope_hub.compat import snapshot_download
+    from leapflow.hub.model_artifact import selected_metadata
+
+    entries = HubApi(token=token or None).list_repo_files(spec.repository, repo_type="model", revision=spec.revision)
+    metadata = selected_metadata(spec, [
+        {"name": item.path, "size": item.size, "sha256": item.sha256 or ""}
+        for item in entries if not item.is_dir
+    ])
+    if operation == "download":
+        result = snapshot_download(model_id=spec.repository, revision=spec.revision,
+                                   local_dir=destination, allow_file_pattern=list(spec.required_files),
+                                   max_workers=spec.max_workers, token=token or None, continue_on_error=False)
+        if Path(result).resolve() != Path(destination).resolve():
+            raise ValueError("SDK returned a different snapshot destination")
+    elif operation != "prepare":
+        raise ValueError("Unsupported model artifact operation")
+    return metadata
 
 
 class ModelScopeBackend:
@@ -51,6 +74,16 @@ class ModelScopeBackend:
         self._api: Any = None
         self._serializer = SkillSerializer()
         self._ensure_sdk()
+
+    async def prepare_model(self, spec: ModelArtifactSpec, *, token: str = "") -> dict[str, Any]:
+        from leapflow.hub.model_artifact import run_model_worker
+
+        return await run_model_worker(self.hub_type, "prepare", spec, token=token)
+
+    async def download_model(self, spec: ModelArtifactSpec, destination: Path, *, token: str = "") -> dict[str, Any]:
+        from leapflow.hub.model_artifact import run_model_worker
+
+        return await run_model_worker(self.hub_type, "download", spec, destination, token=token)
 
     def _ensure_sdk(self) -> None:
         """Verify SDK availability and create API instance."""

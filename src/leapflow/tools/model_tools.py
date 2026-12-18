@@ -87,7 +87,8 @@ async def authorize_endpoint(spec: ServiceSpec, gate: Any, *, sensitive: bool,
     if check_admission is not None:
         check_admission()
     try:
-        target = await (budget or ActiveCallBudget(spec.limits.deadline_s)).run(classify_url(spec.base_url))
+        endpoint = spec.media_endpoint.url if spec.media_endpoint and spec.media_endpoint.mode == "connect" else spec.base_url
+        target = await (budget or ActiveCallBudget(spec.limits.deadline_s)).run(classify_url(endpoint))
     except asyncio.TimeoutError as exc:
         raise ServiceError("Endpoint resolution timed out; check the configured host",
                            code="model_timeout", recoverable=True) from exc
@@ -107,12 +108,12 @@ async def authorize_endpoint(spec: ServiceSpec, gate: Any, *, sensitive: bool,
             raise ServiceError("Learning consent belongs to another session", code="permission_denied", category="security")
         binding = {**dict(learning_scope), "platform": "model_services", "origin": target.origin,
             "target_category": target.category, "processing_location": spec.processing_location,
-            "model": spec.model, "endpoint": target.origin + urlsplit(spec.base_url).path,
+            "model": spec.model, "endpoint": target.origin + urlsplit(endpoint).path,
             "evidence_scope": "text_and_evidence"}
     if check_consent is not None:
         await check_consent(binding)
     action = ActionDescriptor.network_fetch(
-        spec.base_url, origin=target.origin, method="POST",
+        endpoint, origin=target.origin, method="POST",
         metadata={**target.to_metadata(), "platform": "model_services", "service_id": spec.service_id,
                   "declaration_digest": hashlib.sha256(canonical(asdict(spec)).encode()).hexdigest(),
                   "allow_remote": spec.allow_remote, "approval_binding": binding, "resolved_categories": categories,
@@ -127,7 +128,7 @@ async def authorize_endpoint(spec: ServiceSpec, gate: Any, *, sensitive: bool,
         await check_consent(binding)
     if check_admission is not None:
         check_admission()
-    current = await (budget or ActiveCallBudget(spec.limits.deadline_s)).run(classify_url(spec.base_url))
+    current = await (budget or ActiveCallBudget(spec.limits.deadline_s)).run(classify_url(endpoint))
     if current.origin != target.origin or current.category != target.category:
         raise ServiceError("Model destination changed class during consent; retry to authorize the new destination",
                            code="permission_denied", category="security")

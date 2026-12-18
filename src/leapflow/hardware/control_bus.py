@@ -35,8 +35,11 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Protocol, runtime_checkable
 
 from leapflow.hardware.context import HardwareEffect, as_numeric
+from leapflow.hardware.transport import BatchReading, Reading
 
 logger = logging.getLogger(__name__)
+
+POSITION_QUANTITIES = frozenset({"position", "angle", "joint_position", "angular_position", "linear_position"})
 
 
 # ---------------------------------------------------------------------------
@@ -76,7 +79,7 @@ class ControlState:
     """Sensor readings for one control cycle."""
 
     timestamp: float
-    """Monotonic clock instant at which the readings were captured."""
+    """Local cycle arrival time; individual acquisition times remain in readings."""
 
     joint_positions: Mapping[str, float]
     """channel_id → position value for every readable joint channel."""
@@ -93,6 +96,31 @@ class ControlState:
     cycle_dt_s: float
     """Actual elapsed time since the previous cycle's read, in seconds."""
 
+    readings: Mapping[str, Reading] = field(default_factory=dict)
+    """Original node-local evidence, including quality and acquisition clocks."""
+
+    @classmethod
+    def from_batch(cls, batch: BatchReading, *, timestamp: float,
+                   cycle_number: int, cycle_dt_s: float) -> ControlState:
+        positions: dict[str, float] = {}
+        velocities: dict[str, float] = {}
+        sensors: dict[str, Any] = {}
+        readings: dict[str, Reading] = {}
+        for reading in batch.readings:
+            if reading.device_id != batch.device_id or reading.channel_id in readings:
+                raise ValueError("Control readings must be uniquely bound to the owning device")
+            readings[reading.channel_id] = reading
+            numeric = as_numeric(reading.value)
+            if reading.quantity in POSITION_QUANTITIES:
+                if numeric is not None:
+                    positions[reading.channel_id] = numeric
+            elif reading.quantity in ("velocity", "angular_velocity", "joint_velocity"):
+                if numeric is not None:
+                    velocities[reading.channel_id] = numeric
+            else:
+                sensors[reading.channel_id] = reading.value
+        return cls(timestamp, positions, velocities, sensors, cycle_number, cycle_dt_s, readings)
+
 
 @dataclass(frozen=True)
 class ControlCommand:
@@ -106,6 +134,14 @@ class ControlCommand:
 
     halt: bool = False
     """When True the policy requests an emergency stop."""
+
+
+@runtime_checkable
+class ControlDispatchObserver(Protocol):
+    """Optional receipt hook; only complete driver acknowledgments establish application."""
+
+    def on_dispatched(self, command: ControlCommand,
+                      accepted: tuple[tuple[str, Any], ...]) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -214,6 +250,7 @@ class HighFrequencyControlBus:
         self._registry = registry
         self._config = config or ControlBusConfig()
         self._safety_checker = safety_checker
+        self._stop_fields: dict[str, Any] = {"stop_effect": "", "stop_verified": None}
 
         self._thread: threading.Thread | None = None
         self._running = threading.Event()
@@ -579,27 +616,8 @@ class HighFrequencyControlBus:
                 dt = now - prev_read_mono
                 prev_read_mono = now
 
-                positions: dict[str, float] = {}
-                velocities: dict[str, float] = {}
-                sensors: dict[str, Any] = {}
-                for reading in batch.readings:
-                    ch = reading.channel_id
-                    val = reading.value
-                    qty = reading.quantity
-                    if qty in ("position", "angle", "joint_position"):
-                        positions[ch] = float(val) if val is not None else 0.0
-                    elif qty in ("velocity", "angular_velocity", "joint_velocity"):
-                        velocities[ch] = float(val) if val is not None else 0.0
-                    else:
-                        sensors[ch] = val
-
-                state = ControlState(
-                    timestamp=now,
-                    joint_positions=positions,
-                    joint_velocities=velocities,
-                    sensor_readings=sensors,
-                    cycle_number=stats.cycles,
-                    cycle_dt_s=dt,
+                state = ControlState.from_batch(
+                    batch, timestamp=now, cycle_number=stats.cycles, cycle_dt_s=dt,
                 )
                 # GIL-atomic publish.
                 self._latest_state = state
@@ -661,6 +679,8 @@ class HighFrequencyControlBus:
                 if command.joint_commands:
                     try:
                         accepted = self._sync_write_batch(loop, transport, command)
+                        if isinstance(policy, ControlDispatchObserver):
+                            policy.on_dispatched(command, accepted)
                         accepted_at = time.monotonic()
                         for channel_id, value in accepted:
                             numeric = as_numeric(value)
@@ -670,6 +690,8 @@ class HighFrequencyControlBus:
                                 if callable(record_command):
                                     record_command(device_id, channel_id, numeric)
                     except Exception as exc:  # noqa: BLE001
+                        if isinstance(policy, ControlDispatchObserver):
+                            policy.on_dispatched(command, ())
                         logger.warning(
                             "Control bus write failed on %s cycle %d: %s",
                             device_id,
@@ -821,7 +843,7 @@ class HighFrequencyControlBus:
         ``loop.run_until_complete``.  Falling back to sequential reads when
         the transport does not support ``BatchTransport``.
         """
-        from leapflow.hardware.transport import BatchReading, BatchTransport, Reading
+        from leapflow.hardware.transport import BatchReading, BatchTransport
 
         if isinstance(transport, BatchTransport):
             return loop.run_until_complete(transport.read_batch(self._read_channel_ids))
@@ -874,18 +896,27 @@ class HighFrequencyControlBus:
 
         return loop.run_until_complete(_seq_write())
 
-    @staticmethod
-    def _sync_halt(loop: asyncio.AbstractEventLoop, transport: Any) -> bool:
+    @property
+    def stop_fields(self) -> dict[str, Any]:
+        """Last physical-stop evidence, never inferred from thread termination."""
+        return dict(self._stop_fields)
+
+    def _sync_halt(self, loop: asyncio.AbstractEventLoop, transport: Any) -> bool:
         """Synchronous halt wrapper; failed settlement keeps owner writes closed."""
         from leapflow.hardware.transport import TransportStatus
 
         try:
             result = loop.run_until_complete(transport.halt())
         except Exception as exc:  # noqa: BLE001
+            self._stop_fields = {"stop_effect": "", "stop_verified": False}
             logger.warning("Control bus halt failed: %s", exc, exc_info=True)
             return False
-        if not isinstance(result, TransportStatus) or not result.connected or not result.halt_supported:
-            logger.error("Control bus halt lacks connected, supported transport settlement")
+        self._stop_fields = TransportStatus.stop_fields(result.to_dict()) if isinstance(result, TransportStatus) else {
+            "stop_effect": "", "stop_verified": None,
+        }
+        if (not isinstance(result, TransportStatus) or not result.connected or not result.halt_supported
+                or result.stop_verified is not True or result.stop_effect not in {"hold", "output_off", "device_latched"}):
+            logger.error("Control bus halt lacks observed physical settlement")
             return False
         return True
 

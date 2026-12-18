@@ -605,9 +605,13 @@ class RemoteControlTransport(Protocol):
         ...
 
     async def update_control(
-        self, control_id: str, *, targets: Any = None, waypoints: Any = None
+        self, control_id: str, *, targets: Any = None, waypoints: Any = None,
+        sequence: int | None = None, action_epoch: int | None = None,
+        units: Mapping[str, str] | None = None,
+        proposal_id: str = "", observation_ids: tuple[str, ...] = (),
+        valid_for_s: float | None = None,
     ) -> dict[str, Any]:
-        """Update targets/waypoints on a running session (requires new permit)."""
+        """Update exact targets under control.targets.v1 with a fresh payload permit."""
         ...
 
     async def close_control(self, control_id: str) -> dict[str, Any]:
@@ -615,7 +619,23 @@ class RemoteControlTransport(Protocol):
         ...
 
 
+@runtime_checkable
+class RemoteControlRenewalTransport(Protocol):
+    """Suspend liveness during amendment admission; only acceptance resumes it."""
+
+    async def suspend_control_renewal(self, control_id: str) -> None: ...
+
+
+@runtime_checkable
+class RemoteControlStatusTransport(Protocol):
+    """Optional owner-filtered status, separate from legacy control.v1 factories."""
+
+    async def status_control(self, control_id: str) -> dict[str, Any]: ...
+
+
 __all__ = [
+    "RemoteControlStatusTransport",
+    "RemoteControlRenewalTransport",
     "BatchReading",
     "BatchTransport",
     "BatchWriteOutcome",

@@ -11,9 +11,11 @@ Covers:
 """
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+from leapflow.config import Settings
 from leapflow.engine.engine import AgentEngine
 from leapflow.engine.recovery.recovery_coordinator import RecoveryCoordinator
 from leapflow.engine.recovery.recovery_decision import (
@@ -87,20 +89,18 @@ def _stub_engine(
     llm_model: str = "test-model",
     registry: ModelCapabilityRegistry | None = None,
 ) -> AgentEngine:
-    """Build a partial AgentEngine with just enough attributes for budget tests."""
-    engine = object.__new__(AgentEngine)
-    engine._settings = SimpleNamespace(
-        llm_model=llm_model,
-        llm_context_length=llm_context_length,
+    """Build the real engine/delegates around a provider-boundary double."""
+    provider = (_FakeChain(chain_context_length, model=chain_model or llm_model)
+                if chain_context_length is not None else SimpleNamespace())
+    engine = AgentEngine(
+        Settings(llm_model=llm_model, llm_context_length=llm_context_length,
+                 llm_api_key="test", llm_base_url="https://example.invalid/v1",
+                 llm_max_retries=1, mock_host=True, duckdb_path=Path(":memory:"),
+                 log_level="WARNING"),
+        rpc=MagicMock(), llm=provider, wm=MagicMock(), lt=MagicMock(),
+        imm=MagicMock(), registry=MagicMock(), classifier=MagicMock(),
     )
-    engine._model_capabilities = registry if registry is not None else ModelCapabilityRegistry()
-    if chain_context_length is not None:
-        engine._llm = _FakeChain(
-            chain_context_length,
-            model=chain_model or llm_model,
-        )
-    else:
-        engine._llm = SimpleNamespace()  # no context_length attribute
+    engine.set_model_capabilities(registry if registry is not None else ModelCapabilityRegistry())
     return engine
 
 
@@ -170,14 +170,9 @@ def _engine_for_recompress(
     new_window: int = 32_000,
     estimated_tokens: int = 60_000,
 ) -> AgentEngine:
-    """Build a partial engine wired for _post_failover_recompress testing."""
-    engine = object.__new__(AgentEngine)
-    engine._settings = SimpleNamespace(
-        llm_model="test-model",
-        llm_context_length=128_000,
-    )
-    engine._model_capabilities = None  # skip registry
-    engine._llm = _FakeChain(new_window)
+    """Drive real budget selection with compression/telemetry boundary doubles."""
+    engine = _stub_engine(chain_context_length=new_window)
+    engine.set_model_capabilities(None)
 
     # Stub the compressor
     compressor = MagicMock()

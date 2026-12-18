@@ -435,7 +435,8 @@ async def test_runtime_board_reopens_its_unloaded_idle_session(tmp_path: Any) ->
     assert registry.get("other-client").workspace_root == (tmp_path / "other").resolve()
 
 
-async def _runtime_fixture_client(*, legacy: bool = False, cached_size: tuple[int, int] = (320, 180)) -> Any:
+async def _runtime_fixture_client(*, legacy: bool = False, cached_size: tuple[int, int] = (320, 180),
+                                  realtime: bool = False) -> Any:
     """Hermetic production-server fixture for browser and scoped media contract checks."""
     import base64
     import io
@@ -572,6 +573,28 @@ async def _runtime_fixture_client(*, legacy: bool = False, cached_size: tuple[in
         owned = await registry.acquire(session, workspace_root="/tmp/runtime-" + session)
         owned.engine._current_turn_id = "r" + session[-1]
         owned.engine._runtime_view_key = ("fixture-" + session, time.monotonic() + 3600)
+        if realtime:
+            # Synthetic media-status boundary only; no capture or model is opened.
+            # The real registry/service/projection/server still route and redact it.
+            scope = {"profile_id": "fixture", "workspace_id": "runtime-" + session, "session_id": session}
+            cameras = {"scope": scope, "state": "capturing", "selected_images": 2, "prepared_requests": 1,
+                "sampling_fps_limit": 2, "evidence_boundary": "prepared_not_provider_consumed",
+                "alignment": "node_arrival_selection; host_capture_alignment_unknown",
+                "latest_prepared": [{"source": session + "_" + name, "channel": "rgb", "stream_id": name,
+                    "source_identity": session + ":" + name + ":1", "sequence": 1} for name in ("global", "wrist")],
+                "capture": [{"source": session + "_" + name, "channel": "rgb", "stream_id": name,
+                    "ingestion_fps": 30, "provider_fps": None, "capture_fps": None, "arrival_age_s": .02,
+                    "clock_uncertainty_s": None} for name in ("global", "wrist")]}
+            status = {"session_id": session, "state": "listening", "muted": session == "s2", "hold_verified": None,
+                "latency": {"input_boundary": "host_commit", "clock": "host_monotonic", "first_text_ms": 123,
+                    "first_audio_ms": 234 if session == "s1" else None, "consent_wait_ms": 20,
+                    "consent_wait_excluded": True, "hold_request_ms": 1, "hold_response_ms": 15},
+                "input_mode": "audio_commit", "sources": [{"source": "Mac microphone", "channel": "audio",
+                    "ingestion_fps": 100, "arrival_age_s": .01}], "media": {"consumers": [{"queued_duration_s": .02}]},
+                "semantic_model": {"scope": scope, "model": "Synthetic Omni " + session, "role": "fast_semantic",
+                    "media_transport": {"scope": scope, "state": "connected", "protocol": "leapflow-session-media.v1",
+                        "node": {"scope": scope, "node_cameras": cameras}}}}
+            owned.realtime = SimpleNamespace(status=lambda value=status: value)
         image = ToolAttachment("snapshot-" + session, "hw_skill_run", "image/jpeg",
             base64.b64encode(hardware.images[(session + "_camera", "rgb")]).decode(), observation={
                 "source": session + "_camera.rgb", "device_id": session + "_camera", "channel_id": "rgb",
@@ -1220,7 +1243,7 @@ async def test_runtime_separate_process_measurement_smoke() -> None:
     assert len(report["rows"]) == 4 and all(row["acquisitions"] == 20 for row in report["rows"])
 
 
-async def _measure_runtime_browser(*, seconds: float = 30) -> dict[str, Any]:
+async def _measure_runtime_browser(*, seconds: float = 30, realtime: bool = False) -> dict[str, Any]:
     """Opt-in actual Chromium verification, isolated from the user's browser/profile.
 
     Uses the installed browser's DevTools interface only in this test harness.
@@ -1242,7 +1265,7 @@ async def _measure_runtime_browser(*, seconds: float = 30) -> dict[str, Any]:
     chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
     if not chrome.exists():
         raise RuntimeError("Installed Chromium is required for opt-in browser verification")
-    fixture = await _runtime_fixture_client()
+    fixture = await _runtime_fixture_client(realtime=realtime)
     board = DashboardServer(client=fixture, token="fixture")
     http = TestClient(TestServer(board.build_app()))
     await http.start_server()
@@ -1335,7 +1358,8 @@ async def _measure_runtime_browser(*, seconds: float = 30) -> dict[str, Any]:
                     visibility:document.visibilityState,
                     network:{live:__runtimeProbe.live.size,snapshots:__runtimeProbe.snapshots,frames:__runtimeProbe.frames,
                         textBytes:__runtimeProbe.textBytes,mediaBytes:__runtimeProbe.mediaBytes,failures:__runtimeProbe.failures},
-                    consumed:[...document.querySelectorAll('.runtime-consumed img')].map(i=>({src:i.src,width:i.naturalWidth,hidden:i.hidden})),
+                    consumed:[...document.querySelectorAll('.runtime-consumed-frame img')].map(i=>({src:i.src,width:i.naturalWidth,hidden:i.hidden})),
+                    previews:document.querySelectorAll('.runtime-media:not(.runtime-consumed-frame)').length,
                     panels:[...document.querySelectorAll('.runtime-panel')].map(p=>({x:p.getBoundingClientRect().x,width:p.getBoundingClientRect().width})),
                     nodes:document.querySelectorAll('*').length,heap:performance.memory?.usedJSHeapSize})"""
                 for session_id in ("s1", "s2"):
@@ -1392,6 +1416,23 @@ async def _measure_runtime_browser(*, seconds: float = 30) -> dict[str, Any]:
                         await asyncio.sleep(.1)
                 assert fixture.broker._registry.acquisitions == 0
                 assert fixture.runtime_service._session_coordinator._session_registry.get("s1").engine._current_turn_id == "r1"
+                if realtime:
+                    for index, session in enumerate(sessions, 1):
+                        await cdp("Page.bringToFront", session=session)
+                        async with asyncio.timeout(10):
+                            while not await evaluate(session, "document.querySelector('.runtime-voice-model')?.textContent.includes('Synthetic Omni s" + str(index) + "')"):
+                                await asyncio.sleep(.1)
+                        text = await evaluate(session, "document.querySelector('.runtime-realtime').textContent")
+                        assert "Synthetic Omni s" + str(index) in text and "Synthetic Omni s" + str(3 - index) not in text, text
+                        assert "not_qualified" in text and "unsupported" in text, text
+                        assert "first text 123" in text and "(excluded)" in text, text
+                        assert "mechanical stop latency remain unknown" in text, text
+                        assert all("s" + str(index) + "_" + camera in text for camera in ("global", "wrist")), text
+                        image = await cdp("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True}, session)
+                        path = Path(tempfile.gettempdir()) / f"runtime-omni-s{index}.png"
+                        path.write_bytes(base64.b64decode(image["data"]))
+                        screenshots.append(str(path))
+                    await cdp("Page.bringToFront", session=sessions[0])
                 print(json.dumps({"browser_controls": "30s/5min windows; all summary windows; source filtering/restoration; economy; pause/resume without task acquisition"}), flush=True)
                 for width in (1440, 390):
                     await cdp("Emulation.setDeviceMetricsOverride", {"width": width, "height": 1000 if width == 1440 else 844,
@@ -1404,7 +1445,7 @@ async def _measure_runtime_browser(*, seconds: float = 30) -> dict[str, Any]:
                     assert "consumed-s1" in layout["consumed"][0]["src"] and "session_id=s1" in layout["consumed"][0]["src"]
                     image = await cdp("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True}, sessions[0])
                     # An explicit spec deliverable: generated screenshots, no source/config writes.
-                    path = Path(tempfile.gettempdir()) / f"runtime-verified-{width}.png"
+                    path = Path(tempfile.gettempdir()) / f"runtime-{'omni' if realtime else 'verified'}-{width}.png"
                     path.write_bytes(base64.b64decode(image["data"]))
                     screenshots.append(str(path))
                     print(json.dumps({"browser_layout": layout, "screenshot": str(path)}), flush=True)
@@ -1443,7 +1484,7 @@ async def _measure_runtime_browser(*, seconds: float = 30) -> dict[str, Any]:
                         assert "Session " + own in data["identity"] and other not in json.dumps(data), data
                         assert not data["network"]["failures"], data
                         if on and data["visibility"] == "visible":
-                            assert data["network"]["live"] == 3 and data["network"]["frames"] > 0, data
+                            assert data["previews"] > 0 and data["network"]["live"] == 1 + data["previews"] and data["network"]["frames"] > 0, data
                         else:
                             assert data["network"]["live"] == 0, data
                     row = {"monitor": on, "duration_s": time.monotonic() - started,
@@ -1455,7 +1496,8 @@ async def _measure_runtime_browser(*, seconds: float = 30) -> dict[str, Any]:
                 report = {"rows": rows, "screenshots": screenshots,
                     "incremental_rss_mib": max(r["rss_mib"] for r in on) - min(r["rss_mib"] for r in off),
                     "incremental_cpu_core_percent": sum(r["cpu_core_percent"] for r in on) / 2 - sum(r["cpu_core_percent"] for r in off) / 2,
-                    "scope": "actual owned headless Chromium; two scoped tabs, one visible; economy; paused baseline; entire browser tree"}
+                    "scope": "actual owned headless Chromium; two scoped tabs, one visible; economy; paused baseline; entire browser tree",
+                    "realtime": realtime}
                 assert report["incremental_rss_mib"] <= 128, report
                 assert report["incremental_cpu_core_percent"] <= 10, report
                 print(json.dumps({"browser_complete": report}), flush=True)

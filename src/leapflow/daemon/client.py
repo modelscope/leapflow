@@ -336,6 +336,47 @@ class DaemonClient:
         result = await self.request("engine.cancel", {"request_id": request_id} if request_id else None)
         return bool(result)
 
+    async def realtime_attach(self, *, session_id: str, workspace_root: str, source: str,
+                              channel: str, format: dict[str, Any],
+                              sources: list[dict[str, Any]] | None = None) -> AsyncIterator[StreamEvent]:
+        """Attach daemon-local capture; present yielded approvals with approval_resolve.
+
+        No raw media or remote microphone is sent on this socket. Closing this
+        generator ends the attachment; reopening never automatically replays motion.
+        """
+        request = RpcRequest(method="realtime.attach", params={"session_id": session_id,
+            "workspace_root": workspace_root, "source": source, "channel": channel,
+            "format": format, "sources": sources if sources is not None else []})
+        reader, writer = await self._open()
+        try:
+            await _send(writer, request.to_json())
+            while True:
+                payload = await self._read_payload(reader)
+                _raise_if_shutdown(payload)
+                params = dict(payload.get("params") or {})
+                if payload.get("method") == "stream.chunk" and params.get("id") == request.id:
+                    if (params.get("metadata") or {}).get("heartbeat") or params.get("done"):
+                        continue
+                    event = _event_from_params(params)
+                    if (event.metadata or {}).get("session_id") not in (None, "", session_id):
+                        raise DaemonRpcError({"code": ErrorCode.INTERNAL_ERROR,
+                            "message": "Realtime response belongs to another session"},
+                            method=request.method, request_id=request.id)
+                    yield event
+                elif payload.get("id") == request.id:
+                    if "error" in payload:
+                        raise DaemonRpcError(payload["error"], method=request.method, request_id=request.id)
+                    return
+        finally:
+            await _close_writer(writer)
+
+    async def realtime_control(self, session_id: str = "", workspace_root: str = "",
+                               action: str = "status") -> dict[str, Any]:
+        """Control a named attachment; no media bytes or acquisition travel on RPC."""
+        result = await self.request("realtime.control", {
+            "session_id": session_id, "workspace_root": workspace_root, "action": action})
+        return dict(result or {})
+
     async def session_resume(self, session_id: str) -> dict[str, Any]:
         """Ask the daemon to load an existing conversation session."""
         result = await self.request("session.resume", {"session_id": session_id})

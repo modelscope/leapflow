@@ -102,6 +102,13 @@ async def owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     async def write_batch(commands):
         outcomes = tuple([await transport.write(cid, value) for cid, value in commands])
         return BatchWriteOutcome(all(o.ok for o in outcomes), outcomes, "committed")
+    # This fixture owns in-memory values, not a physical device. Explicitly
+    # provide its simulated stop evidence; an unnamed halt cannot release a
+    # production control claim merely because the thread ended.
+    original_halt = type(transport).halt
+    async def simulated_halt(self):
+        return replace(await original_halt(self), stop_verified=True)
+    monkeypatch.setattr(type(transport), "halt", simulated_halt)
     monkeypatch.setattr(transport, "read_batch", read_batch, raising=False)
     monkeypatch.setattr(transport, "write_batch", write_batch, raising=False)
     try:

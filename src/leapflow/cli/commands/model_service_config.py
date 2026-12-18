@@ -18,6 +18,9 @@ class _Parser(argparse.ArgumentParser):
 
 def add_service_arguments(parser: argparse.ArgumentParser) -> None:
     actions = parser.add_subparsers(dest="service_action")
+    for operation in ("prepare", "download", "serve", "status", "stop"):
+        lifecycle = actions.add_parser(operation, help=f"Explicit model {operation}; never capture or motion")
+        lifecycle.add_argument("service_id")
     show = actions.add_parser("show", help="Show profile model declarations (no endpoint calls)")
     show.add_argument("service_id", nargs="?", default="")
     set_parser = actions.add_parser("set", help="Validate and atomically upsert one service")
@@ -61,6 +64,8 @@ def read_declaration(path: str) -> Any:
 def execute_service_config(service: ConfigService, args: argparse.Namespace) -> dict[str, Any] | ConfigMutationResult:
     action = args.service_action or "show"
     name = getattr(args, "service_id", "")
+    if action in {"prepare", "download", "serve", "status", "stop"}:
+        raise ValueError("Model lifecycle operations require the asynchronous profile-owner command path")
     if action == "permissions":
         return service.model_service_permissions(name)
     if action == "revoke":
@@ -81,6 +86,44 @@ def execute_service_config(service: ConfigService, args: argparse.Namespace) -> 
             raise ValueError(f"Unknown model service: {name}")
         catalog = {name: catalog[name]}
     return {"ok": True, "mode": "local_only", "declarations": catalog, "endpoint_probed": False}
+
+
+async def execute_lifecycle(settings: Any, args: argparse.Namespace, *, client: Any = None) -> dict[str, Any]:
+    """Operator-selected lifecycle action; persistent serving needs a persistent owner."""
+    from leapflow.llm.services.runtime import ModelServiceRuntime
+    from leapflow.llm.services.protocol import ServiceError
+    from leapflow.tools.model_tools import failure_payload
+
+    owned = client is None
+    if owned:
+        from leapflow.daemon.lifecycle import DaemonInfo
+        from leapflow.daemon.client import DaemonClient, DaemonUnavailableError
+        from shlex import quote
+
+        info = DaemonInfo.discover(settings.runtime_dir)
+        if info.is_healthy and info.sock_path is not None:
+            try:
+                payload = await DaemonClient(info.sock_path).command_execute(
+                    "config", f"llm services {args.service_action} {quote(args.service_id)}",
+                    workspace_root=str(settings.workspace_root))
+                return payload.get("result", payload)
+            except DaemonUnavailableError:
+                return failure_payload(ServiceError("Model lifecycle receipt was lost; inspect daemon status before retrying",
+                                                    code="model_lifecycle_unknown", side_effect_state="unknown"))
+        if args.service_action in {"serve", "stop"}:
+            return failure_payload(ServiceError("Use a running TUI/daemon owner for serve/stop; start leapd explicitly",
+                                                code="model_owner_unavailable"))
+        client = ModelServiceRuntime.from_settings(settings)
+    try:
+        return await client.model_operation(args.service_action, args.service_id)
+    except ServiceError as exc:
+        return failure_payload(exc)
+    except (OSError, TimeoutError):
+        return failure_payload(ServiceError("Model lifecycle operation failed; inspect runtime/storage and retry explicitly",
+                                            code="model_runtime_failed", recoverable=True))
+    finally:
+        if owned:
+            await client.aclose()
 
 
 async def execute_fixture(settings: Any, args: argparse.Namespace, *, client: Any = None,

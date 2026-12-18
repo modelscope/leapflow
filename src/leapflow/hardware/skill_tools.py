@@ -39,12 +39,15 @@ Bounded run bookkeeping retains only frozen lineage identity for later status
 observations, never an owning engine, sink, captured context, or extra sampler.
 Runtime feedback forwards existing status replies through the caller's turn-bound
 context; it does not retain that context or add a node-side polling owner.
+Exact caller identity and unconfirmed startup records share the existing run table;
+scoped takeover never sends a node-wide stop or forgets an uncertain effect.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 import uuid
 from dataclasses import dataclass
@@ -113,7 +116,7 @@ from leapflow.hardware.view_priors import ViewPriorPort
 from leapflow.hardware.write_governor import WriteGovernanceRequest, WriteGovernor
 from leapflow.security.actions import ActionDescriptor
 from leapflow.llm.services.telemetry import GovernedPlanRecord, record_governed_outcome, record_governed_plan
-from leapflow.tools.execution_context import current_tool_context, note_cancellation
+from leapflow.tools.execution_context import check_current_execution, current_tool_context, note_cancellation
 
 logger = logging.getLogger(__name__)
 
@@ -183,6 +186,10 @@ class _HostRun:
     lease_s: float
     renewer: asyncio.Task[None] | None = None
     lease_error: str = ""
+    owner: tuple[str, str] = ("", "")
+    pending_plan: str = ""
+    interrupted: bool = False
+    terminal: bool = False
 
 
 class SkillService:
@@ -546,9 +553,29 @@ class SkillService:
             }
         return await self._finish(target, started, _skill_ref(gated), base, request.timeout_s)
 
+    async def node_run_inventory(self, *, node_id: str) -> dict[str, Any]:
+        """Administrative read-only inventory of one explicitly configured node.
+
+        This is not a registered tool or a caller-scope override. Operations
+        reporting supplies its selected fleet node; the existing authenticated
+        client and skill capability checks still apply. It neither acquires run
+        ownership nor changes leases, lineage, or caller runtime feedback.
+        """
+        nodes = [node for node in self._nodes() if node_id and node.node_id == node_id]
+        if len(nodes) != 1:
+            return refusal_result(FAILURE_UNKNOWN_NODE, "Select one registered fleet node", node=node_id)
+        try:
+            link = await self._link(nodes[0])
+            reply = await self._request(node_id, link, "skill.status", {})
+        except SkillRefusal as refusal:
+            return {"ok": False, "runs": [], "unavailable": [unavailable_entry(node_id, refusal)]}
+        return {"ok": True, "runs": [run_view(node_id, run) for run in runs_of(reply)]}
+
     async def hw_skill_status(self, **kwargs: Any) -> dict[str, Any]:
-        """Runs on the node that owns ``run_id``, or every run on every node."""
+        """Caller-owned runs in a tool context; administrative status otherwise."""
         run_id = str(kwargs.get("run_id") or "")
+        if kwargs.get("owned_only") or current_tool_context() is not None:
+            return await self._owned_status(run_id)
         runs: list[dict[str, Any]] = []
         unavailable: list[dict[str, Any]] = []
         for node_id, link in await self._links_for(run_id, unavailable):
@@ -574,6 +601,8 @@ class SkillService:
         """
         run_id = str(kwargs.get("run_id") or "")
         reason = str(kwargs.get("reason") or "") or "stopped from the host"
+        if kwargs.get("owned_only") or current_tool_context() is not None:
+            return await self._stop_owned(run_id, reason)
         for tracked in self._runs.values():
             if not run_id or tracked.run_id == run_id:
                 _cancel(tracked.renewer)
@@ -598,6 +627,58 @@ class SkillService:
                 "hw_estop on the arm if motion must end now."
             )
         return result
+
+    def _owner(self) -> tuple[str, str]:
+        context = current_tool_context()
+        return (self._session_identity(), str(context.workspace_root) if context is not None else "")
+
+    def _owned_runs(self, run_id: str, *, include_terminal: bool = False) -> list[_HostRun]:
+        owner = self._owner()
+        return [run for run in self._runs.values()
+                if run.owner == owner and (run.run_id == run_id if run_id
+                                          else include_terminal or not run.terminal)]
+
+    async def _owned_status(self, run_id: str) -> dict[str, Any]:
+        runs, unavailable = [], []
+        for tracked in self._owned_runs(run_id, include_terminal=True):
+            if not tracked.run_id:
+                unavailable.append({"node": tracked.node_id, "failure_code": FAILURE_EXECUTE_UNCONFIRMED,
+                    "plan_digest": tracked.pending_plan, "side_effect_state": SIDE_EFFECT_UNKNOWN})
+                continue
+            link = self._links.get(tracked.node_id)
+            run = await self._poll(tracked, link, 0.0, publish=bool(run_id)) if link is not None else None
+            if run is None:
+                unavailable.append({"node": tracked.node_id, "run_id": tracked.run_id,
+                    "failure_code": FAILURE_STATUS_UNAVAILABLE, "side_effect_state": SIDE_EFFECT_UNKNOWN})
+            else:
+                runs.append(self._view(tracked.node_id, run))
+        return {"ok": not unavailable, "runs": runs, "unavailable": unavailable}
+
+    async def _stop_owned(self, run_id: str, reason: str) -> dict[str, Any]:
+        """Stop only exact starts in this caller's table, independently of semantic work."""
+        tracked_runs = self._owned_runs(run_id)
+        if run_id and not tracked_runs:
+            return refusal_result("not_session_owner", "This caller owns no such skill run", run_id=run_id)
+        # Mark every pending start before yielding; a late receipt must stop, not renew.
+        for tracked in tracked_runs:
+            tracked.interrupted = True
+            _cancel(tracked.renewer)
+
+        async def stop_one(tracked: _HostRun) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            link = self._links.get(tracked.node_id)
+            failure = {"node": tracked.node_id, "run_id": tracked.run_id,
+                       "side_effect_state": SIDE_EFFECT_UNKNOWN}
+            if not tracked.run_id or link is None:
+                return [], [{**failure, "failure_code": FAILURE_EXECUTE_UNCONFIRMED}]
+            replies = await self._stop_run(tracked, link, reason)
+            exact = [self._view(tracked.node_id, run) for run in replies
+                     if run.get("run_id") == tracked.run_id]
+            return (exact, []) if exact else ([], [{**failure, "failure_code": FAILURE_STATUS_UNAVAILABLE}])
+
+        results = await asyncio.gather(*(stop_one(tracked) for tracked in tracked_runs))
+        stopped = [run for runs, _ in results for run in runs]
+        unavailable = [failure for _, failures in results for failure in failures]
+        return {"ok": not unavailable, "stopped": stopped, "unavailable": unavailable}
 
     async def hw_skill_label(self, **kwargs: Any) -> dict[str, Any]:
         """Record S2's verdict on a finished run as its episode's success label."""
@@ -718,8 +799,21 @@ class SkillService:
                 approval_id=authorization.approval_id,
                 digest=permit_digest,
             ).to_dict()
+        check_current_execution()
+        self._prune()
+        if len(self._runs) >= _MAX_TRACKED_RUNS:
+            return refusal_result(FAILURE_EXECUTE_UNCONFIRMED,
+                "Reconcile existing skill starts before admitting another run", **base)
+        pending = "pending:" + uuid.uuid4().hex
+        startup = _HostRun("", target.node_id, "", self._lease_s,
+            owner=self._owner(), pending_plan=params["plan_digest"])
+        self._runs[pending] = startup
         try:
             started = as_mapping(await target.link.client.request("skill.execute", params))
+        except asyncio.CancelledError:
+            startup.interrupted = True
+            note_cancellation("Skill startup was sent without a confirmed identity; reconcile node state.")
+            raise
         except _WIRE_ERRORS as exc:
             self._audit_record("skill_run", target.qualified, skill_ref, f"unconfirmed: {exc}")
             return refusal_result(
@@ -730,11 +824,28 @@ class SkillService:
             )
         if "outcome" in started:
             outcome = as_mapping(started["outcome"])
+            if outcome.get("side_effect_state") == SIDE_EFFECT_NONE:
+                self._runs.pop(pending, None)
             self._audit_record("skill_run", target.qualified, skill_ref, audit_outcome(outcome))
             return {**outcome_result(target.qualified, str(base["skill"]), outcome), **base}
-        tracked = self._track(
-            target, as_mapping(started.get("run")), as_mapping(started.get("lease"))
-        )
+        run, lease = as_mapping(started.get("run")), as_mapping(started.get("lease"))
+        lease_s = lease.get("lease_s")
+        valid_lease = (isinstance(lease.get("control_id"), str) and bool(lease["control_id"])
+                       and type(lease_s) in (int, float) and math.isfinite(lease_s) and lease_s > 0)
+        if not isinstance(run.get("run_id"), str) or not run["run_id"]:
+            return refusal_result(FAILURE_EXECUTE_UNCONFIRMED,
+                "The startup receipt omitted run identity; reconcile node state",
+                side_effect_state=SIDE_EFFECT_UNKNOWN, **base)
+        if not valid_lease:
+            startup.interrupted = True
+        tracked = self._track(target, run, lease, startup=startup)
+        self._runs.pop(pending, None)
+        if tracked.interrupted:
+            stopped = await self._stop_run(tracked, target.link, "startup interrupted or unconfirmed")
+            exact = [self._view(target.node_id, item) for item in stopped if item.get("run_id") == tracked.run_id]
+            return refusal_result(FAILURE_EXECUTE_UNCONFIRMED,
+                "The start was interrupted or lacked a valid lease; verify its exact stop before resuming",
+                side_effect_state=SIDE_EFFECT_UNKNOWN, **base) | {"run_id": tracked.run_id, "stopped": exact}
         self._publish_runtime(target.node_id, as_mapping(started.get("run")))
         self._audit_record("skill_run", target.qualified, skill_ref, f"started {tracked.run_id}")
         if self._audit is not None and PERMIT_PARAM in params:
@@ -779,16 +890,16 @@ class SkillService:
             )
         return result
 
-    def _track(self, target: _Target, run: Mapping[str, Any], lease: Mapping[str, Any]) -> _HostRun:
-        tracked = _HostRun(
-            run_id=str(run.get("run_id") or ""),
-            node_id=target.node_id,
-            control_id=str(lease.get("control_id") or ""),
-            lease_s=float(lease.get("lease_s") or self._lease_s),
-        )
-        tracked.renewer = asyncio.get_running_loop().create_task(
-            self._renew(tracked, target.link.client), name=f"skill-lease-{tracked.run_id[:8]}"
-        )
+    def _track(self, target: _Target, run: Mapping[str, Any], lease: Mapping[str, Any],
+               *, startup: _HostRun | None = None) -> _HostRun:
+        tracked = startup or _HostRun("", target.node_id, "", self._lease_s, owner=self._owner())
+        tracked.run_id = str(run.get("run_id") or "")
+        tracked.control_id = str(lease.get("control_id") or "")
+        if not tracked.interrupted:
+            tracked.lease_s = float(lease.get("lease_s") or self._lease_s)
+            tracked.renewer = asyncio.get_running_loop().create_task(
+                self._renew(tracked, target.link.client), name=f"skill-lease-{tracked.run_id[:8]}"
+            )
         self._prune()
         self._runs[tracked.run_id] = tracked
         return tracked
@@ -879,7 +990,7 @@ class SkillService:
         """
         return min(STATUS_WAIT_S, max(0.05, tracked.lease_s / 3.0), remaining)
 
-    async def _poll(self, tracked: _HostRun, link: _Link, wait_s: float) -> dict[str, Any] | None:
+    async def _poll(self, tracked: _HostRun, link: _Link, wait_s: float, *, publish: bool = True) -> dict[str, Any] | None:
         try:
             reply = await link.client.request(
                 "skill.status", {"run_id": tracked.run_id, "wait_s": wait_s}
@@ -891,7 +1002,8 @@ class SkillService:
         if not found:
             return None
         run = dict(found[0])
-        self._publish_runtime(tracked.node_id, run)
+        if publish:
+            self._publish_runtime(tracked.node_id, run)
         return run
 
     @staticmethod
@@ -1057,15 +1169,19 @@ class SkillService:
             view["lease_error"] = tracked.lease_error
         if run.get("outcome"):
             _cancel(tracked.renewer)
-            self._runs.pop(tracked.run_id, None)
+            outcome = as_mapping(run["outcome"])
+            stops = run.get("stops") or as_mapping(run.get("evidence")).get("stops") or as_mapping(outcome.get("evidence")).get("stops")
+            tracked.terminal = (all(as_mapping(stop).get("stop_verified") is True for stop in as_mapping(stops).values())
+                                if stops else outcome.get("side_effect_state") == SIDE_EFFECT_NONE
+                                or run.get("status") == "succeeded")
         return view
 
     def _prune(self) -> None:
-        """Bound bookkeeping: forget runs whose renewal already ended."""
+        """Bound bookkeeping by retiring confirmed terminal ownership, never uncertain starts."""
         if len(self._runs) < _MAX_TRACKED_RUNS:
             return
         for run_id, tracked in list(self._runs.items()):
-            if tracked.renewer is None or tracked.renewer.done():
+            if tracked.terminal:
                 self._runs.pop(run_id, None)
 
     def _spawn(self, coro: Any) -> asyncio.Task[Any]:

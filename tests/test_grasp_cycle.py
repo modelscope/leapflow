@@ -573,7 +573,7 @@ async def test_report_requires_all_live_and_durable_gates(fault, tmp_path, monke
     service = SimpleNamespace(
         hw_skill_list=AsyncMock(return_value={"ok": True}),
         hw_skill_run=AsyncMock(return_value=inspection),
-        hw_skill_status=AsyncMock(
+        node_run_inventory=AsyncMock(
             return_value={
                 "ok": True,
                 "runs": None if fault == "malformed_runs" else runs,

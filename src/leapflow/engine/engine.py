@@ -18,7 +18,9 @@ is awaited at that loop's existing continuation boundary and retired on exit;
 projection, acquisition and presentation remain in focused helpers. Task-work
 convergence is a thin delegation to the existing invocation-local projection.
 Runtime adds one failure-contained routed-reference hook at context insertion;
-bounded provenance and cached observation remain in hardware/observability/."""
+bounded provenance and cached observation remain in hardware/observability/.
+Conversational admission uses LearningBridge at the public entry boundary;
+provider selection and owned media remain in their composed components."""
 
 from __future__ import annotations
 
@@ -965,7 +967,7 @@ class AgentEngine:
         budget = max(1, int(getattr(self._settings, "llm_context_length", 0) or 1))
 
         # Chain-aware: FailoverChain.context_length tracks the active provider.
-        llm_backend = getattr(self, "_llm", None)
+        llm_backend = self._learning_bridge.primary_provider(getattr(self, "_llm", None))
         chain_cl = getattr(llm_backend, "context_length", None) if llm_backend is not None else None
         if chain_cl is not None:
             budget = min(budget, max(1, int(chain_cl)))
@@ -1413,7 +1415,7 @@ class AgentEngine:
 
             # 3. Everything else → unified tool loop (LLM decides tools vs direct response)
             logger.debug("route.unified user_text_len=%d", len(user_text))
-            if not self._settings.has_llm_credentials:
+            if not self._settings.has_llm_credentials and not self._learning_bridge.has_conversational_primary():
                 msg = self._error_classifier.friendly_message(ErrorCategory.AUTH_PERMANENT)
                 self._session_persistence._ensure_session(user_text)
                 self._session_persistence.finalize_turn(user_text, msg, status="failed")
@@ -1461,7 +1463,7 @@ class AgentEngine:
 
             # 3. Everything else → unified tool loop (streaming)
             logger.debug("route.unified user_text_len=%d", len(user_text))
-            if not self._settings.has_llm_credentials:
+            if not self._settings.has_llm_credentials and not self._learning_bridge.has_conversational_primary():
                 msg = self._error_classifier.friendly_message(ErrorCategory.AUTH_PERMANENT)
                 self._session_persistence._ensure_session(user_text)
                 self._session_persistence.finalize_turn(user_text, msg, status="failed")

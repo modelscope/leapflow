@@ -51,6 +51,11 @@ class ScopedLLMProviderRegistry:
         fiber.scope.effect(_cleanup)
         logger.debug("Scoped-registered LLM provider '%s'", provider_id)
 
+    def scoped_register_stream(self, factory: Any, fiber: PluginFiber) -> None:
+        """Stateful factories use the same fiber, without a chat-provider facade."""
+        self._plugin_modules[factory.provider_id] = factory.__class__.__module__
+        fiber.scope.effect(self._registry.register_stream_factory(factory))
+
     def reload(self, provider_id: str) -> PluginFiber:
         """Reload an LLM provider plugin: dispose old fiber, re-import module,
         register a fresh instance under a new fiber.
@@ -89,14 +94,19 @@ class ScopedLLMProviderRegistry:
             )
         fresh_module = importlib.reload(sys.modules[module_path])
         fresh_plugin = getattr(fresh_module, "plugin", None)
-        if fresh_plugin is None:
+        fresh_factory = next((factory for factory in getattr(fresh_module, "stream_factories", ())
+                              if factory.provider_id == provider_id), None)
+        if fresh_plugin is None and fresh_factory is None:
             raise RuntimeError(
                 f"Reloaded module '{module_path}' has no 'plugin' attribute"
             )
 
         # 3. Create new fiber and register the fresh plugin.
         new_fiber = self.create_fiber(provider_id)
-        self.scoped_register(fresh_plugin, new_fiber)
+        if fresh_plugin is not None and fresh_plugin.provider_id == provider_id:
+            self.scoped_register(fresh_plugin, new_fiber)
+        if fresh_factory is not None:
+            self.scoped_register_stream(fresh_factory, new_fiber)
         new_fiber.activate()
 
         # 4. Bump the registry version so consumers invalidate any caches.
@@ -124,6 +134,15 @@ class ScopedLLMProviderRegistry:
                 logger.debug("Scoped-unregistered LLM provider '%s'", pid)
 
             fiber.scope.effect(_cleanup)
+            fiber.activate()
+
+        for provider_id in self._registry.list_stream_factories():
+            if provider_id in self._fibers:
+                continue
+            factory = self._registry.get_stream_factory(provider_id)
+            fiber = self.create_fiber(provider_id)
+            self._plugin_modules[provider_id] = factory.__class__.__module__
+            fiber.scope.effect(lambda pid=provider_id: self._registry.unregister_stream_factory(pid))
             fiber.activate()
 
     @property

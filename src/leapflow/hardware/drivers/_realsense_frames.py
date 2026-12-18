@@ -14,6 +14,7 @@ per frameset however many consumers ask.
 
 from __future__ import annotations
 
+import math
 import threading
 from typing import Any
 
@@ -108,6 +109,7 @@ class RealSenseFrames:
             )
         width, height = int(frame.get_width()), int(frame.get_height())
         encoding = _encoding(frame, fallback)
+        timestamp, domain = source_timing(frame)
         return ImagePlane(
             name=name,
             encoding=encoding,
@@ -116,7 +118,8 @@ class RealSenseFrames:
             step=_stride(frame, width * _BYTES_PER_PIXEL[encoding]),
             data=frame.get_data(),
             frame_number=safe_frame_number(frame),
-            timestamp_ms=safe_timestamp(frame),
+            timestamp_ms=timestamp if timestamp is not None else 0.0,
+            clock_domain=domain,
         )
 
 
@@ -138,6 +141,21 @@ def source_metadata(frame: Any) -> dict[str, Any]:
             pass
     return {"frame_number": safe_frame_number(frame), "timestamp_ms": safe_timestamp(frame),
             "timestamp_domain": domain, "intrinsics": native_intrinsics}
+
+
+def source_timing(frame: Any) -> tuple[float | None, str]:
+    """Native milliseconds and SDK domain, never an inferred host clock."""
+    try:
+        timestamp = float(frame.get_timestamp())
+    except (AttributeError, RuntimeError, TypeError, ValueError, OverflowError):
+        return None, ""
+    if not math.isfinite(timestamp):
+        return None, ""
+    try:
+        domain = frame.get_frame_timestamp_domain()
+    except (AttributeError, RuntimeError):
+        return timestamp, ""
+    return timestamp, str(domain) if domain is not None else ""
 
 
 def safe_frame_number(frame: Any) -> int:

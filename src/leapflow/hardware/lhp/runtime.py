@@ -127,63 +127,70 @@ async def serve_node(
 
     from leapflow.llm.services.composition import model_transport_factories
     from leapflow.llm.services.runtime import ModelServiceRuntime
+    from leapflow.utils.build_info import capture_build_info
 
+    build_info = await asyncio.to_thread(capture_build_info)
     config = load_config()
     settings = HardwareSettings.from_settings(config)
-    model_services = ModelServiceRuntime.from_settings(config)
-    registry = HardwareRegistry(replace(settings, persist_readings=False, stream_enabled=False),
-                                transport_factories=model_transport_factories(
-                                    model_services, config, lambda: registry.evidence_store))
-    registry.scope.async_effect(model_services.aclose)
-    try:
-        cache = await asyncio.to_thread(
-            CacheManager,
-            config.profile_layout.cache,
-            profile_id=config.profile_manifest.profile_id,
-        )
-        registry.bind_persistence(cache_manager=cache)
-    except (OSError, ValueError, CacheIndexError):
-        logger.warning(
-            "Node evidence cache unavailable; cache-dependent diagnostics will refuse",
-            exc_info=True,
-        )
-    registry.load()
-    contexts = registry.contexts()
-    if not contexts:
-        sys.stderr.write(
-            "warning: no devices admitted for this profile; serving an empty node. "
-            "Declare devices (`leap hw list` shows the active profile's view) and retry.\n"
-        )
-
-    from leapflow.hardware.calibration.worker import CalibrationWorker
-
-    worker = None
-    try:
-        worker = CalibrationWorker.from_settings(config)
-        registry.bind_calibration_worker(worker)
-    except (ValueError, TypeError):
-        logger.warning("Calibration worker configuration refused; existing skills remain available", exc_info=True)
-    verifier = _load_permit_verifier(permit_issuer_keys or [], node_id=node_id)
-    if verifier is not None:
-        registry.bind_approval_keys(verifier.trusted_public_keys, node_id=verifier.node_id)
-    skill_runtime = SkillRuntime(registry, settings=SkillRuntimeSettings.from_settings(config))
-    server = LhpNodeServer(
-        registry,
-        node_id=node_id,
-        token=token,
-        write_mode=write_mode,
-        permit_verifier=verifier,
-        skill_runtime=skill_runtime,
-    )
-    stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop.set)
-        except NotImplementedError:  # pragma: no cover - platform without loop signals
-            pass
+    # This node owns the declared services, not the host's planning model.
+    model_services = ModelServiceRuntime.from_settings(config, include_primary=False)
+    registry = worker = skill_runtime = server = None
     record = None
+    control_scope = AsyncExitStack()
     try:
+        registry = HardwareRegistry(replace(settings, persist_readings=False, stream_enabled=False),
+                                    transport_factories=model_transport_factories(
+                                        model_services, config, lambda: registry.evidence_store))
+        try:
+            cache = await asyncio.to_thread(
+                CacheManager,
+                config.profile_layout.cache,
+                profile_id=config.profile_manifest.profile_id,
+            )
+            registry.bind_persistence(cache_manager=cache)
+        except (OSError, ValueError, CacheIndexError):
+            logger.warning(
+                "Node evidence cache unavailable; cache-dependent diagnostics will refuse",
+                exc_info=True,
+            )
+        registry.load()
+        contexts = registry.contexts()
+        if not contexts:
+            sys.stderr.write(
+                "warning: no devices admitted for this profile; serving an empty node. "
+                "Declare devices (`leap hw list` shows the active profile's view) and retry.\n"
+            )
+
+        from leapflow.hardware.calibration.worker import CalibrationWorker
+
+        try:
+            worker = CalibrationWorker.from_settings(config)
+            registry.bind_calibration_worker(worker)
+        except (ValueError, TypeError):
+            logger.warning("Calibration worker configuration refused; existing skills remain available", exc_info=True)
+        verifier = _load_permit_verifier(permit_issuer_keys or [], node_id=node_id)
+        if verifier is not None:
+            registry.bind_approval_keys(verifier.trusted_public_keys, node_id=verifier.node_id)
+        skill_runtime = SkillRuntime(registry, settings=SkillRuntimeSettings.from_settings(config))
+        server = LhpNodeServer(
+            registry,
+            node_id=node_id,
+            token=token,
+            write_mode=write_mode,
+            permit_verifier=verifier,
+            skill_runtime=skill_runtime,
+            build_info=build_info,
+        )
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop.set)
+            except NotImplementedError:  # pragma: no cover - platform without loop signals
+                pass
+        from leapflow.daemon.node import node_model_control
+
+        await control_scope.enter_async_context(node_model_control(config, registry, model_services, build_info, stop))
         if unix_path:
             endpoint = await server.start_unix(unix_path)
         else:
@@ -196,6 +203,8 @@ async def serve_node(
         ready = {
             "ok": True,
             "event": "lhp_node_ready",
+            "build": server.build_info,
+            "model_control": {"role": "hardware_node", "profile_rpc": True},
             "protocol": LHP_PROTOCOL_VERSION,
             "node_id": node_id,
             "endpoint": endpoint,
@@ -218,11 +227,16 @@ async def serve_node(
             async with AsyncExitStack() as cleanup:
                 # LIFO: stop admission/leases, then skills, compute, and transports.
                 # One failing closer must not skip the remaining owners' cleanup.
-                cleanup.push_async_callback(registry.close_all)
+                if registry is not None:
+                    cleanup.push_async_callback(registry.close_all)
                 if worker is not None:
                     cleanup.push_async_callback(worker.close)
-                cleanup.push_async_callback(skill_runtime.close)
-                cleanup.push_async_callback(server.stop)
+                cleanup.push_async_callback(model_services.aclose)
+                cleanup.push_async_callback(control_scope.aclose)
+                if skill_runtime is not None:
+                    cleanup.push_async_callback(skill_runtime.close)
+                if server is not None:
+                    cleanup.push_async_callback(server.stop)
             complete = True
         finally:
             await asyncio.to_thread(finish_record, record, complete=complete)

@@ -50,6 +50,7 @@ _APPROVAL_ROUTED_METHODS = frozenset({
     "hardware.frame",
     "hardware.preview.stream",
     "hardware.read",
+    "realtime.attach",
 })
 """RPCs that may raise an approval prompt, and therefore get a route installed.
 
@@ -396,17 +397,21 @@ class UnixRpcServer:
         except Exception:
             return False
 
-    async def serve_forever(self) -> None:
-        """Start listening and serve until cancelled."""
+    async def start(self) -> None:
+        """Publish listening readiness before a composing owner reports ready."""
+        if self._server is not None:
+            return
         self._runtime_dir.mkdir(parents=True, exist_ok=True)
         transport = get_transport()
         transport.cleanup(self._runtime_dir)
-        self._server = await transport.start_server(
-            self._handle_client,
-            self._runtime_dir,
-        )
+        self._server = await transport.start_server(self._handle_client, self._runtime_dir)
         write_pid_file(self._runtime_dir)
         self._lag_watcher = asyncio.create_task(self._watch_loop_lag())
+
+    async def serve_forever(self) -> None:
+        """Start listening and serve until cancelled."""
+        await self.start()
+        transport = get_transport()
         try:
             await self._server.serve_forever()
         except asyncio.CancelledError:
@@ -602,7 +607,7 @@ class UnixRpcServer:
 
     async def _dispatch_request(self, request: RpcRequest, writer: asyncio.StreamWriter) -> None:
         attr = METHOD_REGISTRY.get(request.method)
-        if attr is None:
+        if attr is None or (request.method != "engine.attach" and not callable(getattr(self._service, attr, None))):
             response = RpcResponse.fail(
                 request.id,
                 ErrorCode.METHOD_NOT_FOUND,
@@ -620,7 +625,7 @@ class UnixRpcServer:
         if request.method == "engine.attach":
             await self._dispatch_attach(request, writer)
             return
-        if request.method in ("events.subscribe", "hardware.preview.stream"):
+        if request.method in ("events.subscribe", "hardware.preview.stream", "realtime.attach"):
             method = getattr(self._service, attr)
             await self._dispatch_stream(request, method, params, writer)
             return
@@ -839,14 +844,17 @@ class UnixRpcServer:
                 request.method, type(exc).__name__,
             )
         except Exception as exc:
+            from leapflow.llm.services.protocol import ServiceError
+
             logger.exception("daemon: stream failed method=%s", request.method)
+            expected = isinstance(exc, ServiceError)
             response = RpcResponse.fail(
                 request.id,
                 # A handler refusing its arguments (an unknown turn to replay) is
                 # the caller's request, not a daemon fault.
-                ErrorCode.INVALID_PARAMS if isinstance(exc, ValueError) else ErrorCode.INTERNAL_ERROR,
-                "Daemon stream failed",
-                data=str(exc),
+                ErrorCode.INVALID_PARAMS if expected or isinstance(exc, ValueError) else ErrorCode.INTERNAL_ERROR,
+                str(exc) if expected else "Daemon stream failed",
+                data={"failure": exc.failure.to_dict()} if expected else str(exc),
             )
             try:
                 await _write_json(writer, response.to_json())

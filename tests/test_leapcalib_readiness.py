@@ -334,7 +334,7 @@ async def test_regression_runner_real_readonly_rpc_auth_and_private_persistence(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cache_unavailable", [False, True])
 async def test_actual_node_startup_binds_evidence_cache_or_refuses_diagnostics(
-    production_port, tmp_path: Path, monkeypatch, cache_unavailable: bool
+    production_port, tmp_path: Path, short_runtime_dir, monkeypatch, cache_unavailable: bool
 ) -> None:
     from leapflow import config as config_module
     from leapflow.cache import manager as cache_module
@@ -345,7 +345,8 @@ async def test_actual_node_startup_binds_evidence_cache_or_refuses_diagnostics(
     port, cache, camera = production_port
     registry = port._registry
     registry._cache_manager = None
-    config = replace(make_settings(str(tmp_path / "home")), hardware_providers="yaml", hardware_enabled=True)
+    config = replace(make_settings(str(tmp_path / "home")), hardware_providers="yaml",
+                     hardware_enabled=True, runtime_dir=short_runtime_dir)
     layout = config.profile_layout
     write_workcell(
         layout.hardware.workcells_dir,

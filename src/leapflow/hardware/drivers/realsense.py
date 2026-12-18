@@ -23,9 +23,11 @@ import importlib
 import time
 import hashlib
 import json
+import math
 import uuid
 from typing import Any, Mapping
 
+from leapflow.domain.media_stream import MediaFormat, MediaSource
 from leapflow.hardware.context import HardwareContext, Quality
 from leapflow.hardware.drivers._realsense_device import (
     apply_color_options as _apply_color_options,
@@ -427,6 +429,30 @@ class RealSenseTransport:
                 f"RealSense RGB-D capture failed: {exc}",
                 failure_code="realsense_capture_failed",
             ) from exc
+
+    async def open_media_source(self, channel_id: str, *, format: MediaFormat,
+                                timeout_s: float, max_bytes: int) -> MediaSource:
+        """Attach a local raw consumer to the registry-owned acquisition pump."""
+        from leapflow.hardware.vision.stream import FrameHubSource
+
+        async with self._capture_lock:
+            self._require_open(channel_id)
+            channel = self._context.channel(channel_id) if self._context is not None else None
+            if channel is None or channel.direction not in {"read", "readwrite"} or channel_id not in _PLANES:
+                raise TransportError("A declared readable camera plane is required", failure_code="unknown_channel")
+            plane_name = _PLANES[channel_id]
+            profile = (self._color if plane_name == PLANE_COLOR else
+                       self._depth if plane_name == PLANE_DEPTH else self._infrared)
+            active = self._active_profile.get(plane_name, {})
+            dimensions = (int(active.get("width", profile.width)), int(active.get("height", profile.height)))
+            if (format.modality != "video" or (format.width, format.height) != dimensions
+                    or not format.codec.startswith("raw:") or type(max_bytes) is not int or max_bytes <= 0
+                    or not math.isfinite(timeout_s) or timeout_s <= 0):
+                raise TransportError("Request the declared native raw camera profile and resource budgets",
+                                     failure_code="media_source_invalid")
+            hub, frames = self._ensure_hub()
+            return FrameHubSource(hub, lambda fs: frames.plane(fs.native, plane_name, colorize_depth=False),
+                plane_name=plane_name, timeout_s=timeout_s, source_epoch=self._session_id, max_bytes=max_bytes)
 
     async def _frameset(
         self, channel_id: str, *, min_sequence: int = 0, after_monotonic: float | None = None

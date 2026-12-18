@@ -4,19 +4,21 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import random
 import re
 import time
 from dataclasses import dataclass
+from email.message import Message
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 import httpx
 import openai
 from openai import AsyncOpenAI, OpenAI
 
-from leapflow.llm.base import ChunkCallback, LLMChatResponse, LLMProvider, ToolCallInfo
+from leapflow.llm.base import ChunkCallback, LLMChatResponse, LLMProvider, LLMResponseAudio, ToolCallInfo
 from leapflow.llm.services.telemetry import ProviderAttempt, new_call_id
 
 logger = logging.getLogger(__name__)
@@ -209,6 +211,41 @@ class OpenAIChat(LLMProvider):
     def model(self) -> str:
         return self._model
 
+    async def render_speech(self, text: str, *, voice: str, max_bytes: int,
+                            language: str = "") -> LLMResponseAudio:
+        """Render an admitted decision with the same model; no second conversation or owner."""
+        from leapflow.llm.services.protocol import ServiceError
+
+        if type(max_bytes) is not int or max_bytes <= 0:
+            raise ServiceError("Speech exceeds the response allowance", code="model_invalid_output")
+        if not isinstance(language, str) or language and (
+                len(language) != 2 or not all("a" <= character <= "z" for character in language)):
+            raise ServiceError("Speech language requires a lowercase ISO 639-1 code", code="model_invalid_request")
+        # The documented compatible speech interface accepts lang; omit it for
+        # undeclared language so existing endpoint defaults remain unchanged.
+        options = {"extra_body": {"lang": language}} if language else {}
+        async with self._async.audio.speech.with_streaming_response.create(
+            model=self._model, input=text, voice=voice, response_format="pcm", **options,
+        ) as response:
+            mime = Message()
+            mime["content-type"] = response.headers.get("content-type", "")
+            if (mime.get_content_type() not in {"audio/pcm", "application/octet-stream"}
+                    or mime.get_param("encoding", "signed-int") != "signed-int"
+                    or mime.get_param("bits", "16") != "16"
+                    or response.headers.get("content-encoding", "identity") != "identity"):
+                raise ServiceError("Speech endpoint did not return identity PCM16", code="model_invalid_output")
+            rate = mime.get_param("rate", "24000")
+            if not isinstance(rate, str) or not rate.isdecimal() or not 8000 <= int(rate) <= 192000:
+                raise ServiceError("Speech endpoint returned invalid sample rate", code="model_invalid_output")
+            payload = bytearray()
+            async for chunk in response.iter_bytes():
+                if len(payload) + len(chunk) > max_bytes:
+                    raise ServiceError("Speech exceeds the response allowance", code="model_invalid_output")
+                payload.extend(chunk)
+            if not payload or len(payload) % 2:
+                raise ServiceError("Speech endpoint returned invalid PCM16", code="model_invalid_output")
+        return LLMResponseAudio(base64.b64encode(payload).decode(), int(rate), 1)
+
     async def aclose(self) -> None:
         """Close both SDK clients once, even if the awaiting consumer is canceled."""
         if self._close_task is None:
@@ -334,6 +371,17 @@ class OpenAIChat(LLMProvider):
                 raw_arguments=fn_args_raw if isinstance(fn_args_raw, str) else None,
             ))
 
+        native_audio = getattr(msg, "audio", None)
+        audio = None
+        if native_audio is not None:
+            if (create_kwargs.get("audio", {}).get("format") != "pcm16"
+                    or not isinstance(native_audio.data, str)):
+                raise ValueError("Native audio requires requested PCM16 output")
+            # OpenAI chat PCM16 is mono at 24 kHz. Other wire formats require
+            # their own adapter, not guessed playback metadata.
+            audio = LLMResponseAudio(native_audio.data, sample_rate=24000, channels=1)
+            text = text or native_audio.transcript or ""
+
         return OpenAIChatResponse(
             content=text or "",
             role=getattr(msg, "role", "assistant") or "assistant",
@@ -342,6 +390,7 @@ class OpenAIChat(LLMProvider):
             finish_reason=getattr(choice, "finish_reason", None),
             thinking_content=thinking,
             tool_calls=tool_calls_parsed,
+            audio=audio,
         )
 
     async def _achat_stream_collapsed(

@@ -713,6 +713,51 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
             assert report["evidence"]["state_reads"] == 1 and report["evidence"]["llm_calls"] == 0
             assert run.outcome.ok and not runtime._plans
 
+        with journey.phase("control: simulated node applies amendments with isolated ownership"):
+            from leapflow.hardware.transports.lhp import LhpTransport
+            from tests._harness.skill_stubs import JOINTS
+
+            # The existing node is explicitly trusted and owns only simulated
+            # transports. This phase verifies wire/tick/feedback semantics; exact
+            # human consent and signed permits have separate integration coverage.
+            controllers = [LhpTransport({"endpoint": f"tcp://{host}:{port}"}) for _ in range(2)]
+            arm = registry.context(ARM_ID)
+            channel = JOINTS[0]
+            # A simulated transport owns a deterministic acquisition clock. Begin
+            # a fresh capture lifetime after the earlier long planning phases.
+            await registry.drop_transport(ARM_ID)
+            try:
+                await asyncio.gather(*(controller.open(arm) for controller in controllers))
+                opened = await controllers[0].open_control(device_id=ARM_ID, mode="pid", frequency_hz=20,
+                    channels=[channel], targets={channel: .1}, lease_s=1)
+                assert opened["ok"] and opened["status"] == "accepted", opened
+                control_id = opened["control_id"]
+                competing = await controllers[1].open_control(device_id=ARM_ID, mode="pid", frequency_hz=20,
+                    channels=[channel], targets={channel: .2}, lease_s=1)
+                assert not competing["ok"] and competing["failure_code"] == "device_busy", competing
+                assert (await controllers[1].status_control(control_id))["sessions"] == []
+                updated = await controllers[0].update_control(control_id, targets={channel: .2},
+                    sequence=1, action_epoch=0, units={channel: arm.channel(channel).unit},
+                    proposal_id="r8-amendment", observation_ids=("r8-node-feedback",), valid_for_s=.8)
+                assert updated["ok"] and updated["status"] == "accepted", {
+                    "update": updated, "status": await controllers[0].status_control(control_id)}
+
+                async def applied() -> dict[str, Any] | None:
+                    state = await controllers[0].status_control(control_id)
+                    sessions = state["sessions"]
+                    if not sessions:
+                        return None
+                    receipt = sessions[0]["receipt"]
+                    return receipt if receipt["sequence"] == 1 and receipt["status"] in {"applied", "settled"} else None
+
+                receipt = await await_for(applied, timeout_s=2, interval_s=.01, what="simulated target dispatch")
+                assert receipt["side_effect_state"] == "committed", receipt
+                assert (channel, .2) in registry.get_open_transport(ARM_ID).write_log
+                closed = await controllers[0].close_control(control_id)
+                assert closed["ok"] and closed["stop_effect"] == "hold", closed
+            finally:
+                await asyncio.gather(*(controller.close() for controller in controllers))
+
         with journey.phase("provider: qualified isolated inference"):
             before = journey.proxy.stats.call_count
             native_registry = await _qualified_provider(journey, stack, devices_dir / "native")

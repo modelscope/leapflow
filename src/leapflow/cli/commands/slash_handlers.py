@@ -249,10 +249,10 @@ def render_model_payload(console: "LeapConsole", payload: dict[str, Any]) -> Non
 
 async def build_config_payload_async(ctx: "Context", args: str = "", *, session_id: str = "",
                                      workspace_root: str | None = None) -> dict[str, Any]:
-    """Keep local config builders synchronous; only explicit fixtures may call an endpoint."""
+    """Only explicit fixtures/lifecycle actions use the asynchronous model owner."""
     import asyncio
 
-    from leapflow.cli.commands.model_service_config import execute_fixture, parse_service_arguments
+    from leapflow.cli.commands.model_service_config import execute_fixture, execute_lifecycle, parse_service_arguments
     from leapflow.utils.shell_lex import split_args
 
     try:
@@ -261,6 +261,12 @@ async def build_config_payload_async(ctx: "Context", args: str = "", *, session_
             parsed = parse_service_arguments(tokens[2:])
             if parsed.service_action in {"permissions", "revoke"}:
                 return await asyncio.to_thread(build_config_payload, ctx, args)
+            if parsed.service_action in {"prepare", "download", "serve", "status", "stop"}:
+                if getattr(ctx, "model_services", None) is None:
+                    return {"ok": False, "view": "config", "message": "Model profile owner unavailable; restart the governed session"}
+                result = await execute_lifecycle(ctx.settings, parsed, client=getattr(ctx, "model_services", None))
+                return {"ok": result["ok"], "view": "config", "mode": "model_services", "result": result,
+                        "message": result.get("error", f"Model {parsed.service_action} completed; no capture or motion")}
             if getattr(parsed, "case", ""):
                 if getattr(ctx, "model_services", None) is None:
                     return {"ok": False, "view": "config", "message": "Model service runtime unavailable; restart the governed session"}

@@ -223,6 +223,25 @@ def test_enumerated_device_ids_survive_admission() -> None:
     assert set(only_cjk.device_id) <= allowed
 
 
+def test_discovery_never_infers_portaudio_identity(monkeypatch) -> None:
+    import leapflow.hardware.providers.media_provider as provider
+    devices = (MediaDevice("microphone", 4, "Input", ":4", "avfoundation"),
+               MediaDevice("camera", 2, "Camera", "2:none", "avfoundation"))
+    monkeypatch.setattr(provider, "enumerate_devices", lambda config: devices)
+    monkeypatch.setattr(provider, "available_backends", lambda: ())
+    ordinary = MediaContextProvider().discover()
+    assert all("audio_device" not in context.transport.config for context in ordinary)
+    mapping = {devices[0].device_id: {"audio_device": 0, "audio_output_device": 9},
+               devices[1].device_id: {"audio_device": 1}}
+    selected = MediaContextProvider({"audio_devices": mapping}).discover()
+    assert selected[0].transport.config["index"] == 4
+    assert selected[0].transport.config["audio_device"] == 0
+    assert selected[0].transport.config["audio_output_device"] == 9
+    assert "audio_device" not in selected[1].transport.config
+    assert selected[0].channels[0].privacy == PrivacyTier.ENVIRONMENT.value
+    assert not selected[0].channels[0].is_streaming
+
+
 def test_linux_uvc_metadata_nodes_are_filtered_without_model_name_rules() -> None:
     from leapflow.hardware.media import _LinuxVideoCandidate, _select_linux_video_candidates
 

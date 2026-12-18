@@ -62,6 +62,15 @@ class TaskContractRegistry:
     def __init__(self) -> None:
         self._entries: dict[str, RegisteredContract] = {}
         self.version = 0
+        self._listeners: set[Callable[[], None]] = set()
+
+    def subscribe_changes(self, listener: Callable[[], None]) -> Callable[[], None]:
+        self._listeners.add(listener)
+        return lambda: self._listeners.discard(listener)
+
+    def _notify(self) -> None:
+        for listener in tuple(self._listeners):
+            listener()
 
     def get(self, task: str) -> RegisteredContract | None:
         return self._entries.get(task)
@@ -92,10 +101,12 @@ class TaskContractRegistry:
                                    contract.classification, contract.description,
                                    input_json, output_json, sensitive_input)
         self._entries[contract.task] = entry
+        self._notify()
 
         def undo() -> None:
             if self._entries.get(entry.task) is entry:
                 del self._entries[entry.task]
                 self.version += 1
+                self._notify()
 
         return undo

@@ -16,7 +16,7 @@ from leapflow.tools.model_tools import failure_payload
 
 _LIMITATIONS = [
     "Configuration and API checks do not qualify physical execution or native model semantics.",
-    "Primary chat model and credentials are unchanged; serving processes are operator-owned.",
+    "Primary chat model and credentials are unchanged; stop affects only this owner's serving process.",
     "Inline checks are text-only. Use model_query with owned session artifact IDs for images.",
 ]
 
@@ -27,11 +27,11 @@ def _validate(args: dict[str, Any]) -> tuple[str, str, dict[str, Any] | None]:
     if len(canonical(args).encode("utf-8")) > 65536:
         raise ValueError("Model service configuration input exceeds 64 KiB")
     operation, service_id = args.get("operation"), args.get("service_id", "")
-    if operation not in {"show", "set", "unset", "check", "enable", "disable"}:
-        raise ValueError("operation must be show, set, unset, check, enable or disable")
+    if operation not in {"show", "set", "unset", "check", "enable", "disable", "prepare", "download", "serve", "status", "stop"}:
+        raise ValueError("Unsupported model catalog or lifecycle operation")
     if not isinstance(service_id, str) or (service_id and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", service_id)):
         raise ValueError("Use a catalog service ID, not a path")
-    if operation in {"set", "unset", "enable", "disable"} or "case" in args:
+    if operation in {"set", "unset", "enable", "disable", "prepare", "download", "serve", "status", "stop"} or "case" in args:
         if not service_id:
             raise ValueError("This operation requires exactly one service_id")
     if ("declaration" in args) != (operation == "set"):
@@ -102,11 +102,83 @@ async def _publish_saved(service: Any, mutation: Any, operation: str, service_id
                           if published else "The change was saved; runtime reload is not confirmed. Reload at idle before querying the specialist.")}
 
 
+async def _lifecycle(operation: str, service_id: str) -> dict[str, Any]:
+    from leapflow.security.actions import ActionDescriptor, ActionEffect, ActionKind
+
+    owner = getattr(config_tools._context_ref, "model_services", None)
+    if owner is None:
+        raise ServiceError("A persistent profile model owner is required; use the running TUI/daemon", code="model_owner_unavailable")
+    if operation == "status":
+        return await owner.model_operation(operation, service_id)
+    context = current_tool_context()
+    gate = context.orchestrator if context is not None else None
+    if context is None or not context.session_id or not callable(getattr(gate, "evaluate", None)):
+        raise ServiceError("Model lifecycle changes require a turn-routed approval orchestrator", code="permission_denied", category="security")
+    server = owner._deployment._servers.get(service_id)
+    pending = owner._deployment._operations.get(service_id)
+    spec = owner._specs.get(service_id) or (server.spec if server is not None and operation == "stop" else None)
+    if spec is None or operation in {"prepare", "download", "serve"} and not spec.artifact:
+        raise ServiceError("Declare the pinned model artifact before preparation/download/serve", code="model_artifact_unavailable")
+    if operation == "serve":
+        from pathlib import Path
+        from leapflow.llm.services.artifact import hash_file, read_manifest
+
+        if spec.runtime is None:
+            raise ServiceError("Endpoint is externally managed", code="model_runtime_external")
+        path = Path(spec.runtime.executable)
+        if not path.is_file() or await asyncio.to_thread(hash_file, path) != spec.runtime.executable_sha256:
+            raise ServiceError("Install the pinned runtime explicitly before serving", code="model_runtime_unavailable")
+        await asyncio.to_thread(read_manifest, owner._deployment._directory(spec), spec.artifact, verify=True)
+    network = operation in {"prepare", "download"}
+    if network:
+        from importlib.util import find_spec
+
+        module = "huggingface_hub" if spec.artifact.source == "huggingface" else "modelscope_hub"
+        if find_spec(module) is None:
+            raise ServiceError("Install the configured optional hub SDK explicitly", code="model_artifact_unavailable")
+    origin = ("https://huggingface.co" if spec.artifact.source == "huggingface" else "https://modelscope.cn") if network else ""
+    descriptor = ActionDescriptor(
+        kind=ActionKind.NETWORK_FETCH.value if network else ActionKind.RUNTIME_CONFIGURE.value,
+        effect=ActionEffect.WRITE.value if operation == "download" else ActionEffect.READ.value if network else ActionEffect.CONFIGURE.value,
+        summary=f"Model {operation}: {service_id}", detail=f"config_model_service {operation} {service_id}",
+        resource=origin if network else f"llm.services.{service_id}", session_id=context.session_id, turn_id=context.task_id,
+        metadata={"tool": "config_model_service", "operation": operation, "service_id": service_id,
+                  "human_review": operation == "download",
+                  "artifact_revision": spec.artifact.revision if spec.artifact else "",
+                  "repository": spec.artifact.repository if spec.artifact else "", "scope": "profile",
+                  "approval_binding": {"purpose": "model_lifecycle", "profile_id": owner._profile_id,
+                      "operation": operation, "service_id": service_id,
+                      "source": spec.artifact.source if spec.artifact else "",
+                      "repository": spec.artifact.repository if spec.artifact else "",
+                      "revision": spec.artifact.revision if spec.artifact else "",
+                      "required_files": list(spec.artifact.required_files) if spec.artifact else [],
+                      "max_bytes": spec.artifact.max_bytes if spec.artifact else 0,
+                      "runtime_digest": spec.runtime.executable_sha256 if spec.runtime else "",
+                      "pid": server.process.pid if server else None}},
+    )
+    try:
+        verdict = await gate.evaluate(descriptor)
+    except Exception as exc:
+        raise ServiceError("Model lifecycle approval unavailable", code="permission_denied", category="security") from exc
+    if not verdict.approved:
+        return failure_payload(ServiceError(verdict.denial_message or verdict.reason, code="permission_denied", category="security")) | {
+            "blocks_approval": True, "llm_instruction": "STOP: Do not retry or reroute the denied model lifecycle operation."}
+    if operation == "stop":
+        if (owner._deployment._servers.get(service_id) is not server
+                or owner._deployment._operations.get(service_id) is not pending):
+            raise ServiceError("Model ownership changed while awaiting consent; recheck status", code="model_capability_removed")
+    elif owner._specs.get(service_id) != spec:
+        raise ServiceError("Model declaration changed while awaiting consent; re-admit explicitly", code="model_capability_removed")
+    return await owner.model_operation(operation, service_id)
+
+
 async def config_model_service_handler(args: dict[str, Any]) -> dict[str, Any]:
     """Discover, approve and mutate one specialist; never edit the primary model."""
     try:
         operation, service_id, declaration = await asyncio.to_thread(_validate, args)
         service = config_tools._service()
+        if operation in {"prepare", "download", "serve", "status", "stop"}:
+            return await _lifecycle(operation, service_id)
         if operation == "check":
             if "case" in args:
                 return await _check_inline(service_id, args["case"])

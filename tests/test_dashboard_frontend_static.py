@@ -24,6 +24,24 @@ def _app() -> str:
     return _APP_JS.read_text(encoding="utf-8")
 
 
+def test_board_icon_needs_no_failing_implicit_network_request() -> None:
+    """Fresh isolated browsers must not request the absent /favicon.ico."""
+    from html.parser import HTMLParser
+
+    class Icons(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.hrefs = []
+        def handle_starttag(self, tag, attrs):
+            values = dict(attrs)
+            if tag == "link" and values.get("rel") == "icon":
+                self.hrefs.append(values.get("href", ""))
+
+    icons = Icons()
+    icons.feed(_INDEX.read_text(encoding="utf-8"))
+    assert len(icons.hrefs) == 1 and icons.hrefs[0].startswith("data:image/svg+xml,")
+
+
 # ════════════════════════════════════════════════════════════════
 # Markdown: nine notices rendered as raw markup
 # ════════════════════════════════════════════════════════════════
@@ -409,6 +427,40 @@ for (let i = 1; i < 40; i++) LeapRuntime.update(snapshot(100 + i, 'g1', i));
 assert.equal(find('runtime-trace'), chart);
 assert.equal(find('runtime-utilization').children[1].children[0], row);
 assert.equal(sockets, 0); // a cached scalar view never starts a media acquisition
+assert.equal(find('runtime-realtime').hidden, true);
+const voice = {session_id:'s1',state:'listening',muted:true,hold_verified:null,input_mode:'audio_commit',
+  semantic_model:{model:'Omni',role:'fast_semantic'},media:{consumers:[{queued_duration_s:.02,dropped_packets:2,gap_pending:true}]},
+  model_transport:{state:'connected',protocol:'leapflow-session-media.v1',native_duplex:false,model_conformance:'not_qualified',status_age_s:1.25,status_round_trip_s:.02},
+  node_cameras:{state:'capturing',sampling_fps_limit:2,selected_images:2,prepared_requests:1,alignment:'host_capture_alignment_unknown',
+    capture:[{source:'wrist',channel:'rgb',stream_id:'wrist',ingestion_fps:30,provider_fps:2,capture_fps:30}]},
+  sources:[{source:'node.camera',channel:'rgb',stream_id:'video',ingestion_fps:2,capture_fps:null,arrival_age_s:.1,clock_uncertainty_s:null}]};
+LeapRuntime.update({...snapshot(139),realtime:voice});
+assert.equal(find('runtime-realtime').hidden, false);
+assert.match(find('runtime-voice-state').textContent,/listening.*muted.*unknown/);
+assert.match(find('runtime-voice-queue').textContent,/0.020.*2.*gaps 1/);
+const voiceTable = find('runtime-voice-sources'), voiceRow = voiceTable.children[1].children[0];
+assert.deepEqual(voiceRow.children.map(c=>c.textContent),['host · node.camera.rgb','2.0','—','—','0.100','—']);
+assert.match(find('runtime-voice-transport').textContent,/connected.*unsupported.*not_qualified.*received 1.250 s ago.*round trip 0.020 s.*measured at the node snapshot/);
+LeapRuntime.update({...snapshot(139),realtime:{...voice,model_transport:{...voice.model_transport,status_error:'model_timeout'}}});
+assert.match(find('runtime-voice-transport').textContent,/model_timeout/);
+assert.match(find('runtime-voice-cameras').textContent,/capturing.*prepared images 2 · requests 1.*2.0.*provider consumption unknown.*alignment_unknown/);
+assert.equal(voiceTable.children[1].children[1].children[0].textContent,'node · wrist.rgb');
+assert.equal(voiceTable.children[1].children[1].children[3].textContent,'2.0');
+for (let i=0;i<30;i++) LeapRuntime.update({...snapshot(139),realtime:{...voice,state:'speaking'}});
+assert.equal(find('runtime-voice-sources'),voiceTable);
+assert.equal(voiceTable.children[1].children[0],voiceRow);
+assert.equal(sockets,0); // realtime metadata never starts capture or a model connection
+LeapRuntime.update({...snapshot(139),realtime:{...voice,session_id:'other',semantic_model:{model:'foreign'}}});
+assert.equal(find('runtime-realtime').hidden,true);
+assert.equal(find('runtime-voice-model').textContent,'');
+assert.equal(find('runtime-voice-transport').textContent,'');
+assert.equal(find('runtime-voice-cameras').textContent,'');
+LeapRuntime.localize(); assert.equal(find('runtime-voice-model').textContent,''); // localization cannot resurrect foreign labels
+LeapRuntime.update({...snapshot(139),realtime:{...voice,sources:Array.from({length:100},(_,i)=>({...voice.sources[0],stream_id:String(i)}))}});
+assert.equal(voiceTable.children[1].children.length,12);
+LeapRuntime.update({...snapshot(139),realtime:null});
+assert.equal(find('runtime-realtime').hidden,true);
+assert.equal(voiceTable.children[1].children.length,0);
 LeapRuntime.update({...snapshot(140), phase:'inspect', statistics:{revision:1,phases:[{phase:'inspect',duration_s:2}]}});
 assert.match(find('runtime-phase-segment').textContent, /inspect/);
 LeapRuntime.update({...snapshot(141), phase:'execute', statistics:{revision:2,phases:[{phase:'execute',duration_s:1}]}});
@@ -550,7 +602,7 @@ assert.equal(primary.src,currentURL); // another session cannot replace current-
 // The exact image, selected source, paused observer and disclosure state survive.
 LeapRuntime.dispose();
 let localePause = false, localeSources = '';
-const localized = LeapRuntime.mount({data:{...snapshot(400),status:'completed',phase:'execute',
+const localized = LeapRuntime.mount({data:{...snapshot(400),status:'completed',phase:'execute',realtime:voice,
   skill:{workcell:'piper_cell',skill_id:'pick-and-show-box',status:'succeeded',elapsed_s:15.6,progress:{completed:9,total:9,op:'verify'}},
   sources:[{...snapshot(400).sources[0],state:'consumed',attribution:'task_evidence'}],
   consumed_images:[{...shared,image_reference:'g1:6'}]}}, {...deps,t:runtimeText,locale:() => locale,
@@ -568,7 +620,10 @@ const selector = walk(localized).filter(e=>e.tag==='select')[1]; selector.value=
 const titles = ['Visual observation','视觉观察','Observation visuelle','Observación visual','الرصد البصري','Визуальное наблюдение'];
 for (const [index, lang] of supportedLocales.entries()) {
   locale=lang; LeapRuntime.localize();
-  assert.equal(lookup('runtime-panel-title').textContent, 'A · '+titles[index]);
+  assert.equal(walk(localized).find(e => e.dataset.figure === 'A').children[0].textContent, 'A · '+titles[index]);
+  assert.equal(lookup('runtime-realtime').hidden, false);
+  assert.ok(lookup('runtime-voice-state').textContent.includes(runtimeText('listening')));
+  assert.ok(lookup('runtime-voice-state').textContent.includes(runtimeText('muted')));
   assert.equal(sameRow.children[2].textContent, runtimeText('available')+' · '+runtimeText('consumed')+' · '+runtimeText('task_evidence'));
   assert.match(lookup('runtime-task').textContent, /pick-and-show-box/);
   assert.ok(lookup('runtime-task').textContent.includes(runtimeText('succeeded')));
@@ -716,3 +771,120 @@ assert.equal(toastsEl.children.length, 0);
     result = subprocess.run([node, "-"], input=script, text=True, capture_output=True,
                             timeout=10, check=False)
     assert result.returncode == 0, result.stderr
+
+
+def _assert_runtime_browser_geometry(geometry: dict, width: int, sid: str) -> None:
+    assert geometry["viewport"] == width
+    assert geometry["width"] <= width, geometry
+    assert "Synthetic Omni " + sid in geometry["model"], geometry
+    assert "prepared images 2 · requests 1" in geometry["cameras"], geometry
+    assert "provider consumption unknown" in geometry["cameras"], geometry
+    assert ("output muted" in geometry["state"].lower()) == (sid == "s2"), geometry
+    assert sid + "_global" in geometry["sources"] and sid + "_wrist" in geometry["sources"]
+    assert ("s2" if sid == "s1" else "s1") + "_global" not in geometry["sources"]
+    if width <= 1000:
+        panels = sorted(geometry["panels"], key=lambda p: p["y"])
+        assert [p["code"] for p in panels] == list("ABCDE"), geometry
+        assert all(p["width"] > width * .8 for p in panels), geometry
+
+
+@pytest.mark.asyncio
+async def test_runtime_browser_geometry_and_scoped_interaction(tmp_path: Path) -> None:
+    """Opt-in rendered acceptance on a dedicated Chromium CDP endpoint, never a user's tab."""
+    import asyncio
+    import base64
+    import json
+    import os
+    from urllib.parse import urlencode, urlparse
+
+    import aiohttp
+    from aiohttp.test_utils import TestServer
+
+    from leapflow.dashboard.server import DashboardServer
+    from test_board_session_binding import _runtime_fixture_client
+
+    endpoint = os.environ.get("LEAPFLOW_BOARD_TEST_CDP", "")
+    if not endpoint:
+        pytest.skip("Set LEAPFLOW_BOARD_TEST_CDP to an explicitly owned loopback Chromium endpoint")
+    assert urlparse(endpoint).hostname in {"127.0.0.1", "localhost", "::1"}
+    evidence = Path(os.environ.get("LEAPFLOW_BOARD_TEST_EVIDENCE", str(tmp_path)))
+    fixture = await _runtime_fixture_client(realtime=True)
+    board = TestServer(DashboardServer(client=fixture, token="fixture").build_app())
+    target = None
+    try:
+        await board.start_server()
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as http:
+            async with http.put(endpoint + "/json/new?about:blank") as response:
+                response.raise_for_status()
+                target = await response.json()
+            async with http.ws_connect(target["webSocketDebuggerUrl"]) as socket:
+                request_id = 0
+                runtime_errors = []
+
+                async def command(method: str, **params: object) -> dict:
+                    nonlocal request_id
+                    request_id += 1
+                    await socket.send_json({"id": request_id, "method": method, "params": params})
+                    async with asyncio.timeout(15):
+                        while True:
+                            message = await socket.receive_json()
+                            if message.get("method") == "Runtime.exceptionThrown":
+                                runtime_errors.append(message["params"]["exceptionDetails"])
+                            if message.get("id") == request_id:
+                                assert "error" not in message, message
+                                return message.get("result", {})
+
+                async def evaluate(expression: str) -> object:
+                    reply = await command("Runtime.evaluate", expression=expression, returnByValue=True)
+                    assert "exceptionDetails" not in reply, reply
+                    return reply["result"].get("value")
+
+                await command("Runtime.enable")
+                await command("Network.enable")
+                await command("Network.setBlockedURLs", urls=["*fonts.googleapis.com*", "*fonts.gstatic.com*"])
+                await command("Page.enable")
+                for width in (390, 900, 1440):
+                    await command("Emulation.setDeviceMetricsOverride", width=width, height=844,
+                                  deviceScaleFactor=1, mobile=False)
+                    for sid in ("s1", "s2"):
+                        query = urlencode({"token": "fixture", "template": "runtime", "session_id": sid,
+                            "workspace_root": "/tmp/runtime-" + sid, "runtime_key": "fixture-" + sid})
+                        await command("Page.navigate", url=str(board.make_url("/?" + query)))
+                        async with asyncio.timeout(15):
+                            while not await evaluate("!!document.querySelector('.runtime-realtime[data-state=\"listening\"]') && "
+                                    f"document.querySelector('.runtime-voice-model').textContent.includes('Synthetic Omni {sid}')"):
+                                await asyncio.sleep(.05)
+                        await evaluate("document.querySelector('#locale-switch').value='en'; "
+                                       "document.querySelector('#locale-switch').dispatchEvent(new Event('change'))")
+                        await evaluate("document.querySelector('[data-figure=\"C\"]').open=true")
+                        await asyncio.sleep(.1)
+                        geometry = await evaluate("""(() => ({
+                          viewport: innerWidth, width: document.documentElement.scrollWidth,
+                          panels: [...document.querySelectorAll('[data-figure]')].map(e => ({
+                            code:e.dataset.figure, x:e.getBoundingClientRect().x,
+                            width:e.getBoundingClientRect().width, y:e.getBoundingClientRect().y})),
+                          state:document.querySelector('.runtime-voice-state').textContent,
+                          model:document.querySelector('.runtime-voice-model').textContent,
+                          cameras:document.querySelector('.runtime-voice-cameras').textContent,
+                          sources:document.querySelector('.runtime-voice-sources').textContent
+                        }))()""")
+                        image = await command("Page.captureScreenshot", captureBeyondViewport=True)
+                        (evidence / f"realtime-board-{sid}-{width}.png").write_bytes(base64.b64decode(image["data"]))
+                        (evidence / f"realtime-board-{sid}-{width}.json").write_text(json.dumps(geometry), encoding="utf-8")
+                        _assert_runtime_browser_geometry(geometry, width, sid)
+                        assert not runtime_errors, runtime_errors
+                        assert await evaluate("document.querySelector('.runtime-controls button').click(); document.querySelector('.runtime-controls button').textContent") == "Resume visualization"
+                        assert await evaluate("document.querySelector('.runtime-controls button').click(); document.querySelector('.runtime-controls button').textContent") == "Pause visualization"
+                await command("Page.navigate", url="about:blank")
+    finally:
+        try:
+            if target:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as http:
+                    async with http.get(endpoint + "/json/close/" + target["id"]) as response:
+                        response.raise_for_status()
+        finally:
+            try:
+                await board.close()
+            finally:
+                await fixture.broker.close()
+    assert fixture.broker._registry.acquisitions == 0

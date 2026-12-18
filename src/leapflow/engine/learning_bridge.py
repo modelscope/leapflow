@@ -11,7 +11,9 @@ access reads the engine's *live* mutable state (stores injected at runtime via
 
 This delegate remains slightly above the 800-line soft limit because durable
 learning causality and live requirement resolution share the owning engine's
-injected stores and caller scope. Domain comparison, capability planning and
+injected stores and caller scope. Request-local primary selection is a thin
+adapter at its existing inference boundary, not another execution loop.
+Domain comparison, capability planning and
 mutation remain in their existing learning/plugin owners; this bridge only
 composes those owners and records their outcomes, without another state store.
 """
@@ -380,11 +382,25 @@ class LearningBridge:
         return InferenceCapture(scope=scope, task_id=contract.task_id if contract else owned.task_id if owned else "",
             tool_call_id=owned.tool_call_id if owned else "", sink=engine._usage_tracker)
 
+    def primary_provider(self, provider: Any) -> Any:
+        """Select only this caller's admitted primary; auxiliary planning stays explicit."""
+        from leapflow.llm.services.conversation import bound_conversation
+
+        selected = bound_conversation(self._primary_capture().scope)
+        return selected if selected is not None and provider is self._engine._llm else provider
+
+    def has_conversational_primary(self) -> bool:
+        from leapflow.llm.services.conversation import bound_conversation
+
+        return bound_conversation(self._primary_capture().scope) is not None
+
     async def call_primary(self, provider: Any, messages: List[Dict[str, Any]], *,
                            inference_tool_call_id: str | None = None, **options: Any) -> Any:
         """Capture attempts, including auxiliary inference for an owned tool attachment."""
         from leapflow.llm.services.telemetry import ProviderAttempt, new_call_id, use_inference_capture
 
+        original_provider = provider
+        provider = self.primary_provider(provider)
         capture = self._primary_capture()
         if inference_tool_call_id is not None:
             capture.tool_call_id = inference_tool_call_id
@@ -395,6 +411,7 @@ class LearningBridge:
                                        str(getattr(provider, "model", "")), accounting_level="call_boundary")
             try:
                 response = await provider.achat(messages, **options)
+                self.primary_provider(original_provider)  # Revocation/epoch changes invalidate proposals before dispatch.
                 return response
             except BaseException as exc:
                 failure = exc
@@ -411,6 +428,8 @@ class LearningBridge:
         """Capture each generator await in its own ContextVar scope (stale-guard safe)."""
         from leapflow.llm.services.telemetry import ProviderAttempt, new_call_id, use_inference_capture
 
+        original_provider = provider
+        provider = self.primary_provider(provider)
         capture = self._primary_capture()
         with use_inference_capture(capture):
             fallback = ProviderAttempt(new_call_id(), 1, str(getattr(provider, "active_provider_name", "")),
@@ -426,6 +445,7 @@ class LearningBridge:
                         chunk = await stream.__anext__()
                     except StopAsyncIteration:
                         break
+                self.primary_provider(original_provider)
                 yield chunk
         except BaseException as exc:
             failure = exc

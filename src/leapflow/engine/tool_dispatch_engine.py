@@ -33,6 +33,8 @@ Video-task presentation captures exact returned producer metadata here before
 attachment retirement; acquisition and reasoning remain outside dispatch.
 Runtime captures compact task-result references at this same boundary; its
 bounded projection does not encode media, perform I/O, or alter dispatch outcomes.
+Session-pinned proposal checks share this boundary and are rebound into tools so
+asynchronous approval cannot dispatch an obsolete instruction.
 """
 
 from __future__ import annotations
@@ -1173,11 +1175,16 @@ class ToolDispatchEngine:
             task_effect_guard=partial(self._engine._skill_dispatcher.guard_task_effect,
                 subtask_id=task_subtask_id, tool_call_id=tool_call_id),
             user_named_paths=user_named_paths(contract.original_request),
+            execution_check=self._check_proposal,
             report_runtime=partial(record_runtime_update, self._engine,
                 run_id=str(self._engine._current_turn_id or ""), tool_call_id=tool_call_id),
             report_progress=(self._engine._active_frame.output_sink.emit_thinking
                              if self._engine._active_frame is not None and self._engine._active_frame.output_sink is not None else None),
         )
+    def _check_proposal(self) -> None:
+        """Use the admitted primary's exact scope/epoch, without another action owner."""
+        self._engine._learning_bridge.primary_provider(self._engine._llm)
+
     async def _execute_tool_scoped(
         self,
         tool_call: Dict[str, Any],
@@ -1208,6 +1215,7 @@ class ToolDispatchEngine:
         capture: InferenceCapture | None = None
         started_mono = time.monotonic()
         try:
+            self._check_proposal()
             with capture_inference(scope=scope, task_id=context.task_id if context else "",
                 tool_call_id=tool_call_id, sink=self._engine._usage_tracker) as capture:
                 result = await self._execute_general_tool(tool_call, handlers)

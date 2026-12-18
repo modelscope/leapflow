@@ -13,17 +13,19 @@ developer "this process is stale, restart it" instead of silently serving
 outdated behavior that looks like a code defect (see AGENTS.md, "User-Centric
 Reliability").
 
-Best-effort by design: outside a git checkout (e.g. a packaged release install)
-there is no fingerprint to compare, so every function degrades to ``None``
-("unknown") rather than a false verdict — never raises, never blocks longer
-than ``_GIT_TIMEOUT_S``.
+Verified source releases use their source-bundle manifest and current file bytes.
+Outside a git checkout or such a release, identity remains unknown. Checks are
+bounded and best-effort; startup captures identity and status uses the existing
+background staleness monitor, never hashing files on each request.
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
+import re
 import subprocess
 import time
 from dataclasses import dataclass
@@ -80,14 +82,60 @@ def _run_git(args: List[str], cwd: Path) -> Optional[str]:
     return result.stdout.strip()
 
 
+def _bundle_fingerprint(cwd: Path) -> Tuple[Optional[str], Optional[str]]:
+    """Recompute admitted source bytes; a manifest alone is not loaded-build proof."""
+    try:
+        path = cwd / "SOURCE_BUNDLE.json"
+        if path.is_symlink() or path.stat().st_size > 2 * 1024 * 1024:
+            return None, None
+        manifest = json.loads(path.read_bytes())
+        records = manifest["files"]
+        revision = manifest["checkout_revision"]
+        def canonical(value: object) -> bytes:
+            return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+        if (manifest["schema_version"] != 1 or not re.fullmatch(r"[a-f0-9]{40}", revision)
+                or not isinstance(records, list) or not 1 <= len(records) <= 10000
+                or hashlib.sha256(canonical(records)).hexdigest() != manifest["source_sha256"]):
+            return None, None
+        deadline, total = time.monotonic() + _GIT_TIMEOUT_S, 0
+        current, names = [], set()
+        for record in records:
+            name = record["path"]
+            file = cwd / name
+            if (not isinstance(name, str) or name in names or file.is_symlink()
+                    or not file.resolve().is_relative_to(cwd.resolve()) or not file.is_file()):
+                return None, None
+            names.add(name)
+            info = file.stat()
+            total += info.st_size
+            if total > 128 * 1024 * 1024:
+                return None, None
+            digest = hashlib.sha256()
+            with file.open("rb") as handle:
+                while block := handle.read(1024 * 1024):
+                    if time.monotonic() > deadline:
+                        return None, None
+                    digest.update(block)
+            current.append({"path": name, "size": info.st_size, "sha256": digest.hexdigest(),
+                            "mode": 0o755 if info.st_mode & 0o111 else 0o644})
+        # Added Python modules can change imports even without a manifest edit.
+        if any(str(file.relative_to(cwd)) not in names for file in (cwd / "src").rglob("*.py")):
+            return revision[:12], "bundle:modified"
+        return revision[:12], "bundle:" + hashlib.sha256(canonical(current)).hexdigest()
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return None, None
+
+
 def _fingerprint(cwd: Path) -> Tuple[Optional[str], Optional[str]]:
     """Return ``(commit, dirty_digest)`` for the source tree rooted at ``cwd``.
 
-    ``dirty_digest`` changes with any uncommitted edit (a short hash of
-    ``git status --porcelain``, so file contents themselves are never
-    retained). Both are None when ``cwd`` is not a git checkout, or git is
-    unavailable — callers must treat that as "unknown", never as a verdict.
+    Source releases hash manifest-selected current bytes without retaining them.
+    Checkout fallback uses a short hash of ``git status --porcelain``. Without
+    a valid release or git metadata both values remain unknown.
     """
+    if (cwd / "SOURCE_BUNDLE.json").exists():
+        return _bundle_fingerprint(cwd)
     commit = _run_git(["rev-parse", "--short=12", "HEAD"], cwd)
     if commit is None:
         return None, None
@@ -109,6 +157,7 @@ class BuildInfo:
     dirty_digest: Optional[str]
     pid: int
     started_at: float
+    source_sha256: Optional[str] = None
 
     def to_dict(self) -> dict:
         """Serialize to a plain, JSON-safe dict for RPC/HTTP transport."""
@@ -118,6 +167,7 @@ class BuildInfo:
             "dirty_digest": self.dirty_digest or "",
             "pid": self.pid,
             "started_at": self.started_at,
+            "source_sha256": self.source_sha256 or "",
         }
 
 
@@ -130,6 +180,7 @@ def capture_build_info() -> BuildInfo:
         dirty_digest=digest,
         pid=os.getpid(),
         started_at=time.time(),
+        source_sha256=digest[7:] if digest and re.fullmatch(r"bundle:[a-f0-9]{64}", digest) else None,
     )
 
 

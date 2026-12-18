@@ -23,7 +23,10 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from leapflow.engine.session.realtime import RealtimeSession
 
 
 class WorkspaceMismatchError(ValueError):
@@ -61,6 +64,8 @@ class SessionExecutionContext:
         self.engine = engine
         self.workspace_root = workspace_root
         self.lock = asyncio.Lock()  # serialize this session's own turns
+        self.realtime: RealtimeSession | None = None
+        self._realtime_opening = False
         self.last_active = time.monotonic()
         SessionExecutionContext._activity_counter += 1
         self.activity_seq = SessionExecutionContext._activity_counter
@@ -157,6 +162,7 @@ class SessionRegistry:
         now = time.monotonic()
         for sid in [s for s, c in self._contexts.items()
                     if s != self._primary_session_id and not c.lock.locked()
+                    and not c._realtime_opening and (c.realtime is None or c.realtime.replaceable)
                     and (now - c.last_active) > self._idle_ttl_s]:
             self._dispose(self._contexts.pop(sid))
 
@@ -165,6 +171,7 @@ class SessionRegistry:
         candidates: List[SessionExecutionContext] = [
             c for s, c in self._contexts.items()
             if s != self._primary_session_id and not c.lock.locked()
+            and not c._realtime_opening and (c.realtime is None or c.realtime.replaceable)
         ]
         if not candidates:
             return
@@ -176,14 +183,21 @@ class SessionRegistry:
         from leapflow.hardware.observability.runtime import discard_runtime
 
         discard_runtime(context.engine)
-        drain = getattr(context.engine, "drain_background", None)
-        if callable(drain):
-            task = asyncio.create_task(drain(timeout=0.1))
-            self._cleanup_tasks.add(task)
-            task.add_done_callback(self._cleanup_tasks.discard)
+        async def dispose() -> None:
+            if context.realtime is not None:
+                await context.realtime.aclose()
+            drain = getattr(context.engine, "drain_background", None)
+            if callable(drain):
+                await drain(timeout=0.1)
+
+        task = asyncio.create_task(dispose())
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._cleanup_tasks.discard)
 
     async def drain_background(self) -> None:
         """Complete owned turn consumers before shared persistence is closed."""
+        await asyncio.gather(*(ctx.realtime.aclose() for ctx in self._contexts.values()
+                               if ctx.realtime is not None), return_exceptions=True)
         drains = [ctx.engine.drain_background() for ctx in self._contexts.values()
                   if callable(getattr(ctx.engine, "drain_background", None))]
         await asyncio.gather(*drains, *tuple(self._cleanup_tasks), return_exceptions=True)

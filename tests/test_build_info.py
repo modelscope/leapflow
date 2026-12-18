@@ -9,6 +9,8 @@ git being installed at all) and run identically in any CI environment.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -113,6 +115,7 @@ def test_to_dict_is_plain_json_safe_and_coerces_none_to_empty_string(
         "dirty_digest": "",
         "pid": os.getpid(),
         "started_at": info.started_at,
+        "source_sha256": "",
     }
 
 
@@ -257,6 +260,66 @@ def test_repo_root_degrades_without_fixed_parent_depth(
     # return a usable cwd for git probing (which then degrades to None), never
     # raise from a fixed parents[3] assumption.
     assert build_info._repo_root() == package_root
+
+
+@pytest.fixture
+def source_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Actual bundle schema with runtime files, without a surrounding checkout."""
+    root = tmp_path / "release"
+    source = root / "src/leapflow/managed.py"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"value = 1\n")
+    source.chmod(0o644)
+    (root / "pyproject.toml").write_text('[project]\nname="fixture"\n')
+    records = [{"path": "src/leapflow/managed.py", "size": source.stat().st_size,
+                "sha256": hashlib.sha256(source.read_bytes()).hexdigest(), "mode": 0o644}]
+    identity = hashlib.sha256(json.dumps(records, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    (root / "SOURCE_BUNDLE.json").write_text(json.dumps({"schema_version": 1,
+        "checkout_revision": "a" * 40, "source_sha256": identity, "files": records}))
+    monkeypatch.setattr(build_info, "_repo_root", lambda: root)
+    return root
+
+
+def test_source_release_identity_hashes_bytes_and_captures_once(source_release: Path) -> None:
+    info = build_info.capture_build_info()
+    expected = json.loads((source_release / "SOURCE_BUNDLE.json").read_text())["source_sha256"]
+    assert info.source_sha256 == expected
+    assert info.to_dict()["source_sha256"] == expected
+    assert info.commit == "a" * 12
+    assert build_info.is_stale(info) is False
+    (source_release / "src/leapflow/managed.py").write_bytes(b"value = 2\n")
+    assert build_info.is_stale(info) is True
+    assert info.source_sha256 == expected  # A running process cannot adopt new bytes.
+    assert build_info.capture_build_info().source_sha256 != expected
+
+
+def test_source_release_added_module_is_not_fresh(source_release: Path) -> None:
+    info = build_info.capture_build_info()
+    (source_release / "src/leapflow/injected.py").write_text("value = 3\n")
+    assert build_info.is_stale(info) is True
+    assert build_info.capture_build_info().source_sha256 is None
+
+
+def test_source_release_corrupt_manifest_is_unknown(source_release: Path) -> None:
+    path = source_release / "SOURCE_BUNDLE.json"
+    manifest = json.loads(path.read_text())
+    manifest["source_sha256"] = "0" * 64
+    path.write_text(json.dumps(manifest))
+    assert build_info.capture_build_info().source_sha256 is None
+    assert build_info._fingerprint(source_release) == (None, None)
+
+
+def test_source_release_symlink_is_unknown(source_release: Path) -> None:
+    source = source_release / "src/leapflow/managed.py"
+    moved = source_release / "original.py"
+    source.rename(moved)
+    source.symlink_to(moved)
+    assert build_info._fingerprint(source_release) == (None, None)
+
+
+def test_source_release_hashing_deadline_remains_unknown(source_release: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(build_info, "_GIT_TIMEOUT_S", -1)
+    assert build_info._fingerprint(source_release) == (None, None)
 
 
 # ── Integration smoke: this repository really is a git checkout ────────────

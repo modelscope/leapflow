@@ -41,9 +41,10 @@ class ServiceError(Exception):
 
     def __init__(self, message: str, *, service_id: str = "", code: str = "model_unavailable",
                  category: str = "capability_unavailable", recoverable: bool = False,
-                 refused_result: Mapping[str, Any] | None = None, reason: str = "") -> None:
+                 refused_result: Mapping[str, Any] | None = None, reason: str = "",
+                 side_effect_state: str = "none") -> None:
         super().__init__(message)
-        self.failure = ServiceFailure(service_id, code, category, recoverable)
+        self.failure = ServiceFailure(service_id, code, category, recoverable, side_effect_state)
         # What a contract refused and the model's own decoded answer, for a told-why repair.
         self.reason = reason
         self.refused_result = refused_result
@@ -83,6 +84,34 @@ _active_deadlines: contextvars.ContextVar[tuple[_ActiveDeadline, ...]] = context
 )
 
 
+@dataclass
+class ApprovalWaitObservation:
+    """Caller-local union of actual human waits, including inherited child tasks."""
+
+    elapsed_s: float = 0.0
+    depth: int = 0
+    started: float = 0.0
+
+    def elapsed(self) -> float:
+        return self.elapsed_s + (time.monotonic() - self.started if self.depth else 0.0)
+
+
+_approval_observation: contextvars.ContextVar[ApprovalWaitObservation | None] = contextvars.ContextVar(
+    "approval_wait_observation", default=None,
+)
+
+
+@contextmanager
+def observe_approval_wait() -> Iterator[ApprovalWaitObservation]:
+    """Observe waits without adding a deadline, changing consent or retaining content."""
+    observation = ApprovalWaitObservation()
+    token = _approval_observation.set(observation)
+    try:
+        yield observation
+    finally:
+        _approval_observation.reset(token)
+
+
 @contextmanager
 def exclude_approval_wait() -> Iterator[None]:
     """Suspend only this call chain's work deadlines while the human decides.
@@ -94,6 +123,11 @@ def exclude_approval_wait() -> Iterator[None]:
     frames = tuple(item for item in _active_deadlines.get()
                    if item.owner is owner and not item.timer.expired())
     started = time.monotonic()
+    observation = _approval_observation.get()
+    if observation is not None:
+        if observation.depth == 0:
+            observation.started = started
+        observation.depth += 1
     deadlines = []
     for frame in frames:
         when = frame.timer.when()
@@ -104,7 +138,12 @@ def exclude_approval_wait() -> Iterator[None]:
     try:
         yield
     finally:
-        elapsed = time.monotonic() - started
+        finished = time.monotonic()
+        elapsed = finished - started
+        if observation is not None:
+            observation.depth -= 1
+            if observation.depth == 0:
+                observation.elapsed_s += finished - observation.started
         for frame, when in zip(frames, deadlines):
             frame.pause_depth -= 1
             if frame.pause_depth == 0:
@@ -167,6 +206,13 @@ class ServiceHandle(Protocol):
     async def invoke(self, request: Mapping[str, Any], schema: Mapping[str, Any],
                      *, validate: Validator | None = None) -> StructuredResult: ...
     async def aclose(self) -> None: ...
+
+
+@runtime_checkable
+class ConversationalServiceHandle(ServiceHandle, Protocol):
+    """Complete conversational output; tools remain proposals for the session engine."""
+
+    async def chat(self, messages: list[dict[str, Any]], **options: Any) -> LLMChatResponse: ...
 
 
 @runtime_checkable

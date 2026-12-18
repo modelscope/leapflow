@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import asyncio
 import logging
 import math
 import time
@@ -46,6 +47,7 @@ from leapflow.hardware.lhp.client import (
 )
 from leapflow.hardware.lhp.permit import PERMIT_PARAM, request_digest
 from leapflow.hardware.lhp.protocol import (
+    CAP_CONTROL_TARGETS_V1,
     CAP_FRAME_FRESHNESS_V1,
     CAP_FRAME_OBSERVE_V1,
     CAP_PERMIT_V1,
@@ -97,6 +99,9 @@ class LhpTransport:
         self._remote_write_mode: str = ""  # from hello
         self._remote_node_id: str = ""  # from hello
         self._calibration_ack: tuple[str, ...] = ()
+        self._control_id = ""
+        self._renewal_task: asyncio.Task[None] | None = None
+        self._renewal_epoch = 0
 
     # ── Lifecycle ──
 
@@ -528,6 +533,10 @@ class LhpTransport:
 
     # ── Remote control (control.v1) ──
 
+    @property
+    def control_targets_supported(self) -> bool:
+        return CAP_CONTROL_TARGETS_V1 in self._capabilities
+
     async def open_control(
         self,
         *,
@@ -567,20 +576,26 @@ class LhpTransport:
         try:
             result = await client.request("control.open", params)
         except LhpRemoteError as exc:
-            raise TransportError(str(exc) or exc.code, failure_code=exc.code) from exc
-        if not isinstance(result, Mapping) or not result.get("ok"):
-            if not isinstance(result, Mapping):
-                raise TransportError(
-                    "LHP control.open returned a malformed result",
-                    failure_code="lhp_malformed_result",
-                )
-            raise TransportError(
-                str(result.get("error") or "control.open refused"),
-                failure_code=str(result.get("failure_code") or "control_open_failed"),
-            )
+            return WriteOutcome(ok=False, side_effect_state=SIDE_EFFECT_UNKNOWN if exc.code in WRITE_EFFECT_UNKNOWN_CODES else SIDE_EFFECT_NONE,
+                                error=str(exc), failure_code=exc.code).to_dict()
+        except (OSError, TimeoutError) as exc:
+            return WriteOutcome(ok=False, side_effect_state=SIDE_EFFECT_UNKNOWN,
+                                error=str(exc), failure_code="control_transport_failed").to_dict()
+        if not isinstance(result, Mapping):
+            return WriteOutcome(ok=False, side_effect_state=SIDE_EFFECT_UNKNOWN,
+                                error="Malformed control.open result; verify node state", failure_code="lhp_malformed_result").to_dict()
+        if not result.get("ok"):
+            return dict(result)
 
         control_id = str(result.get("control_id") or "")
-        actual_lease = float(result.get("lease_s") or lease_s)
+        if not control_id:
+            return WriteOutcome(ok=False, side_effect_state=SIDE_EFFECT_UNKNOWN,
+                                error="Control receipt omitted its identity; verify node state", failure_code="lhp_malformed_result").to_dict()
+        actual_lease = result.get("lease_s")
+        if type(actual_lease) not in (int, float) or not math.isfinite(actual_lease) or actual_lease <= 0:
+            return WriteOutcome(ok=False, side_effect_state=SIDE_EFFECT_UNKNOWN,
+                                error="Control receipt omitted a finite lease; verify node state",
+                                failure_code="lhp_malformed_result").to_dict()
         # Start auto-renewal task
         self._start_renewal_loop(control_id, actual_lease)
         return dict(result)
@@ -595,23 +610,76 @@ class LhpTransport:
         return dict(result) if isinstance(result, Mapping) else {}
 
     async def update_control(
-        self, control_id: str, *, targets: Any = None, waypoints: Any = None
+        self, control_id: str, *, targets: Any = None, waypoints: Any = None,
+        sequence: int | None = None, action_epoch: int | None = None,
+        units: Mapping[str, str] | None = None,
+        proposal_id: str = "", observation_ids: tuple[str, ...] = (),
+        valid_for_s: float | None = None,
     ) -> dict[str, Any]:
-        """Update targets/waypoints on a running session."""
+        """Publish a complete, exactly signed amendment; rejected updates stop renewal."""
+        if self._control_id != control_id:
+            return WriteOutcome(ok=False, side_effect_state=SIDE_EFFECT_NONE,
+                                error="Control id does not belong to this transport",
+                                failure_code="not_session_owner").to_dict()
+        await self.suspend_control_renewal(control_id)
+        renewal_epoch = self._renewal_epoch
+        if CAP_CONTROL_TARGETS_V1 not in self._capabilities:
+            self._stop_renewal_loop()
+            return WriteOutcome(ok=False, side_effect_state=SIDE_EFFECT_NONE,
+                                error="Node does not advertise control.targets.v1", failure_code="control_update_unsupported").to_dict()
         client = self._require_client()
-        params: dict[str, Any] = {"control_id": control_id}
+        params: dict[str, Any] = {"control_id": control_id, "sequence": sequence, "action_epoch": action_epoch,
+                                  "proposal_id": proposal_id, "observation_ids": list(observation_ids),
+                                  "valid_for_s": valid_for_s}
+        if units is not None:
+            params["units"] = dict(units)
         if targets is not None:
             params["targets"] = targets
         if waypoints is not None:
             params["waypoints"] = waypoints
         refusal = self._attach_permit("control.update", params)
         if refusal:
-            raise TransportError(refusal, failure_code=FAILURE_PERMIT_REQUIRED)
+            self._stop_renewal_loop()
+            return WriteOutcome(ok=False, side_effect_state=SIDE_EFFECT_NONE,
+                                error=refusal, failure_code=FAILURE_PERMIT_REQUIRED).to_dict()
         try:
             result = await client.request("control.update", params)
         except LhpRemoteError as exc:
-            raise TransportError(str(exc) or exc.code, failure_code=exc.code) from exc
-        return dict(result) if isinstance(result, Mapping) else {}
+            result = WriteOutcome(ok=False, side_effect_state=SIDE_EFFECT_UNKNOWN if exc.code in WRITE_EFFECT_UNKNOWN_CODES else SIDE_EFFECT_NONE,
+                                  error=str(exc), failure_code=exc.code).to_dict()
+        except (OSError, TimeoutError) as exc:
+            result = WriteOutcome(ok=False, side_effect_state=SIDE_EFFECT_UNKNOWN,
+                                  error=str(exc), failure_code="control_transport_failed").to_dict()
+        if not isinstance(result, Mapping):
+            result = WriteOutcome(ok=False, side_effect_state=SIDE_EFFECT_UNKNOWN,
+                                  error="Malformed control.update result; verify node state", failure_code="lhp_malformed_result").to_dict()
+        if result.get("ok") and (
+                result.get("control_id") != control_id or result.get("sequence") != sequence
+                or result.get("action_epoch") != action_epoch or result.get("proposal_id") != proposal_id
+                or result.get("observation_ids") != list(observation_ids)
+                or result.get("status") != "accepted" or result.get("side_effect_state") != SIDE_EFFECT_NONE
+                or type(result.get("lease_s")) not in (float, int)
+                or not math.isfinite(result["lease_s"]) or result["lease_s"] <= 0):
+            result = WriteOutcome(ok=False, side_effect_state=SIDE_EFFECT_UNKNOWN,
+                                  error="Update receipt does not prove the admitted envelope; verify node state",
+                                  failure_code="lhp_malformed_result").to_dict()
+        # A close, cancellation or newer amendment cannot be undone by a late reply.
+        if result.get("ok") and self._renewal_epoch == renewal_epoch:
+            self._start_renewal_loop(control_id, result["lease_s"])
+        return dict(result)
+
+    async def suspend_control_renewal(self, control_id: str) -> None:
+        if getattr(self, "_control_id", "") != control_id:
+            raise TransportError("Control renewal belongs to another session", failure_code="not_session_owner")
+        task = self._renewal_task
+        self._stop_renewal_loop()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def status_control(self, control_id: str) -> dict[str, Any]:
+        client = self._require_client()
+        result = await client.request("control.status", {"control_id": control_id})
+        return dict(result) if isinstance(result, Mapping) else {"ok": False, "failure_code": "lhp_malformed_result"}
 
     async def close_control(self, control_id: str) -> dict[str, Any]:
         """Close a remote control session and stop auto-renewal."""
@@ -620,21 +688,30 @@ class LhpTransport:
         try:
             result = await client.request("control.close", {"control_id": control_id})
         except LhpRemoteError as exc:
-            raise TransportError(str(exc) or exc.code, failure_code=exc.code) from exc
-        return dict(result) if isinstance(result, Mapping) else {}
+            return WriteOutcome(ok=False, side_effect_state=SIDE_EFFECT_UNKNOWN if exc.code in WRITE_EFFECT_UNKNOWN_CODES else SIDE_EFFECT_NONE,
+                                error=str(exc), failure_code=exc.code).to_dict()
+        except (OSError, TimeoutError) as exc:
+            return WriteOutcome(ok=False, side_effect_state=SIDE_EFFECT_UNKNOWN,
+                                error=str(exc), failure_code="control_transport_failed").to_dict()
+        return dict(result) if isinstance(result, Mapping) else WriteOutcome(
+            ok=False, side_effect_state=SIDE_EFFECT_UNKNOWN, error="Malformed control.close receipt; verify node hold",
+            failure_code="lhp_malformed_result").to_dict()
 
     def _start_renewal_loop(self, control_id: str, lease_s: float) -> None:
         """Start a background task that renews the lease at lease_s/3 intervals."""
         import asyncio as _asyncio
 
         self._stop_renewal_loop()  # cancel any existing
+        self._control_id = control_id
         interval = max(0.1, lease_s / 3.0)
 
         async def _renew_loop() -> None:
             while True:
                 await _asyncio.sleep(interval)
                 try:
-                    await self.renew_control(control_id)
+                    renewed = await self.renew_control(control_id)
+                    if not renewed.get("ok"):
+                        return
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "LHP control renewal failed for %s: %s",
@@ -653,6 +730,7 @@ class LhpTransport:
 
     def _stop_renewal_loop(self) -> None:
         """Cancel the auto-renewal background task."""
+        self._renewal_epoch += 1
         task = getattr(self, "_renewal_task", None)
         if task is not None and not task.done():
             task.cancel()

@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any, AsyncIterator, List, Optional
 
@@ -41,6 +43,13 @@ def _pin_loopback_out_of_proxies() -> None:
     misses then look like product failures. CI has no system proxy; pinning
     loopback here keeps local runs equivalent without touching remote egress.
     """
+    # urllib stops consulting macOS system proxies once any proxy env exists,
+    # including NO_PROXY alone. Preserve the current remote route first.
+    for scheme, proxy in urllib.request.getproxies().items():
+        if scheme in {"http", "https", "all"} and not any(
+            key in os.environ for key in (scheme.upper() + "_PROXY", scheme + "_proxy")
+        ):
+            os.environ[scheme.upper() + "_PROXY"] = proxy
     for key in ("NO_PROXY", "no_proxy"):
         entries = [part.strip() for part in os.environ.get(key, "").split(",") if part.strip()]
         for host in ("127.0.0.1", "localhost", "::1"):
@@ -205,6 +214,13 @@ async def close_skill_runtimes(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator
     yield
     for runtime in reversed(instances):
         await runtime.close()
+
+
+@pytest.fixture
+def short_runtime_dir():
+    """Real profile IPC needs a path shorter than the POSIX socket limit."""
+    with tempfile.TemporaryDirectory(prefix="lfr-", dir=None if sys.platform == "win32" else "/tmp") as root:
+        yield Path(root)
 
 
 @pytest.fixture

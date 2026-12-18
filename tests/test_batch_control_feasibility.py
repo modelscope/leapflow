@@ -192,6 +192,11 @@ class _FakeRegistry:
     def start_control_loop(self, device_id: str, policy: Any, *, config: Any = None) -> None:
         self._control_loops.append({"device_id": device_id, "policy": policy, "config": config})
 
+    def control_loop_status(self, device_id: str) -> dict[str, Any] | None:
+        if any(loop["device_id"] == device_id for loop in self._control_loops):
+            return {"device_id": device_id, "running": True, "active": True, "stats": {}}
+        return None
+
 
 def _async_gate(approved: bool = True, denial: str = "") -> SimpleNamespace:
     async def evaluate(descriptor: Any) -> SimpleNamespace:

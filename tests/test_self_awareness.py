@@ -99,6 +99,14 @@ class TestFacetIdentity:
         assert result["model"] == "gpt-4o"
         assert "uptime" in result
 
+    def test_identity_reports_authoritative_source_bundle_not_local_fallback(self) -> None:
+        status = _status()
+        status["build"]["source_sha256"] = "a" * 64
+        p = _make_plugin(status=status)
+        assert _run(p._handle_self_describe(facet="identity"))["source_sha256"] == "a" * 64
+        status["build"]["source_sha256"] = ""
+        assert _run(p._handle_self_describe(facet="identity"))["source_sha256"] == "unknown"
+
     def test_identity_without_status_uses_captured_build(self) -> None:
         # No provider: identity still resolves from the captured build info and
         # live settings (pull), never going dark.

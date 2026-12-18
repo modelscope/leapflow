@@ -342,16 +342,18 @@ def test_cli_not_running_is_idempotent(world, monkeypatch, capsys):
 
 @pytest.mark.component
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["server", "skills"])
-async def test_serve_shutdown_failure_still_closes_remaining_owners(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize("failure", ["server", "skills", "rpc", "models", "startup"])
+async def test_serve_shutdown_failure_still_closes_remaining_owners(tmp_path, short_runtime_dir, monkeypatch, failure):
     from leapflow.hardware.lhp.runtime import serve_node
     from leapflow.hardware.lhp.server import LhpNodeServer
     from leapflow.hardware.registry import HardwareRegistry
     from leapflow.hardware.skills.runtime import SkillRuntime
+    from leapflow.daemon.server import UnixRpcServer
+    from leapflow.llm.services.runtime import ModelServiceRuntime
 
     for key, value in {
         "LEAPFLOW_DATA_DIR": str(tmp_path), "LEAPFLOW_PROFILE": "cleanup_test",
-        "LEAPFLOW_RUNTIME_DIR": str(tmp_path / "runtime"),
+        "LEAPFLOW_RUNTIME_DIR": str(short_runtime_dir),
         "LEAPFLOW_HARDWARE_PROVIDERS": "yaml", "LEAPFLOW_HARDWARE_DEVICES_DIR": str(tmp_path / "devices"),
         "LEAPFLOW_WORKSPACE_ROOT": str(tmp_path),
     }.items():
@@ -378,22 +380,32 @@ async def test_serve_shutdown_failure_still_closes_remaining_owners(tmp_path, mo
 
     monkeypatch.setattr(LhpNodeServer, "stop", track_close("server", LhpNodeServer.stop))
     monkeypatch.setattr(SkillRuntime, "close", track_close("skills", SkillRuntime.close))
+    monkeypatch.setattr(UnixRpcServer, "stop", track_close("rpc", UnixRpcServer.stop))
+    monkeypatch.setattr(ModelServiceRuntime, "aclose", track_close("models", ModelServiceRuntime.aclose))
     monkeypatch.setattr(HardwareRegistry, "close_all", track_close("registry", HardwareRegistry.close_all))
-    with pytest.raises(OSError, match="injected cleanup failure"):
-        await serve_node(node_id="cleanup_test", port=0)
-    assert closed == ["server", "skills", "registry"]
-    records = list((tmp_path / "runtime").glob("lhp-node-*.json"))
-    assert len(records) == 1
-    assert json.loads(records[0].read_text())["cleanup_complete"] is False
+    if failure == "startup":
+        with pytest.raises(ValueError, match="node_id"):
+            await serve_node(node_id="invalid:node", port=0)
+        assert closed == ["skills", "models", "registry"]
+    else:
+        with pytest.raises(OSError, match="injected cleanup failure"):
+            await serve_node(node_id="cleanup_test", port=0)
+        assert closed == ["server", "skills", "rpc", "models", "registry"]
+    assert not (short_runtime_dir / "leapd.sock").exists()
+    assert not (short_runtime_dir / "leapd.pid").exists()
+    records = list(short_runtime_dir.glob("lhp-node-*.json"))
+    assert len(records) == (0 if failure == "startup" else 1)
+    if records:
+        assert json.loads(records[0].read_text())["cleanup_complete"] is False
 
 
 @pytest.mark.parametrize("entry", [("leapflow", "hw", "serve"), ("leapflow.hardware.lhp",)])
 @pytest.mark.component
 @pytest.mark.asyncio
-async def test_real_cli_serve_then_stop_and_repeat(tmp_path, entry):
+async def test_real_cli_serve_then_stop_and_repeat(tmp_path, short_runtime_dir, entry):
     """No mocked wiring: actual empty node, profile records, CLI parser and SIGTERM."""
     env = {**os.environ, "LEAPFLOW_DATA_DIR": str(tmp_path), "LEAPFLOW_PROFILE": "stop_test",
-           "LEAPFLOW_RUNTIME_DIR": str(tmp_path / "runtime"), "LEAPFLOW_FLEET_NODES": "[]",
+           "LEAPFLOW_RUNTIME_DIR": str(short_runtime_dir), "LEAPFLOW_FLEET_NODES": "[]",
            "LEAPFLOW_HARDWARE_PROVIDERS": "yaml", "LEAPFLOW_HARDWARE_DEVICES_DIR": str(tmp_path / "devices"),
            "LEAPFLOW_WORKSPACE_ROOT": str(tmp_path)}
     for key in ("LEAPFLOW_LHP_NODE_ID", "LEAPFLOW_LHP_TOKEN", "LEAPFLOW_LHP_PERMIT_ISSUER_KEYS"):
@@ -407,6 +419,17 @@ async def test_real_cli_serve_then_stop_and_repeat(tmp_path, entry):
         assert line, (await server.stderr.read()).decode()
         ready = json.loads(line)
         assert ready["event"] == "lhp_node_ready" and ready["device_count"] == 0
+        from leapflow.hardware.lhp import SocketLhpClient
+
+        client = SocketLhpClient(ready["endpoint"])
+        try:
+            hello = await client.connect()
+            assert hello["build"] == ready["build"]
+            assert hello["build"]["pid"] == server.pid and hello["build"]["version"]
+            assert "source_sha256" in hello["build"]
+            assert hello["device_count"] == 0
+        finally:
+            await client.close()
         for expected in ("stopped", "not_running"):
             command = await asyncio.create_subprocess_exec(
                 sys.executable, "-m", "leapflow", "hw", "stop", "--node-id", "stop_test", "--json",
@@ -419,7 +442,9 @@ async def test_real_cli_serve_then_stop_and_repeat(tmp_path, entry):
             if expected == "stopped":
                 assert result["cleanup_complete"] and not result["hardware_state_verified"]
         assert await asyncio.wait_for(server.wait(), 5) == 0
-        assert not list((tmp_path / "runtime").glob("lhp-node-*.json"))
+        assert not list(short_runtime_dir.glob("lhp-node-*.json"))
+        assert not (short_runtime_dir / "leapd.sock").exists()
+        assert not (short_runtime_dir / "leapd.pid").exists()
     finally:
         if server.returncode is None:
             server.terminate()

@@ -231,6 +231,28 @@ def test_rich_banner_keeps_warm_brand_palette() -> None:
     assert palette.text == "#FFF8DC"
 
 
+def test_status_bar_realtime_is_caller_bound_and_malformed_state_is_ignored(monkeypatch) -> None:
+    a, b = StatusBar(_DARK), StatusBar(_DARK)
+    voice = {"session_id": "a", "state": "holding", "muted": True,
+             "hold_verified": False, "semantic_model": {"model": "Omni"}}
+    assert a.update_realtime({"session_id": "a", "realtime": voice}, session_id="a")
+    assert not b.update_realtime({"session_id": "a", "realtime": voice}, session_id="b")
+    assert not b.realtime_state
+    for state in (None, [], {}, 42, "invented"):
+        assert not a.update_realtime({"realtime": {**voice, "state": state}}, session_id="a")
+    assert a.realtime_state == "holding"
+    monkeypatch.setattr("leapflow.cli.tui_app.status.shutil.get_terminal_size", lambda: terminal_size((40, 24)))
+    rendered = "".join(text for _, text in a())
+    assert "voice:holding muted !hold" in rendered
+    assert "Omni" not in rendered
+    assert len(rendered) <= 40
+    assert not a.update_realtime({}, session_id="a")
+    assert a.realtime_state == "holding"
+    assert not a.update_realtime({"session_id": "b", "realtime": None}, session_id="a")
+    assert a.update_realtime({"session_id": "a", "realtime": None}, session_id="a")
+    assert not a.realtime_state and a.realtime_hold_verified is None
+
+
 def test_status_bar_uses_warm_brand_palette() -> None:
     dark = resolve_theme(_DARK, terminal_bg="#0B1F24")
     light = resolve_theme(_LIGHT, terminal_bg="#FFFFFF")

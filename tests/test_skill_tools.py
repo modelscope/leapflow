@@ -539,6 +539,215 @@ async def test_a_bare_workcell_on_two_nodes_must_be_qualified(tmp_path: Path, ri
 # ── Lease, stop, timeout, cancellation ───────────────────────────────────────
 
 
+async def _scoped_skill(rig, tmp_path, session_id, method, *, workspace=None, **params):
+    from leapflow.tools.execution_context import ToolExecutionContext, set_tool_context, reset_tool_context
+    token = set_tool_context(ToolExecutionContext.from_strings(
+        workspace_root=str(tmp_path / (workspace or session_id)), session_id=session_id))
+    try:
+        return await getattr(rig.service, method)(**params)
+    finally:
+        reset_tool_context(token)
+
+
+async def test_node_inventory_reads_selected_node_without_adopting_runs(tmp_path, rigs):
+    rig = rigs(tmp_path, nodes=(NODE_ID, "jetson02"))
+    first = await _scoped_skill(rig, tmp_path, "a", "hw_skill_run",
+        **{**MOVE, "workcell": QUALIFIED})
+    second = await _scoped_skill(rig, tmp_path, "b", "hw_skill_run",
+        **{**MOVE, "workcell": f"jetson02/{WORKCELL_ID}"})
+    assert first["ok"] and second["ok"]
+    # A fresh operations reporter has no host ownership table, but the node
+    # remains authoritative for its bounded retained outcomes.
+    reporter = SkillService(rig.service._fleet, client_factory=rig.service._client_factory)
+    from leapflow.tools.execution_context import ToolExecutionContext, set_tool_context, reset_tool_context
+    token = set_tool_context(ToolExecutionContext.from_strings(
+        workspace_root=str(tmp_path / "report"), session_id="report"))
+    try:
+        assert not (await reporter.hw_skill_status(node=NODE_ID, owned_only=False))["runs"]
+        inventory = await reporter.node_run_inventory(node_id=NODE_ID)
+        assert inventory["ok"] and [run["run_id"] for run in inventory["runs"]] == [first["run_id"]]
+        assert not reporter._runs and set(reporter._links) == {NODE_ID}
+        assert not (await reporter.hw_skill_stop())["stopped"]
+        assert not (await reporter.node_run_inventory(node_id=""))["ok"]
+        assert not (await reporter.node_run_inventory(node_id="foreign"))["ok"]
+        assert set(reporter._links) == {NODE_ID}
+        assert rig.nodes[0].sim.halts == rig.nodes[1].sim.halts == 0
+    finally:
+        reset_tool_context(token)
+        await reporter.close()
+
+
+async def test_scoped_status_retains_terminal_history_but_takeover_is_active_only(tmp_path, rigs):
+    rig = rigs(tmp_path)
+    result = await _scoped_skill(rig, tmp_path, "a", "hw_skill_run", **MOVE)
+    assert result["ok"]
+    own = await _scoped_skill(rig, tmp_path, "a", "hw_skill_status")
+    assert [run["run_id"] for run in own["runs"]] == [result["run_id"]]
+    assert not (await _scoped_skill(rig, tmp_path, "b", "hw_skill_status"))["runs"]
+    assert not (await _scoped_skill(rig, tmp_path, "a", "hw_skill_stop"))["stopped"]
+    assert rig.sim.halts == 0
+
+
+async def test_scoped_takeover_stops_only_exact_owned_runs(tmp_path, rigs):
+    from leapflow.security.approval import ApprovalDecision
+    from leapflow.security.orchestrator import ApprovalOrchestrator
+    from test_daemon_realtime import Human
+    rig = rigs(tmp_path, nodes=(NODE_ID, "jetson02"), stall=True)
+    rig.service.set_gate(ApprovalOrchestrator(Human(ApprovalDecision.ALLOW_SESSION)))
+    a = await _scoped_skill(rig, tmp_path, "a", "hw_skill_run",
+        **{**MOVE, "workcell": QUALIFIED}, wait=False)
+    b = await _scoped_skill(rig, tmp_path, "b", "hw_skill_run",
+        **{**MOVE, "workcell": f"jetson02/{WORKCELL_ID}"}, wait=False)
+    assert a["ok"] and b["ok"], (a, b)
+    own = await _scoped_skill(rig, tmp_path, "a", "hw_skill_status", owned_only=True)
+    assert [run["run_id"] for run in own["runs"]] == [a["run_id"]]
+    foreign = await _scoped_skill(rig, tmp_path, "a", "hw_skill_stop", run_id=b["run_id"])
+    assert foreign["failure_code"] == "not_session_owner"
+    wrong_workspace = await _scoped_skill(rig, tmp_path, "a", "hw_skill_stop",
+        workspace="b", run_id=a["run_id"])
+    assert wrong_workspace["failure_code"] == "not_session_owner"
+    stopped = await _scoped_skill(rig, tmp_path, "a", "hw_skill_stop", owned_only=True)
+    assert stopped["ok"] and [run["run_id"] for run in stopped["stopped"]] == [a["run_id"]]
+    assert rig.nodes[0].sim.halts == 1 and rig.nodes[1].sim.halts == 0
+    own_b = await _scoped_skill(rig, tmp_path, "b", "hw_skill_status", owned_only=True)
+    assert own_b["runs"][0]["status"] == "running"
+    await _scoped_skill(rig, tmp_path, "b", "hw_skill_stop", owned_only=True)
+
+
+async def test_lost_skill_start_receipt_stays_owned_without_aggregate_stop(tmp_path, rigs):
+    calls = []
+    def lose_receipt(method, reply):
+        if method == "skill.execute":
+            raise OSError("receipt lost after node acceptance")
+        return reply
+    def record(method, params):
+        calls.append((method, params))
+        return params
+    rig = rigs(tmp_path, stall=True, wrap=lambda client:
+        _Tampering(client, on_reply=lose_receipt, on_params=record))
+    started = await _scoped_skill(rig, tmp_path, "a", "hw_skill_run", **MOVE, wait=False)
+    assert started["failure_code"] == FAILURE_EXECUTE_UNCONFIRMED
+    assert started["side_effect_state"] == SIDE_EFFECT_UNKNOWN
+    own = await _scoped_skill(rig, tmp_path, "a", "hw_skill_status", owned_only=True)
+    foreign = await _scoped_skill(rig, tmp_path, "b", "hw_skill_status", owned_only=True)
+    assert not own["ok"] and own["unavailable"] and foreign["ok"] and not foreign["unavailable"]
+    stopped = await _scoped_skill(rig, tmp_path, "a", "hw_skill_stop", owned_only=True)
+    assert not stopped["ok"] and rig.service._runs
+    assert all(method != "skill.stop" for method, _ in calls)
+
+
+
+class _DelayedSkillReceipt(_Tampering):
+    def __init__(self, inner):
+        super().__init__(inner)
+        self.accepted, self.release = asyncio.Event(), asyncio.Event()
+        self.requests = []
+
+    async def request(self, method, params=None, **kwargs):
+        self.requests.append((method, dict(params or {})))
+        reply = await super().request(method, params, **kwargs)
+        if method == "skill.execute":
+            self.accepted.set()
+            await self.release.wait()
+        return reply
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_skill_takeover_marks_pending_start_and_never_renews_late_receipt(tmp_path, rigs, cancelled):
+    boundaries = []
+    def wrap(client):
+        boundary = _DelayedSkillReceipt(client)
+        boundaries.append(boundary)
+        return boundary
+    rig = rigs(tmp_path, stall=True, wrap=wrap)
+    task = asyncio.create_task(_scoped_skill(rig, tmp_path, "a", "hw_skill_run", **MOVE, wait=False))
+    try:
+        await _until(lambda: boundaries and boundaries[0].accepted.is_set())
+        boundary = boundaries[0]
+        if cancelled:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        pending = await _scoped_skill(rig, tmp_path, "a", "hw_skill_stop", owned_only=True)
+        assert not pending["ok"] and pending["unavailable"]
+        assert not any(method == "skill.stop" for method, _ in boundary.requests)
+        boundary.release.set()
+        if not cancelled:
+            result = await task
+            assert result["failure_code"] == FAILURE_EXECUTE_UNCONFIRMED
+            assert result["stopped"] and rig.sim.halts == 1
+            assert [params["run_id"] for method, params in boundary.requests if method == "skill.stop"] == [result["run_id"]]
+        else:
+            assert all(run.interrupted and not run.run_id for run in rig.service._runs.values())
+        assert not any(method == "control.renew" for method, _ in boundary.requests)
+    finally:
+        if boundaries:
+            boundaries[0].release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_malformed_skill_lease_keeps_exact_run_for_stopping(tmp_path, rigs):
+    def tamper(method, reply):
+        if method == "skill.execute":
+            reply["lease"]["lease_s"] = "invalid"
+        return reply
+    rig = rigs(tmp_path, stall=True, wrap=lambda client: _Tampering(client, on_reply=tamper))
+    result = await _scoped_skill(rig, tmp_path, "a", "hw_skill_run", **MOVE, wait=False)
+    assert result["failure_code"] == FAILURE_EXECUTE_UNCONFIRMED
+    assert result["run_id"] and result["stopped"] and rig.sim.halts >= 1
+    assert rig.service._runs[result["run_id"]].renewer is None
+
+
+async def test_unverified_skill_stop_remains_in_scoped_takeover_status(tmp_path, rigs):
+    def unverify(value):
+        if isinstance(value, dict):
+            if "stop_verified" in value:
+                value["stop_verified"] = False
+            for child in value.values():
+                unverify(child)
+        elif isinstance(value, list):
+            for child in value:
+                unverify(child)
+    def tamper(method, reply):
+        if method in {"skill.stop", "skill.status"}:
+            unverify(reply)
+        return reply
+    rig = rigs(tmp_path, stall=True, wrap=lambda client: _Tampering(client, on_reply=tamper))
+    started = await _scoped_skill(rig, tmp_path, "a", "hw_skill_run", **MOVE, wait=False)
+    assert started["ok"]
+    stopped = await _scoped_skill(rig, tmp_path, "a", "hw_skill_stop", owned_only=True)
+    assert stopped["stopped"] and not rig.service._runs[started["run_id"]].terminal
+    state = await _scoped_skill(rig, tmp_path, "a", "hw_skill_status", owned_only=True)
+    assert [run["run_id"] for run in state["runs"]] == [started["run_id"]]
+
+
+async def test_skill_proposal_rechecked_after_real_approval(tmp_path, rigs):
+    from leapflow.llm.services.protocol import ServiceError
+    from leapflow.security.approval import ApprovalDecision
+    from leapflow.security.orchestrator import ApprovalOrchestrator
+    from leapflow.tools.execution_context import ToolExecutionContext, set_tool_context, reset_tool_context
+
+    rig = rigs(tmp_path, stall=True)
+    invalid = False
+    async def human(request):
+        nonlocal invalid
+        invalid = True
+        return ApprovalDecision.ALLOW_ONCE
+    def check():
+        if invalid:
+            raise ServiceError("obsolete proposal", code="model_capability_removed")
+    rig.service.set_gate(ApprovalOrchestrator(SimpleNamespace(request_approval=human)))
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path), session_id="a", execution_check=check))
+    try:
+        with pytest.raises(ServiceError, match="obsolete proposal"):
+            await rig.service.hw_skill_run(**MOVE, wait=False)
+        assert not rig.service._runs and not rig.sim.batches
+    finally:
+        reset_tool_context(token)
+
+
 async def test_renewal_keeps_a_run_alive_until_stopped(tmp_path: Path, rigs: Any) -> None:
     rig = rigs(tmp_path, lease_s=0.2, stall=True)
     started = await rig.service.hw_skill_run(**MOVE, wait=False)
@@ -1002,7 +1211,7 @@ async def test_later_run_observations_preserve_owned_lineage(tmp_path, rigs, can
                                sink=engine._usage_tracker) as initial:
             task = asyncio.create_task(rig.service.hw_skill_run(**MOVE, wait=cancel_wait,
                 consultation_refs=[{"call_id": "a", "disposition": "adopted"}]))
-            await _until(lambda: rig.service._runs)
+            await _until(lambda: any(run.run_id for run in rig.service._runs.values()))
             if cancel_wait:
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):

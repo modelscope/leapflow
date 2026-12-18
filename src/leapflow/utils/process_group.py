@@ -22,12 +22,73 @@ argument is accepted for API parity only.
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import os
 import signal
 import sys
+from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+async def create_owned_process(*args: str, **kwargs: Any) -> asyncio.subprocess.Process:
+    """Reap an acquired child even if cancellation lands before spawn returns.
+
+    Shielding acquisition alone is insufficient: a cancelled caller would lose the
+    eventual process handle. The cleanup task owns that handle through final exit.
+    """
+    acquisition = asyncio.create_task(asyncio.create_subprocess_exec(*args, **kwargs))
+    try:
+        return await asyncio.shield(acquisition)
+    except asyncio.CancelledError:
+        async def cleanup() -> None:
+            try:
+                process = await acquisition
+            except OSError:
+                return
+            await reap_owned_process(process)
+
+        pending = asyncio.create_task(cleanup())
+        while not pending.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.shield(pending)
+        pending.result()
+        raise
+
+
+async def reap_owned_process(process: asyncio.subprocess.Process, *readers: asyncio.Task[Any]) -> None:
+    """Drain exact child/readers before propagating even repeated caller cancellation."""
+    async def cleanup() -> None:
+        for reader in readers:
+            reader.cancel()
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+        await asyncio.gather(*readers, return_exceptions=True)
+        await process.wait()
+
+    pending = asyncio.create_task(cleanup())
+    cancelled: asyncio.CancelledError | None = None
+    while not pending.done():
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    pending.result()
+    if cancelled is not None:
+        raise cancelled
+
+
+async def read_bounded_pipe(reader: asyncio.StreamReader, limit: int) -> bytes:
+    """Read through EOF or one byte beyond the limit, never a partial pipe read."""
+    try:
+        await reader.readexactly(limit + 1)
+    except asyncio.IncompleteReadError as exc:
+        return exc.partial
+    raise BufferError("Process output exceeds its byte bound")
+
 
 if sys.platform == "win32":
     import ctypes

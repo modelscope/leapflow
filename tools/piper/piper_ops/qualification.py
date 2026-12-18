@@ -355,7 +355,7 @@ async def report(session: Session, workcell: str) -> dict[str, Any]:
             args={},
             dry_run=True,
         )
-        runs = await service.hw_skill_status(node=session.settings.node_id)
+        runs = await service.node_run_inventory(node_id=session.settings.node_id)
     blockers = []
     try:
         snapshot = (await session.snapshot(ready=True)).to_dict()

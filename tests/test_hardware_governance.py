@@ -1374,7 +1374,7 @@ async def test_control_start_requires_describe_and_approval() -> None:
     result = await bench.tools.control_start(**params)
 
     assert result["ok"] is True
-    assert result["side_effect_state"] == "committed"
+    assert result["side_effect_state"] == "unknown"  # Loop startup alone does not prove dispatch.
     assert len(bench.human.prompts) == 1
     assert started["device_id"] == "bench_node"
 
@@ -1684,10 +1684,10 @@ def test_plugin_exposes_no_tools_until_a_registry_is_bound() -> None:
     assert plugin.plugin_id == "hardware_context"
 
 
-def test_plugin_exposes_exactly_twelve_tools_when_bound() -> None:
-    """Tool count is fixed regardless of how many devices exist.
+def test_plugin_exposes_declared_tools_when_bound() -> None:
+    """Tool catalog is independent of how many devices exist.
 
-    The base twelve hardware tools are always present.  Additional tools
+    The base hardware tools include governed target amendments. Additional tools
     (hw_context_snapshot, hw_health) appear when their backing components
     (LHPGateway, HardwareHealthMonitor) initialize successfully.
     """
@@ -1709,6 +1709,7 @@ def test_plugin_exposes_exactly_twelve_tools_when_bound() -> None:
         "hw_control_start",
         "hw_control_status",
         "hw_control_stop",
+        "hw_control_update",
         "hw_describe",
         "hw_dispense",
         "hw_estop",
@@ -1906,6 +1907,7 @@ def test_hardware_config_keys_are_discoverable() -> None:
         "hardware.rediscover_interval_s",
         "hardware.media_screens",
         "hardware.media_microphones",
+        "hardware.media_audio_devices",
         "hardware.media_exclude_usb",
         "hardware.preview_max_fps",
         "hardware.preview_max_width",

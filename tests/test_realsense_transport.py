@@ -312,6 +312,41 @@ def _open_with(
     return transport
 
 
+def test_declared_local_stream_shares_camera_with_preview_and_rgbd(monkeypatch: pytest.MonkeyPatch) -> None:
+    from leapflow.domain.media_stream import MediaFormat, MediaSourceTransport
+
+    sdk = _FakeSdk()
+    transport = _open_with(monkeypatch, sdk, color={"width": 2, "height": 1, "fps": 30})
+    assert isinstance(transport, MediaSourceTransport)
+    format = MediaFormat("video", "raw:bgr8:stride=6:bigendian=0", 2, 1)
+
+    async def scenario() -> None:
+        with pytest.raises(TransportError):
+            await transport.open_media_source("camera.metadata", format=format, timeout_s=.2, max_bytes=1024)
+        with pytest.raises(TransportError):
+            await transport.open_media_source("camera.color.preview",
+                format=MediaFormat("video", "jpeg", 2, 1), timeout_s=.2, max_bytes=1024)
+        assert transport._hub is None
+        a, b = await asyncio.gather(*(transport.open_media_source("camera.color.preview",
+            format=format, timeout_s=.2, max_bytes=1024) for _ in range(2)))
+        hub = transport._hub
+        try:
+            first, second, preview, rgbd = await asyncio.gather(a.read(), b.read(),
+                transport.read_frame("camera.color.preview"), transport.capture_rgbd())
+            assert first.payload == second.payload == rgbd.color
+            assert first.format == format and preview.data.startswith(b"\xff\xd8")
+            assert first.source_pts is None, "Unknown source clock domain must not imply exposure age"
+            await a.aclose()
+            assert hub.running and transport._hub is hub and not sdk.stopped
+            assert (await b.read()).payload == first.payload
+        finally:
+            await a.aclose()
+            await b.aclose()
+        assert hub.running
+
+    asyncio.run(scenario())
+
+
 def test_capture_rgbd_returns_aligned_raw_frame_with_factory_intrinsics(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -9,6 +9,7 @@ This module keeps the logic in one place.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any, Mapping, Sequence
 
 logger = logging.getLogger(__name__)
@@ -33,8 +34,12 @@ def build_control_policy(
         TrajectoryTracker,
     )
 
-    gains = params.get("gains") if isinstance(params.get("gains"), Mapping) else {}
+    gains = params.get("gains", {})
+    if not isinstance(gains, Mapping):
+        return None, "gains must be a mapping of finite numbers"
     try:
+        if any(not math.isfinite(float(value)) for value in gains.values()):
+            return None, "gains must be finite numbers"
         kp = float(gains.get("kp", 10.0))
         ki = float(gains.get("ki", 0.1))
         kd = float(gains.get("kd", 1.0))

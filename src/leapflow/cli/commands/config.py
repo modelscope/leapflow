@@ -71,9 +71,12 @@ def cmd_config(args: argparse.Namespace) -> int:
 def _cmd_llm(service: ConfigService, args: argparse.Namespace, *, settings: Any = None) -> int:
     llm_action = getattr(args, "llm_action", None) or "show"
     if llm_action == "services":
-        from leapflow.cli.commands.model_service_config import execute_service_config, execute_fixture
-        result = (asyncio.run(execute_fixture(settings, args)) if getattr(args, "case", "") else
-                  execute_service_config(service, args))
+        from leapflow.cli.commands.model_service_config import execute_service_config, execute_fixture, execute_lifecycle
+        if getattr(args, "service_action", "") in {"prepare", "download", "serve", "status", "stop"}:
+            result = asyncio.run(execute_lifecycle(settings, args))
+        else:
+            result = (asyncio.run(execute_fixture(settings, args)) if getattr(args, "case", "") else
+                      execute_service_config(service, args))
         if isinstance(result, dict):
             print(json.dumps(result, indent=2, ensure_ascii=False))
             return 0 if result.get("ok") else 2

@@ -220,7 +220,8 @@ async def request_hardware_reading(
 
 
 async def _consent_for_observation(
-    ctx: Any, registry: Any, device: str, channel: str, *, session_id: str = "", existing_only: bool = False
+    ctx: Any, registry: Any, device: str, channel: str, *, session_id: str = "", existing_only: bool = False,
+    approval_binding: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Gate an observation of one channel; None means it may proceed.
 
@@ -267,7 +268,8 @@ async def _consent_for_observation(
         unit=target.unit,
         location=getattr(context, "location", ""),
         reversible=True,
-        metadata={"privacy": target.privacy, "representation": target.representation},
+        metadata={"privacy": target.privacy, "representation": target.representation,
+                  **({"approval_binding": approval_binding} if approval_binding is not None else {})},
     )
     descriptor = replace(descriptor, session_id=session_id)
     consent_scope = _observation_consent_scope(context, target)
@@ -447,11 +449,14 @@ class RuntimeLeapService:
 
     # ── Construction ─────────────────────────────────────────────────
 
-    def __init__(self, settings: Any, *, mock_host: bool = False, auto_start_deferred: bool = True) -> None:
+    def __init__(self, settings: Any, *, mock_host: bool = False, auto_start_deferred: bool = True,
+                 context: Any | None = None, outcome_observer: Any | None = None) -> None:
         self._settings = settings
         self._mock_host = mock_host
         self._auto_start_deferred = auto_start_deferred
-        self._ctx: Any | None = None
+        # An in-process TUI may borrow its already initialized Context. It must
+        # drain its session connections, not call stop() on these shared resources.
+        self._ctx: Any | None = context
         self._monitor_coordinator = MonitorCoordinator()
         self._reentry_coordinator = ReentryCoordinator()
         self._deferred_init_task: "asyncio.Task[Any] | None" = None
@@ -474,7 +479,7 @@ class RuntimeLeapService:
         # Pending approvals have no TTL: they are released when their owning
         # turn/command ends, not after an elapsed deadline.
         self._approval_coordinator = ApprovalCoordinator()
-        self._user_outcome_observer = DaemonUserOutcomeObserver()
+        self._user_outcome_observer = outcome_observer if outcome_observer is not None else DaemonUserOutcomeObserver()
         self._active_engine_request_id: str = ""
         self._active_engines: dict[str, Any] = {}
         self._observation: Any | None = None
@@ -726,6 +731,34 @@ class RuntimeLeapService:
     @_session_registry.setter
     def _session_registry(self, value: Any) -> None:
         self._session_coordinator._session_registry = value
+
+    async def attach_realtime(self, **kwargs: Any) -> Any:
+        """Attach an admitted local plugin data plane to its exact caller session.
+
+        Media is not serialized through RPC; source plugins supply playback,
+        noise admission and caller-owned protective hold through injected ports.
+        """
+        from leapflow.daemon.realtime import attach_realtime
+
+        return await attach_realtime(self, **kwargs)
+
+    async def realtime_attach(self, *, session_id: str, workspace_root: str, source: str,
+                              channel: str, format: dict[str, Any],
+                              sources: list[dict[str, Any]] | None = None) -> AsyncIterator[StreamChunk]:
+        """Attach declared daemon-local media over the existing routed stream lifecycle."""
+        from leapflow.daemon.realtime import realtime_attach
+
+        async with aclosing(realtime_attach(self, session_id=session_id, workspace_root=workspace_root,
+                source=source, channel=channel, format=format, sources=sources)) as stream:
+            async for chunk in stream:
+                yield chunk
+
+    async def realtime_control(self, session_id: str = "", workspace_root: str = "",
+                               action: str = "status") -> dict[str, Any]:
+        """Metadata-only attachment control bound to the client's named workspace."""
+        from leapflow.daemon.realtime import control_realtime
+
+        return await control_realtime(self, session_id=session_id, workspace_root=workspace_root, action=action)
 
     # ── Core execution: engine_chat ──────────────────────────────────
 
@@ -1569,8 +1602,18 @@ class RuntimeLeapService:
             return {"ok": False, "code": "invalid_sources", "schema_version": 1}
         hardware, _ = self._hardware_registry_or_error("the Runtime view")
         try:
+            registry = self._session_coordinator.registry
+            owned = registry.get(session_id)
+            attachment = owned.realtime
+            refresh = getattr(getattr(attachment, "turns", None), "refresh_model_status", None)
+            if callable(refresh) and not attachment.status()["closed"]:
+                await refresh()  # Exact admitted owner, bounded and independent of the execution lock.
+                current, denial = self._runtime_scope_engine(session_id, workspace_root, runtime_key)
+                if denial is not None or current is not engine or owned.realtime is not attachment:
+                    return denial or {"ok": False, "code": "realtime_changed"}
             snapshot = build_runtime_snapshot(hardware, engine, session_id=session_id,
-                run_id=str(run_id or ""), sources=sources or (), after=max(0, int(after)))
+                run_id=str(run_id or ""), sources=sources or (), after=max(0, int(after)),
+                realtime=self._realtime_status(session_id))
             bound_run = str(getattr(engine, "_current_turn_id", ""))
             denied_sources = set()
             for row in snapshot.get("sources", ()):
@@ -2255,6 +2298,11 @@ class RuntimeLeapService:
         finally:
             self.notification_bus.unsubscribe(subscriber_id, queue)
 
+    def _realtime_status(self, session_id: str) -> dict[str, Any] | None:
+        registry = self._session_coordinator.registry
+        session = registry.get(session_id) if registry is not None and session_id else None
+        return session.realtime.status() if session is not None and session.realtime is not None else None
+
     # ── Status ───────────────────────────────────────────────────────
 
     async def status(self, session_id: str = "") -> dict[str, Any]:
@@ -2321,6 +2369,7 @@ class RuntimeLeapService:
             "deferred_init": self._deferred_init_status(ctx),
             "watch_summary": await self._monitor_coordinator.get_summary(),
             "notification_delivery": self.notification_bus.stats,
+            "realtime": self._realtime_status(session_id),
             "host_backend": host,
             "environment_sources": {
                 "active": list(self._environment_source_manager.source_ids)

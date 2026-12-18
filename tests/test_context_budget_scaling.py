@@ -16,7 +16,9 @@ Two problems these pin down:
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -25,16 +27,26 @@ from leapflow.engine.context.context_compressor import (
     _RESULT_FLOOR_CHARS,
     adaptive_tool_result_chars,
 )
+from leapflow.config import Settings
 from leapflow.engine.engine import AgentEngine
 from leapflow.llm.model_capabilities import ModelCapabilities, ModelCapabilityRegistry
 
 
+def _budget_engine(model: str, budget: int) -> AgentEngine:
+    """Construct real delegates; only unused external dependencies are doubles."""
+    return AgentEngine(
+        Settings(llm_model=model, llm_context_length=budget, llm_api_key="test",
+                 llm_base_url="https://example.invalid/v1", llm_max_retries=1,
+                 mock_host=True, duckdb_path=Path(":memory:"), log_level="WARNING"),
+        rpc=MagicMock(), llm=SimpleNamespace(), wm=MagicMock(), lt=MagicMock(),
+        imm=MagicMock(), registry=MagicMock(), classifier=MagicMock(),
+    )
+
+
 def _active_length(model: str, budget: int, registry=None) -> int:
-    """Run the real resolution logic without constructing a whole engine."""
-    engine = object.__new__(AgentEngine)
-    engine._settings = SimpleNamespace(llm_model=model, llm_context_length=budget)
-    engine._model_capabilities = registry if registry is not None else ModelCapabilityRegistry()
-    return AgentEngine._active_context_length(engine)
+    engine = _budget_engine(model, budget)
+    engine.set_model_capabilities(registry if registry is not None else ModelCapabilityRegistry())
+    return engine._active_context_length()
 
 
 # ── Budget resolution ────────────────────────────────────────────────────
@@ -102,7 +114,7 @@ def test_a_non_authoritative_entry_with_a_small_length_is_ignored() -> None:
     stale = ModelCapabilities(context_length=131_072, authoritative=False)
     registry._overrides["vendor-next-gen"] = stale
 
-    assert _active_length("vendor-next-gen", 1_000_000) == 1_000_000
+    assert _active_length("vendor-next-gen", 1_000_000, registry) == 1_000_000
 
 
 def test_an_authoritative_entry_with_the_same_length_does_cap() -> None:
@@ -129,9 +141,8 @@ def test_shipped_family_entries_carry_no_context_length_claim() -> None:
 
 
 def test_missing_registry_falls_back_to_the_budget() -> None:
-    engine = object.__new__(AgentEngine)
-    engine._settings = SimpleNamespace(llm_model="anything", llm_context_length=512_000)
-    engine._model_capabilities = None
+    engine = _budget_engine("anything", 512_000)
+    engine.set_model_capabilities(None)
 
     assert AgentEngine._active_context_length(engine) == 512_000
 

@@ -79,6 +79,44 @@ def test_runtime_budgets_are_discoverable_validated_and_layered(config_env) -> N
         assert mutation.path.read_text() == before
 
 
+def test_native_audio_mappings_roundtrip_to_discovery_without_opening(config_env, monkeypatch) -> None:
+    from leapflow.config import load_config
+    from leapflow.hardware.registry import _provider_rows
+    from leapflow.hardware.media import MediaDevice
+    from leapflow.hardware.providers import media_provider
+
+    settings, service = config_env
+    key = "hardware.media_audio_devices"
+    assert key in service.writable_keys()
+    detail = service.describe(key)
+    assert detail.hot_reload == "restart-required"
+    assert "daemon restart" in detail.description
+    assert "PortAudio" in detail.description and "never opens devices" in detail.description
+    assert "audio_output_device" in detail.value_hint
+    mapping = {"microphone_7_usb": {"audio_device": 0, "audio_output_device": "Declared speaker"}}
+    mutation = service.set(key, json.dumps(mapping))
+    assert mutation.ok and any("restart" in warning for warning in mutation.warnings)
+    loaded = load_config()
+    assert json.loads(loaded.hardware_media_audio_devices) == mapping
+    rows = dict(_provider_rows(loaded, devices_dir=settings.profile_layout.hardware.devices_dir,
+                              verified_path=settings.profile_layout.hardware.verified_path))
+    monkeypatch.setattr(media_provider, "enumerate_devices", lambda config: (
+        MediaDevice("microphone", 7, "USB", ":7", "avfoundation"),))
+    monkeypatch.setattr(media_provider, "available_backends", lambda: ())
+    declaration, = media_provider.MediaContextProvider(rows["media"]).discover()
+    assert declaration.transport.config["index"] == 7
+    assert declaration.transport.config["audio_device"] == 0
+    assert declaration.transport.config["audio_output_device"] == "Declared speaker"
+    before = mutation.path.read_text()
+    for invalid in ({"mic": {}}, {"mic": {"audio_device": -1}}, {"mic": {"audio_device": True}},
+                    {"mic": {"audio_device": " "}}, {"mic": {"audio_device": 0, "unexpected": 1}}):
+        with pytest.raises(ValueError):
+            service.set(key, json.dumps(invalid))
+        assert mutation.path.read_text() == before
+    service.unset(key)
+    assert load_config().hardware_media_audio_devices == "{}"
+
+
 class TestNormalizeKey:
     """Test env-var and underscore-to-dot key normalization."""
 

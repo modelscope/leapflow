@@ -124,6 +124,79 @@
     }); controls.appendChild(pause);
     controls.appendChild(node("span", "runtime-hint", "Display controls never pause the task.")); root.appendChild(controls);
     const task = node("div", "runtime-task"); task.setAttribute("role", "status"); root.appendChild(task);
+    const realtime = node("section", "runtime-realtime runtime-panel"); realtime.hidden = true;
+    realtime.setAttribute("aria-label", "Realtime session");
+    const voiceState = node("p", "runtime-voice-state"), voiceModel = node("p", "runtime-voice-model");
+    const voiceSources = node("div", "runtime-table-wrap"), voiceQueue = node("p", "runtime-voice-queue");
+    const voiceTransport = node("p", "runtime-voice-transport"), voiceCameras = node("p", "runtime-voice-cameras");
+    const voiceLatency = node("p", "runtime-voice-latency");
+    realtime.append(node("h2", "runtime-panel-title", "Realtime session"), voiceState, voiceModel, voiceTransport, voiceCameras, voiceQueue, voiceLatency, voiceSources);
+    const voiceTable = node("table", "data-table runtime-voice-sources"), voiceHead = node("thead"), voiceHeadRow = node("tr");
+    for (const label of ["Source", "Ingested packets/s", "Capture FPS", "Provider FPS", "Arrival age (s)", "Clock uncertainty (s)"]) voiceHeadRow.appendChild(node("th", null, label));
+    voiceHead.appendChild(voiceHeadRow);
+    const voiceBody = node("tbody"), voiceRows = new Map();
+    voiceTable.append(voiceHead, voiceBody); voiceSources.appendChild(voiceTable);
+    root.appendChild(realtime);
+    function drawRealtime() {
+      const rt = snapshot.realtime;
+      realtime.hidden = !rt || rt.session_id !== snapshot.session_id;
+      if (realtime.hidden) {
+        for (const label of [voiceState, voiceModel, voiceTransport, voiceCameras, voiceQueue, voiceLatency]) { text(label, ""); }
+        voiceBody.replaceChildren(); voiceRows.clear(); voiceBody.dataset.order = ""; return;
+      }
+      realtime.dataset.state = short(rt.state);
+      text(voiceState, "Voice: {state} · output {mute} · hold {hold}", {
+        state: short(rt.state), mute: rt.muted ? "muted" : "on",
+        hold: rt.hold_verified === true ? "verified" : rt.hold_verified === false ? "unverified" : "unknown"});
+      const model = rt.semantic_model || {};
+      text(voiceModel, "Model: {model} · role {role} · {mode}", {
+        model: short(model.model || model.service_id), role: short(model.role), mode: short(rt.input_mode)});
+      const transport = rt.model_transport, cameras = rt.node_cameras;
+      voiceTransport.hidden = !transport; voiceCameras.hidden = !cameras;
+      if (transport) text(voiceTransport, "Model media: {state} · {protocol} · native duplex {duplex} · conformance {qualification} · node snapshot received {age} s ago · round trip {rtt} s · {error}", {
+        state: short(transport.state), protocol: short(transport.protocol),
+        duplex: transport.native_duplex === true ? "supported" : "unsupported", qualification: short(transport.model_conformance),
+        age: number(transport.status_age_s, 3), rtt: number(transport.status_round_trip_s, 3),
+        error: transport.status_error || "Arrival ages are measured at the node snapshot"});
+      else text(voiceTransport, "");
+      if (cameras) text(voiceCameras, "Node cameras: {state} · prepared images {images} · requests {requests} · sampling limit {fps} FPS · provider consumption unknown · {alignment}", {
+        state: short(cameras.state), images: number(cameras.selected_images, 0), requests: number(cameras.prepared_requests, 0),
+        fps: number(cameras.sampling_fps_limit), alignment: short(cameras.alignment)});
+      else text(voiceCameras, "");
+      const queues = array((rt.media || {}).consumers);
+      const durations = queues.map(q => q.queued_duration_s).filter(finite), dropped = queues.map(q => q.dropped_packets).filter(finite);
+      const duration = durations.length ? durations.reduce((sum, v) => sum + v, 0) : null;
+      const drops = dropped.length ? dropped.reduce((sum, v) => sum + v, 0) : null;
+      text(voiceQueue, "Media queues: {duration} s · dropped packets {drops} · gaps {gaps} · {failure}", {
+        duration: number(duration, 3), drops: number(drops, 0), gaps: queues.filter(q => q.gap_pending === true).length,
+        failure: rt.failure_code || "No reported failure"});
+      const latency = rt.latency || {};
+      voiceLatency.textContent = "Host-observed latency · " + short(latency.input_boundary) +
+        " · first text " + number(latency.first_text_ms) + " ms · first audio " + number(latency.first_audio_ms) +
+        " ms · consent wait " + number(latency.consent_wait_ms) + " ms" +
+        (latency.consent_wait_excluded === true ? " (excluded)" : " (exclusion unknown)") +
+        " · hold request " + number(latency.hold_request_ms) + " ms · hold response " + number(latency.hold_response_ms) +
+        " ms. Source capture, acoustic output and mechanical stop latency remain unknown.";
+      const rows = [...array(rt.sources).map(source => ({...source, machine: "host"})),
+        ...array((cameras || {}).capture).map(source => ({...source, machine: "node"}))].slice(0, MAX_SERIES), keys = new Set();
+      for (const source of rows) {
+        const key = source.machine + ":" + short(source.stream_id || source.source + "." + source.channel); keys.add(key);
+        if (!voiceRows.has(key)) {
+          const row = node("tr"), cells = Array.from({length: 6}, () => node("td"));
+          row.append(...cells); voiceRows.set(key, {row, cells}); voiceBody.appendChild(row);
+        }
+        const entry = voiceRows.get(key);
+        const values = [source.machine + " · " + short(source.source) + "." + short(source.channel), number(source.ingestion_fps),
+          number(source.capture_fps), number(source.provider_fps), number(source.arrival_age_s, 3), number(source.clock_uncertainty_s, 3)];
+        entry.cells.forEach((cell, i) => { if (cell.textContent !== values[i]) cell.textContent = values[i]; });
+      }
+      for (const [key, entry] of voiceRows) if (!keys.has(key)) { entry.row.remove(); voiceRows.delete(key); }
+      const order = [...keys].join("|");
+      if (voiceBody.dataset.order !== order) {
+        for (const key of keys) voiceBody.appendChild(voiceRows.get(key).row);
+        voiceBody.dataset.order = order;
+      }
+    }
     const notice = node("div", "runtime-notice"); notice.setAttribute("role", "status"); root.appendChild(notice);
     const grid = node("div", "runtime-grid"); root.appendChild(grid);
     function panel(code, title, caption) {
@@ -421,7 +494,8 @@
     }
     function localize() {
       for (const e of root.querySelectorAll("[data-i18n]")) e.textContent = fmt(e.dataset.i18n, e.dataset.i18nVars ? JSON.parse(e.dataset.i18nVars) : undefined);
-      renderLabels(); sourceNodes.forEach(renderSource); consumedNodes.forEach(renderConsumed);
+      renderLabels(); drawRealtime(); realtime.setAttribute("aria-label", t("Realtime session"));
+      sourceNodes.forEach(renderSource); consumedNodes.forEach(renderConsumed);
       drawSources(); drawStatistics(true); updateFreshness();
     }
     function update(next) {
@@ -433,7 +507,7 @@
       snapshot = next;
       const requestedFidelity = degraded(quality, localFidelity, (next.board_observer || {}).fidelity, (next.node_observer || {}).fidelity);
       if (requestedFidelity !== fidelity) { fidelity = requestedFidelity; stopMedia(); }
-      renderLabels();
+      renderLabels(); drawRealtime();
       if (!next.ok) { stopMedia(); updateFreshness(); return; }
       if (generation !== next.generation) {
         generation = next.generation; history.clear(); availability.clear(); lastStatistics = 0; lastCharts = 0; stopMedia();
@@ -525,7 +599,7 @@
     const timer = setInterval(updateFreshness, 1000);
     controller = { update, localize, visibility() { if (document.hidden) stopMedia(); else if (!paused) reconcileMedia(); updateFreshness(); }, dispose() { disposed = true; clearInterval(timer); stopMedia(); history.clear(); availability.clear(); sourceNodes.clear(); media.clear();
       for (const entry of consumedNodes.values()) entry.image.removeAttribute("src");
-      consumedNodes.clear(); sourceOptions.clear(); } };
+      consumedNodes.clear(); sourceOptions.clear(); voiceRows.clear(); } };
     update(props.data || {});
     return root;
   }

@@ -183,6 +183,17 @@ class LeapService(Protocol):
         """Cancel the currently running engine task (optionally a specific request)."""
         ...
 
+    def realtime_attach(self, *, session_id: str, workspace_root: str, source: str,
+                        channel: str, format: Dict[str, Any],
+                        sources: list[Dict[str, Any]] | None = None) -> AsyncIterator[StreamChunk]:
+        """Attach daemon-local declared media; only semantic output crosses RPC."""
+        ...
+
+    async def realtime_control(self, session_id: str = "", workspace_root: str = "",
+                               action: str = "status") -> Dict[str, Any]:
+        """Status, protective interruption or close of one caller's media attachment."""
+        ...
+
     async def engine_attach(self, request_id: str = "", after: int = 0) -> AsyncIterator[StreamChunk]:
         """Re-attach to a turn: a live one streams on, an ended one replays from event ``after``."""
         ...
@@ -535,6 +546,8 @@ METHOD_REGISTRY: Dict[str, str] = {
     "engine.chat": "engine_chat",
     "engine.cancel": "engine_cancel",
     "engine.attach": "engine_attach",
+    "realtime.control": "realtime_control",
+    "realtime.attach": "realtime_attach",
     "skill.execute": "skill_execute",
     "scheduler.arm": "scheduler_arm",
     "watch.arm": "watch_arm",

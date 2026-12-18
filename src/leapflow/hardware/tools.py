@@ -31,6 +31,7 @@ delegate as the next structural step; the present size is the justified interim.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -195,6 +196,8 @@ class HardwareTools:
         self._fallback_session_id = session_id
         self._audit = audit_log or HardwareAuditLog(None)
         self._trust_gate = hardware_trust_gate
+        self._remote_controls: dict[str, tuple[tuple[str, str], dict[str, Any]]] = {}
+        self._local_controls: dict[str, tuple[str, str]] = {}
         self._write_verifier = WriteVerificationCoordinator(
             registry,
             audit_log=self._audit,
@@ -231,6 +234,13 @@ class HardwareTools:
         context = current_tool_context()
         active_session_id = getattr(context, "session_id", "") if context is not None else ""
         return str(active_session_id or self._fallback_session_id)
+
+    def _control_owner(self) -> tuple[str, str]:
+        """Exact caller ownership, independent of approval and transport identity."""
+        from leapflow.tools.execution_context import current_tool_context
+
+        context = current_tool_context()
+        return (self._session_identity(), str(context.workspace_root) if context is not None else "")
 
     def _authorization(self, descriptor: ActionDescriptor) -> ExecutionAuthorization:
         """What an approved *descriptor* authorizes downstream (permits on LHP nodes)."""
@@ -986,6 +996,12 @@ class HardwareTools:
             return feasibility.error  # type: ignore[return-value]
 
         device_id = feasibility.context.device_id
+        local_status = (self._registry.control_loop_status(device_id)
+                        if feasibility.context.transport.kind != "lhp" else None)
+        if (device_id in self._remote_controls or device_id in self._local_controls
+                or local_status and (local_status.get("running") or local_status.get("active"))):
+            return self._refusal(device_id, "", "control_busy",
+                "An active or unconfirmed control start exists; stop and reconcile its exact owner first.")
 
         if feasibility.dry_run:
             return _control_preview_result(feasibility)
@@ -1004,8 +1020,17 @@ class HardwareTools:
                 result["interaction_request"] = no_gate_interaction(device_id)
             return result
 
+        current = await self._check_control_feasibility(params)
+        if not current.ok:
+            return current.error
+        if (current.context is not feasibility.context or
+                current.descriptor.metadata["target_digest"] != feasibility.descriptor.metadata["target_digest"]):
+            return self._refusal(device_id, "", "declaration_changed",
+                                 "Describe and re-admit the current control plan and declaration.")
+        if current.interlocks_failed:
+            return self._not_ready(current.context, current.resolved[0][0], current.interlocks_failed)
         with execution_authorization(self._authorization(feasibility.descriptor)):
-            return await self._execute_control_start(feasibility, params)
+            return await self._execute_control_start(current, params)
 
     async def _check_control_feasibility(
         self, params: Mapping[str, Any]
@@ -1080,6 +1105,21 @@ class HardwareTools:
             return ControlFeasibilityResult(ok=False, error=error)
         assert plan is not None
         resolved, targets, waypoints = plan
+        from leapflow.hardware.target_policy import POSITION_QUANTITIES, prepare_position_policy
+
+        if context.transport.kind == "lhp" or any(ch.quantity in POSITION_QUANTITIES for ch, _ in resolved):
+            try:
+                prepare_position_policy(context, {
+                    "mode": mode, "channels": [ch.channel_id for ch, _ in resolved],
+                    "targets": targets, "waypoints": waypoints,
+                })
+            except (ValueError, KeyError, TypeError) as exc:
+                return ControlFeasibilityResult(ok=False, error=self._refusal(device_id, "", "invalid_control_policy", str(exc)))
+        else:
+            _, policy_error = self._build_control_policy(mode, tuple(ch.channel_id for ch, _ in resolved),
+                targets, waypoints, params, context=context)
+            if policy_error is not None:
+                return ControlFeasibilityResult(ok=False, error=policy_error)
 
         if self._registry.is_device_degraded(device_id):
             return ControlFeasibilityResult(
@@ -1096,13 +1136,14 @@ class HardwareTools:
             return ControlFeasibilityResult(ok=False, error=unreachable)
 
         failed_interlocks = await self._control_interlocks(context, resolved)
-        descriptor = self._control_descriptor(
-            context,
-            mode,
-            frequency_hz,
-            resolved,
-            failed_interlocks,
-        )
+        try:
+            descriptor = self._control_descriptor(
+                context, mode, frequency_hz, resolved, failed_interlocks,
+                targets=targets, waypoints=waypoints, params=params,
+            )
+        except (ValueError, TypeError) as exc:
+            return ControlFeasibilityResult(ok=False, error=self._refusal(
+                device_id, "", "invalid_control_plan", str(exc)))
 
         return ControlFeasibilityResult(
             ok=True,
@@ -1138,13 +1179,24 @@ class HardwareTools:
             feasibility.targets,
             feasibility.waypoints,
             params,
+            context=feasibility.context,
         )
         if policy_error is not None:
             return policy_error
         try:
             await self._registry.transport(device_id)
+            if self._registry.context(device_id) is not feasibility.context:
+                return self._refusal(device_id, "", "declaration_changed",
+                                     "Describe and re-admit the current declaration.")
             from leapflow.hardware.control_bus import ControlBusConfig
 
+            from leapflow.tools.execution_context import check_current_execution
+
+            check_current_execution()
+            status = self._registry.control_loop_status(device_id)
+            if device_id in self._local_controls or status and (status.get("running") or status.get("active")):
+                return self._refusal(device_id, "", "control_busy", "Another start owns this device.")
+            self._local_controls[device_id] = self._control_owner()
             self._registry.start_control_loop(
                 device_id,
                 policy,
@@ -1159,6 +1211,7 @@ class HardwareTools:
                 side_effect_state=SIDE_EFFECT_UNKNOWN,
             )
 
+        self._local_controls[device_id] = self._control_owner()
         self._audit.record(
             action="control_start",
             device=device_id,
@@ -1172,7 +1225,9 @@ class HardwareTools:
             "mode": mode,
             "frequency_hz": frequency_hz,
             "policy_id": getattr(policy, "policy_id", mode),
-            "side_effect_state": SIDE_EFFECT_COMMITTED,
+            **(policy.receipt() if callable(getattr(policy, "receipt", None)) else {
+                "status": "started", "side_effect_state": SIDE_EFFECT_UNKNOWN,
+            }),
         }
 
     async def _execute_remote_control_start(
@@ -1189,6 +1244,9 @@ class HardwareTools:
         resolved = list(feasibility.resolved)
 
         transport = await self._registry.transport(device_id)
+        if self._registry.context(device_id) is not feasibility.context:
+            return self._refusal(device_id, "", "declaration_changed",
+                                 "Describe and re-admit the current declaration.")
         if not isinstance(transport, RemoteControlTransport):
             return self._refusal(
                 device_id,
@@ -1198,16 +1256,31 @@ class HardwareTools:
             )
         lease_s = float(params.get("lease_s", 1.0) or 1.0)
         comm_loss_policy = str(params.get("comm_loss_policy", "halt") or "halt")
+        from leapflow.tools.execution_context import check_current_execution
+
+        check_current_execution()
+        if device_id in self._remote_controls:
+            return self._refusal(device_id, "", "control_busy", "Another start owns this device.")
+        startup = {"control_id": "", "status": "startup_unconfirmed", "interrupted": False,
+                   "mode": mode, "frequency_hz": frequency_hz,
+                   "channels": [ch.channel_id for ch, _ in resolved], "lease_s": lease_s}
+        # Retain this exact caller before transmission, including cancellation or a lost receipt.
+        self._remote_controls[device_id] = (self._control_owner(), startup)
         try:
             result = await transport.open_control(
                 device_id=device_id,
                 mode=mode,
                 frequency_hz=frequency_hz,
                 channels=[ch.channel_id for ch, _ in resolved],
-                targets=feasibility.targets,
+                targets=dict(feasibility.targets),
+                waypoints=tuple((t, dict(values)) for t, values in feasibility.waypoints)
+                if mode == "trajectory" else None,
                 lease_s=lease_s,
                 comm_loss_policy=comm_loss_policy,
             )
+        except asyncio.CancelledError:
+            startup["interrupted"] = True
+            raise
         except Exception as exc:  # noqa: BLE001
             return self._refusal(
                 device_id,
@@ -1220,15 +1293,29 @@ class HardwareTools:
             action="control_start",
             device=device_id,
             value=f"remote:{mode}",
-            outcome="ok",
+            outcome="accepted" if result.get("ok") else "refused",
             identity=self._session_identity(),
         )
-        result["ok"] = True
         result["device_id"] = device_id
         result["mode"] = mode
         result["frequency_hz"] = frequency_hz
-        result["side_effect_state"] = SIDE_EFFECT_COMMITTED
+        result.setdefault("side_effect_state", SIDE_EFFECT_UNKNOWN)
+        if result.get("control_id"):
+            startup.update(control_id=result["control_id"], action_epoch=result.get("action_epoch", 0),
+                           lease_s=result.get("lease_s", lease_s), status="started")
+        elif result.get("side_effect_state") == SIDE_EFFECT_NONE:
+            self._remote_controls.pop(device_id, None)
+        if startup["interrupted"] and startup["control_id"]:
+            stopped = await self.control_stop(device_id=device_id)
+            return self._refusal(device_id, "", "control_start_interrupted",
+                "The start was interrupted; verify the exact stop before a fresh instruction.",
+                side_effect_state=SIDE_EFFECT_UNKNOWN) | {"stop": stopped}
         return result
+
+    async def control_update(self, **params: Any) -> dict[str, Any]:
+        from leapflow.hardware.control_tools import update_remote_control
+
+        return await update_remote_control(self, params)
 
     def _control_points(
         self, device_id: str, mode: str, params: Mapping[str, Any]
@@ -1407,11 +1494,15 @@ class HardwareTools:
         frequency_hz: float,
         resolved: list[tuple[Channel, Any]],
         failed_interlocks: tuple[str, ...],
+        *, targets: Mapping[str, float],
+        waypoints: tuple[tuple[float, dict[str, float]], ...],
+        params: Mapping[str, Any],
     ) -> ActionDescriptor:
+        from leapflow.hardware.control_tools import control_plan_digest
+
         primary = resolved[0][0]
-        # Per-channel band + mode/frequency superset forms the grant identity.
-        channel_bands = sorted(f"{ch.channel_id}:{ch.envelope.band_key()}" for ch, _ in resolved)
-        grant_id = f"control:{mode}@{frequency_hz:g}Hz|" + "|".join(channel_bands)
+        digest = control_plan_digest(context, mode, frequency_hz, targets, waypoints, params)
+        grant_id = "control.open:" + digest
         return ActionDescriptor.device(
             kind=ActionKind.DEVICE_ACTUATE.value,
             device_id=context.device_id,
@@ -1431,6 +1522,7 @@ class HardwareTools:
                 "interlocks_failed": list(failed_interlocks),
                 "session_id": self._session_identity(),
                 "grant_identity": grant_id,
+                "target_digest": digest,
             },
         )
 
@@ -1441,7 +1533,16 @@ class HardwareTools:
         targets: dict[str, float],
         waypoints: tuple[tuple[float, dict[str, float]], ...],
         params: Mapping[str, Any],
+        *, context: HardwareContext | None = None,
     ) -> tuple[Any, dict[str, Any] | None]:
+        from leapflow.hardware.target_policy import POSITION_QUANTITIES, prepare_position_policy
+
+        if context is not None and any(ch.quantity in POSITION_QUANTITIES for ch in context.channels if ch.channel_id in joint_ids):
+            try:
+                return prepare_position_policy(context, {"mode": mode, "channels": joint_ids,
+                    "targets": targets, "waypoints": waypoints}), None
+            except (ValueError, KeyError, TypeError) as exc:
+                return None, self._refusal(context.device_id, "", "invalid_control_policy", str(exc))
         from leapflow.hardware.control_policies import (
             build_control_policy as _shared_build,
         )
@@ -1458,7 +1559,34 @@ class HardwareTools:
         if context is None:
             return self._unknown_device(device_id)
 
-        result = self._registry.stop_control_loop(device_id)
+        if context.transport.kind == "lhp":
+            from leapflow.hardware.transport import RemoteControlTransport
+
+            owned = self._remote_controls.get(device_id)
+            if owned is None or owned[0] != self._control_owner():
+                return self._refusal(device_id, "", "not_session_owner", "This caller owns no control session on the device.")
+            transport = self._registry.get_open_transport(device_id)
+            if not isinstance(transport, RemoteControlTransport):
+                return self._refusal(device_id, "", "remote_control_unsupported", "Remote transport is unavailable.")
+            owned[1]["interrupted"] = True
+            if not owned[1].get("control_id"):
+                return self._refusal(device_id, "", "control_start_unconfirmed",
+                    "The start has no confirmed identity; use the physical stop and reconcile node state.",
+                    side_effect_state=SIDE_EFFECT_UNKNOWN)
+            try:
+                result = await transport.close_control(owned[1]["control_id"])
+            except Exception as exc:
+                return self._refusal(device_id, "", "control_stop_failed", str(exc), side_effect_state=SIDE_EFFECT_UNKNOWN)
+            if (result.get("ok") and result.get("stop_verified") is True
+                    and result.get("control_id") == owned[1]["control_id"]):
+                self._remote_controls.pop(device_id, None)
+            return {**result, "device_id": device_id}
+        if ((device_id in self._local_controls or self._registry.control_loop_status(device_id) is not None)
+                and self._local_controls.get(device_id) != self._control_owner()):
+            return self._refusal(device_id, "", "not_session_owner", "This caller owns no local control loop.")
+        result = await asyncio.to_thread(self._registry.stop_control_loop, device_id)
+        if result.get("status") == "stopped" and result.get("stop_verified") is True:
+            self._local_controls.pop(device_id, None)
         self._audit.record(
             action="control_stop",
             device=device_id,
@@ -1466,6 +1594,10 @@ class HardwareTools:
             identity=self._session_identity(),
         )
         if result.get("status") == "no_loop":
+            if device_id in self._local_controls:
+                return self._refusal(device_id, "", "control_start_unconfirmed",
+                    "An unconfirmed startup remains; verify the powered hold before resuming.",
+                    side_effect_state=SIDE_EFFECT_UNKNOWN)
             result.update(
                 ok=False,
                 failure_code="not_running",
@@ -1483,13 +1615,34 @@ class HardwareTools:
         if context is None:
             return self._unknown_device(device_id)
 
+        if context.transport.kind == "lhp":
+            from leapflow.hardware.transport import RemoteControlStatusTransport
+
+            owned = self._remote_controls.get(device_id)
+            if owned is None or owned[0] != self._control_owner():
+                return {"ok": True, "device_id": device_id, "status": "no_owned_loop"}
+            if not owned[1].get("control_id"):
+                return {"ok": True, "device_id": device_id, "status": "startup_unconfirmed",
+                        "side_effect_state": SIDE_EFFECT_UNKNOWN, "stop_verified": False}
+            transport = self._registry.get_open_transport(device_id)
+            if not isinstance(transport, RemoteControlStatusTransport):
+                return self._refusal(device_id, "", "control_status_unsupported", "Node does not expose owner-filtered status.")
+            try:
+                return {**await transport.status_control(owned[1]["control_id"]), "device_id": device_id}
+            except Exception as exc:
+                return self._refusal(device_id, "", "control_status_failed", str(exc))
         status = self._registry.control_loop_status(device_id)
         if status is None:
+            if self._local_controls.get(device_id) == self._control_owner():
+                return {"ok": True, "device_id": device_id, "status": "startup_unconfirmed",
+                        "side_effect_state": SIDE_EFFECT_UNKNOWN, "stop_verified": False}
             return {
                 "ok": True,
                 "device_id": device_id,
                 "status": "no_loop",
             }
+        if self._local_controls.get(device_id) != self._control_owner():
+            return {"ok": True, "device_id": device_id, "status": "no_owned_loop"}
         status["ok"] = True
         return status
 
@@ -2812,6 +2965,25 @@ def build_hardware_tools(tools: HardwareTools) -> list[ToolMetadata]:
             mutates_state=True,
             execution_policy="external_side_effect",
             provides_capabilities=("hw.control_start",),
+        ),
+        ToolMetadata(
+            name="hw_control_update",
+            description="Amend this caller's running remote position/trajectory loop with a complete governed target. Acceptance is not observed settlement.",
+            parameters_schema={
+                "type": "object", "properties": {
+                    "device_id": {"type": "string"}, "control_id": {"type": "string"},
+                    "sequence": {"type": "integer", "minimum": 1}, "action_epoch": {"type": "integer", "minimum": 0},
+                    "targets": {"type": "object"}, "trajectory": {"type": "array"},
+                    "units": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "valid_for_s": {"type": "number", "exclusiveMinimum": 0,
+                                    "description": "Remaining target validity, no longer than the admitted lease; consent wait consumes it."},
+                    "observation_ids": {"type": "array", "maxItems": 64, "items": {"type": "string"},
+                                        "description": "Admitted observation identities used by this proposal; omit for a nonvisual target."},
+                    "dry_run": {"type": "boolean"},
+                }, "required": ["device_id", "control_id", "sequence", "action_epoch", "units", "valid_for_s"],
+            },
+            handler=tools.control_update, x_leapflow=dict(_WRITE_METADATA), mutates_state=True,
+            provides_capabilities=("hw.control_update",),
         ),
         ToolMetadata(
             name="hw_control_stop",

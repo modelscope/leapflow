@@ -110,6 +110,7 @@ class Settings:
     db_threads: int = 4
     llm_services: tuple[ServiceSpec, ...] = ()
     llm_services_error: str = ""
+    realtime_stream: str = "{}"
 
     # ── Memory Providers ──
     # ``0`` selects an adaptive fraction of the active model context window;
@@ -291,6 +292,8 @@ class Settings:
     hardware_media_screens: bool = False
     # Enumerate microphones alongside cameras.
     hardware_media_microphones: bool = True
+    # Explicit microphone declaration ids -> independent PortAudio input/output identities.
+    hardware_media_audio_devices: str = "{}"
     # Comma-separated USB identities ("vid" or "vid:pid", hex) whose video nodes a
     # dedicated driver owns (e.g. "8086" for RealSense UVC endpoints); they are not
     # listed as generic cameras, so the board never offers a second opener.
@@ -1610,6 +1613,9 @@ def _build_settings_from_env(
     hardware_media_microphones = os.getenv(
         "LEAPFLOW_HARDWARE_MEDIA_MICROPHONES", "1"
     ).strip().lower() in ("1", "true", "yes")
+    hardware_media_audio_devices = os.getenv("LEAPFLOW_HARDWARE_MEDIA_AUDIO_DEVICES", "{}").strip()
+    from leapflow.hardware.providers.media_provider import audio_device_mappings
+    audio_device_mappings(hardware_media_audio_devices)
     hardware_media_exclude_usb = os.getenv("LEAPFLOW_HARDWARE_MEDIA_EXCLUDE_USB", "").strip()
     hardware_preview_max_fps = float(os.getenv("LEAPFLOW_HARDWARE_PREVIEW_MAX_FPS", "30") or 30.0)
     hardware_preview_max_width = int(
@@ -1629,6 +1635,9 @@ def _build_settings_from_env(
     hardware_fleet_retry_max_s = float(
         os.getenv("LEAPFLOW_HARDWARE_FLEET_RETRY_MAX_S", "60") or 60.0
     )
+    realtime_stream = os.getenv("LEAPFLOW_REALTIME_STREAM", "{}").strip()
+    from leapflow.domain.media_stream import MediaStreamConfig
+    MediaStreamConfig.from_json(realtime_stream)
     hardware_view_priors = os.getenv("LEAPFLOW_HARDWARE_VIEW_PRIORS", "{}").strip()
     from leapflow.hardware.view_priors import ViewPriorSettings
     ViewPriorSettings.from_json(hardware_view_priors)
@@ -2232,6 +2241,7 @@ def _build_settings_from_env(
         hardware_rediscover_interval_s=hardware_rediscover_interval_s,
         hardware_media_screens=hardware_media_screens,
         hardware_media_microphones=hardware_media_microphones,
+        hardware_media_audio_devices=hardware_media_audio_devices,
         hardware_media_exclude_usb=hardware_media_exclude_usb,
         hardware_preview_max_fps=hardware_preview_max_fps,
         hardware_preview_max_width=hardware_preview_max_width,
@@ -2240,6 +2250,7 @@ def _build_settings_from_env(
         hardware_fleet_nodes=hardware_fleet_nodes,
         hardware_fleet_retry_initial_s=hardware_fleet_retry_initial_s,
         hardware_fleet_retry_max_s=hardware_fleet_retry_max_s,
+        realtime_stream=realtime_stream,
         hardware_view_priors=hardware_view_priors,
         hardware_alert_policies=hardware_alert_policies,
         hardware_advisory_limits=hardware_advisory_limits,

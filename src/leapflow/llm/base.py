@@ -21,6 +21,15 @@ class ToolCallInfo:
     raw_arguments: str | None = None
 
 
+@dataclass(frozen=True)
+class LLMResponseAudio:
+    """Provider-normalized encoded PCM; never a history or global-event payload."""
+
+    data: str
+    sample_rate: int
+    channels: int
+
+
 @dataclass
 class LLMChatResponse:
     """Normalized chat result shared across providers."""
@@ -33,6 +42,15 @@ class LLMChatResponse:
     thinking_content: str | None = None
     tool_calls: List[ToolCallInfo] = field(default_factory=list)
     inference_call_id: str = ""
+    audio: LLMResponseAudio | None = field(default=None, repr=False)
+
+
+@runtime_checkable
+class NativeSpeechProvider(Protocol):
+    """Optional rendering by the same admitted model and owned provider connection."""
+
+    async def render_speech(self, text: str, *, voice: str, max_bytes: int,
+                            language: str = "") -> LLMResponseAudio: ...
 
 
 @runtime_checkable

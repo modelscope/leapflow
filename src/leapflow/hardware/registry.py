@@ -292,6 +292,7 @@ def _provider_rows(
         "media": {
             "include_screens": bool(getattr(settings, "hardware_media_screens", False)),
             "include_microphones": bool(getattr(settings, "hardware_media_microphones", True)),
+            "audio_devices": getattr(settings, "hardware_media_audio_devices", "{}"),
             "exclude_usb": str(getattr(settings, "hardware_media_exclude_usb", "") or ""),
             "max_fps": float(getattr(settings, "hardware_preview_max_fps", 0.0) or 0.0),
         },
@@ -1338,10 +1339,13 @@ class HardwareRegistry:
         Idempotent by the transport contract, so a driver that already released
         its device when it stopped simply has nothing left to do here.
         """
+        self._orphans[device_id] = transport
         try:
             await transport.close()
         except Exception as exc:  # noqa: BLE001 - teardown must not become the failure
-            logger.warning("closing the retired link to %r failed: %s", device_id, exc)
+            logger.warning("closing the retired link to %r failed: %s", device_id, exc, exc_info=True)
+        else:
+            self._orphans.pop(device_id, None)
 
     async def _release_orphan(self, device_id: str) -> None:
         """Close a link left behind by an interrupted halt, before opening another.
@@ -1350,10 +1354,13 @@ class HardwareRegistry:
         device claimed -- so the replacement open fails. Idempotent: closing a
         link the driver already released is allowed by the transport contract.
         """
-        orphan = self._orphans.pop(device_id, None)
+        orphan = self._orphans.get(device_id)
         if orphan is None:
             return
         await self._retire(device_id, orphan)
+        if device_id in self._orphans:
+            raise TransportError("Previous device disposal is unverified; reconcile before reopening",
+                                 failure_code="transport_cleanup_failed")
 
     def opened_devices(self) -> tuple[str, ...]:
         return tuple(sorted(self._transports))
@@ -2209,6 +2216,7 @@ class HardwareRegistry:
             "status": "stopping" if bus.is_active else "stopped",
             "device_id": device_id,
             "stats": stats,
+            **bus.stop_fields,
         }
 
     def control_loop_status(self, device_id: str) -> dict[str, Any] | None:
@@ -2219,6 +2227,7 @@ class HardwareRegistry:
         stats = bus.stats.to_dict()
         return {
             "running": bus.is_running,
+            "active": bus.is_active,
             "device_id": device_id,
             "stats": stats,
         }
@@ -2242,21 +2251,12 @@ class HardwareRegistry:
         a camera answers that second open with "device busy".
         """
         self.invalidate_observation(device_id)
-        if device_id not in self._transports:
+        if device_id not in self._transports and device_id not in self._orphans:
             return
         async with self._open_locks.setdefault(device_id, asyncio.Lock()):
-            transport = self._transports.pop(device_id, None)
-            if transport is None:
-                return
-            try:
-                await transport.close()
-            except Exception as exc:  # noqa: BLE001 - as above
-                logger.warning(
-                    "Hardware transport %r close failed while dropping it: %s",
-                    device_id,
-                    exc,
-                    exc_info=True,
-                )
+            transport = self._transports.pop(device_id, None) or self._orphans.get(device_id)
+            if transport is not None:
+                await self._retire(device_id, transport)
 
     def hold(self, device_id: str, holder: str) -> None:
         """Record that *holder* keeps *device_id* open beyond a single operation.
@@ -2288,10 +2288,17 @@ class HardwareRegistry:
                 self._holds.pop(key, None)
         if self._holds.get(key):
             return False
-        async with self.device_io(key):
-            if self._holds.get(key):
-                return False
-            await self.drop_transport(key)
+        try:
+            async with self.device_io(key):
+                if self._holds.get(key):
+                    return False
+                await self.drop_transport(key)
+                if key in self._orphans:
+                    raise TransportError("Device disposal is unverified; retry this owner's release",
+                                         failure_code="transport_cleanup_failed")
+        except BaseException:
+            self.hold(key, holder)
+            raise
         return True
 
     async def close_all(self) -> None:
@@ -2347,18 +2354,11 @@ class HardwareRegistry:
                 self._instrument_conn.close()
             except Exception as exc:  # noqa: BLE001 - teardown must not propagate
                 logger.debug("instrument holder close failed: %s", exc, exc_info=True)
-        for device_id, transport in list(self._transports.items()):
-            try:
-                await transport.close()
-            except Exception as exc:  # noqa: BLE001 - teardown must not propagate
-                logger.warning(
-                    "Hardware transport %r close failed: %s", device_id, exc, exc_info=True
-                )
-        self._transports.clear()
-        self._holds.clear()
-        for device_id in list(self._orphans):
-            await self._release_orphan(device_id)
-        await self.scope.async_dispose()
+        for device_id in set(self._transports) | set(self._orphans):
+            await self.drop_transport(device_id)
+        self._holds = {key: holders for key, holders in self._holds.items() if key in self._orphans}
+        if not self._orphans:
+            await self.scope.async_dispose()
 
 
 __all__ = [

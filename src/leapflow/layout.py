@@ -100,6 +100,12 @@ class CacheLayout:
     def workspaces_dir(self) -> Path:
         return self.root / "workspaces"
 
+    def model_artifact_dir(self, snapshot_id: str) -> Path:
+        """Immutable model snapshots share the existing profile cache boundary."""
+        if len(snapshot_id) != 64 or any(c not in "0123456789abcdef" for c in snapshot_id):
+            raise ValueError("model snapshot identity must be a SHA-256 digest")
+        return self.category_dir(scope="profile", category="models") / snapshot_id
+
     def workspace_dir(self, workspace_id: str) -> Path:
         return self.workspaces_dir / workspace_id
 

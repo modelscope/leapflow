@@ -1395,6 +1395,76 @@ def test_runtime_measured_statistics_windows_cumulative_phases_and_bounds() -> N
     assert all(len(rows) <= MAX_PHASES for rows in bounded.phase_counts.values())
 
 
+def test_realtime_projection_is_scoped_bounded_and_never_copies_media_or_transcripts() -> None:
+    import json
+    from leapflow.hardware.observability.runtime import build_runtime_snapshot, project_realtime
+    status = {"session_id": "s1", "state": "listening", "muted": True, "hold_verified": None,
+        "transcript": "private speech", "payload": b"private audio", "action_epoch": 2,
+        "latency": {"first_text_ms": 12, "first_audio_ms": None, "clock": "host_monotonic",
+            "input_boundary": "host_commit", "consent_wait_excluded": True, "payload": "private",
+            "percentiles": {"first_text_ms": {"sample_count": 2, "p95_ms": 15, "payload": "private"}}},
+        "semantic_model": {"model": "Omni", "role": "fast_semantic", "credential": "private credential"},
+        "models": {"tts": {"service_id": "speaker", "scope": {"session_id": "other"}, "usage_tokens": 3}},
+        "sources": [{"source": "camera", "channel": "rgb", "stream_id": "video", "payload": b"raw",
+            "capture_fps": None, "ingestion_fps": 2, "arrival_age_s": .1} for _ in range(100)],
+        "media": {"bytes": 640, "provider_fps": None, "consumers": [{"queued_duration_s": .02} for _ in range(100)]}}
+    assert project_realtime(status, session_id="other") is None
+    view = build_runtime_snapshot(_RuntimeRegistry(1), _runtime_engine(), session_id="s1", realtime=status)
+    rt = view["realtime"]
+    assert rt["state"] == "listening" and rt["muted"] and rt["hold_verified"] is None
+    assert rt["latency"]["first_text_ms"] == 12 and rt["latency"]["first_audio_ms"] is None
+    assert rt["latency"]["percentiles"]["first_text_ms"]["p95_ms"] == 15
+    assert rt["latency"]["source_sample_latency_ms"] is None and rt["latency"]["consent_wait_excluded"]
+    assert len(rt["sources"]) == len(rt["media"]["consumers"]) == 12
+    assert rt["sources"][0]["capture_fps"] is None
+    assert rt["media"]["provider_fps"] is None
+    assert rt["models"]["tts"]["usage_tokens"] == 3
+    assert "private" not in json.dumps(view) and "payload" not in json.dumps(rt)
+    assert status["models"]["tts"]["scope"]["session_id"] == "other"
+    malformed = project_realtime({"session_id": "s1", "media": [], "failure": "broken",
+        "sources": [None, {"source": b"private", "capture_fps": float("nan"), "closed": {"payload": "private"}}],
+        "models": {"tts": None}, "semantic_model": []}, session_id="s1")
+    assert malformed["failure_code"] == "" and malformed["models"] == {}
+    assert malformed["sources"][0]["source"] == ""
+    assert malformed["sources"][0]["capture_fps"] is None and malformed["sources"][0]["closed"] is None
+    json.dumps(malformed, allow_nan=False)
+
+
+def test_realtime_transport_projection_checks_full_nested_scope_and_redacts_payloads() -> None:
+    from copy import deepcopy
+    from leapflow.hardware.observability.runtime import project_realtime
+    scope = {"profile_id": "p", "workspace_id": "w", "session_id": "s"}
+    cameras = {"scope": scope, "state": "capturing", "selected_images": 2, "sampling_fps_limit": 2,
+        "evidence_boundary": "prepared_not_provider_consumed",
+        "latest_prepared": [{"source": "wrist", "source_identity": "native:7", "sequence": 7,
+            "source_pts": 90000, "source_timebase": 1 / 90000, "clock_domain": "node-clock",
+            "clock_uncertainty_s": None, "arrival_age_at_commit_s": .1, "payload": "private plane"} for _ in range(100)],
+        "capture": [{"source": "wrist", "channel": "rgb", "ingestion_fps": 30, "provider_fps": 2,
+            "payload": "private camera plane"}]}
+    status = {"session_id": "s", "semantic_model": {"scope": scope, "model": "Omni",
+        "media_transport": {"scope": scope, "state": "connected", "protocol": "leapflow-session-media.v1",
+            "credential": "private", "node": {"scope": scope, "node_cameras": cameras}}}}
+    projected = project_realtime(status, session_id="s")
+    assert projected["model_transport"]["state"] == "connected"
+    assert projected["node_cameras"]["capture"][0]["provider_fps"] == 2
+    assert projected["node_cameras"]["evidence_boundary"] == "prepared_not_provider_consumed"
+    assert len(projected["node_cameras"]["latest_prepared"]) == 12
+    prepared = projected["node_cameras"]["latest_prepared"][0]
+    assert prepared["source_identity"] == "native:7" and prepared["source_pts"] == 90000
+    assert prepared["clock_uncertainty_s"] is None and prepared["arrival_age_at_commit_s"] == .1
+    assert "private" not in repr(projected) and "payload" not in repr(projected)
+    for part in ("transport", "node", "cameras"):
+        other = deepcopy(status)
+        transport = other["semantic_model"]["media_transport"]
+        target = transport if part == "transport" else transport["node"] if part == "node" else transport["node"]["node_cameras"]
+        target["scope"] = {**scope, "workspace_id": "foreign"}
+        view = project_realtime(other, session_id="s")
+        assert view["node_cameras"] is None
+        if part == "transport":
+            assert view["model_transport"] is None
+    assert cameras["capture"][0]["payload"] == "private camera plane"
+
+
 def test_runtime_acquisition_rate_requires_comparable_source_intervals() -> None:
     from dataclasses import replace
     from leapflow.hardware.observability.runtime import RuntimeProjection

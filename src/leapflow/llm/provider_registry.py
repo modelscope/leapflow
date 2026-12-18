@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import importlib.metadata
 import logging
-from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, Callable, Dict, List, Optional, Protocol, runtime_checkable
+
+from leapflow.domain.model_stream import ModelStreamFactory
 
 from leapflow.llm.base import LLMProvider
 
@@ -105,6 +107,53 @@ class LLMProviderRegistry:
         self._instances: Dict[str, LLMProvider] = {}
         self._version: int = 0
         self._provider_revisions: Dict[str, int] = {}
+        self._stream_factories: Dict[str, ModelStreamFactory] = {}
+        self._stream_revisions: Dict[str, int] = {}
+        self._stream_listeners: set[Callable[[], None]] = set()
+
+    def subscribe_stream_changes(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Cold-path revocation notification, owned by the consumer's EffectScope."""
+        self._stream_listeners.add(listener)
+        return lambda: self._stream_listeners.discard(listener)
+
+    def _notify_stream_changes(self) -> None:
+        for listener in tuple(self._stream_listeners):
+            listener()
+
+    def list_stream_factories(self) -> list[str]:
+        return sorted(self._stream_factories)
+
+    def unregister_stream_factory(self, provider_id: str) -> bool:
+        if self._stream_factories.pop(provider_id, None) is None:
+            return False
+        self._version += 1
+        self._stream_revisions[provider_id] = self._version
+        self._notify_stream_changes()
+        return True
+
+    def register_stream_factory(self, factory: ModelStreamFactory) -> Callable[[], None]:
+        """Add an optional stateful factory; undo belongs to its plugin EffectScope."""
+        if not isinstance(factory, ModelStreamFactory) or not factory.provider_id or not factory.tasks:
+            raise ValueError("a declared model stream factory is required")
+        name = factory.provider_id
+        if name in self._stream_factories:
+            raise ValueError("stream factory already registered")
+        self._version += 1
+        self._stream_factories[name] = factory
+        self._stream_revisions[name] = self._version
+        self._notify_stream_changes()
+
+        def undo() -> None:
+            if self._stream_factories.get(name) is factory:
+                self.unregister_stream_factory(name)
+
+        return undo
+
+    def get_stream_factory(self, provider_id: str) -> ModelStreamFactory | None:
+        return self._stream_factories.get(provider_id)
+
+    def stream_revision(self, provider_id: str) -> int:
+        return self._stream_revisions.get(provider_id, 0)
 
     def provider_revision(self, provider_id: str) -> int:
         """Revocable factory basis for isolated consumers, independent of the primary cache."""
@@ -265,6 +314,9 @@ class LLMProviderRegistry:
                             "llm_registry: loaded entry_point plugin '%s' from %s",
                             plugin.provider_id, ep.value,
                         )
+                    elif isinstance(plugin, ModelStreamFactory):
+                        self.register_stream_factory(plugin)
+                        loaded += 1
                     else:
                         logger.warning(
                             "llm_registry: entry_point '%s' does not satisfy "
@@ -294,6 +346,9 @@ class LLMProviderRegistry:
         from leapflow.llm._builtin_plugins import OpenAICompatiblePlugin
 
         self.register(OpenAICompatiblePlugin())
+        from leapflow.llm.services.local_audio import EspeakStreamFactory, VoskStreamFactory
+        self.register_stream_factory(VoskStreamFactory())
+        self.register_stream_factory(EspeakStreamFactory())
 
         # Anthropic: degrade gracefully when the SDK is absent from this
         # environment (a trimmed or vendored install).
@@ -325,11 +380,16 @@ class LLMProviderRegistry:
 
     def clear(self) -> None:
         """Remove all plugins and instances (useful for testing)."""
-        had_state = bool(self._plugins) or bool(self._instances)
+        had_state = bool(self._plugins) or bool(self._instances) or bool(self._stream_factories)
+        stream_ids = tuple(self._stream_factories)
         self._plugins.clear()
         self._instances.clear()
+        self._stream_factories.clear()
         if had_state:
             self._version += 1
+            for provider_id in stream_ids:
+                self._stream_revisions[provider_id] = self._version
+            self._notify_stream_changes()
 
 
 # Module-level singleton for convenient access.

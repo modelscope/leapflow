@@ -52,6 +52,7 @@ class ImagePlane:
     frame_number: int = 0
     timestamp_ms: float = 0.0
     is_bigendian: bool = False
+    clock_domain: str = ""
 
     def __post_init__(self) -> None:
         if self.width <= 0 or self.height <= 0:

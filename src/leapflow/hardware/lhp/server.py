@@ -123,6 +123,7 @@ from leapflow.hardware.transport import (
 )
 from leapflow.hardware.attestation import declaration_payload
 from leapflow.hardware.vision.frames import accepts_keyword as _accepts_keyword
+from leapflow.utils.build_info import BuildInfo
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +154,7 @@ class LhpNodeServer:
         write_mode: str = WRITE_MODE_PERMIT_REQUIRED,
         permit_verifier: Any | None = None,
         skill_runtime: Any | None = None,
+        build_info: BuildInfo | None = None,
     ) -> None:
         text = str(node_id or "").strip()
         if not is_valid_device_id(text):
@@ -164,6 +166,8 @@ class LhpNodeServer:
             str(write_mode or WRITE_MODE_PERMIT_REQUIRED), permit_verifier
         )
         self._registry = registry
+        # Captured by the runtime at startup, never inferred from files on hello.
+        self._build_info = build_info
         self._node_id = text
         self._token = str(token or "")
         self._device_ids = tuple(str(item) for item in device_ids)
@@ -222,6 +226,11 @@ class LhpNodeServer:
     @property
     def node_id(self) -> str:
         return self._node_id
+
+    @property
+    def build_info(self) -> dict[str, Any] | None:
+        """Return immutable startup identity, or unknown for an uninstrumented owner."""
+        return self._build_info.to_dict() if self._build_info is not None else None
 
     @property
     def listening(self) -> bool:
@@ -307,6 +316,8 @@ class LhpNodeServer:
         if verifier is not None:
             caps.append(CAP_PERMIT_V1)
         caps.append(CAP_CONTROL_V1)
+        from leapflow.hardware.lhp.protocol import CAP_CONTROL_TARGETS_V1
+        caps.append(CAP_CONTROL_TARGETS_V1)
         if protocol >= 2:
             caps.append(CAP_FRAME_FRESHNESS_V1)
             if callable(getattr(self._registry, "get_open_transport", None)):
@@ -320,6 +331,7 @@ class LhpNodeServer:
             "declarations": _declarations_digest((*contexts, *self._canonical_contexts())),
             "capabilities": caps,
             "write_mode": self._authority.mode,
+            "build": self.build_info,
         }
         if verifier is not None:
             result["permit_audience"] = self._node_id
@@ -690,16 +702,16 @@ class LhpNodeServer:
         return await self._sessions.renew(params, connection_id=_CONNECTION_ID.get())
 
     async def _handle_control_update(self, params: Mapping[str, Any]) -> dict[str, Any]:
-        gate_refusal = self._authority.check("control.update", params)
-        if gate_refusal is not None:
-            return gate_refusal.to_dict()
-        return await self._sessions.update(params, connection_id=_CONNECTION_ID.get())
+        return await self._sessions.update(
+            params, connection_id=_CONNECTION_ID.get(),
+            authorize=lambda: self._authority.check("control.update", params),
+        )
 
     async def _handle_control_close(self, params: Mapping[str, Any]) -> dict[str, Any]:
         return await self._sessions.close(params, connection_id=_CONNECTION_ID.get())
 
     async def _handle_control_status(self, params: Mapping[str, Any]) -> dict[str, Any]:
-        return await self._sessions.status(params)
+        return await self._sessions.status(params, connection_id=_CONNECTION_ID.get())
 
     # ── Internals ──
 

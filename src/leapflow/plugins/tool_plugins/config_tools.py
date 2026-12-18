@@ -144,12 +144,14 @@ class ConfigToolsPlugin:
                     "check is local-only unless the user explicitly supplies a text-only schema_version=1 "
                     "case with artifact_scope=synthetic or recorded, input and expected JSON schema. "
                     "API checks require endpoint consent. Never supply paths, image data or URLs as evidence; "
-                    "use model_query with owned artifact IDs. No serving-process management or physical qualification."
+                    "use model_query with owned artifact IDs. Explicit prepare/download verifies a pinned hub snapshot; "
+                                        "serve uses complete local artifacts and a pinned installed runtime, never downloads. "
+                                        "status is local; stop affects only this owner's process after sessions close. No physical qualification."
                 ),
                 parameters_schema={
                     "type": "object", "additionalProperties": False,
                     "properties": {
-                        "operation": {"type": "string", "enum": ["show", "set", "unset", "check", "enable", "disable"]},
+                        "operation": {"type": "string", "enum": ["show", "set", "unset", "check", "enable", "disable", "prepare", "download", "serve", "status", "stop"]},
                         "service_id": {"type": "string", "maxLength": 64},
                         "declaration": {
                             "type": "object", "description": "Single v1 specialist declaration; vault refs only.",
@@ -166,6 +168,9 @@ class ConfigToolsPlugin:
                                 "limits": {"type": "object"}, "identity": {"type": "object"},
                                 "model_info": {"type": "object"}, "deployment": {"type": "object"},
                                 "request_options": {"type": "object"}, "prompt_template": {"type": "string"},
+                                "artifact": {"type": "object", "description": "source, repository, immutable revision, required_files, model_file, projector_file and bounded download settings; auth_ref is a vault ref."},
+                                "runtime": {"type": "object", "description": "llama.cpp, absolute executable, executable_sha256, source_revision and context/GPU/deadline settings."},
+                                "media": {"type": "object"}, "stream": {"type": "object"},
                             },
                             "required": ["schema_version", "provider", "base_url", "model", "task", "auth"],
                             "additionalProperties": False,

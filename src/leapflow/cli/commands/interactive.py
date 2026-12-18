@@ -14,8 +14,9 @@ import os
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 from leapflow.cli.commands.run import _print_execution_result
 from leapflow.cli.helpers import require_initialized
@@ -369,13 +370,15 @@ class _DaemonRuntimeBridge:
             mock_host=self._mock_host,
             status_callback=_status,
         )
-        status = await self.client.status(str(self._session_id_getter() or ""))
-        self._metadata_applier(status)
         session_id = str(self._session_id_getter() or "")
+        status = await self.client.status(session_id)
+        _validate_session_reply(session_id, status)
+        self._metadata_applier(status)
         if session_id:
             result = await self.client.session_resume(session_id)
-            if result.get("found"):
-                restored = str(result.get("session_id") or session_id)
+            _validate_session_reply(session_id, result)
+            if result.get("found") is True:
+                restored = session_id
                 self._session_id_setter(restored)
                 self._console.success(f"Reconnected to leapd and resumed session {restored}")
             else:
@@ -386,6 +389,31 @@ class _DaemonRuntimeBridge:
             self._console.success("Reconnected to leapd.")
         if self._lease is not None:
             await self._lease.touch(state="idle", session_id=str(self._session_id_getter() or ""))
+
+
+def _validate_session_reply(session_id: str, result: dict[str, Any]) -> None:
+    """Resume/status can describe only the caller's explicitly selected identity."""
+    if not isinstance(result, dict) or result.get("session_id") not in (None, "", session_id):
+        raise ValueError("Foreign session response refused; keep the requested session identity")
+
+
+@contextmanager
+def _interactive_session_surface(ctx: "Context", engine: Any, app: Any) -> Iterator[None]:
+    """Restore borrowed UI bindings even when setup, rendering or disposal fails."""
+    base_engine = ctx.engine
+    previous_handler = ctx._tui_approval._handler
+    previous_observer = getattr(engine, "_user_outcome_observer", None)
+    try:
+        ctx.engine = engine
+        ctx.set_approval_handler(app.request_approval)
+        engine.set_user_outcome_observer(app)
+        yield
+    finally:
+        ctx.engine = base_engine
+        try:
+            engine.set_user_outcome_observer(previous_observer)
+        finally:
+            ctx.set_approval_handler(previous_handler)
 
 
 async def cmd_interactive(ctx: "Context", *, resume_id: Optional[str] = None) -> int:
@@ -601,7 +629,9 @@ async def cmd_interactive(ctx: "Context", *, resume_id: Optional[str] = None) ->
         renderer.start()
         turn_completed = False
         try:
-            async for event in ctx.engine.run_stream(prompt_text, enable_thinking=ctx.settings.show_thinking):
+            async for chunk in local_runtime.engine_chat(prompt_text, session_id=local_session_id,
+                    workspace_root=str(Path.cwd()), enable_thinking=ctx.settings.show_thinking):
+                event = StreamEvent(chunk.event_type, chunk.content, metadata=chunk.metadata)
                 if isinstance(event, StreamEvent):
                     if event.type == "chunk":
                         renderer.feed(event.content)
@@ -927,9 +957,11 @@ async def cmd_interactive(ctx: "Context", *, resume_id: Optional[str] = None) ->
         if canonical not in {"cancel", "skip", "pause", "resume", "queue", "drop"}:
             return False
         if canonical == "cancel":
+            voice_stopping = voice.request_task_stop()
             cancelled = app.request_cancel_active("cancelled by user")
             if cancelled is None:
-                console.system("No running task to cancel.")
+                if not voice_stopping:
+                    console.system("No running task to cancel.")
             else:
                 engine = getattr(ctx, "engine", None)
                 if engine is not None and hasattr(engine, "cancel"):
@@ -947,8 +979,9 @@ async def cmd_interactive(ctx: "Context", *, resume_id: Optional[str] = None) ->
                 console.warning(f"Skipped {skipped.label}. Continuing queued work.")
             return True
         if canonical == "pause":
+            voice.request_task_stop()
             changed = app.pause_queue()
-            console.system("Queue paused. Current running task continues; new queued tasks will wait." if changed else "Queue is already paused.")
+            console.system("Queue paused. Current running typed task continues; new queued tasks will wait." if changed else "Queue is already paused.")
             return True
         if canonical == "resume":
             changed = app.resume_queue()
@@ -987,44 +1020,66 @@ async def cmd_interactive(ctx: "Context", *, resume_id: Optional[str] = None) ->
         history_path=ctx.settings.profile_layout.tui_history_path,
         on_input=handle_input,
         on_control=_handle_task_control,
+        on_voice=lambda action: voice.handle(action),
     )
-    ctx.set_approval_handler(app.request_approval)
-    observation_engine = ctx.engine
-    previous_observer = getattr(observation_engine, "_user_outcome_observer", None)
-    if observation_engine is not None:
-        observation_engine.set_user_outcome_observer(app)
+    from leapflow.daemon.service import RuntimeLeapService
+    from leapflow.cli.tui_app.voice import VoiceController
 
-    # Auto-connect previously configured gateway platforms
-    gw = getattr(ctx, "gateway_server", None)
-    if gw is not None:
+    base_engine = ctx.engine
+    local_session_id = str(resume_id or getattr(base_engine, "_current_session_id", "") or uuid.uuid4().hex[:16])
+    local_runtime = RuntimeLeapService(ctx.settings, context=ctx, outcome_observer=app,
+                                      auto_start_deferred=False)
+    local_context = await local_runtime._ensure_session_registry(base_engine).acquire(local_session_id, Path.cwd())
+    from leapflow.domain.media_stream import MediaStreamConfig
+
+    with _interactive_session_surface(ctx, local_context.engine, app):
+        voice = None
+        exit_code = 0
         try:
-            gw_count = await gw.start()
-            if gw_count > 0:
-                console.system(f"  Gateway: {gw_count} platform(s) reconnected")
-        except Exception:
-            logger.debug("Gateway auto-connect failed", exc_info=True)
+            def _apply_local_voice_metadata(metadata: dict[str, Any]) -> None:
+                status.update_realtime(metadata, session_id=local_session_id)
+                _update_status()
+                app.invalidate()
 
-    if resume_id and ctx.engine is not None:
-        if ctx.engine.load_session(resume_id):
-            active_resume_id = resume_id
-            console.success(f"Resumed session {resume_id}")
-        else:
-            console.warning(f"Session '{resume_id}' not found; starting a new session.")
+            voice = VoiceController(lambda: local_runtime, app=app, console=console,
+                session_id=lambda: local_session_id, workspace_root=str(Path.cwd()),
+                apply_metadata=_apply_local_voice_metadata,
+                config=MediaStreamConfig.from_json(ctx.settings.realtime_stream))
 
-    _render_banner()
-    if ctx.settings.approval_bypass:
-        console.print("\u26a0 Approval bypass active \u2014 all non-hardline actions auto-approved", style="bold yellow")
-    _announce_self_evolution(console, ctx.settings)
-    _print_auth_setup_hint(console, ctx.settings)
-    _update_status()
-    exit_code = 0
-    try:
-        exit_code = await app.run()
-    finally:
-        ctx.set_approval_handler(None)
-        if observation_engine is not None:
-            observation_engine.set_user_outcome_observer(previous_observer)
-        _print_exit_summary()
+            # Auto-connect previously configured gateway platforms
+            gw = getattr(ctx, "gateway_server", None)
+            if gw is not None:
+                try:
+                    gw_count = await gw.start()
+                    if gw_count > 0:
+                        console.system(f"  Gateway: {gw_count} platform(s) reconnected")
+                except Exception:
+                    logger.debug("Gateway auto-connect failed", exc_info=True)
+
+            if resume_id and ctx.engine is not None:
+                if ctx.engine.load_session(resume_id):
+                    active_resume_id = resume_id
+                    console.success(f"Resumed session {resume_id}")
+                else:
+                    console.warning(f"Session '{resume_id}' not found; starting a new session.")
+
+            _render_banner()
+            if ctx.settings.approval_bypass:
+                console.print("\u26a0 Approval bypass active \u2014 all non-hardline actions auto-approved", style="bold yellow")
+            _announce_self_evolution(console, ctx.settings)
+            _print_auth_setup_hint(console, ctx.settings)
+            console.system("Voice: Ctrl+X Ctrl+V Start/stop · Ctrl+X Ctrl+M mute · Ctrl+X Ctrl+A commit · Ctrl+X Ctrl+I interrupt")
+            _update_status()
+            exit_code = await app.run()
+        finally:
+            try:
+                if voice is not None:
+                    await voice.aclose()
+            except Exception as exc:
+                console.warning(f"Voice cleanup remains unverified: {exc}. Do not resume physical work.")
+            finally:
+                await local_runtime._session_registry.drain_background()
+            _print_exit_summary()
     return exit_code
 
 
@@ -1106,8 +1161,10 @@ async def cmd_interactive_daemon(
                     "ignoring daemon-reported session %s; this client owns %s",
                     reported_session, active_session_id,
                 )
+                return
             else:
                 active_session_id = reported_session
+        status.update_realtime(metadata, session_id=active_session_id)
         if metadata.get("model"):
             runtime_model_name = str(metadata["model"])
         if metadata.get("llm_model"):
@@ -1731,9 +1788,11 @@ async def cmd_interactive_daemon(
         if canonical not in {"cancel", "skip", "pause", "resume", "queue", "drop"}:
             return False
         if canonical == "cancel":
+            voice_stopping = voice.request_task_stop()
             cancelled = app.request_cancel_active("cancelled by user")
             if cancelled is None:
-                console.system("No running task to cancel.")
+                if not voice_stopping:
+                    console.system("No running task to cancel.")
             else:
                 _request_daemon_cancel()
                 console.warning(f"Cancelled {cancelled.label}. Continuing queued work.")
@@ -1747,8 +1806,9 @@ async def cmd_interactive_daemon(
                 console.warning(f"Skipped {skipped.label}. Continuing queued work.")
             return True
         if canonical == "pause":
+            voice.request_task_stop()
             changed = app.pause_queue()
-            console.system("Queue paused. Current running task continues; new queued tasks will wait." if changed else "Queue is already paused.")
+            console.system("Queue paused. Current running typed task continues; new queued tasks will wait." if changed else "Queue is already paused.")
             return True
         if canonical == "resume":
             changed = app.resume_queue()
@@ -1785,15 +1845,30 @@ async def cmd_interactive_daemon(
         history_path=settings.profile_layout.tui_history_path,
         on_input=handle_input,
         on_control=_handle_task_control,
+        on_voice=lambda action: voice.handle(action),
     )
+    from leapflow.cli.tui_app.voice import VoiceController
+
+    def _apply_voice_metadata(metadata: dict[str, Any]) -> None:
+        _apply_daemon_runtime_metadata(metadata)
+        _update_status()
+        app.invalidate()
+
+    from leapflow.domain.media_stream import MediaStreamConfig
+
+    voice = VoiceController(lambda: bridge.client, app=app, console=console,
+        session_id=lambda: active_session_id, workspace_root=str(Path.cwd()),
+        apply_metadata=_apply_voice_metadata, human_request=_handle_daemon_human_request,
+        config=MediaStreamConfig.from_json(settings.realtime_stream))
 
     if resume_id:
         result = await bridge.call(
             lambda current_client: current_client.session_resume(resume_id),
             description="session resume",
         )
-        if result.get("found"):
-            active_session_id = str(result.get("session_id") or resume_id)
+        _validate_session_reply(resume_id, result)
+        if result.get("found") is True:
+            active_session_id = resume_id
             console.success(f"Resumed session {active_session_id}")
         else:
             console.warning(f"Session '{resume_id}' not found; starting a new session.")
@@ -1812,6 +1887,7 @@ async def cmd_interactive_daemon(
         console.print("\u26a0 Approval bypass active \u2014 all non-hardline actions auto-approved", style="bold yellow")
     _announce_self_evolution(console, settings)
     _print_auth_setup_hint(console, settings)
+    console.system("Voice: Ctrl+X Ctrl+V Start/stop · Ctrl+X Ctrl+M mute · Ctrl+X Ctrl+A commit · Ctrl+X Ctrl+I interrupt")
     _update_status()
 
     # Background notification subscription for push events (distillation progress, etc.)
@@ -1906,6 +1982,10 @@ async def cmd_interactive_daemon(
         _notification_task = asyncio.create_task(_notification_listener())
         exit_code = await app.run()
     finally:
+        try:
+            await voice.aclose()
+        except Exception as exc:
+            console.warning(f"Voice cleanup remains unverified: {exc}. Do not resume physical work.")
         if _notification_task is not None:
             _notification_task.cancel()
             try:

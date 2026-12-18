@@ -132,6 +132,7 @@ def _mock_completion_response():
     choice.message.role = "assistant"
     choice.message.tool_calls = None
     choice.message.reasoning_content = None
+    choice.message.audio = None
     choice.finish_reason = "stop"
 
     resp = MagicMock()

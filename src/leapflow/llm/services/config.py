@@ -10,11 +10,12 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from leapflow.llm.services.protocol import ServiceLimits, ServiceMedia, ServiceSpec, canonical
+from leapflow.domain.model_service import ConversationCapabilities, ModelArtifactSpec, ModelMediaEndpointSpec, ModelStreamLimits, OwnedModelRuntimeSpec
 
 TASKS = frozenset({"grounding", "grasp_proposal", "action_chunk", "decision", "prediction", "evaluation"})
 _KEYS = frozenset({"schema_version", "provider", "base_url", "model", "task", "codec", "output",
                    "auth", "allow_remote", "processing_location", "limits", "identity",
-                   "model_info", "deployment", "request_options", "prompt_template", "enabled", "media"})
+                   "model_info", "deployment", "request_options", "prompt_template", "enabled", "media", "stream", "artifact", "runtime", "conversation", "media_endpoint"})
 _OPTIONS = frozenset({"temperature", "top_p", "seed", "stop"})
 # Hard ceilings: the tool layer never forwards more than 16 artifacts in one request.
 _MEDIA_CEILINGS = {"max_images": 16, "max_videos": 4}
@@ -102,7 +103,7 @@ def _parse(name: str, value: Any) -> ServiceSpec:
     if location not in {"local", "remote", "unknown"}:
         raise ValueError("processing_location must be local, remote or unknown")
     output = data.get("output", "json_text")
-    if output not in {"json_text", "json_schema", "tool_call"}:
+    if output not in {"json_text", "json_schema", "tool_call", "conversation"}:
         raise ValueError("unsupported structured output mode")
     if output == "json_schema" and provider != "openai":
         raise ValueError("json_schema mode requires a qualified OpenAI-compatible endpoint")
@@ -142,12 +143,62 @@ def _parse(name: str, value: Any) -> ServiceSpec:
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,127}", codec):
         raise ValueError("codec must be a bounded capability identifier")
     media = _media(data.get("media", {}))
+    stream = None
+    if "stream" in data:
+        stream_data = _object(data["stream"], "stream")
+        _only(stream_data, {f.name for f in fields(ModelStreamLimits)}, "stream")
+        stream = ModelStreamLimits(**stream_data)
+    artifact = None
+    runtime = None
+    if "artifact" in data:
+        artifact_data = _object(data["artifact"], "artifact")
+        _only(artifact_data, {f.name for f in fields(ModelArtifactSpec)}, "artifact")
+        selected = artifact_data.get("required_files")
+        if not isinstance(selected, list) or not all(isinstance(item, str) for item in selected):
+            raise ValueError("artifact.required_files must be a list of exact file names")
+        try:
+            artifact = ModelArtifactSpec(**{**artifact_data, "required_files": tuple(selected)})
+        except TypeError as exc:
+            raise ValueError("artifact fields must match the declared typed schema") from exc
+    if "runtime" in data:
+        runtime_data = _object(data["runtime"], "runtime")
+        _only(runtime_data, {f.name for f in fields(OwnedModelRuntimeSpec)}, "runtime")
+        try:
+            runtime = OwnedModelRuntimeSpec(**runtime_data)
+        except TypeError as exc:
+            raise ValueError("runtime fields must match the declared typed schema") from exc
+        if artifact is None:
+            raise ValueError("owned runtime requires an explicit artifact selection")
+    conversation = None
+    if "conversation" in data:
+        capabilities = _object(data["conversation"], "conversation")
+        _only(capabilities, {f.name for f in fields(ConversationCapabilities)}, "conversation")
+        conversation = ConversationCapabilities(**capabilities)
+        if conversation.audio_output and provider != "openai":
+            raise ValueError("native chat audio requires the OpenAI-compatible PCM16 adapter")
+    if (conversation is not None) != (output == "conversation"):
+        raise ValueError("conversation output requires explicit conversation capabilities")
+    if conversation is not None and (task != "conversation" or stream is not None):
+        raise ValueError("conversational services use the conversation task, not an ASR/TTS stream")
+    endpoint = None
+    if "media_endpoint" in data:
+        endpoint_data = _object(data["media_endpoint"], "media_endpoint")
+        _only(endpoint_data, {f.name for f in fields(ModelMediaEndpointSpec)}, "media_endpoint")
+        endpoint = ModelMediaEndpointSpec(**endpoint_data)
+        if conversation is None or not ref:
+            raise ValueError("media_endpoint requires a conversational service and vault authentication")
+        if not is_loopback(urlsplit(endpoint.url).hostname or "") and not remote:
+            raise ValueError("nonloopback media_endpoint requires allow_remote")
+        if endpoint.mode == "serve" and (location != "local" or not is_loopback(parts.hostname)):
+            raise ValueError("media serving requires a node-local model backend")
+        if endpoint.mode == "connect" and runtime is not None:
+            raise ValueError("media clients cannot own a node runtime")
     data = {**data, "media": media.to_dict()}
     return ServiceSpec(name, provider, url, model, task,
                        codec=codec, output=output,
                        auth_ref=ref, processing_location=location, allow_remote=remote,
                        identity_mode=identity_mode, limits=limits, declaration_json=canonical(data),
-                       enabled=enabled, media=media)
+                       enabled=enabled, media=media, stream=stream, artifact=artifact, runtime=runtime, conversation=conversation, media_endpoint=endpoint)
 
 
 def _limits(value: Any) -> ServiceLimits:

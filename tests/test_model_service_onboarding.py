@@ -11,6 +11,7 @@ import pytest
 
 from leapflow.config import load_config
 from leapflow.config_service import ConfigService
+from leapflow.llm.services.config import parse_services
 from leapflow.plugins.registry import ToolPluginRegistry
 from leapflow.plugins.tool_plugins.config_tools import ConfigToolsPlugin
 from leapflow.security.orchestrator import ApprovalOrchestrator
@@ -35,6 +36,69 @@ def settings(monkeypatch, tmp_path):
     yield value
     config_tools.set_config_context(None)
     config_tools.set_config_approval_gate(None)
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_cli_slash_and_governed_tool_reuse_profile_owner(settings, monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from leapflow.cli.commands.model_service_config import parse_service_arguments, execute_lifecycle
+    from leapflow.cli.commands.slash_handlers import build_config_payload_async
+    from leapflow.hub.client import HubClient
+    from leapflow.llm.services.runtime import ModelServiceRuntime
+    from test_model_artifact_lifecycle import DownloadBackend, artifact
+
+    service = ConfigService(settings)
+    service.set_model_service("omni", declaration(task="decision"))
+    spec = replace(parse_services(service.model_services())[0], artifact=artifact())
+    owner = ModelServiceRuntime.from_settings(replace(settings, llm_services=(spec,)))
+    backend = DownloadBackend()
+    monkeypatch.setattr(HubClient, "model_backend", lambda self, source: backend)
+    # The injected artifact backend substitutes SDK I/O, including availability.
+    import importlib.util
+    from importlib.machinery import ModuleSpec
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: (
+        ModuleSpec(name, loader=None) if name == "huggingface_hub" else find_spec(name)))
+    ctx = SimpleNamespace(settings=settings, model_services=owner)
+    config_tools.set_config_context(ctx)
+    token = None
+    try:
+        prepared = await execute_lifecycle(settings, parse_service_arguments(["prepare", "omni"]), client=owner)
+        assert prepared["ok"] and backend.downloads == 0
+        result = await build_config_payload_async(ctx, "llm services status omni")
+        assert result["result"]["process_owner"] == "external_or_not_started"
+        unavailable = await config_model_service_handler({"operation": "download", "service_id": "omni"})
+        assert not unavailable["ok"] and backend.downloads == 0
+        denied_human = Human(allow=False)
+        gate = ApprovalOrchestrator(denied_human)
+        token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(settings.workspace_root),
+                                                                  session_id="owner-client", orchestrator=gate))
+        denied = await config_model_service_handler({"operation": "download", "service_id": "omni"})
+        assert not denied["ok"] and denied["blocks_approval"] and backend.downloads == 0
+        assert len(denied_human.requests) == 1
+        reset_tool_context(token)
+        token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(settings.workspace_root),
+                                                                  session_id="owner-client", orchestrator=ApprovalOrchestrator(Human())))
+        saved = await config_model_service_handler({"operation": "download", "service_id": "omni"})
+        assert saved["ok"] and saved["artifact_state"] == "complete" and backend.downloads == 1
+        status = await build_config_payload_async(ctx, "llm services status omni")
+        assert status["result"]["artifact_state"] == "complete"
+        assert owner is ctx.model_services
+        class ChangedHuman(Human):
+            async def request_approval(self, request):
+                owner.publish((replace(spec, artifact=replace(spec.artifact, revision="b" * 40)),))
+                return await super().request_approval(request)
+        reset_tool_context(token)
+        token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(settings.workspace_root),
+                                                                  session_id="owner-client", orchestrator=ApprovalOrchestrator(ChangedHuman())))
+        stale = await config_model_service_handler({"operation": "download", "service_id": "omni"})
+        assert not stale["ok"] and stale["failure_code"] == "model_capability_removed" and backend.downloads == 1
+    finally:
+        if token is not None:
+            reset_tool_context(token)
+        await owner.aclose()
+        config_tools.set_config_context(None)
 
 
 def _toggle_writer(barrier, service_id):

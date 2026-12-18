@@ -1,5 +1,5 @@
 # Copyright (c) Alibaba, Inc. and its affiliates.
-"""Generation-pinned, stateless specialist calls with explicit resource ownership."""
+"""Generation-pinned specialist calls and optional owned stateful streams."""
 from __future__ import annotations
 
 import asyncio
@@ -10,7 +10,12 @@ import logging
 import time
 import uuid
 from dataclasses import asdict, dataclass, field, replace
-from typing import Any, Callable, Mapping
+from typing import Any, Awaitable, Callable, Mapping
+
+from leapflow.domain.events import RecordScope
+from leapflow.domain.media_stream import MediaResolver
+from leapflow.domain.model_stream import ModelCameraSessionFactory, ModelCameraSource, ModelConversationTransport, ModelMediaAdmission, ModelStreamLimits
+from leapflow.llm.services.stream import ModelStreamHandle
 
 import httpx
 
@@ -111,14 +116,18 @@ class ModelServiceRuntime:
     provider registry changes affect future acquisition only, except disable/removal
     which irreversibly revoke existing admission and result delivery. Releasing the last
     handle closes the generation's clients; the owner closes all remaining handles
-    at shutdown, after physical consumers have stopped.
+    at shutdown, after physical consumers have stopped. This existing orchestrator
+    exceeds the file soft limit because primary/specialist generations share one
+    admission and accounting boundary; camera lifecycle is delegated to fusion.py.
     """
 
     def __init__(self, registry: LLMProviderRegistry, specs: tuple[ServiceSpec, ...] = (), *,
                  resolve_secret: SecretResolver | None = None,
                  client_factory: ClientFactory = build_client,
                  revision: object = None,
-                 contracts: TaskContractRegistry | None = None) -> None:
+                 contracts: TaskContractRegistry | None = None,
+                 cache_layout: Any = None, profile_id: str = "",
+                 camera_factory: ModelCameraSessionFactory | None = None) -> None:
         self._registry = registry
         self._specs = {spec.service_id: spec for spec in specs}
         self._resolve_secret = resolve_secret
@@ -138,25 +147,52 @@ class ModelServiceRuntime:
         # Persist revocation even after the last handle releases its generation.
         self._revocations: dict[str, tuple[int, str]] = {}
         self._handles: set[ModelServiceHandle] = set()
+        self._streams: set[ModelStreamHandle] = set()
+        self._camera_factory = camera_factory
+        self._media_admission: ModelMediaAdmission | None = None
+        self._camera_conversations: dict[tuple[str, RecordScope], Any] = {}
+        self._camera_openings: set[asyncio.Task[Any]] = set()
+        self._stream_openings: dict[asyncio.Task[Any], tuple[ServiceSpec, Any, Any, int]] = {}
+        self._stream_cleanup_tasks: set[asyncio.Task[None]] = set()
+        self._contract_scope.effect(registry.subscribe_stream_changes(self._revoke_streams))
+        self._contract_scope.effect(contracts.subscribe_changes(self._revoke_streams))
         self._closed = False
         self._close_task: asyncio.Task[None] | None = None
         self._primary: Any = None
         self._primary_epoch = 0
         self._primary_credential_revocations: dict[str, int] = {}
+        self._cache_layout, self._profile_id = cache_layout, profile_id
+        from leapflow.llm.services.serving import ModelDeployment
+
+        self._deployment = ModelDeployment(self)
+
+    def bind_camera_factory(self, factory: ModelCameraSessionFactory) -> None:
+        """Bind once after hardware/approval composition, without opening any device."""
+        if self._closed or self._camera_factory is not None or not isinstance(factory, ModelCameraSessionFactory):
+            raise ServiceError("Camera composition must be bound once on an open model owner", code="model_busy")
+        self._camera_factory = factory
+
+    def bind_media_admission(self, admission: ModelMediaAdmission) -> None:
+        """Bind a setup-only consent route on this owner, never on global providers."""
+        if self._closed or self._media_admission is not None or not isinstance(admission, ModelMediaAdmission):
+            raise ServiceError("Media admission must be bound once on an open model owner", code="model_busy")
+        self._media_admission = admission
 
     @classmethod
-    def from_settings(cls, settings: Any, **primary_dependencies: Any) -> ModelServiceRuntime:
+    def from_settings(cls, settings: Any, *, include_primary: bool = True,
+                      **primary_dependencies: Any) -> ModelServiceRuntime:
         """Compose a profile owner without endpoint I/O or credential materialization."""
         from leapflow.llm.provider_registry import get_default_registry, get_scoped_default_registry
         from leapflow.security.secrets import ScopedSecretResolver
 
         # Discover once at composition and adopt provider fibers. Never rediscover
         # from acquire(): a deliberately removed capability must stay unavailable.
-        primary = cls.prepare_primary(settings, **primary_dependencies)
+        primary = cls.prepare_primary(settings, **primary_dependencies) if include_primary else None
         get_scoped_default_registry()
         resolver = ScopedSecretResolver(settings.layout, settings.profile_layout)
         owner = cls(get_default_registry(), settings.llm_services, resolve_secret=resolver.get,
-                    revision=cls.secret_revision(settings))
+                    revision=cls.secret_revision(settings), cache_layout=settings.profile_layout.cache,
+                    profile_id=settings.profile_layout.profile_id)
         owner.publish_primary(primary)
         return owner
 
@@ -260,6 +296,11 @@ class ModelServiceRuntime:
         """Single composed capability check for runtime, CLI, and chat; no I/O."""
         if self._closed:
             return "owner_closed"
+        if spec.stream is not None:
+            factory = self._registry.get_stream_factory(spec.provider)
+            if factory is None or spec.task not in factory.tasks:
+                return "stream_factory_unavailable"
+            return "" if self.contracts.get(spec.task) is not None else "contract_unavailable"
         if self._registry.get_plugin(spec.provider) is None:
             return "provider_unavailable"
         codec = self._codecs.get(spec.codec)
@@ -296,9 +337,37 @@ class ModelServiceRuntime:
             current = updated.get(generation.spec.service_id)
             if not generation.revoked and (current is None or not current.enabled):
                 generation.revoked = "model_service_disabled" if current is not None else "model_capability_removed"
+        self._deployment.revoke(updated)
         self._specs, self._revision = updated, revision
         self._number += 1
+        self._revoke_streams()
         return True
+
+    def _revoke_streams(self) -> None:
+        for task, (spec, factory, contract, revision) in tuple(self._stream_openings.items()):
+            current = self._specs.get(spec.service_id)
+            if (self._closed or current is None or not current.enabled
+                    or self._registry.get_stream_factory(spec.provider) is not factory
+                    or self._registry.stream_revision(spec.provider) != revision
+                    or self.contracts.get(spec.task) is not contract):
+                task.cancel()
+        for handle in tuple(self._streams):
+            try:
+                handle.check_admission()
+            except ServiceError:
+                handle.revoke()
+
+    async def acquire_stream(self, service_id: str, *, scope: RecordScope,
+                             limits: ModelStreamLimits | None = None,
+                             resolver: MediaResolver | None = None,
+                             authorize_remote: Callable[[], Awaitable[bool]] | None = None) -> ModelStreamHandle:
+        from leapflow.llm.services.stream import acquire_stream
+
+        spec = self._specs.get(service_id)
+        if spec is None or spec.stream is None:
+            raise ServiceError("Service has no declared streaming capability", service_id=service_id)
+        return await acquire_stream(self, service_id, scope=scope, limits=limits or spec.stream,
+                                    resolver=resolver, authorize_remote=authorize_remote)
 
     def _refresh_registry(self) -> None:
         if self._registry_version != self._registry.version:
@@ -316,14 +385,16 @@ class ModelServiceRuntime:
         for name, spec in sorted(entries.items()):
             if service_id and name != service_id:
                 continue
-            provider_available = self._registry.get_plugin(spec.provider) is not None
+            provider_available = (self._registry.get_stream_factory(spec.provider) is not None
+                                  if spec.stream is not None else self._registry.get_plugin(spec.provider) is not None)
             problem = self.admission_problem(spec)
             contract = self.contracts.get(spec.task)
             available = spec.enabled and not problem
             catalog.append({"id": name, "provider": spec.provider, "model": spec.model,
                             "task": spec.task, "codec": spec.codec, "identity_mode": spec.identity_mode,
                             "processing_location": spec.processing_location,
-                            "media": spec.media.to_dict(),
+                            "media": spec.media.to_dict(), "stream": asdict(spec.stream) if spec.stream else None,
+                            "conversation": asdict(spec.conversation) if spec.conversation else None,
                             "configured": True, "enabled": spec.enabled,
                             "provider_available": provider_available, "available": available, "usable": available,
                             "unavailable_reason": "disabled" if not spec.enabled else problem,
@@ -335,8 +406,52 @@ class ModelServiceRuntime:
                             "capability_description": contract.description if contract else None,
                             "input_schema": contract.schemas()[0] if contract else None,
                             "output_schema": contract.schemas()[1] if contract else None,
-                            "health": "not_probed"})
+                            "health": "not_probed", "deployment": self._deployment.describe(name),
+                            "artifact": asdict(spec.artifact) if spec.artifact else None,
+                            "runtime": asdict(spec.runtime) if spec.runtime else None,
+                            "media_endpoint": asdict(spec.media_endpoint) if spec.media_endpoint else None})
         return {"services": catalog, "generation": self._number}
+
+    async def model_operation(self, operation: str, service_id: str) -> dict[str, Any]:
+        """Explicit lifecycle action; never invoked by acquisition or daemon startup."""
+        if operation == "stop" and any(handle.spec.service_id == service_id for handle in (*self._handles, *self._streams)):
+            raise ServiceError("Close the service's active sessions before stopping its owned process", code="model_busy")
+        return await self._deployment.operate(operation, service_id)
+
+    async def acquire_conversation(self, service_id: str, *, scope: RecordScope,
+                                   authorize_remote: Callable[[], Awaitable[bool]] | None = None,
+                                   camera_sources: tuple[ModelCameraSource, ...] = ()) -> Any:
+        """Acquire on this catalog; nonlocal media needs explicit destination consent."""
+        from leapflow.llm.services.config import is_loopback
+        from leapflow.llm.services.conversation import ConversationProvider
+        from urllib.parse import urlsplit
+
+        handle = await self.acquire(service_id)
+        try:
+            spec = handle.spec
+            if spec.conversation is None or spec.output != "conversation":
+                raise ServiceError("Select a declared conversational model service", service_id=service_id)
+            destination = spec.media_endpoint.url if spec.media_endpoint and spec.media_endpoint.mode == "connect" else spec.base_url
+            if not is_loopback(urlsplit(destination).hostname or "") or spec.processing_location != "local":
+                if not spec.allow_remote or authorize_remote is None or not await authorize_remote():
+                    raise ServiceError("Conversational media destination is not admitted", code="permission_denied", category="security")
+                if self._specs.get(service_id) != spec:
+                    raise ServiceError("Conversational destination changed during consent", code="model_capability_removed")
+            handle.check_admission()
+            provider = ConversationProvider(handle, scope, authorize_remote=authorize_remote)
+            if spec.media_endpoint is not None and spec.media_endpoint.mode == "connect":
+                from leapflow.llm.services.media import attach_media_client
+
+                await attach_media_client(self, provider, camera_sources)
+            elif camera_sources:
+                from leapflow.llm.services.fusion import attach_cameras
+
+                await attach_cameras(self, provider, camera_sources)
+            return provider
+        except BaseException:
+            if not any(provider.handle is handle for provider in self._camera_conversations.values()):
+                await handle.aclose()
+            raise
 
     async def acquire(self, service_id: str) -> ModelServiceHandle:
         """Acquire a pinned provider/codec snapshot; construction does not call the endpoint."""
@@ -344,6 +459,8 @@ class ModelServiceRuntime:
         spec = self._specs.get(service_id)
         if self._closed or spec is None:
             raise ServiceError("Service unavailable; use config llm services show/set", service_id=service_id)
+        if spec.stream is not None:
+            raise ServiceError("Stateful services require acquire_stream, not stateless invoke", service_id=service_id)
         if not spec.enabled:
             raise ServiceError("Service is disabled; use config llm services enable to admit new calls",
                                service_id=service_id, code="model_service_disabled")
@@ -419,11 +536,25 @@ class ModelServiceRuntime:
         await asyncio.shield(self._close_task)
 
     async def _close_handles(self) -> None:
-        results = await asyncio.gather(*(handle.aclose() for handle in tuple(self._handles)),
-                                       return_exceptions=True)
+        openings = (*tuple(self._stream_openings), *tuple(self._camera_openings))
+        for task in openings:
+            task.cancel()
+        await asyncio.gather(*openings, return_exceptions=True)
+        await self._deployment.close_media()
+        # Camera consumers must dispose before their generation or serving child.
+        camera_results = await asyncio.gather(*(provider.aclose() for provider in tuple(self._camera_conversations.values())),
+                                              return_exceptions=True)
+        for result in camera_results:
+            if isinstance(result, BaseException):
+                raise result
+        if self._camera_factory is not None:
+            await self._camera_factory.aclose()
+        results = await asyncio.gather(*(handle.aclose() for handle in (*self._handles, *self._streams)),
+                                       *tuple(self._stream_cleanup_tasks), return_exceptions=True)
         for result in results:
             if isinstance(result, BaseException):
                 logger.warning("Model service cleanup failed", exc_info=(type(result), result, result.__traceback__))
+        await self._deployment.aclose()
         self._contract_scope.dispose()
 
 
@@ -434,6 +565,7 @@ class ModelServiceHandle:
         self._owner = owner
         self._generation = generation
         self.charge_request: Callable[[int], None] | None = None
+        self.conversation_transport: ModelConversationTransport | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
         self._close_task: asyncio.Task[None] | None = None
@@ -454,8 +586,15 @@ class ModelServiceHandle:
     def codec_revision(self) -> int:
         return self._generation.codec_revision
 
+    async def chat(self, messages: list[dict[str, Any]], **options: Any) -> LLMChatResponse:
+        from leapflow.llm.services.conversation import chat
+
+        return await chat(self, messages, options)
+
     async def invoke(self, request: Mapping[str, Any], schema: Mapping[str, Any], *,
                      validate: Validator | None = None) -> StructuredResult:
+        if self.spec.conversation is not None:
+            raise ServiceError("Conversational output requires the session chat path", code="model_invalid_request")
         call_id = uuid.uuid4().hex
         request, feedback, passes, last_reason = dict(request), "", 0, ""
         with capture_inference(provider_accounting=False) as capture:
@@ -698,7 +837,8 @@ class ModelServiceHandle:
             started = time.monotonic()
             refusal_token = _wire_refusal.set(None)
             try:
-                response = await self._generation.provider.achat(messages, stream=False, **options)
+                response = (await self.conversation_transport.chat(messages, options) if self.conversation_transport is not None
+                            else await self._generation.provider.achat(messages, stream=False, **options))
             except asyncio.CancelledError:
                 self._record_attempt(call_id, attempt + attempt_offset, started, status="cancelled")
                 raise
@@ -731,7 +871,8 @@ class ModelServiceHandle:
             elapsed_ms = (time.monotonic() - started) * 1000
             record_phase("network_inference_ms", elapsed_ms)
             record_attempt(InferenceAttempt(
-                call_id=call_id, attempt_id=f"{call_id}:{attempt + 1}", source="specialist",
+                call_id=call_id, attempt_id=f"{call_id}:{attempt + 1}",
+                source="primary" if self.spec.conversation is not None else "specialist",
                 provider=self.spec.provider, model=(response.model if response else None) or self.spec.model,
                 status=status, elapsed_ms=elapsed_ms,
                 usage_json=freeze_usage(response.usage if response else None),
@@ -755,4 +896,6 @@ class ModelServiceHandle:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if self.conversation_transport is not None:
+            await self.conversation_transport.aclose()
         await self._owner._release(self)

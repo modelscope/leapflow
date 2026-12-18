@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from leapflow.dashboard.service import _event_family
+from leapflow.monitor.signal_noise import _event_family
 from leapflow.domain.events import PRE_NORMALIZED_EVENT_PREFIXES
 from leapflow.hardware.stream import EventKind, HardwareEvent
 

@@ -21,9 +21,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
+import uuid
 from typing import Any, Mapping
 
+from leapflow.domain.media_stream import MediaFormat, MediaSource
 from leapflow.hardware.context import HardwareContext, Quality
 from leapflow.hardware.media import (
     DEFAULT_FPS,
@@ -107,6 +110,9 @@ class MediaTransport:
             input_format=str(config.get("input_format") or ""),
         )
         self._backend = str(config.get("backend") or "")
+        # PortAudio identity is independent of FFmpeg/AVFoundation indices.
+        self._audio_device = config.get("audio_device")
+        self._audio_source: Any = None
         self._max_width = int(config.get("max_width") or DEFAULT_MAX_WIDTH)
         self._quality = int(config.get("quality") or DEFAULT_QUALITY)
         self._fps = float(config.get("fps") or DEFAULT_FPS)
@@ -140,9 +146,11 @@ class MediaTransport:
         return await self.probe()
 
     async def close(self) -> TransportStatus:
-        await self._stop_grabber()
-        await self._stop_level_reader()
-        self._connected = False
+        async with self._lock:
+            await self._stop_grabber()
+            await self._stop_level_reader()
+            await self._stop_audio_source()
+            self._connected = False
         return TransportStatus(connected=False, halt_supported=False, detail="closed")
 
     async def probe(self) -> TransportStatus:
@@ -159,6 +167,7 @@ class MediaTransport:
                 "backends": list(backends),
                 "capturing": self._grabber is not None,
                 "measuring": self._level_reader is not None,
+                "audio_capturing": self._audio_source is not None and not self._audio_source.closed,
                 "device_kind": self._device.kind,
                 "input_format": self._device.input_format,
                 "frame_sequence": self._frame_sequence,
@@ -191,8 +200,10 @@ class MediaTransport:
         capture is released anyway, because the closest thing to an emergency stop on
         an observation device is to stop observing.
         """
-        await self._stop_grabber()
-        await self._stop_level_reader()
+        async with self._lock:
+            await self._stop_grabber()
+            await self._stop_level_reader()
+            await self._stop_audio_source()
         return TransportStatus(
             connected=self._connected,
             halt_supported=False,
@@ -201,6 +212,43 @@ class MediaTransport:
         )
 
     # ── Data plane ──
+
+    async def open_media_source(self, channel_id: str, *, format: MediaFormat,
+                                timeout_s: float, max_bytes: int) -> MediaSource:
+        """Explicit local PCM capture; existing scalar/preview behavior is unchanged.
+
+        A declaration must name its PortAudio device; enumerated FFmpeg indices
+        are never converted. One ordered consumer owns a microphone until close.
+        """
+        from leapflow.hardware.audio import DeviceAudioSource
+
+        self._require_open(channel_id)
+        target = self._context.channel(channel_id) if self._context is not None else None
+        if (target is None or not target.is_readable or self._device.kind != MICROPHONE
+                or format.modality != "audio" or format.codec != "pcm_s16le"
+                or type(self._audio_device) not in (int, str) or self._audio_device == ""
+                or type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0
+                or type(max_bytes) is not int or max_bytes <= 0):
+            raise TransportError("Declare a readable local microphone and explicit audio_device with PCM16 format",
+                                 failure_code="media_capability_unavailable")
+        chunk_s = self._context.transport.config.get("audio_chunk_s", .02)
+        if (type(chunk_s) not in (int, float) or not math.isfinite(chunk_s) or chunk_s <= 0
+                or round(format.sample_rate * chunk_s) <= 0
+                or round(format.sample_rate * chunk_s) * format.channels * 2 > max_bytes):
+            raise TransportError("Declared audio chunk exceeds the resource budget", failure_code="media_source_invalid")
+        async with self._lock:
+            self._require_open(channel_id)
+            if self._level_reader is not None or (self._audio_source is not None and not self._audio_source.closed):
+                raise TransportError("This microphone already has an active reader", failure_code="media_source_busy")
+            source = DeviceAudioSource(self._audio_device, sample_rate=format.sample_rate,
+                channels=format.channels, chunk_s=chunk_s, source_epoch=uuid.uuid4().hex)
+            self._audio_source = source
+            try:
+                await asyncio.wait_for(source.open(), timeout_s)
+            except BaseException:
+                await source.aclose()
+                raise
+            return source
 
     async def read(self, channel_id: str) -> Reading:
         """Read the channel's scalar value.
@@ -446,6 +494,8 @@ class MediaTransport:
         would look like a confirmed silent room.
         """
         async with self._lock:
+            if self._audio_source is not None and not self._audio_source.closed:
+                raise TransportError("The ordered PCM consumer owns this microphone", failure_code="media_source_busy")
             if self._level_reader is None:
                 try:
                     reader = build_level_reader(self._device)
@@ -486,6 +536,12 @@ class MediaTransport:
             if asyncio.get_running_loop().time() >= deadline:
                 return level
             await asyncio.sleep(_LEVEL_POLL_INTERVAL_S)
+
+    async def _stop_audio_source(self) -> None:
+        source = self._audio_source
+        if source is not None:
+            await source.aclose()
+            self._audio_source = None
 
     async def _stop_level_reader(self) -> None:
         reader, self._level_reader = self._level_reader, None

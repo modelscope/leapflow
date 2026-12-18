@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import shutil
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from leapflow.cli.tui_app.theme import ResolvedTheme, Theme, detect_theme
 
@@ -111,6 +111,34 @@ class StatusBar:
         self._display_clock: Callable[[], float] = time.monotonic
         self.distill_phase: str = ""
         self.distill_progress: float = 0.0
+        self.realtime_state = ""
+        self.realtime_muted = False
+        self.realtime_model = ""
+        self.realtime_hold_verified: bool | None = None
+
+    def update_realtime(self, metadata: Mapping[str, Any], *, session_id: str) -> bool:
+        """Accept only the caller's pushed snapshot; absence never acquires media."""
+        if "realtime" not in metadata:
+            return False
+        reported = metadata.get("session_id")
+        if reported and reported != session_id:
+            return False
+        realtime = metadata["realtime"]
+        if realtime is None:
+            self.realtime_state, self.realtime_model = "", ""
+            self.realtime_muted, self.realtime_hold_verified = False, None
+            return True
+        if not isinstance(realtime, Mapping) or realtime.get("session_id") != session_id:
+            return False
+        state = realtime.get("state")
+        if not isinstance(state, str) or state not in {"listening", "processing", "speaking", "holding", "degraded", "closing", "disposed"}:
+            return False
+        self.realtime_state = state
+        self.realtime_muted = realtime.get("muted") is True
+        self.realtime_hold_verified = realtime.get("hold_verified") if type(realtime.get("hold_verified")) is bool else None
+        model = realtime.get("semantic_model")
+        self.realtime_model = str(model.get("model") or model.get("service_id") or "")[:160] if isinstance(model, Mapping) else ""
+        return True
 
     def use_display_clock(self, clock: Callable[[], float]) -> None:
         """Read the displayed session age from ``clock`` (see ``display_clock``)."""
@@ -142,6 +170,23 @@ class StatusBar:
         }
         style, icon = _modes.get(self.mode, _modes["idle"])
         parts.append((style, icon))
+
+        if self.realtime_state:
+            voice_style = "class:status-bar.warn" if self.realtime_state in {"holding", "degraded", "closing"} else "class:status-bar.strong"
+            label = f"voice:{self.realtime_state}"
+            if self.realtime_muted:
+                label += " muted"
+            if self.realtime_hold_verified is False:
+                label += " hold unverified"
+            if self.realtime_model and not compact:
+                label += " " + _truncate(self.realtime_model, 16)
+            if narrow:
+                label = f"voice:{self.realtime_state}"
+                if self.realtime_muted:
+                    label += " muted"
+                if self.realtime_hold_verified is False:
+                    label += " !hold"
+            parts.extend([(voice_style, label + " "), ("class:status-bar.dim", "│ ")])
 
         if self.running_tasks or self.queued_tasks:
             if narrow:

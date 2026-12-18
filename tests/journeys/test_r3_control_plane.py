@@ -14,7 +14,9 @@ add cost without adding signal.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -162,6 +164,27 @@ async def test_r3_control_plane(journeys: JourneyFactory) -> None:
             f"environment but a durable write changed the effective value to "
             f"{pinned_after!r} — config precedence changed"
         )
+
+    with journey.phase("realtime: opt-in config and caller-only attachment status"):
+        detail = await client.command_execute("config", "show realtime.stream", session_id=SESSION)
+        assert detail["ok"] and detail["field"]["key"] == "realtime.stream", detail
+        before = await _get_value(client, "realtime.stream")
+        try:
+            configured = json.dumps({"enabled": True, "asr_service": "unqualified", "muted": True})
+            mutation = await client.command_execute("config", f"set realtime.stream {shlex.quote(configured)}", session_id=SESSION)
+            assert mutation["ok"], mutation
+            effective = await _get_value(client, "realtime.stream")
+            assert json.loads(effective)["asr_service"] == "unqualified"
+            other = journey.client()
+            states = await asyncio.gather(
+                client.realtime_control(SESSION, str(workspace)),
+                other.realtime_control("r3-other", str(journey.workspace("other"))),
+                other.realtime_control())
+            assert all(state == {"ok": True, "realtime": None} for state in states), states
+            assert (await other.status()).get("session_id") in (None, "")
+        finally:
+            restored = await client.command_execute("config", f"set realtime.stream {shlex.quote(before)}", session_id=SESSION)
+            assert restored["ok"], restored
 
     with journey.phase("secrets: credentials become refs, never plaintext on disk"):
         secret = await client.command_execute(

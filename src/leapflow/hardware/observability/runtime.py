@@ -545,9 +545,85 @@ def _selected_reference(row: Mapping[str, Any], selected: set[str]) -> bool:
         and any(source.startswith(f"{row['device_id']}.") for source in selected))
 
 
+def project_realtime(status: Mapping[str, Any] | None, *, session_id: str) -> dict[str, Any] | None:
+    """Compact, caller-bound media metadata; never transcripts or provider payloads."""
+    if not isinstance(status, Mapping) or status.get("session_id") != session_id:
+        return None
+    def mapping(value: Any) -> Mapping[str, Any]:
+        return value if isinstance(value, Mapping) else {}
+
+    def rows(value: Any) -> list[Mapping[str, Any]]:
+        return [row for row in value[:MAX_SOURCES] if isinstance(row, Mapping)] if isinstance(value, (list, tuple)) else []
+
+    def fields(row: Mapping[str, Any], *, text: tuple[str, ...] = (),
+               numbers: tuple[str, ...] = (), flags: tuple[str, ...] = ()) -> dict[str, Any]:
+        return ({key: _text(row.get(key)) if isinstance(row.get(key), str) else "" for key in text}
+                | {key: _number(row.get(key)) for key in numbers}
+                | {key: row.get(key) if type(row.get(key)) is bool else None for key in flags})
+
+    result: dict[str, Any] = fields(status, text=("state", "input_mode"))
+    result.update(session_id=session_id, muted=status.get("muted") is True,
+                  hold_verified=status.get("hold_verified") if type(status.get("hold_verified")) is bool else None)
+    for key in ("action_epoch", "output_epoch", "committed_turns", "played_samples", "uncommitted_audio_bytes"):
+        result[key] = _number(status.get(key))
+    latency = mapping(status.get("latency"))
+    metrics = ("first_text_ms", "first_audio_ms", "hold_request_ms", "hold_response_ms")
+    result["latency"] = fields(latency, text=("clock", "input_boundary"),
+        numbers=(*metrics, "consent_wait_ms", "source_sample_latency_ms", "acoustic_output_latency_ms",
+                 "mechanical_stop_latency_ms", "sample_limit"), flags=("consent_wait_excluded",))
+    result["latency"]["percentiles"] = {metric: fields(mapping(mapping(latency.get("percentiles")).get(metric)),
+        numbers=("sample_count", "p50_ms", "p95_ms", "p99_ms")) for metric in metrics}
+    result["failure_code"] = fields(mapping(status.get("failure") or status.get("audio_failure")), text=("code",))["code"]
+    media = mapping(status.get("media"))
+    result["media"] = fields(media, numbers=(
+        "bytes", "unique_ingested", "duplicates", "source_verified_ingested", "ingestion_fps", "provider_fps", "capture_fps"))
+    result["media"]["consumers"] = [fields(row, text=("stream_id",),
+        numbers=("queued_duration_s", "queued_packets", "dropped_packets"), flags=("in_use", "gap_pending"))
+        for row in rows(media.get("consumers"))]
+    result["sources"] = [fields(row, text=("source", "channel", "stream_id", "clock_domain"),
+        numbers=("captured_packets", "unique_ingested", "ingestion_fps", "source_verified_packets",
+                 "source_verified_ingested", "verified_ingestion_fps", "provider_fps", "capture_fps",
+                 "arrival_age_s", "clock_uncertainty_s"), flags=("closed",))
+        for row in rows(status.get("sources"))]
+    model = mapping(status.get("semantic_model"))
+    result["semantic_model"] = fields(model, text=("service_id", "model", "role", "processing_location", "response_mode"))
+    result["semantic_model"]["native_duplex"] = model.get("native_duplex") is True
+    scope = mapping(model.get("scope"))
+    transport = mapping(model.get("media_transport"))
+    node = mapping(transport.get("node"))
+    exact_scope = (scope.get("session_id") == session_id and bool(scope.get("profile_id"))
+                   and bool(scope.get("workspace_id")))
+    result["model_transport"] = None
+    if exact_scope and transport.get("scope") == scope:
+        result["model_transport"] = fields(transport,
+                    text=("state", "protocol", "status_observation", "status_error"),
+                    numbers=("status_age_s", "status_round_trip_s"), flags=("native_duplex", "status_refresh"))
+        result["model_transport"]["node_state"] = fields(node, text=("state",))["state"]
+        result["model_transport"]["model_conformance"] = "not_qualified"
+    cameras = mapping(node.get("node_cameras")) if transport else mapping(model.get("node_cameras"))
+    result["node_cameras"] = None
+    if exact_scope and cameras.get("scope") == scope and (
+            not transport or transport.get("scope") == scope and node.get("scope") == scope):
+        result["node_cameras"] = fields(cameras, text=("state", "alignment", "evidence_boundary"),
+            numbers=("selected_images", "prepared_requests", "sampling_fps_limit"))
+        result["node_cameras"]["latest_prepared"] = [fields(row,
+            text=("source", "channel", "stream_id", "source_identity", "admission_id", "clock_domain"),
+            numbers=("epoch", "sequence", "source_pts", "source_timebase", "clock_uncertainty_s",
+                     "arrival_age_at_commit_s", "arrival_age_now_s")) for row in rows(cameras.get("latest_prepared"))]
+        result["node_cameras"]["capture"] = [fields(row, text=("source", "channel", "stream_id", "clock_domain"),
+            numbers=("captured_packets", "unique_ingested", "source_verified_packets", "source_verified_ingested",
+                     "ingestion_fps", "verified_ingestion_fps", "provider_fps", "capture_fps",
+                     "arrival_age_s", "clock_uncertainty_s"),
+            flags=("closed",)) for row in rows(cameras.get("capture"))]
+    result["models"] = {_text(task): fields(row, text=("service_id",),
+        numbers=("input_bytes", "output_bytes", "usage_tokens"), flags=("closed",))
+        for task, row in islice(mapping(status.get("models")).items(), 4) if isinstance(row, Mapping)}
+    return result
+
+
 def build_runtime_snapshot(registry: Any, engine: Any, *, session_id: str,
                            run_id: str = "", sources: Sequence[str] = (),
-                           after: int = 0) -> dict[str, Any]:
+                           after: int = 0, realtime: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Bulk compact read of existing declarations/rings; no history or device I/O."""
     started = time.monotonic()
     projection = projection_for(engine)
@@ -583,6 +659,7 @@ def build_runtime_snapshot(registry: Any, engine: Any, *, session_id: str,
         "resync": bool(after > sequence or (references and after and references[0]["sequence"] > after + 1)),
         "status": projection.status if projection else "idle", "phase": projection.phase if projection else "",
         "skill": dict(projection.skill) if projection else {},
+        "realtime": project_realtime(realtime, session_id=session_id),
         "source_scope": "task_dependencies" if projection and (projection.skill or projection.source_counts) else "infrastructure",
         "elapsed_s": max(0.0, (projection.finished_mono or time.monotonic()) - projection.started_mono) if projection else None,
         "sources": rows, "sources_omitted": omitted, "references": references,
@@ -630,6 +707,9 @@ def fit_runtime_snapshot(snapshot: dict[str, Any], *, selected: set[str] | None 
             snapshot["consumed_images"].pop(0)
         elif snapshot.get("source_catalog"):
             snapshot["source_catalog"].pop()
+        elif snapshot.get("realtime"):
+            snapshot["realtime"] = None
+            snapshot["realtime_omitted"] = True
         elif statistics["windows"]:
             statistics["windows"].pop(next(iter(statistics["windows"])))
             statistics["windows_omitted"] = statistics.get("windows_omitted", 0) + 1
@@ -638,6 +718,7 @@ def fit_runtime_snapshot(snapshot: dict[str, Any], *, selected: set[str] | None 
                 "ok", "schema_version", "scope", "session_id", "run_id", "generation",
                 "sequence", "generated_at", "status", "phase", "elapsed_s") if key in snapshot} | {
                     "sources": [], "references": [], "consumed_images": [], "resync": True,
+                    "realtime": None, "realtime_omitted": bool(snapshot.get("realtime_omitted")),
                     "fidelity": "reduced", "statistics": {},
                     "notice": "Observer payload reduced to fit the telemetry budget; task execution is unaffected."}
     return snapshot

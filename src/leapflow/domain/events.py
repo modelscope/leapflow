@@ -21,7 +21,7 @@ DEMONSTRATION_ASSESSED = "learning.demonstration.assessed"
 DEMONSTRATION_ALIGNED = "learning.demonstration.aligned"
 
 PRE_NORMALIZED_EVENT_PREFIXES: tuple[str, ...] = (
-    "gateway.", "daemon.", "hw.", "model.", "learning.demonstration.",
+    "gateway.", "daemon.", "hw.", "model.", "media.", "learning.demonstration.",
 )
 """Event-type prefixes whose producers already emit normalized types.
 

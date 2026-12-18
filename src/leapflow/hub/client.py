@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     # hub.sync imports HubClient, so this stays annotation-only to avoid a cycle.
     from leapflow.hub.sync import SyncPlan
     from leapflow.hub.federated import FederatedHubRouter, FederatedSearchResult
+    from leapflow.hub.model_artifact import ModelArtifactBackend
 
 from leapflow.hub.protocol import (
     HubBackend,
@@ -190,6 +191,15 @@ class HubClient:
         instance = factory()
         self._backend_cache[backend_name] = instance
         return instance
+
+    def model_backend(self, source: str) -> "ModelArtifactBackend":
+        """Resolve the same registered backend without treating weights as skills."""
+        from leapflow.hub.model_artifact import ModelArtifactBackend
+
+        backend = self._get_backend_for(source)
+        if not isinstance(backend, ModelArtifactBackend):
+            raise ValueError(f"Hub backend '{source}' has no model artifact capability")
+        return backend
 
     # ─── Public API ──────────────────────────────────────────────────────────
 

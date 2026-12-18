@@ -469,6 +469,12 @@ button:hover { border-color: var(--accent); color: var(--accent); }
 .runtime-panel { min-width: 0; background: var(--panel); border: 1px solid var(--line); padding: 10px 12px; }
 .runtime-panel-title { font-family: var(--serif); font-size: 1rem; letter-spacing: .01em; font-weight: 600; margin: 0 0 9px; padding-bottom: 6px; border-bottom: 1px solid var(--ink); }
 .runtime-panel-body { min-width: 0; }
+.runtime-realtime { margin-bottom: 14px; }
+.runtime-realtime[hidden] { display: none; }
+.runtime-voice-state, .runtime-voice-model, .runtime-voice-queue { margin: 6px 0; font-size: .8rem; overflow-wrap: anywhere; }
+.runtime-realtime[data-state="degraded"], .runtime-realtime[data-state="holding"] { border-inline-start: 3px solid var(--notable); }
+.runtime-voice-sources { font-size: .75rem; min-width: 520px; }
+.runtime-voice-sources td:first-child { max-width: 20rem; overflow-wrap: anywhere; }
 .runtime-panel-toggle { display: flex; align-items: center; gap: 8px 12px; cursor: pointer; list-style: none; }
 .runtime-panel-toggle::-webkit-details-marker { display: none; }
 .runtime-panel-toggle .runtime-panel-title { flex: 1; min-width: 0; margin: 0; padding: 0; border: 0; }

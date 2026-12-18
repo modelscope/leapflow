@@ -66,6 +66,8 @@ dev = [
 ]
 hub = ["modelscope-hub>=0.7.0"]
 huggingface = ["huggingface-hub>=0.20.0"]
+# Host PCM devices and optional WebRTC DSP load only at explicit session Start.
+audio = ["sounddevice>=0.5", "livekit>=1.0", "webrtcvad-wheels>=2.0.14"]
 # Better main-content extraction for web_fetch. Optional because the stdlib
 # extractor always ships: this upgrades quality, it does not enable the feature.
 web = ["trafilatura>=2.2"]

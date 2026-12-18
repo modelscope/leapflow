@@ -167,7 +167,8 @@ def _flatten_yaml(node: Any, *, prefix: str, env_vars: dict[str, str]) -> None:
         return
     # Typed object settings cross the existing environment boundary as one JSON
     # value, not as unused per-member variables. Scalar JSON remains compatible.
-    if prefix == "LEAPFLOW_LEARNING_MEDIA_IMPORT" and isinstance(node, Mapping):
+    if prefix in {"LEAPFLOW_LEARNING_MEDIA_IMPORT", "LEAPFLOW_REALTIME_STREAM",
+                  "LEAPFLOW_HARDWARE_MEDIA_AUDIO_DEVICES"} and isinstance(node, Mapping):
         env_vars[prefix] = json.dumps(dict(node), separators=(",", ":"))
     elif isinstance(node, Mapping):
         for key, value in node.items():

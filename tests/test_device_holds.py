@@ -203,6 +203,92 @@ async def test_a_close_in_progress_blocks_a_concurrent_reopen(cameras: Any) -> N
     assert reopened is built[1]
 
 
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_failed_drop_retains_exact_link_and_blocks_replacement(cameras: Any, monkeypatch, cancelled) -> None:
+    registry, _, built = cameras
+    original = await registry.transport("cam")
+    close = original.close
+    async def fail_close():
+        if cancelled:
+            raise asyncio.CancelledError
+        raise OSError("native disposal unverified")
+    monkeypatch.setattr(original, "close", fail_close)
+    try:
+        if cancelled:
+            with pytest.raises(asyncio.CancelledError):
+                await registry.drop_transport("cam")
+        else:
+            await registry.drop_transport("cam")
+        assert registry._orphans.get("cam") is original
+        from leapflow.hardware.transport import TransportError
+        if cancelled:
+            with pytest.raises(asyncio.CancelledError):
+                await registry.transport("cam")
+        else:
+            with pytest.raises(TransportError) as error:
+                await registry.transport("cam")
+            assert error.value.failure_code == "transport_cleanup_failed"
+        assert registry._orphans.get("cam") is original and built == [original]
+        monkeypatch.setattr(original, "close", close)
+        replacement = await registry.transport("cam")
+        assert not original.connected and replacement is built[1]
+        assert "cam" not in registry._orphans
+    finally:
+        monkeypatch.setattr(original, "close", close)
+        await registry.close_all()
+
+
+async def test_failed_last_release_retains_holder_until_explicit_retry(cameras: Any, monkeypatch) -> None:
+    from leapflow.hardware.transport import TransportError
+
+    registry, _, _ = cameras
+    original = await registry.transport("cam")
+    registry.hold("cam", "realtime:owner")
+    close = original.close
+    async def fail_close():
+        raise OSError("native disposal unverified")
+    monkeypatch.setattr(original, "close", fail_close)
+    try:
+        with pytest.raises(TransportError) as error:
+            await registry.release_hold("cam", "realtime:owner")
+        assert error.value.failure_code == "transport_cleanup_failed"
+        assert registry.holders("cam") == ("realtime:owner",)
+        assert registry._orphans.get("cam") is original
+        monkeypatch.setattr(original, "close", close)
+        assert await registry.release_hold("cam", "realtime:owner") is True
+        assert not registry.holders("cam") and not registry._orphans
+        assert not original.connected
+    finally:
+        monkeypatch.setattr(original, "close", close)
+        await registry.close_all()
+
+
+async def test_close_all_keeps_failed_owner_and_still_closes_other_devices(cameras: Any, monkeypatch) -> None:
+    from dataclasses import replace
+
+    registry, _, _ = cameras
+    registry.register_external_contexts("second", (replace(_context(), device_id="other"),))
+    await registry.reconcile()
+    failed = await registry.transport("cam")
+    other = await registry.transport("other")
+    close = failed.close
+    registry.hold("cam", "realtime:owner")
+    async def fail_close():
+        raise OSError("native disposal unverified")
+    monkeypatch.setattr(failed, "close", fail_close)
+    try:
+        await registry.close_all()
+        assert not other.connected and failed.connected
+        assert registry._orphans == {"cam": failed}
+        assert registry.holders("cam") == ("realtime:owner",) and not registry.scope.is_disposed
+        monkeypatch.setattr(failed, "close", close)
+        await registry.close_all()
+        assert not registry._orphans and not registry.holders("cam") and registry.scope.is_disposed
+    finally:
+        monkeypatch.setattr(failed, "close", close)
+        await registry.close_all()
+
+
 async def test_a_preview_release_spares_a_device_another_channel_holds(cameras: Any) -> None:
     registry, log, _ = cameras
     broker = registry.preview_broker

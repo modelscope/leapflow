@@ -300,6 +300,8 @@ class SelfAwarenessPlugin:
         )
         commit = build.get("commit") or (getattr(bi, "commit", None) if bi else None)
         result["commit"] = commit or "unknown"
+        result["source_sha256"] = (build.get("source_sha256")
+                                   if "source_sha256" in build else getattr(bi, "source_sha256", None)) or "unknown"
         dirty = build.get("dirty_digest")
         if dirty is None and bi is not None:
             dirty = getattr(bi, "dirty_digest", None)
