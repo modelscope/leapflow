@@ -52,6 +52,13 @@ class ModelCapabilities:
     # family-matched model defers to the configured budget instead of being
     # clamped by stale data.
     authoritative: bool = True
+    # Observed usage only proves a model supports *at least* that many tokens.
+    # It is a lower bound, never an upper cap: capping the budget at the last
+    # observed prompt would shrink a 32K conversational window to ~15K after
+    # the first short turn and trigger false context-critical finalization.
+    # True when ``context_length`` includes such a learned observation and must
+    # therefore not clamp the configured/declared budget.
+    learned: bool = False
 
 
 @runtime_checkable
@@ -143,29 +150,47 @@ class ModelCapabilityRegistry:
         pattern_caps = self._match_known(model)
 
         if pattern_caps and learned:
+            learned_ctx = learned.get("context_length")
+            if learned_ctx is None:
+                return pattern_caps
+            if pattern_caps.authoritative:
+                # A real response above a stale version-specific entry proves the
+                # model supports more than the table claimed; never lower it.
+                return ModelCapabilities(
+                    context_length=max(pattern_caps.context_length, int(learned_ctx)),
+                    max_output_tokens=learned.get("max_output_tokens", pattern_caps.max_output_tokens),
+                    supports_tools=pattern_caps.supports_tools,
+                    supports_vision=pattern_caps.supports_vision,
+                    supports_thinking=pattern_caps.supports_thinking,
+                    supports_streaming_tools=pattern_caps.supports_streaming_tools,
+                    tokens_per_image=pattern_caps.tokens_per_image,
+                    authoritative=True,
+                )
             return ModelCapabilities(
-                context_length=learned.get("context_length", pattern_caps.context_length),
+                context_length=int(learned_ctx),
                 max_output_tokens=learned.get("max_output_tokens", pattern_caps.max_output_tokens),
                 supports_tools=pattern_caps.supports_tools,
                 supports_vision=pattern_caps.supports_vision,
                 supports_thinking=pattern_caps.supports_thinking,
                 supports_streaming_tools=pattern_caps.supports_streaming_tools,
                 tokens_per_image=pattern_caps.tokens_per_image,
-                # A learned length comes from a real response, so it is
-                # authoritative even when the pattern was only a family guess.
-                authoritative=(
-                    True if "context_length" in learned else pattern_caps.authoritative
-                ),
+                # Keep the reported evidence authoritative for diagnostics, but
+                # mark it learned so the engine never treats the lower bound as
+                # an upper cap on the declared window.
+                authoritative=True,
+                learned=True,
             )
 
         if pattern_caps:
             return pattern_caps
 
         if learned:
+            learned_ctx = learned.get("context_length")
             return ModelCapabilities(
-                context_length=learned.get("context_length", self._default.context_length),
+                context_length=learned_ctx if learned_ctx is not None else self._default.context_length,
                 max_output_tokens=learned.get("max_output_tokens", self._default.max_output_tokens),
-                authoritative="context_length" in learned,
+                authoritative=learned_ctx is not None,
+                learned=learned_ctx is not None,
             )
 
         return self._default
@@ -185,9 +210,12 @@ class ModelCapabilityRegistry:
 
         entry = self._learned.setdefault(model, {})
         current_ctx = entry.get("context_length", 0)
+        # A response proves the model processed at least this many tokens; it
+        # says nothing about the upper limit. Keep the raw observed lower bound
+        # instead of inventing headroom above it.
         observed_total = prompt + completion
-        if observed_total > current_ctx * 0.8:
-            entry["context_length"] = max(current_ctx, int(observed_total * 1.2))
+        if observed_total > current_ctx:
+            entry["context_length"] = observed_total
 
     def context_length(self, model: str) -> int:
         """Shorthand for resolve().context_length."""

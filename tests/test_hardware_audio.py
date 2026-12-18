@@ -18,26 +18,40 @@ class NativeStream:
         self.started = False
         self.closed = False
         self.aborted = threading.Event()
-        self.entered = threading.Event()
-        self.block = False
+        self.polled = threading.Event()
         self.overflow = False
+        self.available_frames = 1 << 20
+        self.reads = 0
         self.written = []
         self.latency = .02
+
+    @property
+    def read_available(self):
+        if self.available_frames <= 0:
+            self.polled.set()
+        return self.available_frames
+
+    @property
+    def write_available(self):
+        if self.available_frames <= 0:
+            self.polled.set()
+        return self.available_frames
 
     def start(self):
         self.started = True
 
     def read(self, frames):
-        self.entered.set()
-        if self.block:
-            assert self.aborted.wait(1)
+        # CoreAudio's blocking read spins forever on an empty ring buffer even
+        # after abort; the source may enter native read only for ready frames.
+        assert 0 < frames <= self.available_frames
+        self.reads += 1
         return b"\0" * (frames * self.options["channels"] * 2), self.overflow
 
     def write(self, payload):
+        frame_bytes = (self.options.get("channels") or 1) * 2
+        frames = len(payload) // frame_bytes
+        assert 0 < frames <= self.available_frames
         self.written.append(payload)
-        self.entered.set()
-        if self.block:
-            assert self.aborted.wait(1)
 
     def abort(self):
         self.aborted.set()
@@ -78,13 +92,14 @@ async def test_capture_is_lazy_ordered_and_reports_sample_gaps(backend):
 @pytest.mark.asyncio
 async def test_capture_close_aborts_outstanding_native_read(backend):
     source = await DeviceAudioSource(1, sample_rate=16000, channels=1, chunk_s=.02, source_epoch="open").open()
-    backend[0].block = True
+    native = backend[0]
+    native.available_frames = 0
     reader = asyncio.create_task(source.read())
-    await asyncio.to_thread(backend[0].entered.wait, 1)
-    await source.aclose()
+    assert await asyncio.to_thread(native.polled.wait, 1)
+    await asyncio.wait_for(source.aclose(), 1)
     with pytest.raises(TransportError):
         await reader
-    assert backend[0].closed and source._worker.done()
+    assert native.closed and native.aborted.is_set() and native.reads == 0
 
 
 @pytest.mark.asyncio
@@ -94,13 +109,12 @@ async def test_playback_reuses_output_and_stop_discards_blocked_write(backend):
     await output.play(b"\0" * 640, sample_rate=16000, channels=1)
     await output.play(b"\0" * 640, sample_rate=16000, channels=1)
     assert len(backend) == 1 and len(backend[0].written) == 2
-    backend[0].block = True
-    backend[0].entered.clear()
+    backend[0].available_frames = 0
     playing = asyncio.create_task(output.play(b"\0" * 640, sample_rate=16000, channels=1))
-    await asyncio.to_thread(backend[0].entered.wait, 1)
+    assert await asyncio.to_thread(backend[0].polled.wait, 1)
     await output.stop()
     await playing
-    assert backend[0].closed and backend[0].aborted.is_set()
+    assert backend[0].closed and backend[0].aborted.is_set() and len(backend[0].written) == 2
     await output.aclose()
 
 
@@ -704,14 +718,14 @@ async def test_reverse_reference_follows_paced_output_and_stop_discards_future_f
         await output.play(bytes(800), sample_rate=16000, channels=1)
         assert list(map(len, backend[0].written)) == [320, 320, 160]
         assert len(dsp_backend[0].reverse) == 3 and dsp_backend[0].delays == [20, 20, 20]
-        backend[0].block = True
-        backend[0].entered.clear()
+        backend[0].available_frames = 0
+        backend[0].polled.clear()
         playing = asyncio.create_task(output.play(bytes(3200), sample_rate=16000, channels=1))
-        assert await asyncio.to_thread(backend[0].entered.wait, 1)
+        assert await asyncio.to_thread(backend[0].polled.wait, 1)
         assert len(dsp_backend[0].reverse) == 4
         await output.stop()
         await playing
-        assert len(dsp_backend[0].reverse) == 4 and len(backend[0].written) == 4
+        assert len(dsp_backend[0].reverse) == 4 and len(backend[0].written) == 3
     finally:
         await output.aclose()
         await processor.aclose()

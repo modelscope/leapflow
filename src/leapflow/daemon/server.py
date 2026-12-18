@@ -25,6 +25,7 @@ from leapflow.daemon.protocol import (
     RpcResponse,
     StreamChunk,
 )
+from leapflow.daemon.user_observation import cancel_observer_for_request
 
 logger = logging.getLogger(__name__)
 
@@ -662,7 +663,10 @@ class UnixRpcServer:
                     _approval_route.reset(route_token)
                     observer = getattr(self._service, "_user_outcome_observer", None)
                     if observer is not None:
-                        observer.cancel_for_request(request.id)
+                        try:
+                            cancel_observer_for_request(observer, request.id)
+                        except Exception:
+                            logger.warning("daemon: outcome cancellation failed for command %s", request.id, exc_info=True)
                     try:
                         self._service._approval_coordinator.unregister_route(request.id)
                         self._service._approval_coordinator.deny_for_request(request.id, reason="command_ended")

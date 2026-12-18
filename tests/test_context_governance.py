@@ -84,6 +84,49 @@ def test_context_window_controller_forces_final_answer_when_over_budget() -> Non
     assert len(decision.messages) < len(messages) + 1
 
 
+def test_context_estimator_counts_audio_by_duration_not_base64() -> None:
+    import base64
+    import io
+    import wave
+
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as writer:
+        writer.setnchannels(1)
+        writer.setsampwidth(2)
+        writer.setframerate(16000)
+        writer.writeframes(b"\0\0" * 16000)
+    encoded = base64.b64encode(buffer.getvalue()).decode()
+    estimator = ContextBudgetEstimator()
+    messages = [{"role": "user", "content": [
+        {"type": "text", "text": "hello"},
+        {"type": "input_audio", "input_audio": {"data": encoded, "format": "wav"}},
+    ]}]
+
+    tokens = estimator.estimate_messages(messages)
+    assert tokens < 200, f"one second of audio counted as {tokens} tokens"
+    assert estimator.snapshot(messages, context_length=32768).ratio < .05
+
+    malformed = [{"role": "user", "content":
+        [{"type": "input_audio", "input_audio": {"data": "A" * 100_000, "format": "wav"}}]}]
+    assert estimator.estimate_messages(malformed) < 400
+
+
+def test_volatile_notices_keep_forced_final_out_of_the_user_turn() -> None:
+    controller = ContextWindowController(
+        estimator=ContextBudgetEstimator(),
+        hard_limit_ratio=0.50,
+        warning_ratio=0.25,
+    )
+    messages = [{"role": "user", "content": "x" * 400} for _ in range(10)]
+
+    decision = controller.prepare(
+        messages, context_length=100, compressor=_NoopCompressor(), volatile_notices=True,
+    )
+
+    notice = next(item for item in decision.messages if "final answer now" in str(item.get("content", "")))
+    assert notice["role"] == "system" and notice["_volatile_context"] is True
+
+
 def test_context_compressor_records_transparent_trace() -> None:
     compressor = ContextCompressor(CompressorConfig(
         token_budget=100,

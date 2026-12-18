@@ -986,7 +986,7 @@ class AgentEngine:
         except Exception:
             logger.debug("model capability lookup failed", exc_info=True)
             return budget
-        if not getattr(caps, "authoritative", True):
+        if not getattr(caps, "authoritative", True) or getattr(caps, "learned", False):
             return budget
         known = max(1, int(getattr(caps, "context_length", 0) or 1))
         return min(budget, known)

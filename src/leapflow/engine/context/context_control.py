@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Protocol, Sequence, runtime_checkable
 
 from leapflow.engine.context.context_compressor import estimate_text_tokens as _estimate_text_tokens
 from leapflow.engine.tools.tool_execution import result_is_consent_outcome, result_progress_key
+from leapflow.llm.audio_tokens import audio_part_tokens
 from leapflow.llm.image_tokens import IMAGE_PART_TYPES, image_part_tokens
 
 logger = logging.getLogger(__name__)
@@ -218,6 +219,8 @@ class ContextBudgetEstimator:
         part_type = str(item.get("type", ""))
         if part_type in IMAGE_PART_TYPES:
             return image_part_tokens(item)
+        if part_type == "input_audio":
+            return audio_part_tokens(item)
         if part_type == "text":
             return self._estimate_text(str(item.get("text", "")))
         return self._estimate_value(item)
@@ -258,6 +261,7 @@ class ContextWindowController:
         tools: Any = None,
         context_length: int,
         compressor: MessageCompressor | None = None,
+        volatile_notices: bool = False,
     ) -> ContextBudgetDecision:
         """Return messages that fit the active budget as safely as possible."""
         snapshot = self._estimator.snapshot(messages, tools=tools, context_length=context_length)
@@ -282,7 +286,10 @@ class ContextWindowController:
                 "Use the remaining evidence and provide the final answer now; "
                 "do not call more exploratory tools unless absolutely required."
             )
-            prepared.append({"role": "user", "content": notice})
+            prepared.append(
+                {"role": "system", "content": notice, "_volatile_context": True}
+                if volatile_notices else {"role": "user", "content": notice}
+            )
             snapshot = self._estimator.snapshot(prepared, tools=tools, context_length=context_length)
 
         return ContextBudgetDecision(

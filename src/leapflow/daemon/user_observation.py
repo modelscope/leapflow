@@ -71,3 +71,17 @@ class DaemonUserOutcomeObserver:
         for pending in tuple(self._pending.values()):
             if pending.queue is queue and not pending.future.done():
                 pending.future.set_result(None)
+
+
+def cancel_observer_for_request(observer: Any, request_id: str) -> None:
+    """Release owner-scoped waiters when the observer carries transport state."""
+    cancel = getattr(observer, "cancel_for_request", None)
+    if callable(cancel):
+        cancel(request_id)
+
+
+def cancel_observer_for_queue(observer: Any, queue: asyncio.Queue[StreamChunk]) -> None:
+    """Release stream-scoped waiters when the observer carries transport state."""
+    cancel = getattr(observer, "cancel_for_queue", None)
+    if callable(cancel):
+        cancel(queue)

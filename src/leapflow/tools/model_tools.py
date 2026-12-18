@@ -26,6 +26,7 @@ from leapflow.domain.events import RecordScope
 from leapflow.domain.skill_types import PostconditionEvidence, SkillInvocation
 from leapflow.security.actions import ActionDescriptor
 from leapflow.security.network import _category_for_address, classify_url
+from leapflow.security.orchestrator import ApprovalResult
 from leapflow.tools.execution_context import current_tool_context
 from leapflow.hardware.service_contracts import GEOMETRY_INPUTS
 
@@ -41,7 +42,7 @@ BATCH_REQUESTS_SCHEMA = {
 }
 
 
-async def authorize(action: ActionDescriptor, gate: Any = None) -> None:
+async def authorize(action: ActionDescriptor, gate: Any = None) -> ApprovalResult:
     """Use the active turn's orchestrator; no check-only fallback or shared session."""
     context = current_tool_context()
     active = getattr(context, "orchestrator", None) or gate
@@ -59,6 +60,7 @@ async def authorize(action: ActionDescriptor, gate: Any = None) -> None:
     if not getattr(decision, "approved", False):
         raise ServiceError(str(getattr(decision, "denial_message", "") or "Request denied by approval policy"),
                            code="permission_denied", category="security")
+    return decision
 
 
 def failure_payload(exc: ServiceError) -> dict[str, Any]:
@@ -83,7 +85,7 @@ async def authorize_endpoint(spec: ServiceSpec, gate: Any, *, sensitive: bool,
                              budget: ActiveCallBudget | None = None,
                              check_admission: Callable[[], None] | None = None,
                              learning_scope: Mapping[str, Any] | None = None,
-                             check_consent: Callable[[dict[str, Any]], Awaitable[None]] | None = None) -> None:
+                             check_consent: Callable[[dict[str, Any]], Awaitable[None]] | None = None) -> ApprovalResult:
     if check_admission is not None:
         check_admission()
     try:
@@ -120,7 +122,7 @@ async def authorize_endpoint(spec: ServiceSpec, gate: Any, *, sensitive: bool,
                   "processing_location": spec.processing_location, "sensitive_payload": sensitive,
                   "media_learning_scope": bool(learning_scope)})
     with measure_phase("approval_wait_ms"):
-        await authorize(replace(action, detail=canonical(binding) if learning_scope else "<model-service>",
+        decision = await authorize(replace(action, detail=canonical(binding) if learning_scope else "<model-service>",
                                 metadata={key: value for key, value in action.metadata.items() if key != "url"},
                                 summary=(f"Learn selected demonstrations with {spec.model} at {target.origin}; bounded qualification, analysis and correspondence"
                                     if learning_scope else f"Query model service {spec.service_id} ({_locality(spec)}; {scope.replace('_', ' ')})")), gate)
@@ -134,6 +136,7 @@ async def authorize_endpoint(spec: ServiceSpec, gate: Any, *, sensitive: bool,
                            code="permission_denied", category="security")
     if check_admission is not None:
         check_admission()
+    return decision
 
 
 def validate_depth(request: Mapping[str, Any], content: bytes) -> None:

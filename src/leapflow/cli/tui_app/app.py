@@ -200,15 +200,12 @@ class LeapApp:
         history_path: Optional[Path] = None,
         on_input: Optional[InputHandler] = None,
         on_control: Optional[ControlHandler] = None,
-        on_voice: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> None:
         self._console = console
         self._theme = theme
         self._status = status
         self._on_input = on_input
         self._on_control = on_control
-        self._on_voice = on_voice
-        self._voice_tasks: set[asyncio.Task[None]] = set()
 
         self._should_exit = False
         self._agent_running = False
@@ -262,6 +259,11 @@ class LeapApp:
     def agent_running(self, value: bool) -> None:
         self._agent_running = value
         self._invalidate()
+
+    @property
+    def prompt_busy(self) -> bool:
+        """Return whether a modal prompt currently owns the input viewport."""
+        return self._approval_modal is not None or self._observation_input is not None
 
     @property
     def prompt_mode(self) -> str:
@@ -807,9 +809,6 @@ class LeapApp:
                 await worker
             except asyncio.CancelledError:
                 pass
-            for task in tuple(self._voice_tasks):
-                task.cancel()
-            await asyncio.gather(*tuple(self._voice_tasks), return_exceptions=True)
         return 0
 
     def exit(self) -> None:
@@ -1074,28 +1073,10 @@ class LeapApp:
             **cursor_kwargs,
         )
 
-    def request_voice_control(self, action: str) -> None:
-        """Dispatch explicit voice controls without changing the draft or task queue."""
-        if self._on_voice is None or self._approval_modal is not None or self._observation_input is not None:
-            return
-        # Coalesce repeated keys while selection/control is in progress.
-        if any(not task.done() for task in self._voice_tasks):
-            return
-        task = asyncio.create_task(self._on_voice(action))
-        self._voice_tasks.add(task)
-        task.add_done_callback(self._voice_tasks.discard)
-
     def _build_keybindings(self) -> KeyBindings:
         kb = KeyBindings()
         ref = self
         approval_filter = Condition(lambda: ref._approval_modal is not None)
-        voice_filter = Condition(lambda: ref._on_voice is not None
-                                 and ref._approval_modal is None
-                                 and ref._observation_input is None)
-        for key, action in (("c-v", "toggle"), ("c-m", "mute"), ("c-a", "commit"), ("c-i", "interrupt")):
-            @kb.add("c-x", key, filter=voice_filter)
-            def _(event, action=action):
-                ref.request_voice_control(action)
 
         def choose_approval_text(text: str) -> None:
             modal = ref._approval_modal
@@ -1291,8 +1272,10 @@ class LeapApp:
         """Return contextual input guidance for an empty buffer."""
         if self._observation_input is not None:
             return self._observation_hint
-        if self._on_voice is not None and self._status.realtime_state:
-            return "Voice · Ctrl+X Ctrl+V stop · Ctrl+X Ctrl+M mute · Ctrl+X Ctrl+A commit · Ctrl+X Ctrl+I interrupt"
+        if getattr(self._status, "realtime_state", "") not in {"", "disposed"}:
+            muted = bool(getattr(self._status, "realtime_muted", False))
+            mute_control = "/voice unmute" if muted else "/voice mute"
+            return f"Voice · /voice stop · {mute_control} · /voice commit · /voice interrupt"
         if self._prompt_mode == "learning":
             return "/teach stop · /teach status · /teach pause · /teach skip · /annotate <text>"
         if self._queue_paused:

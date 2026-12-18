@@ -47,7 +47,12 @@ from leapflow.daemon.protocol import StreamChunk
 from leapflow.daemon.reentry_coordinator import ReentryCoordinator
 from leapflow.daemon.session_coordinator import SessionCoordinator
 from leapflow.daemon.turn_admission import TurnAdmission
-from leapflow.daemon.user_observation import DaemonUserOutcomeObserver, outcome_response_enabled
+from leapflow.daemon.user_observation import (
+    DaemonUserOutcomeObserver,
+    cancel_observer_for_queue,
+    cancel_observer_for_request,
+    outcome_response_enabled,
+)
 from leapflow.engine import StreamEvent
 from leapflow.memory.protocol import MemoryQuery
 from leapflow.utils.build_info import StalenessMonitor, capture_build_info, is_stale
@@ -1008,7 +1013,10 @@ class RuntimeLeapService:
                 request_id,
             )
         try:
-            self._user_outcome_observer.cancel_for_request(request_id)
+            cancel_observer_for_request(self._user_outcome_observer, request_id)
+        except Exception:
+            logger.warning("daemon: outcome cancellation failed for turn %s", request_id, exc_info=True)
+        try:
             self._approval_coordinator.unregister_route(request_id)
             self._approval_coordinator.deny_for_request(request_id, reason="turn_ended")
         except Exception:
@@ -1117,8 +1125,14 @@ class RuntimeLeapService:
                 task.cancel()
             if children:
                 await asyncio.gather(*children, return_exceptions=True)
-            self._user_outcome_observer.cancel_for_queue(approval_queue)
-            self._approval_coordinator.deny_for_queue(approval_queue, reason="stream_closed")
+            try:
+                cancel_observer_for_queue(self._user_outcome_observer, approval_queue)
+            except Exception:
+                logger.warning("daemon: outcome cancellation failed for stream", exc_info=True)
+            try:
+                self._approval_coordinator.deny_for_queue(approval_queue, reason="stream_closed")
+            except Exception:
+                logger.warning("daemon: approval queue cleanup failed", exc_info=True)
             if hasattr(stream, "aclose"):
                 try:
                     await stream.aclose()

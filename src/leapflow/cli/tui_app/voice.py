@@ -12,9 +12,17 @@ from contextlib import aclosing
 from dataclasses import asdict
 from typing import Any, AsyncIterator, Awaitable, Callable, Protocol, runtime_checkable
 
+from leapflow.cli.commands.registry import command_action_usage, resolve_command, resolve_command_action
 from leapflow.domain.media_stream import MediaFormat, MediaStreamConfig
 from leapflow.engine import StreamEvent
 from leapflow.cli.tui_app.stream import StreamRenderer
+from leapflow.hardware.media import MICROPHONE
+
+
+VOICE_HINT = (
+    "Voice: /voice start listens with the declared local microphone · /voice stop · "
+    "/voice mute · /voice unmute · /voice commit · /voice interrupt"
+)
 
 
 @runtime_checkable
@@ -81,6 +89,7 @@ class VoiceController:
         self._lock = asyncio.Lock()
         self._revisions: dict[str, tuple[int, bool]] = {}
         self._muted = False
+        self._actions: set[asyncio.Task[None]] = set()
 
     @property
     def active(self) -> bool:
@@ -103,6 +112,7 @@ class VoiceController:
         renderer = StreamRenderer(self._console)
         renderer.start()
         received = False
+        announced_listening = False
         try:
             async with aclosing(endpoint.realtime_attach(session_id=sid, workspace_root=workspace,
                                                         **selection)) as events:
@@ -142,6 +152,16 @@ class VoiceController:
                         self._console.error(event.content)
                     elif event.type == "status" and event.content:
                         self._console.system(event.content)
+                    if (not announced_listening and isinstance(realtime, dict)
+                            and realtime.get("state") == "listening"):
+                        announced_listening = True
+                        if realtime.get("muted") is True:
+                            self._console.system(
+                                "Voice listening but muted; use /voice unmute to speak, or /voice stop to end.")
+                        else:
+                            self._console.system(
+                                "Voice listening — speak naturally; pause to send, or /voice commit. "
+                                "/voice stop ends voice.")
                     self._app.invalidate()
         except asyncio.CancelledError:
             raise
@@ -200,14 +220,129 @@ class VoiceController:
         self._app.invalidate()
         return result
 
-    async def toggle_mute(self) -> None:
-        await self.control("unmute" if self._muted else "mute")
+    def request(self, action: str, selection: str = "") -> None:
+        """Schedule one explicit slash action outside the serial task queue."""
+        if any(not task.done() for task in self._actions):
+            self._console.system("Voice control is pending; wait for the current action to finish.")
+            return
+        task = asyncio.create_task(self.handle(action, selection))
+        self._actions.add(task)
+        task.add_done_callback(self._actions.discard)
+
+    def dispatch(self, args: str) -> bool:
+        """Parse and schedule one `/voice ...` slash command."""
+        command = resolve_command("voice")
+        if command is None:
+            self._console.warning("Voice commands are unavailable in this client.")
+            return True
+        words = args.strip().split(maxsplit=1)
+        action = resolve_command_action(command, words[0] if words else "")
+        selection = words[1].strip() if len(words) > 1 else ""
+        if action is None or (selection and action.name != "start"):
+            self._console.warning(command_action_usage(command))
+            self._console.system("Use Tab after `/voice ` to choose an action.")
+            return True
+        if self._app.prompt_busy:
+            self._console.system("Finish the open prompt or press Escape before using /voice.")
+            return True
+        self.request(action.name, selection)
+        return True
+
+    def _require_active(self) -> bool:
+        if self._owner is None:
+            self._console.system("Voice is not active. Use /voice start to enter voice mode.")
+            return False
+        return True
+
+    async def _enter(self, selection: str) -> None:
+        if self._owner is not None:
+            cleanup = self._cleanup
+            if cleanup is not None and cleanup.done():
+                self._console.error("Voice stop remains unverified; reconcile this attachment before /voice start.")
+            else:
+                self._console.system("Voice is already active. Use /voice stop to end this attachment.")
+            return
+        if self._app.agent_running:
+            self._console.system("Finish or cancel the current typed task before /voice start.")
+            return
+        if selection:
+            await self.start(audio_selection(selection, max_streams=self._config.max_streams))
+            return
+        candidates = await self._declared_microphones()
+        if candidates is not None:
+            if len(candidates) == 1:
+                source, channel = candidates[0]
+                audio_format = self._config.audio_format()
+                self._console.system(
+                    f"Voice starting {source}.{channel} ({audio_format.sample_rate} Hz, "
+                    f"{audio_format.channels} ch); approve any permission prompts.")
+                await self.start({
+                    "source": source,
+                    "channel": channel,
+                    "format": asdict(audio_format),
+                })
+                return
+            if not candidates:
+                self._console.system(
+                    "No declared local microphone is available. Check local media declarations and "
+                    "hardware.media_audio_devices, or name a source explicitly: "
+                    "/voice start device channel sample_rate channels.")
+                return
+            self._console.system(
+                "Multiple local microphones are declared; choose one explicitly with "
+                "/voice start device channel sample_rate channels.")
+        await self._show_sources()
+        answer = await self._app._request_observation_input(
+            "Voice Start — device channel sample_rate channels (e.g. microphone level 24000 1). "
+            "Optional local cameras: ; device channel codec width height. "
+            "Escape cancels; no capture before admission.")
+        if answer:
+            await self.start(audio_selection(answer, max_streams=self._config.max_streams))
+
+    async def _stop(self) -> None:
+        if self._owner is None:
+            self._console.system("Voice is not active.")
+            return
+        await self.aclose()
+        self._console.system(
+            "Voice stopped; capture disposal and owned hold verified. "
+            "Use /voice start to listen again.")
+
+    async def _set_muted(self, muted: bool) -> None:
+        if not self._require_active():
+            return
+        result = await self.control("mute" if muted else "unmute")
+        state = result.get("realtime")
+        actual = state.get("muted") is True if isinstance(state, dict) else muted
+        self._console.system("Voice muted." if actual else "Voice unmuted.")
+
+    async def _status(self) -> None:
+        if not self._require_active():
+            return
+        result = await self.control("status")
+        state = result.get("realtime")
+        if not isinstance(state, dict):
+            self._console.system("Voice status is unavailable; check the endpoint before retrying.")
+            return
+        parts = [
+            str(state.get("state") or "unknown"),
+            "muted" if state.get("muted") is True else "unmuted",
+        ]
+        hold = state.get("hold_verified")
+        if hold is True:
+            parts.append("hold verified")
+        elif hold is False:
+            parts.append("hold unverified")
+        self._console.system("Voice status: " + " · ".join(parts))
 
     async def _close(self) -> None:
         try:
             result = await self.control("close")
             state = result.get("realtime")
-            if (result.get("ok") is not True or not isinstance(state, dict) or state.get("disposed") is not True
+            # ``ok`` is only failure-history presence; release ownership from the
+            # verified disposal/hold/replaceable receipt so a degraded attachment
+            # with no possible side effect can still be explicitly stopped.
+            if (not isinstance(state, dict) or state.get("disposed") is not True
                     or state.get("hold_verified") is not True or state.get("cleanup_failed") is True
                     or state.get("replaceable") is not True):
                 raise ValueError("Voice cleanup/hold remains unverified; reconcile before Start")
@@ -243,6 +378,45 @@ class VoiceController:
             self._cleanup = asyncio.create_task(self._close())
         await asyncio.shield(self._cleanup)
 
+    async def _declared_microphones(self) -> list[tuple[str, str]] | None:
+        """Return readable (device, channel) pairs for declared local microphones.
+
+        ``None`` means discovery was unavailable, so the caller keeps the explicit
+        declaration prompt; an empty list is a successful inventory with no local
+        microphone. Node-local LHP devices are excluded because capture happens here.
+        """
+        endpoint = self._endpoint()
+        if not isinstance(endpoint, VoiceInventory):
+            return None
+        try:
+            async with asyncio.timeout(self._config.operation_timeout_s):
+                inventory = await endpoint.hardware_inventory()
+                if (not isinstance(inventory, dict) or inventory.get("ok") is not True
+                        or not isinstance(inventory.get("devices"), list)):
+                    return None
+                candidates: list[tuple[str, str]] = []
+                for device in inventory["devices"]:
+                    if (not isinstance(device, dict) or device.get("device_class") != MICROPHONE
+                            or device.get("transport_kind") == "lhp"):
+                        continue
+                    identity = device.get("device_id")
+                    if not isinstance(identity, str) or not identity or len(identity) > 256:
+                        continue
+                    view = await endpoint.hardware_device(identity)
+                    if (not isinstance(view, dict) or view.get("ok") is not True
+                            or not isinstance(view.get("channels"), list)):
+                        return None
+                    for channel in view["channels"]:
+                        name = channel.get("channel_id") if isinstance(channel, dict) else None
+                        if (isinstance(name, str) and name and len(name) <= 256
+                                and channel.get("direction") in {"read", "readwrite"}):
+                            candidates.append((identity, name))
+                return candidates
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None
+
     async def _show_sources(self) -> None:
         """Describe bounded inventory without probing, rescan, capture or selection."""
         endpoint = self._endpoint()
@@ -277,26 +451,31 @@ class VoiceController:
             self._console.system("Source inventory unavailable; inspect endpoint/declarations before Start.")
         self._console.system("Formats and capture capability are checked on Start. Jetson cameras use realtime.stream node_cameras; they stay on the model node.")
 
-    async def handle(self, action: str) -> None:
-        """Composer key controls, separate from the serial task queue."""
+    async def handle(self, action: str, selection: str = "") -> None:
+        """Execute one explicit /voice action outside the serial task queue."""
         try:
-            if action == "toggle":
-                if self.active:
-                    await self.aclose()
-                elif not self._app.agent_running:
-                    await self._show_sources()
-                    answer = await self._app._request_observation_input(
-                        "Voice Start — device channel sample_rate channels (e.g. microphone level 24000 1). "
-                        "Optional local cameras: ; device channel codec width height. "
-                        "Escape cancels; no capture before admission.")
-                    if answer:
-                        await self.start(audio_selection(answer, max_streams=self._config.max_streams))
-                else:
-                    self._console.system("Finish or cancel the current typed task before Voice Start.")
+            if action == "start":
+                await self._enter(selection)
+            elif action == "stop":
+                await self._stop()
             elif action == "mute":
-                await self.toggle_mute()
+                await self._set_muted(True)
+            elif action == "unmute":
+                await self._set_muted(False)
             elif action in {"commit", "interrupt"}:
-                await self.control(action)
+                if self._require_active():
+                    result = await self.control(action)
+                    state = result.get("realtime")
+                    if action == "commit":
+                        self._console.system("Voice commit admitted; bounded input queued for the semantic turn.")
+                    else:
+                        verified = isinstance(state, dict) and state.get("hold_verified") is True
+                        self._console.system("Voice interrupted; hold verified." if verified
+                                             else "Voice interrupt requested.")
+            elif action == "status":
+                await self._status()
+            else:
+                raise ValueError("Use /voice start, stop, mute, unmute, commit, interrupt or status")
         except asyncio.CancelledError:
             raise
         except Exception as exc:

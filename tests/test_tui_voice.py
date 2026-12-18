@@ -52,7 +52,7 @@ class Endpoint:
             self.state.update(disposed=True, state="disposed", replaceable=self.state.get("replaceable", True))
         elif action in {"mute", "unmute"}:
             self.state["muted"] = action == "mute"
-        return {"ok": True, "realtime": dict(self.state)}
+        return {"ok": self.state.get("failure") is None, "realtime": dict(self.state)}
 
 
 @pytest.mark.parametrize("text", ["", "mic pcm", "mic pcm 0 1", "mic pcm 16000 0", "mic pcm NaN 1", "x " * 5])
@@ -82,29 +82,146 @@ def test_optional_camera_selection_preserves_exact_formats_and_configured_capaci
         audio_selection(text, max_streams=2)
 
 
+def test_voice_command_is_registered_client_local_with_declared_actions() -> None:
+    from leapflow.cli.commands.registry import (
+        command_action_usage,
+        completion_entries,
+        resolve_command,
+        resolve_command_action,
+    )
+    from leapflow.cli.commands.router import CommandRouter
+
+    command = resolve_command("voice")
+    assert command is not None and command.client_local is True
+    assert [action.name for action in command.actions] == [
+        "start", "stop", "mute", "unmute", "commit", "interrupt", "status"]
+    assert command_action_usage(command) == (
+        "Usage: /voice [start|stop|mute|unmute|commit|interrupt|status]")
+    assert resolve_command_action(command, "").name == "start"
+    assert resolve_command_action(command, "enter").name == "start"
+    assert resolve_command_action(command, "close").name == "stop"
+    assert dict(completion_entries())["voice"] == command.description
+    invocation = CommandRouter("daemon").parse("/voice mute")
+    assert invocation is not None and invocation.command.name == "voice"
+    assert invocation.args == "mute"
+
+
+def _offered(completer, text):
+    return [item.text for item in completer.get_completions(Document(text, len(text)), None)]
+
+
+def _wire_voice(app, controller, runtime="in_process"):
+    from leapflow.cli.commands.router import CommandRouter
+
+    router = CommandRouter(runtime)
+
+    def control(text: str) -> bool:
+        invocation = router.parse(text)
+        if invocation is None or invocation.command.name != "voice":
+            return False
+        return controller.dispatch(invocation.args)
+
+    app._on_control = control
+    return control
+
+
+def test_voice_slash_completion_offers_declared_actions_only():
+    from leapflow.cli.tui_app.input import SlashCommandCompleter
+
+    completer = SlashCommandCompleter([("voice", "Voice")])
+    assert _offered(completer, "/voice ") == [
+        "start", "stop", "mute", "unmute", "commit", "interrupt", "status"]
+    assert _offered(completer, "/voice m") == ["mute"]
+    assert _offered(completer, "/voice start ") == []
+
+
 @pytest.mark.asyncio
-async def test_start_selection_preserves_draft_and_never_enters_task_queue(tmp_path):
+async def test_voice_slash_enters_mode_preserves_draft_and_never_enters_task_queue(tmp_path, monkeypatch):
     app, console, status = ui(tmp_path)
+    printed = []
+    monkeypatch.setattr(console, "system", printed.append)
     endpoint = Endpoint()
     controller = VoiceController(lambda: endpoint, app=app, console=console,
         session_id=lambda: "a", workspace_root=str(tmp_path),
         apply_metadata=lambda meta: status.update_realtime(meta, session_id="a"))
-    app._on_voice = controller.handle
+    _wire_voice(app, controller)
     draft = Document("typed draft 中文\nsecond line", cursor_position=5)
     app._input_area.buffer.document = draft
-    app.request_voice_control("toggle")
+    app.submit_text("/voice")
     await wait_for(lambda: app._observation_input is not None)
     assert not endpoint.calls and app._pending_input.qsize() == 0
+    app.submit_text("/voice mute")
+    await wait_for(lambda: "Finish the open prompt" in " ".join(printed))
+    assert not endpoint.calls and controller.active is False
     app.submit_text("microphone pcm 24000 1")
     await wait_for(lambda: bool(endpoint.calls))
     assert app._input_area.buffer.document == draft
     assert app._pending_input.qsize() == 0
     assert endpoint.calls[0][1]["format"]["sample_rate"] == 24000
-    app.request_voice_control("mute")
-    await wait_for(lambda: endpoint.state["muted"])
+    app.submit_text("/voice mute")
+    await wait_for(lambda: endpoint.state["muted"] and not controller._actions)
     assert app._input_area.buffer.document == draft
+    assert "Voice muted." in printed
+    assert app._placeholder_text().startswith("Voice · /voice stop · /voice unmute")
     await controller.aclose()
     assert endpoint.closed.is_set() and not controller.active
+
+
+@pytest.mark.asyncio
+async def test_voice_slash_explicit_start_controls_and_stop(tmp_path, monkeypatch):
+    app, console, status = ui(tmp_path)
+    printed = []
+    monkeypatch.setattr(console, "system", printed.append)
+    endpoint = Endpoint()
+    controller = VoiceController(lambda: endpoint, app=app, console=console,
+        session_id=lambda: "a", workspace_root=str(tmp_path),
+        apply_metadata=lambda meta: status.update_realtime(meta, session_id="a"))
+    _wire_voice(app, controller)
+    app.submit_text("/voice start microphone pcm 24000 1")
+    await wait_for(lambda: bool(endpoint.calls))
+    assert app._observation_input is None and app._pending_input.qsize() == 0
+    app.submit_text("/voice start microphone pcm 24000 1")
+    await wait_for(lambda: "Voice is already active" in " ".join(printed))
+    assert len(endpoint.calls) == 1
+    app.submit_text("/voice mute")
+    await wait_for(lambda: endpoint.state["muted"] and not controller._actions)
+    assert app._placeholder_text().endswith("/voice unmute · /voice commit · /voice interrupt")
+    app.submit_text("/voice unmute")
+    await wait_for(lambda: not endpoint.state["muted"] and not controller._actions)
+    assert "Voice unmuted." in printed
+    app.submit_text("/voice commit")
+    await wait_for(lambda: "Voice commit admitted; bounded input queued for the semantic turn." in printed)
+    app.submit_text("/voice interrupt")
+    await wait_for(lambda: "Voice interrupted; hold verified." in printed)
+    app.submit_text("/voice status")
+    await wait_for(lambda: any(line.startswith("Voice status: listening") for line in printed))
+    app.submit_text("/voice stop")
+    await wait_for(lambda: not controller.active)
+    assert endpoint.closed.is_set()
+    assert status.realtime_state == "disposed"
+    assert not app._placeholder_text().startswith("Voice ·")
+    app.submit_text("/voice status")
+    await wait_for(lambda: "Voice is not active. Use /voice start to enter voice mode." in printed)
+    assert [call[0] for call in endpoint.calls] == [
+        "start", "mute", "unmute", "commit", "interrupt", "status", "close"]
+
+
+@pytest.mark.asyncio
+async def test_voice_slash_rejects_invalid_action_or_extra_arguments(tmp_path, monkeypatch):
+    app, console, _ = ui(tmp_path)
+    warnings = []
+    monkeypatch.setattr(console, "warning", warnings.append)
+    endpoint = Endpoint()
+    controller = VoiceController(lambda: endpoint, app=app, console=console,
+        session_id=lambda: "a", workspace_root=str(tmp_path), apply_metadata=lambda _: None)
+    _wire_voice(app, controller)
+    app.submit_text("/voice deploy")
+    app.submit_text("/voice mute extra")
+    assert warnings == [
+        "Usage: /voice [start|stop|mute|unmute|commit|interrupt|status]",
+        "Usage: /voice [start|stop|mute|unmute|commit|interrupt|status]",
+    ]
+    assert not endpoint.calls and not controller._actions and not controller.active
 
 
 @pytest.mark.asyncio
@@ -163,6 +280,25 @@ async def test_foreign_metadata_and_lost_receipts_never_reattach(tmp_path, monke
     endpoint.state["hold_verified"] = True
     await controller.aclose()
     assert not controller.active
+
+
+@pytest.mark.asyncio
+async def test_degraded_attachment_with_clean_disposal_still_stops_and_releases_owner(tmp_path, monkeypatch):
+    app, console, _ = ui(tmp_path)
+    printed = []
+    monkeypatch.setattr(console, "system", printed.append)
+    monkeypatch.setattr(console, "error", lambda _: None)
+    endpoint = Endpoint()
+    controller = VoiceController(lambda: endpoint, app=app, console=console,
+        session_id=lambda: "a", workspace_root=str(tmp_path), apply_metadata=lambda _: None)
+    await controller.start(audio_selection("microphone pcm 24000 1"))
+    await wait_for(lambda: bool(endpoint.calls))
+    endpoint.state.update(state="degraded",
+                          failure={"code": "realtime_turn_failed", "side_effect_state": "none"})
+    await controller.handle("stop")
+    assert not controller.active
+    assert endpoint.calls[-1][0] == "close"
+    assert any(line.startswith("Voice stopped;") for line in printed)
 
 
 @pytest.mark.asyncio
@@ -422,6 +558,145 @@ async def test_source_discovery_failure_never_acquires_and_keeps_draft(tmp_path,
     assert not endpoint.calls and not controller.active
     assert app._input_area.buffer.document == draft and app._pending_input.qsize() == 0
     assert any("unavailable" in message for message in messages)
+
+
+@pytest.mark.asyncio
+async def test_voice_start_auto_selects_unique_local_microphone_with_configured_format(tmp_path, monkeypatch):
+    app, console, status = ui(tmp_path)
+    printed = []
+    monkeypatch.setattr(console, "system", printed.append)
+    class Inventory(Endpoint):
+        def __init__(self):
+            super().__init__()
+            self.described = []
+        async def hardware_inventory(self):
+            return {"ok": True, "devices": [
+                {"device_id": "microphone_0_macbook_pro", "device_class": "microphone", "transport_kind": "media"},
+                {"device_id": "node_mic", "device_class": "microphone", "transport_kind": "lhp"},
+                {"device_id": "camera_0_macbook_pro", "device_class": "camera", "transport_kind": "media"},
+            ]}
+        async def hardware_device(self, device=""):
+            self.described.append(device)
+            return {"ok": True, "channels": [{"channel_id": "level.dbfs", "direction": "read"}]}
+    endpoint = Inventory()
+    controller = VoiceController(lambda: endpoint, app=app, console=console,
+        session_id=lambda: "a", workspace_root=str(tmp_path),
+        apply_metadata=lambda meta: status.update_realtime(meta, session_id="a"),
+        config=MediaStreamConfig(audio_sample_rate=16000, audio_channels=1))
+    _wire_voice(app, controller)
+    draft = Document("typed draft 中文\nsecond line", cursor_position=5)
+    app._input_area.buffer.document = draft
+    app.submit_text("/voice start")
+    await wait_for(lambda: bool(endpoint.calls))
+    assert app._observation_input is None and app._pending_input.qsize() == 0
+    assert app._input_area.buffer.document == draft
+    assert endpoint.described == ["microphone_0_macbook_pro"]
+    assert endpoint.calls[0] == ("start", {
+        "session_id": "a", "workspace_root": str(tmp_path),
+        "source": "microphone_0_macbook_pro", "channel": "level.dbfs",
+        "format": {"modality": "audio", "codec": "pcm_s16le", "width": 0, "height": 0,
+                   "sample_rate": 16000, "channels": 1}})
+    assert any("Voice starting microphone_0_macbook_pro.level.dbfs (16000 Hz, 1 ch)" in line
+               for line in printed)
+    realtime = {"session_id": "a", "state": "listening", "muted": False}
+    await endpoint.events.put(StreamEvent("status", "Realtime attachment active",
+        metadata={"session_id": "a", "realtime": realtime}))
+    await wait_for(lambda: any("Voice listening — speak naturally" in line for line in printed))
+    await endpoint.events.put(StreamEvent("status", "", metadata={"session_id": "a", "realtime": dict(realtime)}))
+    await asyncio.sleep(.05)
+    assert sum("Voice listening" in line for line in printed) == 1
+    await controller.aclose()
+
+
+@pytest.mark.asyncio
+async def test_voice_start_reports_no_local_microphone_without_prompting(tmp_path, monkeypatch):
+    app, console, _ = ui(tmp_path)
+    printed = []
+    monkeypatch.setattr(console, "system", printed.append)
+    class Inventory(Endpoint):
+        def __init__(self):
+            super().__init__()
+            self.described = []
+        async def hardware_inventory(self):
+            return {"ok": True, "devices": [
+                {"device_id": "microphone_0_macbook_pro", "device_class": "microphone", "transport_kind": "lhp"},
+                {"device_id": "microphone_write", "device_class": "microphone", "transport_kind": "media"},
+                {"device_id": "camera_0_macbook_pro", "device_class": "camera", "transport_kind": "media"},
+            ]}
+        async def hardware_device(self, device=""):
+            self.described.append(device)
+            return {"ok": True, "channels": [{"channel_id": "level.dbfs", "direction": "write"}]}
+    endpoint = Inventory()
+    controller = VoiceController(lambda: endpoint, app=app, console=console,
+        session_id=lambda: "a", workspace_root=str(tmp_path), apply_metadata=lambda _: None)
+    _wire_voice(app, controller)
+    app.submit_text("/voice start")
+    await wait_for(lambda: any("No declared local microphone is available" in line for line in printed))
+    assert app._observation_input is None and not endpoint.calls and not controller.active
+    assert endpoint.described == ["microphone_write"]
+
+
+@pytest.mark.asyncio
+async def test_voice_start_with_multiple_local_microphones_prompts_for_explicit_choice(tmp_path, monkeypatch):
+    app, console, _ = ui(tmp_path)
+    printed = []
+    monkeypatch.setattr(console, "system", printed.append)
+    class Inventory(Endpoint):
+        async def hardware_inventory(self):
+            return {"ok": True, "devices": [
+                {"device_id": "mic_a", "device_class": "microphone", "transport_kind": "media"},
+                {"device_id": "mic_b", "device_class": "microphone", "transport_kind": "media"},
+            ]}
+        async def hardware_device(self, device=""):
+            assert device in {"mic_a", "mic_b"}
+            return {"ok": True, "channels": [{"channel_id": "level.dbfs", "direction": "read"}]}
+    endpoint = Inventory()
+    controller = VoiceController(lambda: endpoint, app=app, console=console,
+        session_id=lambda: "a", workspace_root=str(tmp_path), apply_metadata=lambda _: None)
+    _wire_voice(app, controller)
+    draft = Document("draft 中文", cursor_position=4)
+    app._input_area.buffer.document = draft
+    app.submit_text("/voice start")
+    await wait_for(lambda: app._observation_input is not None)
+    assert not endpoint.calls and not controller.active
+    assert any("Multiple local microphones" in line for line in printed)
+    assert any("Declared source mic_a (local): level.dbfs" in line for line in printed)
+    assert app._pending_input.qsize() == 0
+    app.submit_text("mic_b level.dbfs 16000 1")
+    await wait_for(lambda: bool(endpoint.calls))
+    assert app._input_area.buffer.document == draft
+    assert endpoint.calls[0][1]["source"] == "mic_b" and endpoint.calls[0][1]["format"]["sample_rate"] == 16000
+    await controller.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["inventory", "device"])
+async def test_voice_start_inventory_failure_falls_back_to_explicit_prompt_without_capture(
+        tmp_path, monkeypatch, failure):
+    app, console, _ = ui(tmp_path)
+    printed = []
+    monkeypatch.setattr(console, "system", printed.append)
+    class Inventory(Endpoint):
+        async def hardware_inventory(self):
+            if failure == "inventory":
+                return {"ok": False, "code": "hardware_disabled"}
+            return {"ok": True, "devices": [
+                {"device_id": "mic_a", "device_class": "microphone", "transport_kind": "media"}]}
+        async def hardware_device(self, device=""):
+            return {"ok": False, "code": "unknown_device"}
+    endpoint = Inventory()
+    controller = VoiceController(lambda: endpoint, app=app, console=console,
+        session_id=lambda: "a", workspace_root=str(tmp_path), apply_metadata=lambda _: None)
+    _wire_voice(app, controller)
+    app.submit_text("/voice start")
+    await wait_for(lambda: app._observation_input is not None)
+    assert not endpoint.calls and not controller.active
+    expected = "unavailable" if failure == "inventory" else "inspect declaration"
+    assert any(expected in line for line in printed)
+    app.submit_text("mic_a level.dbfs 24000 1")
+    await wait_for(lambda: bool(endpoint.calls))
+    assert endpoint.calls[0][1]["source"] == "mic_a"
+    await controller.aclose()
 
 
 @pytest.mark.asyncio

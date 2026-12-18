@@ -469,6 +469,47 @@ async def test_runtime_service_replays_duplicate_engine_request_without_rerun() 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failing", [False, True])
+async def test_engine_chat_cleanup_accepts_observation_only_surface(failing: bool) -> None:
+    """A UI observer without transport waiters must not mask the stream outcome."""
+    from types import SimpleNamespace
+
+    from leapflow.daemon.service import RuntimeLeapService
+    from leapflow.engine import StreamEvent
+
+    class Observer:
+        async def observe_outcome(self, request):
+            return None
+
+    class FakeEngine:
+        _current_session_id = "session-1"
+
+        async def run_stream(self, message: str, *, enable_thinking: bool = False, request_id: str = ""):
+            yield StreamEvent(type="chunk", content="partial")
+            if failing:
+                raise RuntimeError("engine failed")
+            yield StreamEvent(type="final", content="done")
+
+    class FakeContext:
+        def __init__(self) -> None:
+            self.settings = SimpleNamespace(llm_context_length=100)
+            self.engine = FakeEngine()
+
+        def reload_runtime_config_if_changed(self) -> bool:
+            return False
+
+    service = RuntimeLeapService(SimpleNamespace(llm_context_length=100), outcome_observer=Observer())
+    service._ctx = FakeContext()
+
+    if failing:
+        with pytest.raises(RuntimeError, match="engine failed"):
+            _ = [chunk async for chunk in service.engine_chat("hi", request_id="req")]
+    else:
+        chunks = [chunk async for chunk in service.engine_chat("hi", request_id="req")]
+        assert [chunk.content for chunk in chunks] == ["partial", "done"]
+
+
+@pytest.mark.asyncio
 async def test_engine_chat_routes_turn_to_session_engine() -> None:
     """P3-2b: engine_chat runs the turn on the session's engine (registry route).
 

@@ -32,6 +32,8 @@ class MediaStreamConfig:
     conversation_service: str = ""
     audio_turn_s: float = 10.0
     max_audio_turn_bytes: int = 1024 * 1024
+    audio_sample_rate: int = 48000
+    audio_channels: int = 1
     muted: bool = False
     audio_processing: str = "auto"
     vad_start_s: float = 0.03
@@ -77,14 +79,23 @@ class MediaStreamConfig:
             raise ValueError("Model services must be bounded configured service ids")
         if any(type(v) is not int or v <= 0 for v in (self.max_bytes, self.max_streams, self.max_revision_ids, self.max_text_bytes, self.max_audio_turn_bytes)):
             raise ValueError("media resource budgets must be positive integers")
+        if any(type(v) is not int or v <= 0 for v in (self.audio_sample_rate, self.audio_channels)):
+            raise ValueError("audio capture format must be positive integers")
         if any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in (
             self.reference_ttl_s, self.audio_queue_s, self.video_fps, self.provider_fps, self.operation_timeout_s, self.audio_turn_s,
             self.vad_start_s, self.vad_silence_s, self.vad_preroll_s,
         )):
             raise ValueError("media timing budgets must be positive and finite")
+        if self.audio_processing == "webrtc" and (
+                self.audio_channels != 1 or self.audio_sample_rate not in (8000, 16000, 32000, 48000)):
+            raise ValueError("webrtc audio capture requires mono PCM16 at 8/16/32/48 kHz")
         if self.audio_processing == "webrtc" and max(
                 self.vad_start_s, self.vad_silence_s, self.vad_preroll_s) >= self.audio_turn_s:
             raise ValueError("VAD windows must fit the bounded audio turn")
+
+    def audio_format(self) -> MediaFormat:
+        """Default local PCM capture format for conversational audio."""
+        return MediaFormat("audio", "pcm_s16le", sample_rate=self.audio_sample_rate, channels=self.audio_channels)
 
 
 @dataclass(frozen=True)

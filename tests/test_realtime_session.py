@@ -567,15 +567,19 @@ class AudioTurns(Turns):
         return "response"
 
 
-async def audio_attachment(config):
+async def audio_attachment(config, *, unmuted=False, native_audio=False):
     from leapflow.hardware.audio_processing import WebRTCAudioProcessor
+    if unmuted:
+        config = replace(config, muted=False)
     scope = RecordScope("profile", "workspace", "audio-session")
     store = SessionMediaStore(scope, EventBus(SimpleNamespace(), SimpleNamespace()), NoiseGate(), config)
     format = MediaFormat("audio", "pcm_s16le", sample_rate=16000, channels=1)
     stream = await store.open_stream("microphone", "pcm", format)
     processor = await WebRTCAudioProcessor.create(config, format)
     turns = AudioTurns()
-    session = RealtimeSession(store, store.subscribe(stream, scope=scope), None, turns, processor=processor)
+    playback = Playback() if unmuted else None
+    session = RealtimeSession(store, store.subscribe(stream, scope=scope), None, turns,
+                              playback=playback, native_audio=native_audio, processor=processor)
     session.start()
     return session, turns
 
@@ -618,6 +622,44 @@ async def test_host_vad_commits_bounded_turns_while_capture_continues_during_sem
     finally:
         await session.aclose()
     assert session.processor.status()["closed"] and session.replaceable
+
+
+@pytest.mark.asyncio
+async def test_playback_echo_and_silence_tail_cannot_commit_or_replace_turns(dsp_backend):
+    config = MediaStreamConfig(muted=False, audio_processing="webrtc", vad_start_s=.01,
+                              vad_silence_s=.2, vad_preroll_s=.01, audio_queue_s=.5)
+    session, turns = await audio_attachment(config, unmuted=True, native_audio=True)
+    playback = session.playback
+    assert playback is not None
+    try:
+        await capture_frames(session, 1, b"\x01\x00" * 160 + bytes(6400))
+        await next_started(turns)
+        assert len(turns.calls) == 1
+        speech = ModelStreamEvent("audio", session.status()["output_epoch"], "native",
+            payload=b"\x05\x00" * 1600, sample_rate=16000, channels=1)
+        session.accept_speech(speech, action_epoch=session.action_epoch)
+        await asyncio.wait_for(playback.entered.wait(), 1)
+        # Playback tail on the host microphone must not become a new turn.
+        await capture_frames(session, 2, b"\x02\x00" * 160 + bytes(6400))
+        assert not session.status()["pending"] and len(turns.calls) == 1
+        assert session.status()["uncommitted_audio_bytes"] == 0
+        playback.release.set()
+        while session._playing is not None:
+            await asyncio.sleep(.001)
+        await capture_frames(session, 3, b"\x03\x00" * 160 + bytes(6400))
+        assert not session.status()["pending"] and len(turns.calls) == 1
+        await asyncio.sleep(.25)
+        await capture_frames(session, 4, b"\x04\x00" * 160 + bytes(6400))
+        assert session.status()["pending"] and len(turns.calls) == 1
+        turns.release.set()
+        newest = await next_started(turns)
+        # The fixture DSP overwrites each frame's first sample with 0x0002, so
+        # the real utterance carries one normalized 0x0002 sample plus 0x0004
+        # speech; any echoed 0x0002/0x0003 frame would add another sample.
+        assert b"\x04\x00" in newest.payload
+        assert newest.payload.count(b"\x02\x00") == 1 and b"\x03\x00" not in newest.payload
+    finally:
+        await session.aclose()
 
 
 @pytest.mark.asyncio

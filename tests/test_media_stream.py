@@ -302,11 +302,22 @@ def test_realtime_defaults_enable_capabilities_without_acquiring_resources():
     assert MediaStreamConfig(audio_processing="off", audio_turn_s=.01).audio_processing == "off"
 
 
+def test_realtime_default_audio_capture_format_is_config_driven():
+    default = MediaStreamConfig.from_json("{}")
+    assert default.audio_sample_rate == 48000 and default.audio_channels == 1
+    assert default.audio_format() == MediaFormat("audio", "pcm_s16le", sample_rate=48000, channels=1)
+    configured = MediaStreamConfig.from_json(json.dumps({"audio_sample_rate": 16000, "audio_channels": 1}))
+    assert configured.audio_format() == MediaFormat("audio", "pcm_s16le", sample_rate=16000, channels=1)
+
+
 @pytest.mark.parametrize("value", ['[]', '{"enabled": "true"}', '{"provider_fps": 0}',
     '{"audio_queue_s": NaN}', '{"max_bytes": true}', '{"unknown": 1}',
     '{"audio_processing": []}', '{"audio_processing": true}', '{"automatic_barge_in": 1}',
+    '{"audio_sample_rate": 0}', '{"audio_sample_rate": 48000.0}', '{"audio_channels": true}',
     '{"vad_silence_s": 0}', '{"vad_preroll_s": NaN}',
-    '{"audio_processing": "webrtc", "audio_turn_s": 0.1}'])
+    '{"audio_processing": "webrtc", "audio_turn_s": 0.1}',
+    '{"audio_processing": "webrtc", "audio_channels": 2}',
+    '{"audio_processing": "webrtc", "audio_sample_rate": 24000}'])
 def test_stream_configuration_is_strict(value):
     with pytest.raises(ValueError):
         MediaStreamConfig.from_json(value)

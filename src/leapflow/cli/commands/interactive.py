@@ -948,12 +948,14 @@ async def cmd_interactive(ctx: "Context", *, resume_id: Optional[str] = None) ->
         if app.queue_paused:
             console.system("Queue is paused — use /resume to continue.")
 
-    def _handle_task_control(text: str) -> bool:
+    def _handle_client_control(text: str) -> bool:
         invocation = command_router.parse(text)
         if invocation is None:
             return False
         canonical = invocation.command.name
         args = invocation.args.strip()
+        if canonical == "voice":
+            return voice.dispatch(args)
         if canonical not in {"cancel", "skip", "pause", "resume", "queue", "drop"}:
             return False
         if canonical == "cancel":
@@ -1019,11 +1021,10 @@ async def cmd_interactive(ctx: "Context", *, resume_id: Optional[str] = None) ->
         board_templates=_board_lens_names(),
         history_path=ctx.settings.profile_layout.tui_history_path,
         on_input=handle_input,
-        on_control=_handle_task_control,
-        on_voice=lambda action: voice.handle(action),
+        on_control=_handle_client_control,
     )
     from leapflow.daemon.service import RuntimeLeapService
-    from leapflow.cli.tui_app.voice import VoiceController
+    from leapflow.cli.tui_app.voice import VOICE_HINT, VoiceController
 
     base_engine = ctx.engine
     local_session_id = str(resume_id or getattr(base_engine, "_current_session_id", "") or uuid.uuid4().hex[:16])
@@ -1068,7 +1069,7 @@ async def cmd_interactive(ctx: "Context", *, resume_id: Optional[str] = None) ->
                 console.print("\u26a0 Approval bypass active \u2014 all non-hardline actions auto-approved", style="bold yellow")
             _announce_self_evolution(console, ctx.settings)
             _print_auth_setup_hint(console, ctx.settings)
-            console.system("Voice: Ctrl+X Ctrl+V Start/stop · Ctrl+X Ctrl+M mute · Ctrl+X Ctrl+A commit · Ctrl+X Ctrl+I interrupt")
+            console.system(VOICE_HINT)
             _update_status()
             exit_code = await app.run()
         finally:
@@ -1634,8 +1635,8 @@ async def cmd_interactive_daemon(
                 if canonical == "attach":
                     await _attach_command(cmd_args)
                     return
-                # Task control commands are handled by the existing _handle_task_control
-                _handle_task_control(text)
+                # Client-local task/voice controls bypass the serial queue.
+                _handle_client_control(text)
                 return
 
             # Engine-routed commands: dispatch through daemon RPC
@@ -1779,12 +1780,14 @@ async def cmd_interactive_daemon(
                 console.warning(f"Daemon cancel failed: {exc}")
         asyncio.create_task(cancel_remote())
 
-    def _handle_task_control(text: str) -> bool:
+    def _handle_client_control(text: str) -> bool:
         invocation = command_router.parse(text)
         if invocation is None:
             return False
         canonical = invocation.command.name
         args = invocation.args.strip()
+        if canonical == "voice":
+            return voice.dispatch(args)
         if canonical not in {"cancel", "skip", "pause", "resume", "queue", "drop"}:
             return False
         if canonical == "cancel":
@@ -1844,10 +1847,9 @@ async def cmd_interactive_daemon(
         board_templates=_board_lens_names(),
         history_path=settings.profile_layout.tui_history_path,
         on_input=handle_input,
-        on_control=_handle_task_control,
-        on_voice=lambda action: voice.handle(action),
+        on_control=_handle_client_control,
     )
-    from leapflow.cli.tui_app.voice import VoiceController
+    from leapflow.cli.tui_app.voice import VOICE_HINT, VoiceController
 
     def _apply_voice_metadata(metadata: dict[str, Any]) -> None:
         _apply_daemon_runtime_metadata(metadata)
@@ -1887,7 +1889,7 @@ async def cmd_interactive_daemon(
         console.print("\u26a0 Approval bypass active \u2014 all non-hardline actions auto-approved", style="bold yellow")
     _announce_self_evolution(console, settings)
     _print_auth_setup_hint(console, settings)
-    console.system("Voice: Ctrl+X Ctrl+V Start/stop · Ctrl+X Ctrl+M mute · Ctrl+X Ctrl+A commit · Ctrl+X Ctrl+I interrupt")
+    console.system(VOICE_HINT)
     _update_status()
 
     # Background notification subscription for push events (distillation progress, etc.)

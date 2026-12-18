@@ -734,3 +734,49 @@ async def test_remote_conversation_grants_are_caller_bound_and_revocable(tmp_pat
         await owner.aclose()
         await compatibility.aclose()
         memory.close()
+
+
+@pytest.mark.asyncio
+async def test_remote_one_shot_consent_is_reused_within_one_attachment_only(tmp_path, monkeypatch):
+    from leapflow.security.approval import ApprovalDecision
+
+    service, compatibility, _, human, memory = await service_fixture(
+        tmp_path, monkeypatch, decision=ApprovalDecision.ALLOW_ONCE,
+    )
+    requests = []
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json=recorded_response({"answer": "ok"}))
+    owner = owner_fixture(respond, resolve_secret=lambda ref: "fixture-credential",
+        base_url="http://192.0.2.10:8080/v1", allow_remote=True, processing_location="remote",
+        auth={"mode": "secret", "ref": "secret://profile/models/omni"})
+    service.context.model_services = owner
+    service.context.settings = replace(service.context.settings,
+        realtime_stream=json.dumps({"conversation_service": "omni", "muted": True}))
+    async def deliver(chunk):
+        pass
+    async def hold(scope):
+        return True
+    try:
+        a = await service.attach_realtime(session_id="a", workspace_root=str(tmp_path / "a"),
+            source="microphone", channel="pcm", format=FORMAT, noise_gate=NoiseGate(),
+            deliver=deliver, hold=hold)
+        for turn in range(3):
+            await a.turns.model.achat([{"role": "user", "content": f"turn {turn}"}])
+        prompts = [request for request in human.requests
+                   if request.action.metadata.get("platform") == "model_services"]
+        assert len(prompts) == 1 and len(requests) == 3
+        assert not int(a.status()["closed"])
+
+        b = await service.attach_realtime(session_id="b", workspace_root=str(tmp_path / "b"),
+            source="microphone", channel="pcm", format=FORMAT, noise_gate=NoiseGate(),
+            deliver=deliver, hold=hold)
+        await b.turns.model.achat([{"role": "user", "content": "new attachment"}])
+        prompts = [request for request in human.requests
+                   if request.action.metadata.get("platform") == "model_services"]
+        assert len(prompts) == 2 and len(requests) == 4
+    finally:
+        await service._session_registry.drain_background()
+        await owner.aclose()
+        await compatibility.aclose()
+        memory.close()

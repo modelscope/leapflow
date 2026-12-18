@@ -102,6 +102,28 @@ def test_a_learned_length_becomes_authoritative() -> None:
     assert caps.context_length > 300_000
 
 
+def test_a_learned_length_never_caps_the_declared_window() -> None:
+    """Observed usage proves a lower bound, never an upper context cap.
+
+    A short conversational turn used to teach the registry ~15K from a 32K
+    model; treating that as authoritative shrunk the live window on the
+    second turn and forced a false context-critical final answer.
+    """
+    registry = ModelCapabilityRegistry()
+    for _ in range(3):
+        registry.update_from_usage(
+            "LFM3-Omni-2B", {"prompt_tokens": 12_486, "completion_tokens": 54},
+        )
+
+    caps = registry.resolve("LFM3-Omni-2B")
+    assert caps.learned is True
+    assert caps.context_length == 12_540
+    assert _active_length("LFM3-Omni-2B", 32_768, registry) == 32_768
+
+    registry.update_from_usage("qwen3.8-max", {"prompt_tokens": 12_540, "completion_tokens": 0})
+    assert _active_length("qwen3.8-max", 1_000_000, registry) == 1_000_000
+
+
 def test_a_non_authoritative_entry_with_a_small_length_is_ignored() -> None:
     """The real guard: a stale family number must not cap the budget.
 

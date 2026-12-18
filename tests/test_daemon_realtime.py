@@ -829,9 +829,20 @@ async def test_rpc_attachments_route_consent_and_turns_then_release_on_disconnec
 
     native = []
     class PacedStream(NativeStream):
-        def read(self, frames):
-            time.sleep(.02)
-            return super().read(frames)
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self._next_ready = 0.0
+
+        @property
+        def read_available(self):
+            if self.available_frames <= 0:
+                self.polled.set()
+                return 0
+            now = time.monotonic()
+            if now < self._next_ready:
+                return 0
+            self._next_ready = now + .02
+            return self.available_frames
     def open_native(**kwargs):
         stream = PacedStream(**kwargs)
         native.append(stream)

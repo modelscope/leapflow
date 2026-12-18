@@ -41,6 +41,16 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 logger = logging.getLogger(__name__)
 
+# Volatile guidance for a bound conversational (voice) primary. The stable
+# template asks for polished Markdown; spoken replies need short plain
+# sentences so the same-model speech renderer stays fast and intelligible.
+_VOICE_REPLY_GUIDANCE = (
+    "Voice reply mode: your answer will be spoken aloud. Reply in one to three "
+    "short, plain sentences with no Markdown, headings, lists, code fences, or "
+    "emoji. Answer the spoken question directly and call tools only when they "
+    "are actually needed."
+)
+
 
 class PromptAssembler:
     """Per-turn prompt/context assembly, held by composition."""
@@ -405,10 +415,11 @@ class PromptAssembler:
             self._engine._frozen_tool_schema = None
         # Volatile context is assembled only after a resumed plan has been
         # restored. It remains a separate message, outside the stable prefix.
+        voice_guidance = self._conversational_reply_guidance()
         subagent_status = self._active_subagent_status_section(plan)
         provider_context = self._provider_volatile_context(plan)
         volatile_context = "\n\n".join(
-            part for part in (memory_context, subagent_status, provider_context) if part
+            part for part in (voice_guidance, memory_context, subagent_status, provider_context) if part
         )
         # PCD cache-aware (5b): remember exactly what this turn assembled so the
         # turn-end persistence path can snapshot the committed prefix and the
@@ -565,6 +576,11 @@ class PromptAssembler:
         Other callers retain the legacy one-step behaviour by default.
         """
         context_length = self._engine._active_context_length()
+        # A conversational voice primary answers the user's spoken instruction;
+        # appended user-role governance notices would replace that instruction
+        # and get answered instead of the user. Keep them as volatile system
+        # context in that mode while preserving ordinary user-role notices.
+        conversational = self._has_conversational_primary()
         inputs = session_observation_messages(self._engine)
         request_messages = [*messages, *inputs] if inputs else messages
         token_count = self._engine._context_controller.estimator.estimate_messages(request_messages)
@@ -596,6 +612,7 @@ class PromptAssembler:
             tools=tools,
             context_length=context_length,
             compressor=self._engine._compressor,
+            volatile_notices=conversational,
         )
         prepared = self._ensure_task_contract_message(decision.messages)
         compression_trace = self._engine._compressor.last_trace.as_dict()
@@ -617,10 +634,10 @@ class PromptAssembler:
         cost_notice = self._engine._calibration_manager._cost_ceiling_notice()
         for notice in (warning, convergence, checkpoint_msg, cost_notice):
             if notice:
-                prepared = [*prepared, build_user_message_text(notice)]
+                prepared = [*prepared, self._notice_message(notice, conversational)]
         ledger_block = self._engine._research_ledger.render()
         if ledger_block:
-            prepared = [*prepared, build_user_message_text(ledger_block)]
+            prepared = [*prepared, self._notice_message(ledger_block, conversational)]
         prepared = self._ensure_task_contract_message(prepared)
         from leapflow.learning.task_execution import ExecutionView, TASK_VIEW, TASK_LIVE, TASK_CONTEXT, TASK_OMITTED, presentation_status
 
@@ -686,6 +703,21 @@ class PromptAssembler:
         if compressed:
             self._engine._usage_tracker.mark_compression()
         return prepared
+
+    def _has_conversational_primary(self) -> bool:
+        """Return whether this turn is bound to a conversational primary."""
+        bridge = getattr(self._engine, "_learning_bridge", None)
+        check = getattr(bridge, "has_conversational_primary", None)
+        return bool(check()) if callable(check) else False
+
+    def _conversational_reply_guidance(self) -> str:
+        """Return spoken-reply guidance only for voice-bound turns."""
+        return _VOICE_REPLY_GUIDANCE if self._has_conversational_primary() else ""
+
+    def _notice_message(self, notice: str, conversational: bool) -> Dict[str, Any]:
+        if conversational:
+            return {"role": "system", "content": notice, "_volatile_context": True}
+        return build_user_message_text(notice)
 
     def _prepare_execution_view(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Insert request-only context before budget decisions, without I/O or inference."""

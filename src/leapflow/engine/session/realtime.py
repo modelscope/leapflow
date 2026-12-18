@@ -133,6 +133,7 @@ class RealtimeSession:
         self._interrupt_lock = asyncio.Lock()
         self._transcript_lock = asyncio.Lock()
         self._playing: asyncio.Task[None] | None = None
+        self._playback_guard_until = 0.0
         self._tts_ready = asyncio.Event()
         self._tts_ready.set()
         self._cleanup: asyncio.Task[None] | None = None
@@ -265,12 +266,31 @@ class RealtimeSession:
                     self._buffer_audio(item, payload)
         raise ServiceError("Audio source closed; re-admit the attachment", code="media_source_closed")
 
+    def _reset_capture_window(self) -> None:
+        """Drop uncommitted capture so playback tail cannot complete a turn."""
+        self._audio_buffer.clear()
+        self._audio_format = None
+        self._voiced_mono = None
+        if self._vad is not None:
+            self._vad.reset()
+
+    def _playback_suppresses_capture(self) -> bool:
+        return (not self.store.config.automatic_barge_in
+                and (self._playing is not None or time.monotonic() < self._playback_guard_until))
+
     async def _capture_frames(self, reference: MediaReference, frames: tuple[tuple[bytes, bool], ...]) -> None:
         if self._vad is None:
             raise ServiceError("No admitted VAD processor", code="media_capability_unavailable")
         epoch = self.action_epoch
         for pcm, voiced in frames:
             if epoch != self.action_epoch or self._closing:
+                return
+            if self._playback_suppresses_capture():
+                # Without opt-in barge-in, playback is echo, not the next
+                # instruction. Keep capture during active semantic processing
+                # (queued pending turn) but ignore frames while speaking and
+                # through the configured silence tail after playback.
+                self._vad.reset()
                 return
             started, accepted, ended = self._vad.feed(pcm, voiced)
             if (started and self.store.config.automatic_barge_in
@@ -552,18 +572,25 @@ class RealtimeSession:
         if event.epoch != self._output_epoch or self._muted:
             return
         epoch = self._output_epoch
+        if not self.store.config.automatic_barge_in:
+            self._reset_capture_window()
         self._playing = asyncio.create_task(self.playback.play(
             event.payload, sample_rate=event.sample_rate, channels=event.channels))
+        completed = False
         try:
             duration = len(event.payload) / (event.sample_rate * event.channels * 2)
             await asyncio.wait_for(self._playing, duration + self.store.config.operation_timeout_s)
             if epoch == self._output_epoch:
                 self.played_samples += len(event.payload) // (event.channels * 2)
+                completed = True
         except asyncio.CancelledError:
             if self._closing or asyncio.current_task().cancelling() or epoch == self._output_epoch:
                 raise
         finally:
             self._playing = None
+            if completed and not self._closing and not self.store.config.automatic_barge_in:
+                self._playback_guard_until = time.monotonic() + self.store.config.vad_silence_s
+                self._reset_capture_window()
 
     async def set_muted(self, muted: bool) -> None:
         """Session-owned output control; never cancels a turn or requests motion hold."""
@@ -626,6 +653,7 @@ class RealtimeSession:
         self._audio_buffer.clear()
         self._audio_format = None
         self._voiced_mono = None
+        self._playback_guard_until = 0.0
         self._response_timing = None
         if self._vad is not None:
             self._vad.reset()
@@ -740,27 +768,52 @@ class RealtimeSession:
                     "Realtime cleanup failed; verify execution before resuming", code="realtime_cleanup_failed")
             logger.warning("Realtime final hold could not be verified", exc_info=True)
         self._audio_buffer.clear()
-        resources = [*self._sources, self.audio, self.store]
-        if self.asr is not None:
-            resources.append(self.asr)
-        if isinstance(self.turns, RealtimeTurnLifecycle):
-            resources.append(self.turns)
-        if self.tts is not None:
-            resources.append(self.tts)
-        if self.playback is not None:
-            resources.append(self.playback)
-        if self.processor is not None:
-            resources.append(self.processor)
-        results = await asyncio.gather(*(asyncio.wait_for(resource.aclose(), self.store.config.operation_timeout_s)
-                                        for resource in resources), return_exceptions=True)
+        resources = self._disposal_resources()
+        timeout = self.store.config.operation_timeout_s
+        results = await asyncio.gather(*(self._close_resource(name, resource, timeout)
+                                        for name, resource in resources), return_exceptions=True)
         await asyncio.gather(*tuple(self._source_tasks), return_exceptions=True)
         self._request_id = ""
-        if any(isinstance(result, BaseException) for result in results):
+        failed = [result for result in results if isinstance(result, str) and result]
+        escaped = [result for result in results if isinstance(result, BaseException)]
+        if failed or escaped:
             self._cleanup_failed = True
-            logger.warning("A realtime resource did not close within its lifecycle budget")
+            for error in escaped:
+                logger.warning("Realtime disposal ended with %s: %s", type(error).__name__, error,
+                               exc_info=error)
+            logger.warning("Realtime resource disposal failed (%s); verify before reattaching",
+                           ", ".join(failed) or "unexpected error")
             if self.failure is None:
                 self.failure = ServiceError("Realtime resources could not be closed; verify before reattaching",
                                             code="realtime_cleanup_failed")
+
+    def _disposal_resources(self) -> list[tuple[str, object]]:
+        resources: list[tuple[str, object]] = [
+            (f"source:{pump.stream_id}", pump) for pump in self._sources]
+        resources.extend((("audio_consumer", self.audio), ("media_store", self.store)))
+        if self.asr is not None:
+            resources.append(("asr", self.asr))
+        if isinstance(self.turns, RealtimeTurnLifecycle):
+            resources.append(("turns", self.turns))
+        if self.tts is not None:
+            resources.append(("tts", self.tts))
+        if self.playback is not None:
+            resources.append(("playback", self.playback))
+        if self.processor is not None:
+            resources.append(("processor", self.processor))
+        return resources
+
+    async def _close_resource(self, name: str, resource: object, timeout: float) -> str:
+        started = time.monotonic()
+        try:
+            await asyncio.wait_for(resource.aclose(), timeout)  # type: ignore[attr-defined]
+        except BaseException as exc:
+            elapsed = time.monotonic() - started
+            logger.warning("Realtime resource %s did not close (%.2fs of %.2fs budget): %s: %s",
+                           name, elapsed, timeout, type(exc).__name__, exc,
+                           exc_info=not isinstance(exc, (TimeoutError, asyncio.CancelledError)))
+            return name
+        return ""
 
     async def aclose(self) -> None:
         was_closing = self._closing

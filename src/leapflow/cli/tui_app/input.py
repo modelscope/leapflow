@@ -227,6 +227,9 @@ class SlashCommandCompleter(Completer):
         if text.startswith("/host "):
             yield from self._command_action_completions("host", text, "/host ")
             return
+        if text.startswith("/voice "):
+            yield from self._command_action_completions("voice", text, "/voice ")
+            return
 
         query = text.lstrip("/").lower()
         for command, description in self._commands:

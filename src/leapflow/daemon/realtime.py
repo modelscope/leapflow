@@ -163,6 +163,7 @@ def _conversation_authorizer(service: Any, service_id: str, session_id: str,
     """Reuse model destination consent, bound to the exact caller and declaration."""
     from urllib.parse import urlsplit
     from leapflow.llm.services.config import is_loopback
+    from leapflow.security.grants import ApprovalScope
     from leapflow.tools.execution_context import ToolExecutionContext, reset_tool_context, set_tool_context
     from leapflow.tools.model_tools import authorize_endpoint
 
@@ -185,16 +186,34 @@ def _conversation_authorizer(service: Any, service_id: str, session_id: str,
             raise ServiceError("Conversational destination changed; close and re-admit explicitly",
                                code="model_capability_removed")
 
+    approved_once = False
+    approval_lock = asyncio.Lock()
+
     async def authorize() -> bool:
+        nonlocal approved_once
         current()
-        token = set_tool_context(ToolExecutionContext.from_strings(
-            workspace_root=str(workspace), session_id=session_id,
-            orchestrator=getattr(service.context, "_approval_orchestrator", None)))
-        try:
-            await authorize_endpoint(spec, None, sensitive=True, check_admission=current)
+        if approved_once:
             return True
-        finally:
-            reset_tool_context(token)
+        async with approval_lock:
+            current()
+            if approved_once:
+                return True
+            token = set_tool_context(ToolExecutionContext.from_strings(
+                workspace_root=str(workspace), session_id=session_id,
+                orchestrator=getattr(service.context, "_approval_orchestrator", None)))
+            try:
+                decision = await authorize_endpoint(spec, None, sensitive=True, check_admission=current)
+            finally:
+                reset_tool_context(token)
+            # An explicit one-shot consent belongs to this attachment and its
+            # exact caller/destination; semantic rounds within the same
+            # attachment reuse it without re-asking. Reusable grants stay with
+            # the orchestrator so revocation continues to take effect.
+            if (getattr(decision, "approved", False)
+                    and getattr(decision, "user_consent", False)
+                    and getattr(decision, "scope", "") == ApprovalScope.ONCE.value):
+                approved_once = True
+            return True
 
     return authorize
 

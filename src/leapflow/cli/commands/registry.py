@@ -103,6 +103,22 @@ HOST_ACTIONS: Tuple[CommandAction, ...] = (
 )
 
 
+VOICE_ACTIONS: Tuple[CommandAction, ...] = (
+    CommandAction(
+        "start",
+        "Start voice mode with the declared local microphone",
+        aliases=("enter",),
+        default=True,
+    ),
+    CommandAction("stop", "Stop voice and verify capture disposal and hold", aliases=("close",)),
+    CommandAction("mute", "Mute this caller's spoken output"),
+    CommandAction("unmute", "Unmute this caller's spoken output"),
+    CommandAction("commit", "Commit the current bounded voice input"),
+    CommandAction("interrupt", "Interrupt this caller's semantic/output epoch"),
+    CommandAction("status", "Show this caller's voice attachment status"),
+)
+
+
 # ── Registry (single source of truth) ────────────────────────────────
 
 COMMAND_REGISTRY: Tuple[CommandDef, ...] = (
@@ -243,6 +259,16 @@ COMMAND_REGISTRY: Tuple[CommandDef, ...] = (
         requires_llm=True,
         effect=CommandEffect.READ_ONLY,
         execution=CommandExecution.STREAMING,
+    ),
+    CommandDef(
+        "voice",
+        "Start realtime voice with the declared local microphone and control this caller's attachment",
+        "Interaction",
+        args_hint="[start|stop|mute|unmute|commit|interrupt|status] [device channel sample_rate channels[; device channel codec width height]]",
+        actions=VOICE_ACTIONS,
+        client_local=True,
+        effect=CommandEffect.SESSION,
+        execution=CommandExecution.SHORT_OPERATION,
     ),
 )
 
