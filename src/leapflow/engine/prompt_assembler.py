@@ -8,6 +8,10 @@ context planes, unified system-prompt assembly, message preparation
 a back-reference to the owning engine so every access reads the engine's *live*
 mutable state (settings/stores/session injected at runtime via ``set_*``
 methods), preserving exact runtime semantics.
+
+Size note: stays slightly above 800 lines because prompt assembly, task
+contract, compression admission, and cache preparation share one contract;
+voice-turn merging and guidance live in ``context/voice_turn.py``.
 """
 
 from __future__ import annotations
@@ -28,6 +32,11 @@ from leapflow.engine.context.context_disclosure import (
 )
 from leapflow.engine.context.context_focus import ContextPlane
 from leapflow.engine.context.volatile_context import render_provider_context, session_observation_messages
+from leapflow.engine.context.voice_turn import (
+    VOICE_REPLY_GUIDANCE as _VOICE_REPLY_GUIDANCE,
+    merge_voice_turn_messages,
+    partition_observation_inputs,
+)
 from leapflow.engine._message_helpers import (
     _TASK_CONTRACT_HEADING,
     _single_line_preview,
@@ -40,16 +49,6 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from leapflow.engine.engine import AgentEngine
 
 logger = logging.getLogger(__name__)
-
-# Volatile guidance for a bound conversational (voice) primary. The stable
-# template asks for polished Markdown; spoken replies need short plain
-# sentences so the same-model speech renderer stays fast and intelligible.
-_VOICE_REPLY_GUIDANCE = (
-    "Voice reply mode: your answer will be spoken aloud. Reply in one to three "
-    "short, plain sentences with no Markdown, headings, lists, code fences, or "
-    "emoji. Answer the spoken question directly and call tools only when they "
-    "are actually needed."
-)
 
 
 class PromptAssembler:
@@ -350,7 +349,7 @@ class PromptAssembler:
         slash_command: bool = False,
     ) -> _PromptAssembly:
         """Resolve progressive disclosure and build the system prompt."""
-        from leapflow.prompts.templates import UNIFIED_SYSTEM_TEMPLATE
+        from leapflow.prompts.templates import CONVERSATIONAL_SYSTEM_TEMPLATE, UNIFIED_SYSTEM_TEMPLATE
 
         runtime = DisclosureRuntimeState(
             enable_thinking=enable_thinking,
@@ -391,10 +390,14 @@ class PromptAssembler:
         memory_context = "\n\n".join(
             part for part in (mandatory_context, evidence_context, knowledge_context, focus_context, memory_context) if part
         )
-        system = UNIFIED_SYSTEM_TEMPLATE.format(
-            tool_catalog=tool_catalog,
-            app_connector_section=app_connector_section,
-            skill_section=skill_section,
+        system = (
+            CONVERSATIONAL_SYSTEM_TEMPLATE
+            if self._has_conversational_primary()
+            else UNIFIED_SYSTEM_TEMPLATE.format(
+                tool_catalog=tool_catalog,
+                app_connector_section=app_connector_section,
+                skill_section=skill_section,
+            )
         )
         system = self._append_task_contract_to_system(system)
         # PCD cache-aware (5c): a resumed, cache-priority session reuses the
@@ -582,7 +585,9 @@ class PromptAssembler:
         # context in that mode while preserving ordinary user-role notices.
         conversational = self._has_conversational_primary()
         inputs = session_observation_messages(self._engine)
-        request_messages = [*messages, *inputs] if inputs else messages
+        voice_inputs, observation_inputs = partition_observation_inputs(inputs)
+        current = merge_voice_turn_messages(messages, voice_inputs) if voice_inputs else messages
+        request_messages = [*current, *observation_inputs] if observation_inputs else current
         token_count = self._engine._context_controller.estimator.estimate_messages(request_messages)
         # Include input cost in budgeting, but never summarize ephemeral pixels into history.
         prepared = self._engine._compressor.compress(messages, token_count=token_count)
@@ -594,8 +599,10 @@ class PromptAssembler:
             # reuse. The volatile notices appended below are NOT written back; the
             # recent raw tail is preserved by the compressor. Opt-in (default off).
             messages[:] = prepared
-        if inputs:
-            prepared = [*prepared, *inputs]
+        if voice_inputs:
+            prepared = merge_voice_turn_messages(prepared, voice_inputs)
+        if observation_inputs:
+            prepared = [*prepared, *observation_inputs]
         prepared = self._ensure_task_contract_message(prepared)
         compression_trace = self._engine._compressor.last_trace.as_dict()
         from leapflow.learning.task_execution import TASK_DIAGNOSTICS

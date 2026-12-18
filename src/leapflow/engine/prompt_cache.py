@@ -13,7 +13,8 @@ from leapflow.engine.context.context_disclosure import CacheBoundary
 
 # ── System-prompt static/dynamic split anchors ────────────────────────────
 # These are deterministic structural markers — no NL fitting.  They mirror
-# the section layout of ``UNIFIED_SYSTEM_TEMPLATE`` in ``leapflow.prompts``.
+# the section layout of ``UNIFIED_SYSTEM_TEMPLATE`` and
+# ``CONVERSATIONAL_SYSTEM_TEMPLATE`` in ``leapflow.prompts``.
 _STATIC_TERMINAL_ANCHOR = "When finished with all tool calls"
 _KNOWN_STATIC_HEADERS = frozenset({
     "## Capabilities",
@@ -22,6 +23,7 @@ _KNOWN_STATIC_HEADERS = frozenset({
     "## Coding & Verification",
     "## Outcome Reporting",
     "## Presentation Style",
+    "## Voice Replies",
 })
 
 

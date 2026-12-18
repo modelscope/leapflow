@@ -88,7 +88,7 @@ class WebRTCAudioProcessor:
                 "AudioFrame", "AudioProcessingModule", "AudioResampler")):
             raise RuntimeError("Installed LiveKit does not expose the required host DSP API")
         self._rtc = rtc
-        self._vad = webrtcvad.Vad()
+        self._vad = webrtcvad.Vad(self.config.vad_mode)
         self._apm = rtc.AudioProcessingModule(
             echo_cancellation=True, noise_suppression=True, high_pass_filter=True)
 
@@ -201,7 +201,7 @@ class WebRTCAudioProcessor:
                 "reason": self._reason, "closed": self._closed,
                 "capture_frames": self._captured, "render_frames": self._rendered,
                 "remainder_bytes": len(self._tail), "render_remainder_bytes": len(self._render_tail),
-                "render_delay_ms": self._delay_ms,
+                "render_delay_ms": self._delay_ms, "vad_mode": self.config.vad_mode,
                 "aec_qualified": False, "barge_in_qualified": False}
 
     async def aclose(self) -> None:

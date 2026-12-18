@@ -36,9 +36,10 @@ class MediaStreamConfig:
     audio_channels: int = 1
     muted: bool = False
     audio_processing: str = "auto"
-    vad_start_s: float = 0.03
+    vad_start_s: float = 0.2
     vad_silence_s: float = 0.5
     vad_preroll_s: float = 0.1
+    vad_mode: int = 3
     automatic_barge_in: bool = False
     node_cameras: tuple[ModelCameraSource, ...] = ()
 
@@ -86,6 +87,8 @@ class MediaStreamConfig:
             self.vad_start_s, self.vad_silence_s, self.vad_preroll_s,
         )):
             raise ValueError("media timing budgets must be positive and finite")
+        if type(self.vad_mode) is not int or not 0 <= self.vad_mode <= 3:
+            raise ValueError("vad_mode must be an integer from 0 to 3")
         if self.audio_processing == "webrtc" and (
                 self.audio_channels != 1 or self.audio_sample_rate not in (8000, 16000, 32000, 48000)):
             raise ValueError("webrtc audio capture requires mono PCM16 at 8/16/32/48 kHz")

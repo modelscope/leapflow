@@ -14,6 +14,7 @@ from leapflow.domain.media_stream import (
     MediaReference, MediaSource, MediaStreamConfig,
 )
 from leapflow.domain.model_stream import ModelStreamEvent
+from leapflow.domain.voice_turn import VOICE_TURN_MARKER
 from leapflow.llm.services.composition import (
     _acquire_context_source, compose_model_camera_factory as compose_model_camera_factory,
 )
@@ -58,7 +59,7 @@ class DaemonRealtimeTurns:
         inputs = await self.scene.prepare(references)
         audio = self.scene.prepare_audio(event.payload, sample_rate=event.sample_rate, channels=event.channels)
         with self.scene.bind(at=at, epoch=action_epoch, inputs=inputs, audio=audio):
-            return await self.respond("Respond to the admitted spoken instruction.",
+            return await self.respond(VOICE_TURN_MARKER,
                                       request_id=request_id, action_epoch=action_epoch)
 
     def model_status(self) -> dict[str, Any]:

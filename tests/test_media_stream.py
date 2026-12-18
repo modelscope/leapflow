@@ -298,6 +298,7 @@ def test_realtime_defaults_enable_capabilities_without_acquiring_resources():
     assert config.enabled and not config.muted
     assert not config.asr_service and not config.tts_service
     assert config.audio_processing == "auto" and not config.automatic_barge_in
+    assert config.vad_mode == 3 and config.vad_start_s == 0.2
     assert MediaStreamConfig(audio_turn_s=.01).audio_processing == "auto"
     assert MediaStreamConfig(audio_processing="off", audio_turn_s=.01).audio_processing == "off"
 
@@ -310,11 +311,25 @@ def test_realtime_default_audio_capture_format_is_config_driven():
     assert configured.audio_format() == MediaFormat("audio", "pcm_s16le", sample_rate=16000, channels=1)
 
 
+def test_default_vad_gate_rejects_transient_blips_and_admits_sustained_speech():
+    from leapflow.perception.audio_turn import AudioTurnGate
+    default = MediaStreamConfig()
+    gate = AudioTurnGate(default)
+    frame = b"\0" * 320
+    assert not any(gate.feed(frame, True)[0] for _ in range(3))
+    assert not gate.active
+    started = [gate.feed(frame, True)[0] for _ in range(17)]
+    assert sum(started) == 1 and gate.active
+    ended = [gate.feed(frame, False)[2] for _ in range(50)]
+    assert sum(ended) == 1 and not gate.active
+
+
 @pytest.mark.parametrize("value", ['[]', '{"enabled": "true"}', '{"provider_fps": 0}',
     '{"audio_queue_s": NaN}', '{"max_bytes": true}', '{"unknown": 1}',
     '{"audio_processing": []}', '{"audio_processing": true}', '{"automatic_barge_in": 1}',
     '{"audio_sample_rate": 0}', '{"audio_sample_rate": 48000.0}', '{"audio_channels": true}',
     '{"vad_silence_s": 0}', '{"vad_preroll_s": NaN}',
+    '{"vad_mode": 4}', '{"vad_mode": -1}', '{"vad_mode": 1.0}', '{"vad_mode": true}',
     '{"audio_processing": "webrtc", "audio_turn_s": 0.1}',
     '{"audio_processing": "webrtc", "audio_channels": 2}',
     '{"audio_processing": "webrtc", "audio_sample_rate": 24000}'])

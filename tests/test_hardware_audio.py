@@ -534,6 +534,10 @@ def dsp_backend(monkeypatch):
         def set_stream_delay_ms(self, delay):
             self.delays.append(delay)
     class VAD:
+        modes: list[int] = []
+        def __init__(self, mode=0):
+            self.mode = mode
+            self.modes.append(mode)
         def is_speech(self, pcm, rate):
             assert rate in (8000, 16000, 32000, 48000) and len(pcm) == rate // 100 * 2
             return bool(any(pcm))
@@ -565,12 +569,15 @@ async def test_host_dsp_normalizes_bounded_frames_flushes_and_resamples_reverse(
         await processor.render(bytes(480), sample_rate=24000, channels=1, delay_ms=20)
         assert len(dsp_backend[0].reverse[-1]) == 320
         assert processor.status()["render_frames"] == 1 and not processor.status()["aec_qualified"]
+        assert processor.status()["vad_mode"] == 3
+        assert sys.modules["webrtcvad"].Vad.modes == [3]
         with pytest.raises(TransportError):
             await processor.capture(bytes(1024 * 1024 + 2), format=format)
         with pytest.raises(TransportError):
             await processor.render(bytes(640), sample_rate=16000, channels=1, delay_ms=0)
         await processor.reset()
         assert len(dsp_backend) == 2 and not processor.status()["remainder_bytes"]
+        assert sys.modules["webrtcvad"].Vad.modes == [3, 3]
     finally:
         await processor.aclose()
     assert processor._executor is None and processor.status()["closed"]
