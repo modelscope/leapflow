@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from leapflow.llm.services.protocol import ServiceFailure
 
 
 class FailureSource(Enum):
@@ -124,6 +127,26 @@ class FailureEnvelope:
     context: FailureContext
     timestamp: float
     provider_hint: RecoveryHint | None = None
+
+    @classmethod
+    def from_service_failure(
+        cls, failure: ServiceFailure, *, message: str,
+        source: FailureSource = FailureSource.LLM,
+        context: FailureContext | None = None,
+    ) -> FailureEnvelope:
+        """Preserve service verdicts without reclassifying their message text."""
+        try:
+            effects = SideEffectState(failure.side_effect_state)
+        except ValueError:
+            effects = SideEffectState.UNKNOWN
+        context = replace(context or FailureContext(), provider=failure.source)
+        return cls.create(
+            source=source, category=failure.category, failure_class="service_failure",
+            failure_code=failure.code, message=message,
+            recoverability=(Recoverability.AUTO_RETRY if failure.recoverable
+                            else Recoverability.NON_RECOVERABLE),
+            side_effect_state=effects, context=context,
+        )
 
     @classmethod
     def create(

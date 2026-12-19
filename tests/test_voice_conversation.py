@@ -18,10 +18,11 @@ from test_daemon_realtime import FORMAT, service_fixture
 from test_media_stream import NoiseGate, store
 from test_model_services import recorded_response
 from leapflow.domain.media_stream import MediaFormat
-from leapflow.domain.voice_turn import VOICE_TURN_MARKER
+from leapflow.domain.events import RecordScope
+from leapflow.domain.voice_turn import VOICE_TURN_MARKER, VoiceTranscript, bind_voice
 from leapflow.engine.context.voice_turn import VOICE_REPLY_GUIDANCE, merge_voice_turn_messages
 from leapflow.perception.media_context import SessionMediaContext
-from leapflow.prompts.templates import CONVERSATIONAL_SYSTEM_TEMPLATE, UNIFIED_SYSTEM_TEMPLATE
+from leapflow.prompts.templates import UNIFIED_SYSTEM_TEMPLATE
 
 
 @pytest.mark.asyncio
@@ -76,7 +77,7 @@ def test_voice_turn_merge_replaces_marker_but_keeps_continuation_prompt():
 
 
 @pytest.mark.asyncio
-async def test_conversational_prompt_is_lean_and_merges_audio_into_user_turn(tmp_path) -> None:
+async def test_voice_prompt_preserves_primary_contract_and_volatile_guidance(tmp_path) -> None:
     class VoiceProvider:
         provider_id = "media.session"
         categories = frozenset()
@@ -102,14 +103,14 @@ async def test_conversational_prompt_is_lean_and_merges_audio_into_user_turn(tmp
         engine._current_session_id = "voice-session"
         engine._current_task_contract = engine._prompt_assembler._build_task_contract(VOICE_TURN_MARKER)
         engine._current_turn_id = engine._current_task_contract.task_id
-        engine._learning_bridge.has_conversational_primary = lambda: True
-
-        assembly = await engine._prompt_assembler._assemble_unified_prompt(
-            VOICE_TURN_MARKER, tool_definitions=[], enable_thinking=False)
-        assert assembly.system.startswith(CONVERSATIONAL_SYSTEM_TEMPLATE.splitlines()[0])
-        assert "voice assistant" in assembly.system
-        assert "## Presentation Style" not in assembly.system
-        assert len(CONVERSATIONAL_SYSTEM_TEMPLATE) < len(UNIFIED_SYSTEM_TEMPLATE) // 4
+        transcript = VoiceTranscript("Capture a photo.", "u1", 1, 0, 0,
+                                    RecordScope("p", "w", "voice-session"), "omni", 1)
+        with bind_voice(transcript, current=lambda: True):
+            assembly = await engine._prompt_assembler._assemble_unified_prompt(
+                transcript.text, tool_definitions=[], enable_thinking=False)
+        assert assembly.system.startswith(UNIFIED_SYSTEM_TEMPLATE.splitlines()[0])
+        assert engine._learning_bridge.primary_provider(llm) is llm
+        assert not engine._learning_bridge.has_conversational_primary()
         assert VOICE_REPLY_GUIDANCE in (assembly.volatile_context or "")
         assert VOICE_REPLY_GUIDANCE not in assembly.system
 
@@ -129,19 +130,22 @@ async def test_conversational_prompt_is_lean_and_merges_audio_into_user_turn(tmp
 
 
 @pytest.mark.asyncio
-async def test_daemon_voice_audio_turns_persist_neutral_marker_and_distinct_answers(tmp_path, monkeypatch):
+async def test_daemon_voice_persists_actual_transcripts_and_primary_answers(tmp_path, monkeypatch):
     service, compatibility_owner, _, human, memory = await service_fixture(tmp_path, monkeypatch)
     requests, delivered = [], []
     answers = ["我是 LeapFlow，你的语音助手。", "我可以调用可用工具帮你完成任务。"]
+    transcripts = ["请将照片保存到 /tmp/照片.png。", "改为 /tmp/corrected.png，然后预览。"]
+    primary = _OwnedCaptureLLM(answers)
+    service.context.engine._llm = primary
     def respond(request):
         body = json.loads(request.content)
         requests.append(body)
         result = recorded_response({})
-        result["choices"][0]["message"]["content"] = answers[min(len(requests) - 1, len(answers) - 1)]
+        result["choices"][0]["message"]["content"] = transcripts[len(requests) - 1]
         return httpx.Response(200, json=result)
     owner = owner_fixture(respond)
     service.context.model_services = owner
-    settings = replace(service.context.settings, llm_api_key="", realtime_stream=json.dumps({
+    settings = replace(service.context.settings, native_tool_calling_enabled=True, realtime_stream=json.dumps({
         "conversation_service": "omni", "muted": True, "audio_processing": "off"}))
     service.context.settings = service.context.engine._settings = settings
     async def deliver(chunk):
@@ -161,7 +165,7 @@ async def test_daemon_voice_audio_turns_persist_neutral_marker_and_distinct_answ
             result = await service.realtime_control("a", str(tmp_path / "a"), "commit")
             assert result["ok"]
             await asyncio.wait_for(wait_until(
-                lambda: any(chunk.event_type == "final" for chunk in delivered)), 5)
+                lambda: sum(chunk.event_type == "final" for chunk in delivered) == index), 5)
             await asyncio.wait_for(wait_until(
                 lambda: attachment.status()["state"] == "listening"), 5)
 
@@ -171,11 +175,10 @@ async def test_daemon_voice_audio_turns_persist_neutral_marker_and_distinct_answ
         for index, body in enumerate(requests):
             messages = body["messages"]
             assert messages[0]["role"] == "system"
-            assert "voice assistant" in messages[0]["content"]
-            assert "## Presentation Style" not in messages[0]["content"]
+            assert "Transcribe the supplied audio verbatim" in messages[0]["content"]
+            assert not body.get("tools")
             assert "Respond to the admitted spoken instruction." not in str(messages)
-            assert any("Voice reply mode:" in str(message.get("content"))
-                       for message in messages if message.get("role") == "system")
+            assert "Voice reply mode:" not in str(messages)
             user_indexes = [i for i, message in enumerate(messages) if message["role"] == "user"]
             current = messages[user_indexes[-1]]
             assert isinstance(current["content"], list)
@@ -186,16 +189,21 @@ async def test_daemon_voice_audio_turns_persist_neutral_marker_and_distinct_answ
             assert not any(part.get("type") == "text" and "Admitted session observations" in part.get("text", "")
                            for part in current["content"])
             assert messages[user_indexes[-1] - 1]["role"] != "user"
-            if index == 1:
-                assert any(message.get("role") == "user" and message.get("content") == VOICE_TURN_MARKER
-                           for message in messages)
+        assert len(primary.calls) == 2
+        for index, messages in enumerate(primary.calls):
+            assert any(message.get("content") == transcripts[index] for message in messages)
+            assert "Voice reply mode:" in str(messages)
+            assert "input_audio" not in str(messages) and "base64" not in str(messages)
+        assert transcripts[0] in str(primary.calls[1])
         engine = service._session_registry.get("a").engine
         history = engine._wm.as_chat_messages()
         assert [message["content"] for message in history if message.get("role") == "user"] == [
-            VOICE_TURN_MARKER] * 2
+            *transcripts]
         assert all("Respond to the admitted spoken instruction." != message.get("content")
                    for message in history)
         assert all("input_audio" not in str(message) for message in history)
+        assert all("Admitted voice provenance:" in str(messages) and "omni" in str(messages)
+                   for messages in primary.calls)
         model_requests = [request for request in human.requests
                           if request.action.metadata.get("platform") == "model_services"]
         assert len(model_requests) == 0, "Local processing must not ask destination consent"
@@ -205,3 +213,96 @@ async def test_daemon_voice_audio_turns_persist_neutral_marker_and_distinct_answ
         await owner.aclose()
         await compatibility_owner.aclose()
         memory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", [None, [], {}, 3, "", "unknown", "length", "max_tokens", "content_filter", "tool_calls"])
+async def test_transcription_requires_an_explicit_complete_finish(finish_reason):
+    from leapflow.domain.model_stream import ModelStreamEvent
+    from leapflow.llm.services.protocol import ServiceError
+    from leapflow.llm.services.voice import ConversationalVoiceSpecialist
+    from leapflow.perception.media_context import SceneAudioInput
+
+    requests = []
+    def respond(request):
+        requests.append(json.loads(request.content))
+        body = recorded_response({})
+        body["choices"][0]["message"]["content"] = "Save to /tmp/照片.png."
+        body["choices"][0]["finish_reason"] = finish_reason
+        return httpx.Response(200, json=body)
+    owner = owner_fixture(respond)
+    provider = await owner.acquire_conversation("omni", scope=RecordScope("p", "w", "s"))
+    try:
+        with pytest.raises(ServiceError) as error:
+            await ConversationalVoiceSpecialist(provider).transcribe(
+                SceneAudioInput("AA==", 16000, 1, 1),
+                ModelStreamEvent("transcript", 2, "utterance", 1, committed=True),
+                action_epoch=3, current=lambda: True)
+        assert error.value.failure.code == "model_invalid_output"
+        assert len(requests) == 1 and not requests[0].get("tools")
+        assert provider.handle._generation.admitted == 0 and not provider.handle._tasks
+    finally:
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True])
+async def test_transcription_rejects_specialist_tool_proposals_without_dispatch(native):
+    from leapflow.domain.model_stream import ModelStreamEvent
+    from leapflow.llm.services.protocol import ServiceError
+    from leapflow.llm.services.voice import ConversationalVoiceSpecialist
+    from leapflow.perception.media_context import SceneAudioInput
+
+    requests = []
+    def respond(request):
+        requests.append(json.loads(request.content))
+        body = recorded_response({})
+        message = body["choices"][0]["message"]
+        message["content"] = '<tool_call>{"name":"hw_snapshot","arguments":{"device_id":"camera"}}</tool_call>'
+        if native:
+            message["tool_calls"] = [{"id": "proposal", "type": "function", "function": {
+                "name": "hw_snapshot", "arguments": '{"device_id":"camera"}'}}]
+        return httpx.Response(200, json=body)
+    owner = owner_fixture(respond)
+    provider = await owner.acquire_conversation("omni", scope=RecordScope("p", "w", "s"))
+    try:
+        with pytest.raises(ServiceError) as error:
+            await ConversationalVoiceSpecialist(provider).transcribe(
+                SceneAudioInput("AA==", 16000, 1, 1),
+                ModelStreamEvent("transcript", 0, "utterance", 1, committed=True),
+                action_epoch=0, current=lambda: True)
+        assert error.value.failure.code == "model_invalid_output"
+        assert len(requests) == 1 and not requests[0].get("tools")
+        assert provider.handle._generation.admitted == 0 and not provider.handle._tasks
+    finally:
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", ["stop", "end_turn"])
+@pytest.mark.parametrize("text", ["请保存到 /tmp/照片.png，然后预览。", ""])
+async def test_complete_transcription_preserves_text_and_exact_provenance(finish_reason, text):
+    from leapflow.domain.model_stream import ModelStreamEvent
+    from leapflow.llm.services.voice import ConversationalVoiceSpecialist
+    from leapflow.perception.media_context import SceneAudioInput
+
+    def respond(request):
+        body = recorded_response({})
+        body["choices"][0]["message"]["content"] = text
+        body["choices"][0]["finish_reason"] = finish_reason
+        return httpx.Response(200, json=body)
+    owner = owner_fixture(respond)
+    scope = RecordScope("p", "w", "s")
+    provider = await owner.acquire_conversation("omni", scope=scope)
+    try:
+        transcript = await ConversationalVoiceSpecialist(provider).transcribe(
+            SceneAudioInput("AA==", 16000, 1, 1),
+            ModelStreamEvent("transcript", 2, "utterance", 1, committed=True),
+            action_epoch=3, current=lambda: True)
+        assert transcript.text == text and transcript.scope == scope
+        assert transcript.utterance_id == "utterance" and transcript.revision == 1
+        assert transcript.input_epoch == 2 and transcript.action_epoch == 3
+        assert transcript.service_id == "omni" and transcript.generation == provider.handle.generation
+        assert transcript.attempt_id
+    finally:
+        await owner.aclose()

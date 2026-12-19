@@ -198,6 +198,39 @@ async def test_invalid_factory_preserves_typed_failure():
 
 
 @pytest.mark.asyncio
+async def test_partial_stream_drain_retains_capacity_after_cleanup_timeout():
+    release = asyncio.Event()
+    closed = asyncio.Event()
+
+    class Partial:
+        async def aclose(self):
+            await release.wait()
+            closed.set()
+
+    class PartialFactory(Factory):
+        async def create_stream(self, spec, *, scope, credential, limits):
+            return Partial()
+
+    owner, _, _ = runtime(factory=PartialFactory(),
+                          limits=ModelStreamLimits(operation_timeout_s=.01))
+    try:
+        with pytest.raises(ServiceError) as error:
+            await owner.acquire_stream("speech", scope=SCOPE)
+        assert error.value.failure.code == "model_provider_unsupported"
+        assert len(owner._streams) == 1 and not closed.is_set()
+        with pytest.raises(ServiceError) as busy:
+            await owner.acquire_stream("speech", scope=SCOPE)
+        assert busy.value.failure.code == "model_busy"
+        release.set()
+        await asyncio.wait_for(closed.wait(), 1)
+        await asyncio.sleep(0)
+        assert not owner._streams
+    finally:
+        release.set()
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
 async def test_budget_exhaustion_closes_and_raw_input_never_reaches_factory():
     owner, _, factory = runtime(limits=ModelStreamLimits(max_input_bytes=4))
     handle = await owner.acquire_stream("speech", scope=SCOPE)

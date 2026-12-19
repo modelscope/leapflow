@@ -15,6 +15,7 @@ node-side suite all drive the same node shape.
 from __future__ import annotations
 
 import asyncio
+import io
 from dataclasses import replace
 from typing import Any, Mapping
 
@@ -28,9 +29,56 @@ from leapflow.hardware.context import (
     TransportRef,
 )
 from leapflow.hardware.lhp import LhpNodeServer
-from leapflow.hardware.transport import BatchReading, TransportError, TransportStatus
+from leapflow.hardware.transport import BatchReading, FrameReading, TransportError, TransportStatus
 from leapflow.hardware.transports import build_transport
 from leapflow.security.approval import ApprovalDecision, ApprovalRequest
+
+
+class SyntheticFrameCamera:
+    """External camera boundary; real registries, broker and LHP own its leases."""
+
+    kind = "synthetic_frame"
+
+    def __init__(self) -> None:
+        from PIL import Image
+
+        output = io.BytesIO()
+        with Image.new("RGB", (200, 150), "black") as image:
+            image.save(output, "JPEG")
+        self.data = output.getvalue()
+        self.grabs = self.closes = 0
+
+    async def open(self, context: HardwareContext) -> TransportStatus:
+        self.device_id = context.device_id
+        return TransportStatus(connected=True)
+
+    async def close(self) -> TransportStatus:
+        self.closes += 1
+        return TransportStatus(connected=False)
+
+    async def probe(self) -> TransportStatus:
+        return TransportStatus(connected=True)
+
+    async def halt(self) -> TransportStatus:
+        return await self.close()
+
+    async def read(self, channel_id: str) -> Any:
+        raise TransportError("Use the declared frame capability")
+
+    async def write(self, channel_id: str, value: Any) -> Any:
+        raise TransportError("Synthetic camera is observe-only")
+
+    async def read_frame(self, channel_id: str, *, max_width: int = 0, quality: int = 0) -> FrameReading:
+        self.grabs += 1
+        return FrameReading(self.device_id, channel_id, self.data, width=200, height=150,
+                            sequence=self.grabs)
+
+
+def synthetic_frame_context() -> HardwareContext:
+    return HardwareContext("snapshot_camera", display_name="Declared synthetic camera",
+        transport=TransportRef("synthetic_frame"), channels=(Channel("frame", "read", "image",
+            representation="frame", privacy="environment"),),
+        provenance=ContextProvenance(verified_by="offline-camera-boundary"))
 
 
 class ScriptedHuman:

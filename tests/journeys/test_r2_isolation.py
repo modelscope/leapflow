@@ -308,7 +308,7 @@ async def _cancel_from_two_tuis(journey: Any, client_a: Any, client_b: Any,
         # A live attach transfers the pump's single subscriber. Keep A's original
         # stream attached until its terminal cancels; inspect the ledger afterward.
         async def observation_ready() -> bool:
-            text = a.drain()
+            text = " ".join(a.drain().split())
             return "Current condition:" in text and "/cancel stops the task" in text
         try:
             await await_for(observation_ready, timeout_s=10, what="A's human observation prompt")
@@ -317,18 +317,25 @@ async def _cancel_from_two_tuis(journey: Any, client_a: Any, client_b: Any,
         before = await client_b.status(SESSION_B)
         offset = len(b.drain())
         b.send("/status\r")
+        def status_panel() -> str:
+            # Remove panel framing and join wrapped rows, retaining field boundaries.
+            return "".join(line.strip().removeprefix("│").removesuffix("│").strip()
+                           for line in b.drain()[offset:].splitlines()
+                           if line.strip().startswith("│") and line.strip().endswith("│"))
+
         async def rendered() -> bool:
             import re
 
-            text = b.drain()[offset:]
-            return (bool(re.search(r"CWD:\s+" + re.escape(str(workspace_b)), text))
-                and bool(re.search(r"Context:\s+" + re.escape(f"{before['context_used']:,} /"), text))
-                and bool(re.search(r"Session:\s+" + re.escape(SESSION_B), text)))
+            text = status_panel()
+            return (bool(re.search(r"CWD:\s*" + re.escape(str(workspace_b)) + r"(?=Config:)", text))
+                and bool(re.search(r"Context:\s*" + re.escape(f"{before['context_used']:,}") + r"\s*/", text))
+                and bool(re.search(r"Session:\s*" + re.escape(SESSION_B) + r"(?=Mode:)", text)))
         try:
             await await_for(rendered, timeout_s=10, what="B's own live status while A waits")
         except AssertionError as exc:
             raise AssertionError(b.drain()[offset:]) from exc
         assert str(workspace_a) not in b.drain()[offset:]
+        assert str(workspace_a) not in status_panel()
         a.send("/cancel\r")
         async def terminal() -> bool:
             import re

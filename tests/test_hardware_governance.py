@@ -1716,6 +1716,7 @@ def test_plugin_exposes_declared_tools_when_bound() -> None:
         "hw_health",
         "hw_list",
         "hw_read",
+        "hw_snapshot",
         "hw_status",
     ]
 

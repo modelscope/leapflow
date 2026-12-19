@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import subprocess
 import tempfile
@@ -135,6 +136,19 @@ class DarwinPerceptionAdapter:
             self._event_queue.put_nowait(event)
 
 
+async def _reap_file_dispatch(launch: asyncio.Task[Any]) -> None:
+    try:
+        proc = await asyncio.shield(launch)
+    except OSError:
+        return
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    await proc.wait()
+
+
 class DarwinExecutionAdapter:
     """ExecutionPort implementation backed by CuaDriver RPC.
 
@@ -227,6 +241,56 @@ class DarwinExecutionAdapter:
         """Open a URL in the default browser (local OS dispatch)."""
         result = await self._rpc.call(Methods.OPEN_URL, {"url": url})
         return result if isinstance(result, dict) else {"ok": True, "result": result}
+
+    async def open_file(self, path: str, app_id: str = "") -> Dict[str, Any]:
+        """Bounded LaunchServices dispatch, without arbitrary shell interpretation."""
+        from leapflow.tools.execution_context import check_current_execution, note_cancellation
+
+        target = Path(path)
+        if not target.is_absolute() or not target.is_file() or not isinstance(app_id, str):
+            return {"ok": False, "dispatched": False, "side_effect_state": "none",
+                    "error": "Native opening requires a resolved regular local file.",
+                    "failure_code": "invalid_path", "retryable": False}
+        timeout = float(os.environ.get("LEAPFLOW_SHELL_TIMEOUT", "60.0"))
+        if not math.isfinite(timeout) or timeout <= 0:
+            return {"ok": False, "dispatched": False, "side_effect_state": "none",
+                    "failure_code": "invalid_timeout", "retryable": False,
+                    "error": "Native dispatch requires a finite positive shell timeout."}
+        check_current_execution()
+        arguments = ["/usr/bin/open", *(["-b", app_id] if app_id else []), "--", str(target)]
+        proc = None
+        launch = asyncio.create_task(asyncio.create_subprocess_exec(
+            *arguments, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL))
+        try:
+            proc = await asyncio.wait_for(asyncio.shield(launch), timeout)
+            await asyncio.wait_for(proc.wait(), timeout)
+            return {"ok": proc.returncode == 0, "dispatched": proc.returncode == 0,
+                    "visible_window_verified": False,
+                    "side_effect_state": "committed" if proc.returncode == 0 else "unknown",
+                    **({"failure_code": "file_open_dispatch_failed", "retryable": False,
+                        "error": "Native file dispatch failed; verify open windows before retrying."}
+                       if proc.returncode else {})}
+        except asyncio.CancelledError:
+            note_cancellation("Native file opening may have dispatched; verify windows before repeating it.")
+            raise
+        except (OSError, TimeoutError) as error:
+            return {"ok": False, "dispatched": False, "visible_window_verified": False,
+                    "side_effect_state": "none" if isinstance(error, OSError) and proc is None else "unknown",
+                    "error": str(error), "failure_code": "file_open_dispatch_failed", "retryable": False}
+        finally:
+            # Creation is shielded: a cancelled caller still owns and reaps its child.
+            cleanup = asyncio.create_task(_reap_file_dispatch(launch))
+            cleanup.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
+            try:
+                await asyncio.wait_for(asyncio.shield(cleanup), timeout)
+            except asyncio.CancelledError:
+                try:
+                    await asyncio.wait_for(asyncio.shield(cleanup), timeout)
+                except (OSError, TimeoutError):
+                    logger.warning("Native file dispatch cleanup remains pending", exc_info=True)
+                raise
+            except (OSError, TimeoutError):
+                logger.warning("Native file dispatch cleanup remains pending", exc_info=True)
 
     async def list_apps(self) -> Dict[str, Any]:
         """List available applications on the system."""

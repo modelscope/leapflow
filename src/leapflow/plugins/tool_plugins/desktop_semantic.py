@@ -270,6 +270,14 @@ def build_semantic_tool_entries(adapter: Any) -> List[SemanticToolEntry]:
             mutates_state=True,
         ),
         SemanticToolEntry(
+            name="file_open",
+            description=("Dispatch a local file to its native default or declared application. "
+                "Reports OS dispatch, not visible-window verification; use list_windows/observe_ui to verify."),
+            parameters={"path": "string (required) — exact local file path",
+                        "app_id": "string (optional) — exact bundle ID from list_apps"},
+            handler=adapter.file_open, mutates_state=True,
+        ),
+        SemanticToolEntry(
             name="get_clipboard",
             description="Read current clipboard text content",
             parameters={},

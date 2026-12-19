@@ -11,11 +11,12 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass, replace
 from typing import Awaitable, Callable, Protocol, TypeVar, runtime_checkable
 
-from leapflow.domain.media_stream import AudioDuplexProcessor, AudioPlayback, MediaConsumer, MediaFormat, MediaGap, MediaReference, MediaSource
+from leapflow.domain.media_stream import AudioDuplexProcessor, AudioPlayback, MediaConsumer, MediaFormat, MediaReference, MediaSource
 from leapflow.domain.model_stream import ManagedModelStream, ModelStreamEvent, ModelStreamInput, ModelStreamStatus
 from leapflow.llm.services.protocol import ApprovalWaitObservation, ServiceError, observe_approval_wait
 from leapflow.perception.media_stream import SessionMediaPump, SessionMediaStore
 from leapflow.perception.audio_turn import AudioTurnGate
+from leapflow.engine.session.realtime_capture import RealtimeCapture
 
 logger = logging.getLogger(__name__)
 _AdmissionResult = TypeVar("_AdmissionResult")
@@ -51,6 +52,15 @@ class RealtimeAudioTurnPort(Protocol):
 
     async def respond_audio(self, event: ModelStreamEvent, *, request_id: str, action_epoch: int,
                             at: float, references: tuple[MediaReference, ...]) -> str: ...
+
+
+@runtime_checkable
+class RealtimeTranscribedTurnPort(Protocol):
+    """An already-admitted ASR result retains its identity into the primary turn."""
+
+    async def respond_transcript(self, event: ModelStreamEvent, *, request_id: str,
+                                 action_epoch: int, at: float,
+                                 references: tuple[MediaReference, ...]) -> str: ...
 
 
 @runtime_checkable
@@ -105,8 +115,11 @@ class RealtimeSession:
         if processor is not None and not isinstance(processor, AudioDuplexProcessor):
             raise ValueError("Audio DSP must provide the complete owned duplex contract")
         self.processor = processor
-        self._vad = (AudioTurnGate(store.config) if asr is None and processor is not None
+        self._vad = (AudioTurnGate(store.config) if processor is not None
                      and processor.status()["available"] else None)
+        self._capture = RealtimeCapture(self)
+        self._processed_stream = ""
+        self._processed_sequence = 0
         self._audio_buffer = bytearray()
         self._audio_format: MediaFormat | None = None
         self.tts, self.playback = tts, playback
@@ -162,7 +175,7 @@ class RealtimeSession:
             raise ValueError("Select native conversational audio or compatibility TTS, not both")
         if self.asr is None and not isinstance(self.turns, RealtimeAudioTurnPort):
             raise ValueError("Audio-first interaction requires a complete conversational turn port")
-        if self.asr is None and self.processor is not None and self.processor.status()["available"]:
+        if self.processor is not None and self.processor.status()["available"]:
             self._vad = AudioTurnGate(self.store.config)
         self._admitting = False
         self._runner = asyncio.create_task(self._run(), name=f"realtime-{self.store.scope.session_id}")
@@ -241,143 +254,15 @@ class RealtimeSession:
                 self._disposed = True
 
     async def _input(self) -> None:
-        async for item in self.audio.events():
-            if isinstance(item, MediaGap):
-                # Invalidate old transcripts before the protective hold can yield.
-                self._input_epoch += 1
-                await self.interrupt()
-                self._audio_buffer.clear()
-                self._audio_format = None
-                if self.asr is not None:
-                    await self.asr.cancel(self._input_epoch)
-                    await self.asr.send(ModelStreamInput("gap", self._input_epoch))
-            else:
-                payload = self.store.resolve(item, scope=self.store.scope)
-                if self.asr is None and self.processor is not None and self.processor.status()["available"]:
-                    epoch = self.action_epoch
-                    frames = await asyncio.wait_for(self.processor.capture(payload, format=item.format),
-                                                    self.store.config.operation_timeout_s)
-                    if epoch != self.action_epoch or self._closing:
-                        continue
-                    await self._capture_frames(item, frames)
-                elif self.asr is not None:
-                    await self.asr.send(ModelStreamInput("media", self._input_epoch, media=item, payload=payload))
-                else:
-                    self._buffer_audio(item, payload)
-        raise ServiceError("Audio source closed; re-admit the attachment", code="media_source_closed")
+        await self._capture.run()
 
     def _reset_capture_window(self) -> None:
         """Drop uncommitted capture so playback tail cannot complete a turn."""
-        self._audio_buffer.clear()
-        self._audio_format = None
-        self._voiced_mono = None
-        if self._vad is not None:
-            self._vad.reset()
-
-    def _playback_suppresses_capture(self) -> bool:
-        return (not self.store.config.automatic_barge_in
-                and (self._playing is not None or time.monotonic() < self._playback_guard_until))
-
-    async def _capture_frames(self, reference: MediaReference, frames: tuple[tuple[bytes, bool], ...]) -> None:
-        if self._vad is None:
-            raise ServiceError("No admitted VAD processor", code="media_capability_unavailable")
-        epoch = self.action_epoch
-        for pcm, voiced in frames:
-            if epoch != self.action_epoch or self._closing:
-                return
-            if self._playback_suppresses_capture():
-                # Without opt-in barge-in, playback is echo, not the next
-                # instruction. Keep capture during active semantic processing
-                # (queued pending turn) but ignore frames while speaking and
-                # through the configured silence tail after playback.
-                self._vad.reset()
-                return
-            started, accepted, ended = self._vad.feed(pcm, voiced)
-            if (started and self.store.config.automatic_barge_in
-                    and (self._active is not None or self._playing is not None or self._pending is not None)):
-                # Opt-in DSP interruption requests the same exact hold/cancel path.
-                await self.interrupt()
-                epoch = self.action_epoch
-                self._vad.active = True
-            for block in accepted:
-                limit = min(self.store.config.max_audio_turn_bytes, self.store.config.audio_turn_s *
-                            reference.format.sample_rate * reference.format.channels * 2)
-                if self._audio_buffer and len(self._audio_buffer) + len(block) > limit:
-                    await self._commit_captured(epoch)
-                if epoch != self.action_epoch or self._closing:
-                    return
-                if not self._audio_buffer and not voiced and not started:
-                    continue
-                if voiced:
-                    self._voiced_mono = time.monotonic()
-                self._buffer_audio(reference, block)
-            if ended and self._audio_buffer:
-                await self._commit_captured(epoch)
-
-    async def _commit_captured(self, epoch: int) -> None:
-        async with self._transcript_lock:
-            if epoch == self.action_epoch and not self._closing and self._audio_buffer:
-                await self._commit_audio()
-
-    def _buffer_audio(self, reference: MediaReference, payload: bytes) -> None:
-        format = reference.format
-        if (format.codec != "pcm_s16le" or len(payload) % (format.channels * 2)
-                or self._audio_format is not None and self._audio_format != format):
-            raise ServiceError("Audio-first input requires continuous declared PCM16", code="model_invalid_request")
-        size = len(self._audio_buffer) + len(payload)
-        if size > min(self.store.config.max_audio_turn_bytes,
-                      self.store.config.audio_turn_s * format.sample_rate * format.channels * 2):
-            raise ServiceError("Uncommitted audio reached its duration/byte budget; commit or restart the session",
-                               code="model_stream_budget")
-        self._audio_format = format
-        self._audio_buffer.extend(payload)
+        self._capture.reset()
 
     async def commit_audio(self) -> None:
         """Explicit turn boundary; capture continues during model/tool/output work."""
-        if self._transcript_lock.locked():
-            raise ServiceError("A turn boundary is already being admitted", code="media_busy")
-        async with self._transcript_lock:
-            if self.asr is None and self.processor is not None and self.processor.status()["available"]:
-                epoch = self.action_epoch
-                tail = await asyncio.wait_for(self.processor.flush_capture(), self.store.config.operation_timeout_s)
-                if epoch != self.action_epoch:
-                    return
-                if tail and self._audio_buffer:
-                    self._audio_buffer.extend(tail)
-                if self._vad is not None:
-                    self._vad.reset()
-            await self._commit_audio()
-
-    async def _commit_audio(self) -> None:
-        if self._closing or self.asr is not None:
-            raise ServiceError("Commit is available only on a live audio-first session", code="media_capability_unavailable")
-        if not self._audio_buffer or self._audio_format is None:
-            raise ServiceError("No admitted audio to commit", code="media_source_empty")
-        epoch, at = self.action_epoch, self.store.clock()
-        committed_mono, voiced_mono = time.monotonic(), self._voiced_mono
-        self._voiced_mono = None
-        format = self._audio_format
-        payload = bytes(self._audio_buffer)
-        if len(payload) > min(self.store.config.max_audio_turn_bytes,
-                             self.store.config.audio_turn_s * format.sample_rate * format.channels * 2):
-            raise ServiceError("Audio commit exceeds the admitted turn budget", code="model_stream_budget")
-        self._audio_buffer.clear()
-        references = (self.turns.select_observations(at)
-                      if isinstance(self.turns, RealtimeObservationTurnPort) else ())
-        identity = uuid.uuid4().hex
-        receipt = await self.store.port.admit_record("media.audio.committed", {
-            "event_class": "record", "utterance_id": identity, "action_epoch": epoch,
-            "sample_count": len(payload) // (format.channels * 2),
-            "stream_id": self.audio.stream_id,
-        }, scope=self.store.scope, dedup_key=identity, noise_gate=self.store.noise_gate)
-        if self._closing or epoch != self.action_epoch:
-            return
-        if not receipt.admitted or receipt.scope != self.store.scope:
-            raise ServiceError("Audio commit admission refused", code="media_admission_refused")
-        event = ModelStreamEvent("audio", self._input_epoch, identity, committed=True, payload=payload,
-                                 sample_rate=format.sample_rate, channels=format.channels)
-        self._pending = _CommittedInput(event, epoch, at, committed_mono, references, voiced_mono)
-        self._ready.set()
+        await self._capture.commit_audio()
 
     async def _transcripts(self) -> None:
         while True:
@@ -385,7 +270,9 @@ class RealtimeSession:
             if event.epoch != self._input_epoch:
                 continue
             if event.kind == "speech_started":
-                await self.interrupt()
+                if (self._vad is None and self.store.config.automatic_barge_in
+                        and (self._active is not None or self._playing is not None)):
+                    await self.interrupt(preserve_input=True)
             elif event.kind == "gap":
                 await self.interrupt()
             elif event.kind == "transcript":
@@ -471,6 +358,9 @@ class RealtimeSession:
                 if event.kind == "audio":
                     text = await self.turns.respond_audio(event, request_id=request_id, action_epoch=epoch,
                                                          at=committed.at, references=committed.references)
+                elif isinstance(self.turns, RealtimeTranscribedTurnPort):
+                    text = await self.turns.respond_transcript(event, request_id=request_id, action_epoch=epoch,
+                                                              at=committed.at, references=committed.references)
                 elif isinstance(self.turns, RealtimeObservationTurnPort):
                     text = await self.turns.respond_observed(event.text, request_id=request_id, action_epoch=epoch,
                                                             at=committed.at, references=committed.references)
@@ -483,13 +373,17 @@ class RealtimeSession:
                     self._latency["consent_wait_ms"] = consent.elapsed() * 1000
                 self._response_timing = None
         await self._tts_ready.wait()
-        if (self.tts is not None and not self._muted and epoch == self.action_epoch
-                and output_epoch == self._output_epoch):
+        if (text and self.tts is not None and self._audio_failure is None and not self._muted
+                and epoch == self.action_epoch and output_epoch == self._output_epoch):
             try:
                 await self.tts.send(ModelStreamInput("text", output_epoch, text=text))
             except asyncio.CancelledError:
                 if self._closing or output_epoch == self._output_epoch or asyncio.current_task().cancelling():
                     raise
+            except ServiceError as error:
+                self._audio_failure = error
+                await self.turns.notify(ModelStreamEvent("completed", output_epoch,
+                    text="Speech output failed; the completed text answer remains available."))
 
     def observe_output(self, metric: str, *, request_id: str, action_epoch: int) -> None:
         """First host-observed output only; never infer capture or acoustic latency."""
@@ -554,7 +448,15 @@ class RealtimeSession:
     async def _speech(self) -> None:
         while True:
             await self._tts_ready.wait()
-            event = await (self._speech_queue.get() if self._native_audio else self.tts.receive())
+            try:
+                event = await (self._speech_queue.get() if self._native_audio else self.tts.receive())
+            except ServiceError as error:
+                self._audio_failure = error
+                await self.turns.notify(ModelStreamEvent("completed", self._output_epoch,
+                    text="Speech output failed; text answers remain available. Close and re-admit speech output."))
+                # A revoked/failed stream cannot be reused or polled in a retry loop.
+                await asyncio.Event().wait()
+                return
             try:
                 await self._play_speech(event)
             finally:
@@ -638,13 +540,15 @@ class RealtimeSession:
             raise self._audio_failure
         self._audio_failure = None
 
-    async def interrupt(self) -> None:
+    async def interrupt(self, *, preserve_input: bool = False) -> None:
         """Always attempt hold and cancellation, even when another cleanup fails."""
         started = time.monotonic()
         async with self._interrupt_lock:
-            await self._interrupt(started)
+            await self._interrupt(started, preserve_input=preserve_input)
 
-    async def _interrupt(self, started: float) -> None:
+    async def _interrupt(self, started: float, *, preserve_input: bool = False) -> None:
+        if not preserve_input:
+            self._input_epoch += 1
         self.action_epoch += 1
         self._output_epoch += 1
         self._discard_speech()
@@ -684,6 +588,8 @@ class RealtimeSession:
                 self._active.cancel()
             if self.tts is not None:
                 operations.append(asyncio.wait_for(self.tts.cancel(self._output_epoch), timeout))
+            if self.asr is not None and not preserve_input:
+                operations.append(asyncio.wait_for(self.asr.cancel(self._input_epoch), timeout))
             if self.processor is not None:
                 operations.append(asyncio.wait_for(self.processor.reset(), timeout))
             if stop is not None:

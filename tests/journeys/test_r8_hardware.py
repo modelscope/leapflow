@@ -74,6 +74,9 @@ SUBJECT_PATHS = (
     "src/leapflow/monitor/",
     "src/leapflow/llm/",
     "src/leapflow/tools/model_tools.py",
+    "src/leapflow/tools/binary_export.py",
+    "src/leapflow/skills/file_open.py",
+    "src/leapflow/plugins/tool_plugins/desktop_semantic.py",
 )
 
 # The journey exercises the hardware data/approval/observation wiring across a
@@ -294,13 +297,16 @@ def _media_script() -> tuple[ScriptedTurn, ...]:
     recommendation = {"selected_id": "a", "ranking": ["a", "b"],
                       "candidate_scores": [{"id": "a", "score": 0.8}, {"id": "b", "score": 0.2}]}
     captures = (
-        tool_call("hw_skill_run", workcell="r9/piper_cell", skill="perceive.snapshot",
-                  args={"camera": "camera", "overlay": False}, share_frames=True, export_evidence=True),
-        answer("SNAPSHOT_RETAINED"),
-        tool_call("hw_skill_run", workcell="r9/piper_cell", skill="perceive.clip",
-                  args={"camera": "camera", "seconds": 2, "max_side": 64},
-                  share_frames=True, export_evidence=True),
-        answer("CLIP_RETAINED"),
+        ScriptedTurn(tool_calls=(
+            {"name": "hw_snapshot", "arguments": {"device_id": "r8_camera__snapshot_camera",
+                "channel_id": "frame", "path": "照片.jpg"}},
+            {"name": "hw_skill_run", "arguments": {"workcell": "r9/piper_cell", "skill": "perceive.clip",
+                "args": {"camera": "camera", "seconds": 2, "max_side": 64},
+                "share_frames": True, "export_evidence": True}},
+        )),
+        answer("SNAPSHOT_AND_CLIP_RETAINED"),
+        tool_call("file_open", path="照片.jpg"),
+        answer("PREVIEW_DISPATCHED_NOT_VISUALLY_VERIFIED"),
     )
     turns = []
     for final in ("PRIMARY_ADOPTS_A", "PRIMARY_OVERRIDES_WITH_B"):
@@ -332,6 +338,22 @@ async def _media_node(root: Path, stack: AsyncExitStack) -> tuple[Any, str, int]
     return node, host, port
 
 
+async def _snapshot_node(stack: AsyncExitStack) -> tuple[str, int]:
+    from tests._harness.hardware_stubs import SyntheticFrameCamera, synthetic_frame_context
+    from leapflow.hardware.registry import HardwareRegistry, HardwareSettings
+    from leapflow.hardware.lhp.server import WRITE_MODE_OBSERVE_ONLY
+
+    camera = SyntheticFrameCamera()
+    registry = HardwareRegistry(HardwareSettings(enabled=True, stream_enabled=False), providers=(),
+        transport_factories={camera.kind: lambda config: camera})
+    registry.register_external_contexts("synthetic_camera", (synthetic_frame_context(),))
+    assert registry.load().admitted == ("snapshot_camera",)
+    stack.push_async_callback(registry.close_all)
+    server = LhpNodeServer(registry, node_id="r8_camera", write_mode=WRITE_MODE_OBSERVE_ONLY)
+    stack.push_async_callback(server.stop)
+    return await server.start(host="127.0.0.1", port=0)
+
+
 def _media_blocks(request: dict[str, Any], kind: str) -> list[dict[str, Any]]:
     return [block for message in request.get("messages", [])
             if isinstance(message.get("content"), list) for block in message["content"]
@@ -353,10 +375,17 @@ def _assert_media_advice(requests: list[dict[str, Any]], session: str) -> None:
     assert advice[-1]["provenance"]["physical_authority"] is False
     assert advice[-1]["consultation"]["call_id"]
     assert not any(_media_blocks(request, "video_url") for request in primary)
-    images = [block["image_url"]["url"] for request in requests
-              if request["model"] == "cassette-model" for block in _media_blocks(request, "image_url")]
+    # Generic snapshots expose references/metadata only to the text primary.
+    assert not any(_media_blocks(request, "image_url") for request in primary)
     specialist_images = _media_blocks(specialist[0], "image_url")
-    assert len(specialist_images) == 1 and specialist_images[0]["image_url"]["url"] in images
+    assert len(specialist_images) == 1
+    import io
+    from PIL import Image
+
+    encoded = specialist_images[0]["image_url"]["url"].split(",", 1)[1]
+    with Image.open(io.BytesIO(base64.b64decode(encoded))) as image:
+        image.load()
+        assert image.size == (200, 150)
     assert len(_media_blocks(specialist[0], "video_url")) == 1
     envelope = json.loads(specialist[0]["messages"][-1]["content"][0]["text"])
     assert envelope["context"]["session_id"] == session
@@ -379,20 +408,37 @@ async def _media_phases(journey: Journey, node: Any, requests: list[dict[str, An
             workspace = journey.workspace(f"media-{choice}")
             offset = len(requests)
             before = journey.proxy.stats.call_count
-            for prompt in ("Capture and retain a snapshot without motion.", "Capture and retain a bounded clip without motion."):
-                with journey.phase(prompt):
-                    events = await _drive_with_auto_approval(client, f"/r8-capture {prompt}", session_id=session, workspace=str(workspace))
-                    assert _completed_ok(events, "hw_skill_run"), journey.daemon.tail_log()
-                    assert _detail(events, "hw_skill_run")["side_effect_state"] == "none"
-                    assert not node.sim.batches
-                    assert not (await client.approval_status()).get("pending")
+            events = await _drive_with_auto_approval(client,
+                "/r8-capture Capture a photo to 照片.jpg and retain a bounded clip without motion.",
+                session_id=session, workspace=str(workspace))
+            assert _completed_ok(events, "hw_snapshot"), _detail(events, "hw_snapshot")
+            assert _completed_ok(events, "hw_skill_run"), journey.daemon.tail_log()
+            assert _detail(events, "hw_snapshot")["side_effect_state"] == "committed"
+            assert _detail(events, "hw_skill_run")["side_effect_state"] == "none"
+            events = await _drive_with_auto_approval(client, "/r8-preview Open the saved photo.",
+                session_id=session, workspace=str(workspace))
+            assert _completed_ok(events, "file_open"), _detail(events, "file_open")
+            assert not node.sim.batches
+            assert not (await client.approval_status()).get("pending")
             assert journey.proxy.stats.call_count - before == 4  # No automatic specialist consultation.
             detail = await client.session_detail(session, workspace_root=str(workspace))
             assert detail.get("ok"), detail
-            retained = [json.loads(message["content"])["evidence"] for message in detail["messages"]
-                        if message.get("role") == "tool" and message.get("tool_name") == "hw_skill_run"]
+            outputs = {message.get("tool_name"): json.loads(message["content"])
+                for message in detail["messages"] if message.get("role") == "tool"}
+            snapshot = outputs["hw_snapshot"]
+            import hashlib
+            from PIL import Image
+
+            saved = workspace / "照片.jpg"
+            assert snapshot["path"] == str(saved)
+            assert hashlib.sha256(saved.read_bytes()).hexdigest() == snapshot["sha256"]
+            with Image.open(saved) as image:
+                image.load()
+                assert image.size == (snapshot["width"], snapshot["height"]) == (200, 150)
+            assert outputs["file_open"]["dispatched"] and not outputs["file_open"]["visible_window_verified"]
+            retained = [snapshot, outputs["hw_skill_run"]["evidence"]]
             references = [{"kind": item["kind"], "artifact_id": item["artifact_id"]} for item in retained
-                          if item.get("status") == "retained"]
+                          if item.get("status") == "retained" or item.get("ok")]
             assert {item["kind"] for item in references} == {"image", "video"}
             before = journey.proxy.stats.call_count
             prompt = ("/r8-compare Compare the alternatives using these selected artifacts; you decide what to adopt.\n"
@@ -434,6 +480,8 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
         if all(importlib.util.find_spec(name) is not None for name in ("cv2", "numpy")):
             media, media_host, media_port = await _media_node(devices_dir / "media", stack)
             media_endpoints.append({"node_id": "r9", "endpoint": f"tcp://{media_host}:{media_port}"})
+            camera_host, camera_port = await _snapshot_node(stack)
+            media_endpoints.append({"node_id": "r8_camera", "endpoint": f"tcp://{camera_host}:{camera_port}"})
         # Startup fetches the actual socket declaration; keep its owner loop responsive.
         journey = await asyncio.to_thread(lambda: journeys(
             "r8_hardware",
@@ -491,7 +539,8 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
                 "r8-actuate": ("hw_actuate",),
                 "r8-configure": ("hw_configure",),
                 "r8-program": ("hw_skill_run",),
-                "r8-capture": ("hw_skill_run",),
+                "r8-capture": ("hw_snapshot", "hw_skill_run"),
+                "r8-preview": ("file_open",),
                 "r8-compare": ("model_query",),
             },
             extra_env={

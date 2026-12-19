@@ -57,6 +57,7 @@ def test_schema_disclosure_preserves_approval_and_parameter_contracts() -> None:
         "shortcut",
         "switch_app",
         "open_url",
+        "file_open",
         "set_clipboard",
         "scroll",
         "select_text",
@@ -75,8 +76,10 @@ def test_schema_disclosure_preserves_approval_and_parameter_contracts() -> None:
             "risk_level": "medium" if name in mutating else "read_only",
             "schema_cost": "high",
             "requires_approval": name in mutating,
+            **({"mutates_state": True, "execution_policy": "mutating_once",
+                "approval_owner": "handler"} if name == "file_open" else {}),
         }, name
-        assert semantic_requires_approval(name) is (name in mutating), name
+        assert semantic_requires_approval(name) is (name in mutating and name != "file_open"), name
     for name in ("file_list", "gp_shell_run"):
         assert semantic_tool_to_openai(_definition(name)) is None
         assert not semantic_requires_approval(name)
@@ -101,6 +104,7 @@ def test_registration_covers_disclosed_tools_and_execution_traits() -> None:
         "shortcut",
         "switch_app",
         "open_url",
+        "file_open",
         "set_clipboard",
         "scroll",
         "select_text",

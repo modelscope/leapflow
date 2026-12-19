@@ -154,6 +154,8 @@ class ModelServiceRuntime:
         self._camera_openings: set[asyncio.Task[Any]] = set()
         self._stream_openings: dict[asyncio.Task[Any], tuple[ServiceSpec, Any, Any, int]] = {}
         self._stream_cleanup_tasks: set[asyncio.Task[None]] = set()
+        self._stream_generations: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+        self._stream_generation_closures: dict[tuple[Any, ...], asyncio.Task[None]] = {}
         self._contract_scope.effect(registry.subscribe_stream_changes(self._revoke_streams))
         self._contract_scope.effect(contracts.subscribe_changes(self._revoke_streams))
         self._closed = False
@@ -344,6 +346,9 @@ class ModelServiceRuntime:
         return True
 
     def _revoke_streams(self) -> None:
+        from leapflow.llm.services.stream import retire_stream_generations
+
+        retire_stream_generations(self)
         for task, (spec, factory, contract, revision) in tuple(self._stream_openings.items()):
             current = self._specs.get(spec.service_id)
             if (self._closed or current is None or not current.enabled
@@ -550,10 +555,13 @@ class ModelServiceRuntime:
         if self._camera_factory is not None:
             await self._camera_factory.aclose()
         results = await asyncio.gather(*(handle.aclose() for handle in (*self._handles, *self._streams)),
-                                       *tuple(self._stream_cleanup_tasks), return_exceptions=True)
+                                       return_exceptions=True)
         for result in results:
             if isinstance(result, BaseException):
                 logger.warning("Model service cleanup failed", exc_info=(type(result), result, result.__traceback__))
+        from leapflow.llm.services.stream import close_stream_generations
+
+        await close_stream_generations(self)
         await self._deployment.aclose()
         self._contract_scope.dispose()
 

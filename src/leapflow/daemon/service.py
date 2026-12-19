@@ -19,7 +19,6 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -244,81 +243,10 @@ async def _consent_for_observation(
     given: with no approval route installed there is nowhere to ask, so the caller is told
     to use a surface that has one.
     """
-    context = registry.context(device)
-    target = context.channel(channel) if context is not None else None
-    if target is None:
-        return {
-            "ok": False, "code": "unknown_channel", "device": device, "channel": channel,
-            "error": f"No declared channel {device}.{channel}.",
-        }
-    if not target.is_privacy_gated:
-        return None
+    from leapflow.hardware.observation_consent import consent_for_observation
 
-    from leapflow.security.actions import ActionDescriptor, ActionKind
-
-    gate = getattr(ctx, "_approval_orchestrator", None)
-    if gate is None:
-        return {
-            "ok": False, "code": "consent_required", "device": device, "channel": channel,
-            "error": (
-                "No approval gate is installed, so this preview was refused. This is a "
-                "configuration fault, not a decision you made."
-            ),
-        }
-    descriptor = ActionDescriptor.device(
-        kind=ActionKind.DEVICE_READ.value,
-        device_id=device,
-        channel_id=channel,
-        quantity=target.quantity,
-        unit=target.unit,
-        location=getattr(context, "location", ""),
-        reversible=True,
-        metadata={"privacy": target.privacy, "representation": target.representation,
-                  **({"approval_binding": approval_binding} if approval_binding is not None else {})},
-    )
-    descriptor = replace(descriptor, session_id=session_id)
-    consent_scope = _observation_consent_scope(context, target)
-    # A camera preview is a *session* of many frame reads: its probe, every MJPEG part,
-    # and a second local camera looking at the same environment are not independent acts
-    # a person meaningfully understands as separate approvals. The descriptor keeps the
-    # actual device/channel in its summary and metadata (risk, audit and diagnostics stay
-    # precise), while only the reusable-grant resource is grouped by declared disclosure
-    # scope. Camera and microphone stay separate; personal tiers stay separate; anything
-    # non-local or without a known media class remains per-device.
-    if consent_scope:
-        metadata = dict(descriptor.metadata)
-        metadata["consent_scope"] = consent_scope
-        descriptor = replace(
-            descriptor,
-            resource=f"observation:{consent_scope}",
-            metadata=metadata,
-        )
-    try:
-        if existing_only:
-            check = getattr(gate, "has_existing_grant", None)
-            if callable(check) and check(descriptor):
-                return None
-            return {"ok": False, "code": "consent_required", "device": device, "channel": channel,
-                    "error": "No existing consent for this task. Request preview through the existing approval path."}
-        result = await gate.evaluate(descriptor)
-    except Exception as exc:  # noqa: BLE001 - a broken gate must deny, not open
-        logger.error("daemon: preview approval gate raised: %s", exc, exc_info=True)
-        return {
-            "ok": False, "code": "consent_required", "device": device, "channel": channel,
-            "error": "The approval gate failed while assessing this preview, so it was refused.",
-        }
-    if getattr(result, "approved", False):
-        return None
-    message = getattr(result, "denial_message", "") or getattr(result, "reason", "")
-    return {
-        "ok": False, "code": "consent_required", "device": device, "channel": channel,
-        "error": str(
-            message
-            or (
-                f"Observing {device}.{channel} needs consent, and it was not given."
-            )
-        ),
-    }
+    return await consent_for_observation(ctx, registry, device, channel, session_id=session_id,
+        existing_only=existing_only, approval_binding=approval_binding)
 
 
 def _observation_consent_scope(context: Any, channel: Any) -> str:
@@ -335,14 +263,9 @@ def _observation_consent_scope(context: Any, channel: Any) -> str:
     metadata still name the actual camera, so the human prompt, risk classifier and audit
     never lose the fact that the desk-view camera was the one opened.
     """
-    if str(getattr(context, "location", "") or "") != "local":
-        return ""
-    if str(getattr(channel, "privacy", "") or "") != "environment":
-        return ""
-    device_class = str(getattr(context, "device_class", "") or "")
-    if device_class not in {"camera", "microphone"}:
-        return ""
-    return f"local-environment:{device_class}"
+    from leapflow.hardware.observation_consent import observation_consent_scope
+
+    return observation_consent_scope(context, channel)
 
 
 def _hardware_device_sources(registry: Any, device: str) -> list[Any]:

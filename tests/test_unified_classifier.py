@@ -453,3 +453,33 @@ class TestClassifySystemError:
         assert len(env.envelope_id) == 32
         assert env.timestamp > 0
         assert env.message == "test timeout"
+
+
+@pytest.mark.parametrize("entry", ["llm", "system", "rpc"])
+@pytest.mark.parametrize("effects", ["none", "partial", "unknown", "committed", "invalid"])
+@pytest.mark.parametrize("recoverable", [False, True])
+def test_service_verdict_survives_classifier_rpc_and_blocks_effect_replay(classifier, entry, effects, recoverable):
+    from leapflow.daemon.client import DaemonRpcError
+    from leapflow.engine.recovery.recovery_coordinator import RecoveryCoordinator
+    from leapflow.engine.recovery.recovery_decision import RecoveryAction
+    from leapflow.llm.services.protocol import ServiceError
+
+    error = ServiceError("context timeout credentials", service_id="voice-specialist", code="recognition_refused",
+                         category="transcription", recoverable=recoverable, side_effect_state=effects)
+    if entry == "llm":
+        env = classifier.classify_llm_error(error, provider="configured-primary", model="primary-model")
+        assert env.context.model == "primary-model"
+    elif entry == "system":
+        env = classifier.classify_system_error(error)
+    else:
+        env = DaemonRpcError({"code": -32000, "message": str(error),
+            "data": {"failure": error.failure.to_dict()}}, method="realtime.attach", request_id="r").failure
+        assert env.context.tool_name == "realtime.attach" and env.context.execution_id == "r"
+    assert env.failure_code == "recognition_refused" and env.category == "transcription"
+    assert env.context.provider == "voice-specialist" and env.failure_class == "service_failure"
+    assert env.recoverability == (Recoverability.AUTO_RETRY if recoverable else Recoverability.NON_RECOVERABLE)
+    assert env.side_effect_state == SideEffectState(effects if effects != "invalid" else "unknown")
+    if effects != "none":
+        decision = RecoveryCoordinator().evaluate(env)
+        assert decision.action == RecoveryAction.HALT_WITH_CHECKPOINT
+        assert decision.interaction and decision.interaction.resumption_key == env.envelope_id

@@ -349,7 +349,7 @@ class PromptAssembler:
         slash_command: bool = False,
     ) -> _PromptAssembly:
         """Resolve progressive disclosure and build the system prompt."""
-        from leapflow.prompts.templates import CONVERSATIONAL_SYSTEM_TEMPLATE, UNIFIED_SYSTEM_TEMPLATE
+        from leapflow.prompts.templates import UNIFIED_SYSTEM_TEMPLATE
 
         runtime = DisclosureRuntimeState(
             enable_thinking=enable_thinking,
@@ -390,14 +390,10 @@ class PromptAssembler:
         memory_context = "\n\n".join(
             part for part in (mandatory_context, evidence_context, knowledge_context, focus_context, memory_context) if part
         )
-        system = (
-            CONVERSATIONAL_SYSTEM_TEMPLATE
-            if self._has_conversational_primary()
-            else UNIFIED_SYSTEM_TEMPLATE.format(
-                tool_catalog=tool_catalog,
-                app_connector_section=app_connector_section,
-                skill_section=skill_section,
-            )
+        system = UNIFIED_SYSTEM_TEMPLATE.format(
+            tool_catalog=tool_catalog,
+            app_connector_section=app_connector_section,
+            skill_section=skill_section,
         )
         system = self._append_task_contract_to_system(system)
         # PCD cache-aware (5c): a resumed, cache-priority session reuses the
@@ -583,7 +579,7 @@ class PromptAssembler:
         # appended user-role governance notices would replace that instruction
         # and get answered instead of the user. Keep them as volatile system
         # context in that mode while preserving ordinary user-role notices.
-        conversational = self._has_conversational_primary()
+        conversational = self._is_voice_turn()
         inputs = session_observation_messages(self._engine)
         voice_inputs, observation_inputs = partition_observation_inputs(inputs)
         current = merge_voice_turn_messages(messages, voice_inputs) if voice_inputs else messages
@@ -711,15 +707,17 @@ class PromptAssembler:
             self._engine._usage_tracker.mark_compression()
         return prepared
 
-    def _has_conversational_primary(self) -> bool:
-        """Return whether this turn is bound to a conversational primary."""
-        bridge = getattr(self._engine, "_learning_bridge", None)
-        check = getattr(bridge, "has_conversational_primary", None)
-        return bool(check()) if callable(check) else False
+    def _is_voice_turn(self) -> bool:
+        """Voice presentation is independent of the reasoning provider."""
+        from leapflow.domain.voice_turn import current_voice
+
+        binding = current_voice()
+        return bool(binding is not None and binding.current()
+                    and binding.transcript.scope.session_id == self._engine._current_session_id)
 
     def _conversational_reply_guidance(self) -> str:
         """Return spoken-reply guidance only for voice-bound turns."""
-        return _VOICE_REPLY_GUIDANCE if self._has_conversational_primary() else ""
+        return _VOICE_REPLY_GUIDANCE if self._is_voice_turn() else ""
 
     def _notice_message(self, notice: str, conversational: bool) -> Dict[str, Any]:
         if conversational:

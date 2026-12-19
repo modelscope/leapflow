@@ -13,6 +13,8 @@ import httpx
 import pytest
 
 from test_daemon_realtime import FORMAT, service_fixture
+from test_agent_execution import _OwnedCaptureLLM
+from leapflow.llm.base import LLMChatResponse, ToolCallInfo
 from test_model_services import declaration, recorded_response
 from test_realtime_session import NoiseGate, Playback
 from test_hardware_audio import dsp_backend as dsp_backend
@@ -148,11 +150,18 @@ async def test_conversation_bounds_and_partial_proposals(mode):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("remote", [False, True])
 @pytest.mark.parametrize("audio_mode", ["text", "chat", "speech"])
-async def test_audio_and_two_cameras_enter_same_native_tool_engine_without_asr(tmp_path, monkeypatch, remote, audio_mode):
+async def test_audio_and_two_cameras_use_primary_with_bounded_specialist(tmp_path, monkeypatch, remote, audio_mode):
     native_audio = audio_mode != "text"
+    exact_speech = audio_mode == "speech"
     service, compatibility_owner, _, human, memory = await service_fixture(tmp_path, monkeypatch)
     requests, rendered, delivered = [], [], []
     entered, release = asyncio.Event(), asyncio.Event()
+    transcript = "Describe the two admitted camera references."
+    answer = "Both admitted views and the spoken instruction were received."
+    primary = _OwnedCaptureLLM([
+        LLMChatResponse(content="", tool_calls=[ToolCallInfo(
+            id="describe", name="tool_describe", arguments={"tool_name": "file_read"})]), answer])
+    service.context.engine._llm = primary
     speech = b"\x01\x00" * 240
     playback = Playback() if native_audio else None
     async def respond(request):
@@ -165,22 +174,11 @@ async def test_audio_and_two_cameras_enter_same_native_tool_engine_without_asr(t
             return httpx.Response(200, content=speech, headers={"content-type": "audio/pcm;rate=24000"})
         requests.append(body)
         result = recorded_response({})
-        if len(requests) == 1:
-            entered.set()
-            await release.wait()
-            result["choices"][0]["message"]["content"] = ""
-            result["choices"][0]["message"]["tool_calls"] = [{"id": "describe", "type": "function",
-                "function": {"name": "tool_describe", "arguments": '{"tool_name":"file_read"}'}}]
-            result["choices"][0]["finish_reason"] = "tool_calls"
-        else:
-            result["choices"][0]["message"]["content"] = "Both admitted views and the spoken instruction were received."
-            if audio_mode == "chat":
-                assert body["modalities"] == ["text", "audio"]
-                assert body["audio"] == {"format": "pcm16", "voice": "alloy"}
-                result["choices"][0]["message"]["content"] = None
-                result["choices"][0]["message"]["audio"] = {"id": "speech", "expires_at": 0,
-                    "data": base64.b64encode(speech).decode(),
-                    "transcript": "Both admitted views and the spoken instruction were received."}
+        entered.set()
+        await release.wait()
+        assert not body.get("tools")
+        assert body.get("modalities", ["text"]) == ["text"]
+        result["choices"][0]["message"]["content"] = transcript
         return httpx.Response(200, json=result)
     remote_options = {"base_url": "http://192.0.2.10:8080/v1", "allow_remote": True,
         "processing_location": "remote", "auth": {"mode": "secret", "ref": "secret://profile/models/omni"},
@@ -190,7 +188,7 @@ async def test_audio_and_two_cameras_enter_same_native_tool_engine_without_asr(t
         "audio_output_mode": "speech" if audio_mode == "speech" else "chat"},
         **remote_options)
     service.context.model_services = owner
-    settings = replace(service.context.settings, llm_api_key="", realtime_stream=json.dumps({
+    settings = replace(service.context.settings, native_tool_calling_enabled=True, realtime_stream=json.dumps({
         "conversation_service": "omni", "muted": not native_audio, "audio_processing": "off"}))
     service.context.settings = service.context.engine._settings = settings
     async def deliver(chunk):
@@ -221,17 +219,29 @@ async def test_audio_and_two_cameras_enter_same_native_tool_engine_without_asr(t
         await asyncio.wait_for(wait_until(lambda: attachment.status()["uncommitted_audio_bytes"] == len(pcm)), 2)
         release.set()
         await asyncio.wait_for(wait_until(lambda: any(chunk.event_type == "final" for chunk in delivered)), 3)
-        assert len(requests) == 2 and len(rendered) == int(audio_mode == "speech")
-        if audio_mode == "speech":
+        if exact_speech:
+            await asyncio.wait_for(playback.entered.wait(), 2)
+        elif audio_mode == "chat":
+            await asyncio.wait_for(wait_until(lambda: any("Speech output failed" in chunk.content
+                for chunk in delivered)), 2)
+            assert not playback.played
+            assert [chunk.content for chunk in delivered if chunk.event_type == "final"] == [answer]
+            failure = next(chunk.metadata["failure"] for chunk in delivered
+                           if "Speech output failed" in chunk.content)
+            assert failure["code"] == "model_capability_unavailable"
+        assert len(requests) == 1 and len(rendered) == int(exact_speech)
+        assert len(primary.calls) == 2
+        if exact_speech:
             assert rendered[0]["input"] == "Both admitted views and the spoken instruction were received."
             assert rendered[0]["model"] == owner._specs["omni"].model and rendered[0]["voice"] == "alloy"
-            assert all("modalities" not in request and "audio" not in request for request in requests)
+            assert all(request.get("modalities", ["text"]) == ["text"] and "audio" not in request
+                       for request in requests)
         latency = attachment.status()["latency"]
         assert latency["first_text_ms"] is not None
         assert latency["input_boundary"] == "host_commit" and latency["consent_wait_excluded"]
         assert any((chunk.metadata or {}).get("realtime", {}).get("latency", {}).get("first_text_ms") is not None
                    for chunk in delivered if chunk.event_type in {"chunk", "final"})
-        if native_audio:
+        if exact_speech:
             await asyncio.wait_for(playback.entered.wait(), 2)
             assert playback.played == [speech]
             assert attachment.status()["latency"]["first_audio_ms"] is not None
@@ -245,13 +255,16 @@ async def test_audio_and_two_cameras_enter_same_native_tool_engine_without_asr(t
             assert attachment.status()["speech_queue_bytes"] == 0
         parts = [part for message in requests[0]["messages"] for part in
                  (message["content"] if isinstance(message.get("content"), list) else [])]
-        assert sum(part["type"] == "image_url" for part in parts) == 2
+        assert sum(part["type"] == "image_url" for part in parts) == 0
         audio = next(part["input_audio"] for part in parts if part["type"] == "input_audio")
         assert audio["format"] == "wav"
         with wave.open(io.BytesIO(base64.b64decode(audio["data"])), "rb") as reader:
             assert reader.getframerate() == 16000 and reader.readframes(reader.getnframes()) == pcm
         assert any(message["role"] == "tool" and "file_read" in str(message["content"])
-                   for message in requests[1]["messages"])
+                   for message in primary.calls[1])
+        assert transcript in str(primary.calls[0])
+        assert "global" in str(primary.calls[0]) and "wrist" in str(primary.calls[0])
+        assert "input_audio" not in str(primary.calls) and "image_url" not in str(primary.calls)
         engine = service._session_registry.get("a").engine
         assert engine._llm is service.context.engine._llm
         assert all("input_audio" not in str(message) for message in engine._wm.as_chat_messages())
@@ -279,18 +292,19 @@ async def test_audio_and_two_cameras_enter_same_native_tool_engine_without_asr(t
 async def test_host_vad_composes_with_model_owner_and_two_admitted_images(tmp_path, monkeypatch, dsp_backend):
     service, compatibility, _, _, memory = await service_fixture(tmp_path, monkeypatch)
     requests, delivered = [], []
+    primary = _OwnedCaptureLLM([
+        LLMChatResponse(content="", tool_calls=[ToolCallInfo(
+            id="describe", name="tool_describe", arguments={"tool_name": "file_read"})]), "Views received."])
+    service.context.engine._llm = primary
     def respond(request):
         requests.append(json.loads(request.content))
         body = recorded_response({})
-        if len(requests) == 1:
-            body["choices"][0]["message"]["content"] = ""
-            body["choices"][0]["message"]["tool_calls"] = [{"id": "describe", "type": "function",
-                "function": {"name": "tool_describe", "arguments": '{"tool_name":"file_read"}'}}]
-            body["choices"][0]["finish_reason"] = "tool_calls"
+        body["choices"][0]["message"]["content"] = "Describe the admitted views."
         return httpx.Response(200, json=body)
     owner = owner_fixture(respond)
     service.context.model_services = owner
-    service.context.settings = replace(service.context.settings, realtime_stream=json.dumps({
+    service.context.settings = service.context.engine._settings = replace(
+        service.context.settings, native_tool_calling_enabled=True, realtime_stream=json.dumps({
         "conversation_service": "omni", "muted": True, "audio_processing": "webrtc",
         "vad_start_s": .01, "vad_silence_s": .01, "vad_preroll_s": .01}))
     async def deliver(chunk):
@@ -311,18 +325,19 @@ async def test_host_vad_composes_with_model_owner_and_two_admitted_images(tmp_pa
         await attachment.store.publish(attachment.audio.stream_id, b"\x01\x00" * 160 + bytes(320),
             sequence=1, source_identity="mac-vad", duration_s=.02)
         await asyncio.wait_for(wait_until(lambda: any(chunk.event_type == "final" for chunk in delivered)), 3)
-        assert len(requests) == 2 and attachment.committed_turns == 1
+        assert len(requests) == 1 and len(primary.calls) == 2 and attachment.committed_turns == 1
         latency = attachment.status()["latency"]
         assert latency["input_boundary"] == "host_processed_voiced_frame"
         assert latency["first_text_ms"] is not None and latency["source_sample_latency_ms"] is None
         parts = [part for message in requests[0]["messages"] for part in
                  (message["content"] if isinstance(message.get("content"), list) else [])]
-        assert sum(part["type"] == "image_url" for part in parts) == 2
+        assert sum(part["type"] == "image_url" for part in parts) == 0
         audio = next(part["input_audio"] for part in parts if part["type"] == "input_audio")
         with wave.open(io.BytesIO(base64.b64decode(audio["data"])), "rb") as reader:
             pcm = reader.readframes(reader.getnframes())
         assert len(pcm) == 640 and pcm[:2] == b"\x02\x00"
-        assert any(message["role"] == "tool" for message in requests[1]["messages"])
+        assert any(message["role"] == "tool" for message in primary.calls[1])
+        assert "input_audio" not in str(primary.calls) and "image_url" not in str(primary.calls)
         assert not compatibility._streams and not owner._streams
     finally:
         if attachment is not None:

@@ -25,6 +25,7 @@ from leapflow.engine.recovery.failure_envelope import (
     SideEffectState,
 )
 from leapflow.llm.credential_state import AllCredentialsExhausted
+from leapflow.llm.services.protocol import ServiceError
 
 logger = logging.getLogger(__name__)
 
@@ -235,6 +236,10 @@ class UnifiedErrorClassifier:
         local bug would otherwise be assigned whatever provider condition its
         message happens to resemble.
         """
+        if isinstance(exc, ServiceError):
+            return FailureEnvelope.from_service_failure(
+                exc.failure, message=str(exc), context=FailureContext(model=model),
+            )
         if isinstance(exc, _INTERNAL_DEFECT_TYPES):
             return self.classify_internal_defect(exc, provider=provider, model=model)
 
@@ -468,6 +473,10 @@ class UnifiedErrorClassifier:
         Uses a combination of type-based dispatch (for Python exception types)
         and data-driven keyword rules (for message-based classification).
         """
+        if isinstance(exc, ServiceError):
+            return FailureEnvelope.from_service_failure(
+                exc.failure, message=str(exc), source=FailureSource.SYSTEM,
+            )
         if isinstance(exc, _INTERNAL_DEFECT_TYPES):
             return self.classify_internal_defect(exc)
         msg = str(exc).lower()

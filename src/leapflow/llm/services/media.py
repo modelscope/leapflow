@@ -206,7 +206,10 @@ class ModelMediaServer:
                 provider = await self.owner.acquire_conversation(self.spec.service_id, scope=scope, camera_sources=sources)
             self.current()
             await send({"kind": "ready", "model": self.spec.model,
-                        "capabilities": asdict(self.spec.conversation), "status_refresh": True, "status": provider.status()})
+                        "capabilities": asdict(self.spec.conversation), "status_refresh": True,
+                        "exact_text_speech": (self.spec.conversation.audio_output
+                                              and self.spec.conversation.audio_output_mode == "speech"),
+                        "status": provider.status()})
             async with asyncio.timeout(self.spec.media_endpoint.max_duration_s):
                 await self._exchange(ws, provider, request.headers["Authorization"])
         except ServiceError as exc:
@@ -268,13 +271,18 @@ class ModelMediaServer:
                         await asyncio.gather(running, return_exceptions=True)
                         running = None
                     await ws.send_bytes(pack({"kind": "cancelled", "id": identity}, self.spec.limits.max_response_bytes))
-                elif kind == "chat" and type(identity) is int and identity > last_id:
+                elif kind in {"chat", "speech"} and type(identity) is int and identity > last_id:
                     if running is not None and not running.done():
                         raise ServiceError("One active media inference per session", code="model_busy")
                     if running is not None:
                         await running  # Consume failures before replacing work.
-                    if set(body) != {"kind", "id", "messages", "options"} or not isinstance(body["options"], dict):
-                        raise ServiceError("Complete conversation request required", code="model_invalid_request")
+                    if kind == "chat":
+                        valid = set(body) == {"kind", "id", "messages", "options"} and isinstance(body["options"], dict)
+                    else:
+                        valid = (set(body) == {"kind", "id", "text"} and isinstance(body["text"], str)
+                                 and bool(body["text"].strip()))
+                    if not valid:
+                        raise ServiceError("Complete declared media request required", code="model_invalid_request")
                     last_id = identity
                     running = asyncio.create_task(self._respond(ws, provider, body, authorization))
                 else:
@@ -301,11 +309,19 @@ class ModelMediaServer:
         try:
             # The host requests speech through the existing facade; node normalizes
             # it without playing audio or gaining tool authority.
-            options = body["options"]
-            speech = options.get("modalities") == ["text", "audio"]
-            with bind_conversation(provider, current=lambda: not self.closing and not ws.closed,
-                                   audio_sink=(lambda _: None) if speech else None):
-                result = await provider.achat(body["messages"], **options)
+            if body["kind"] == "speech":
+                from leapflow.llm.services.voice import ConversationalVoiceSpecialist
+
+                event = await ConversationalVoiceSpecialist(provider).synthesize(body["text"], output_epoch=0,
+                    current=lambda: not self.closing and not ws.closed)
+                result = LLMChatResponse(content=body["text"], inference_call_id=event.utterance_id,
+                    audio=LLMResponseAudio(base64.b64encode(event.payload).decode(), event.sample_rate, event.channels))
+            else:
+                options = body["options"]
+                speech = options.get("modalities") == ["text", "audio"]
+                with bind_conversation(provider, current=lambda: not self.closing and not ws.closed,
+                                       audio_sink=(lambda _: None) if speech else None):
+                    result = await provider.achat(body["messages"], **options)
             self.current()
             if not hmac.compare_digest(authorization, f"Bearer {credential(self.owner, self.spec)}"):
                 raise ServiceError("Media credential was revoked", code="permission_denied", category="security")
@@ -355,6 +371,7 @@ class ModelMediaClient:
         self.identity = 0
         self.node_status: dict[str, Any] = {}
         self.status_refresh = False
+        self.exact_text_speech = False
         self.status_identity = 0
         self.status_pending: asyncio.Future[dict[str, Any]] | None = None
         self.status_lock = asyncio.Lock()
@@ -416,6 +433,7 @@ class ModelMediaClient:
                                        code="model_capability_unavailable")
             self._publish_status(status)
             self.status_refresh = body.get("status_refresh") is True
+            self.exact_text_speech = body.get("exact_text_speech") is True
             self.reader = asyncio.create_task(self._read())
         except BaseException:
             if self.admission_received and self.reader is None:
@@ -577,6 +595,17 @@ class ModelMediaClient:
                 self.close_ack.set_exception(exc)
 
     async def chat(self, messages: list[dict[str, Any]], options: dict[str, Any]) -> LLMChatResponse:
+        return await self._request({"kind": "chat", "messages": messages, "options": options})
+
+    async def synthesize(self, text: str) -> LLMChatResponse:
+        if not self.exact_text_speech:
+            raise ServiceError("Node has no admitted exact-text speech interface", code="model_capability_unavailable")
+        response = await self._request({"kind": "speech", "text": text})
+        if response.content != text or response.tool_calls or response.audio is None:
+            raise ServiceError("Node returned an invalid exact-text speech result", code="model_invalid_output")
+        return response
+
+    async def _request(self, request: dict[str, Any]) -> LLMChatResponse:
         if self.closed or self.closing or self.lock.locked():
             raise ServiceError("Media session closed or busy; explicitly restart or replace pending input", code="model_busy")
         async with self.lock:
@@ -584,8 +613,7 @@ class ModelMediaClient:
             self.identity += 1
             self.pending = asyncio.get_running_loop().create_future()
             try:
-                frame = pack({"kind": "chat", "id": self.identity, "messages": messages, "options": options},
-                             self.handle.spec.limits.max_request_bytes)
+                frame = pack({**request, "id": self.identity}, self.handle.spec.limits.max_request_bytes)
                 if self.handle.charge_request is not None:
                     self.handle.charge_request(len(frame))
                 await self.ws.send_bytes(frame)
@@ -596,7 +624,8 @@ class ModelMediaClient:
                     failure = body.get("failure", {})
                     raise ServiceError("Node media inference refused; inspect model/source status",
                         code=body.get("code", "model_invalid_output"), category=failure.get("category", "capability_unavailable"),
-                        recoverable=failure.get("recoverable") is True, service_id=self.handle.spec.service_id)
+                        recoverable=failure.get("recoverable") is True, service_id=self.handle.spec.service_id,
+                        side_effect_state=failure.get("side_effect_state", "unknown"))
                 if body.get("kind") != "result":
                     raise ServiceError("Complete node inference result required", code="model_invalid_output")
                 status = self._node_status(body.get("status"))

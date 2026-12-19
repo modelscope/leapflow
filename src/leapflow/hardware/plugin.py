@@ -533,6 +533,7 @@ class HardwareContextPlugin:
             )
             self._hw_tools = hw
             self._tools = build_hardware_tools(hw)
+            self._tools.append(self._build_snapshot_tool())
 
             # Append LHPGateway tool (hw_context_snapshot).
             if self._lhp_gateway is not None:
@@ -549,6 +550,24 @@ class HardwareContextPlugin:
                 self._tools.append(self._build_health_tool())
 
         return list(self._tools)
+
+    def _build_snapshot_tool(self) -> ToolMetadata:
+        from leapflow.hardware.snapshot import HardwareSnapshot
+
+        snapshot = HardwareSnapshot(self._registry, lambda: self._gate)
+        return ToolMetadata(
+            name="hw_snapshot",
+            description=("Capture one image from a declared frame-capable device/channel. "
+                "Return a scoped artifact ID for visual model_query, dimensions, time and hash. "
+                "Optionally save to an exact local path without overwrite; file_open dispatches native preview."),
+            parameters_schema={"type": "object", "properties": {
+                "device_id": {"type": "string"}, "channel_id": {"type": "string"},
+                "path": {"type": "string", "description": "Optional destination; parent must exist."}},
+                "required": ["device_id", "channel_id"], "additionalProperties": False},
+            handler=snapshot.capture, mutates_state=True, execution_policy="mutating_once",
+            x_leapflow={"category": "hardware", "risk_level": "medium", "requires_approval": True},
+            provides_capabilities=["camera.snapshot", "file.export"],
+        )
 
     def _build_context_snapshot_tool(self) -> ToolMetadata:
         """Build the hw_context_snapshot tool backed by LHPGateway."""

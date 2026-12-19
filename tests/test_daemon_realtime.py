@@ -266,6 +266,8 @@ async def test_terminal_failure_delivers_scoped_recovery_and_audit(tmp_path, mon
         engine = service._session_registry.get("a").engine
         engine._audit_sink = JsonlAuditSink(tmp_path / "recovery.jsonl")
         await attachment.accept_transcript(transcript("u1", "read current state"))
+        await asyncio.sleep(.05)
+        assert not [chunk for chunk in delivered if chunk.event_type == "error"], delivered
         await asyncio.wait_for(llm.started.wait(), 2)
         if failure_kind == "withdrawal":
             owner._registry.unregister_stream_factory(factory.provider_id)
@@ -381,11 +383,12 @@ async def test_voice_scene_context_is_request_local_and_removed_on_close(tmp_pat
         assert len(llm.calls) == 2
         for call in llm.calls:
             own = "a" if any(m.get("content") == "observe alpha" for m in call) else "b"
-            observation = next(m for m in call if m.get("_session_observation"))
-            assert observation["_volatile_context"] is True
-            assert frames[own].admission_id in str(observation)
-            assert frames["b" if own == "a" else "a"].admission_id not in str(observation)
-            assert any(p["type"] == "image_url" for p in observation["content"])
+            observations = [m for m in call if m.get("_session_observation")]
+            assert all(m["_volatile_context"] is True for m in observations)
+            assert frames[own].admission_id in str(observations)
+            assert frames["b" if own == "a" else "a"].admission_id not in str(observations)
+            assert "Admitted voice provenance" in str(observations)
+            assert "image_url" not in str(observations) and "base64" not in str(observations)
             engine = service._session_registry.get(own).engine
             assert not any(m.get("_session_observation") for m in engine._wm.as_chat_messages())
         assert "media.session" not in service.context.engine._volatile_context_providers

@@ -453,7 +453,7 @@ class TestProviderVolatileContext:
 
 
 @pytest.mark.asyncio
-async def test_conversational_primary_adds_spoken_reply_guidance_to_volatile_context(tmp_path) -> None:
+async def test_admitted_voice_adds_spoken_reply_guidance_to_volatile_context(tmp_path) -> None:
     from test_agent_execution import _OwnedCaptureLLM, _owned_engine
     from leapflow.engine.prompt_assembler import _VOICE_REPLY_GUIDANCE
 
@@ -464,9 +464,16 @@ async def test_conversational_primary_adds_spoken_reply_guidance_to_volatile_con
             "Hello", tool_definitions=[], enable_thinking=False)
         assert _VOICE_REPLY_GUIDANCE not in (normal.volatile_context or "")
 
-        engine._learning_bridge.has_conversational_primary = lambda: True
-        voice = await engine._prompt_assembler._assemble_unified_prompt(
-            "Respond to the admitted spoken instruction.", tool_definitions=[], enable_thinking=False)
+        from leapflow.domain.events import RecordScope
+        from leapflow.domain.voice_turn import VoiceTranscript, bind_voice
+
+        engine._current_session_id = "voice"
+        transcript = VoiceTranscript("Hello", "utterance", 1, 0, 0, RecordScope("p", "w", "voice"))
+        with bind_voice(transcript, current=lambda: True):
+            voice = await engine._prompt_assembler._assemble_unified_prompt(
+                transcript.text, tool_definitions=[], enable_thinking=False)
+        assert engine._learning_bridge.primary_provider(llm) is llm
+        assert not engine._learning_bridge.has_conversational_primary()
         assert _VOICE_REPLY_GUIDANCE in (voice.volatile_context or "")
         # The stable prefix stays byte-identical; guidance stays volatile.
         assert _VOICE_REPLY_GUIDANCE not in voice.system

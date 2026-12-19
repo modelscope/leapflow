@@ -97,6 +97,9 @@ class Playback:
         self.fail_stop = False
         self.played = []
 
+    def bind_processor(self, processor):
+        self.processor = processor
+
     async def play(self, payload, **kwargs):
         self.played.append(payload)
         self.entered.set()
@@ -305,7 +308,7 @@ async def test_commit_arriving_during_hold_waits_for_verified_hold():
     task = asyncio.create_task(session.interrupt())
     try:
         await asyncio.wait_for(holding.wait(), 1)
-        await session.accept_transcript(transcript("new", "new complete goal"))
+        await session.accept_transcript(replace(transcript("new", "new complete goal"), epoch=1))
         await asyncio.sleep(.01)
         assert not turns.calls and session.status()["pending"]
         held.set()
@@ -396,7 +399,7 @@ async def test_takeover_cancels_named_turn_and_active_playback_then_accepts_fres
         assert turns.holds == 1 and turns.cancelled == [old_request]
         assert playback.stopped == 1 and factory.instances["tts"].epoch == 1
         assert session.played_samples == 0
-        await session.accept_transcript(transcript("new", "new goal"))
+        await session.accept_transcript(replace(transcript("new", "new goal"), epoch=1))
         assert await next_started(turns) == "new goal"
         assert turns.calls[-1][2] == 1 and session.failure is None
     finally:

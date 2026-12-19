@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import ExitStack, aclosing
+from contextlib import aclosing
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
 
@@ -14,13 +14,14 @@ from leapflow.domain.media_stream import (
     MediaReference, MediaSource, MediaStreamConfig,
 )
 from leapflow.domain.model_stream import ModelStreamEvent
-from leapflow.domain.voice_turn import VOICE_TURN_MARKER
+from leapflow.domain.voice_turn import VoiceTranscript, bind_voice
 from leapflow.llm.services.composition import (
     _acquire_context_source, compose_model_camera_factory as compose_model_camera_factory,
 )
 from leapflow.engine.session.realtime import RealtimeSession
 from leapflow.llm.services.protocol import ServiceError
-from leapflow.llm.services.conversation import ConversationProvider, bind_conversation
+from leapflow.llm.services.conversation import ConversationProvider
+from leapflow.llm.services.voice import ConversationalVoiceSpecialist
 from leapflow.perception.media_stream import SessionMediaStore
 from leapflow.perception.media_context import SessionMediaContext
 from leapflow.layout import workspace_id_for_path
@@ -54,16 +55,90 @@ class DaemonRealtimeTurns:
 
     async def respond_audio(self, event: ModelStreamEvent, *, request_id: str, action_epoch: int,
                             at: float, references: tuple[MediaReference, ...]) -> str:
+        from dataclasses import asdict
+        from leapflow.llm.services.telemetry import InferenceCapture, use_inference_capture
+
         if self.model is None:
-            raise ServiceError("Audio input requires a conversational model", code="media_capability_unavailable")
-        inputs = await self.scene.prepare(references)
+            raise ServiceError("Audio input requires a transcription specialist", code="media_capability_unavailable")
         audio = self.scene.prepare_audio(event.payload, sample_rate=event.sample_rate, channels=event.channels)
-        with self.scene.bind(at=at, epoch=action_epoch, inputs=inputs, audio=audio):
-            return await self.respond(VOICE_TURN_MARKER,
-                                      request_id=request_id, action_epoch=action_epoch)
+        capture = InferenceCapture(scope=self.scope, sink=self.engine._usage_tracker)
+        with use_inference_capture(capture):
+            transcript = await ConversationalVoiceSpecialist(self.model).transcribe(audio, event,
+                action_epoch=action_epoch, current=lambda: self._current(action_epoch))
+        await self.engine._learning_bridge._retain_primary_capture(capture)
+        if not self._current(action_epoch):
+            raise asyncio.CancelledError
+        if not transcript.text:
+            return ""
+        if len(transcript.text.encode()) > self.scene.store.config.max_text_bytes:
+            raise ServiceError("Transcript exceeds the session budget", code="model_stream_budget")
+        metadata = asdict(transcript)
+        metadata.pop("text")
+        receipt = await self.scene.store.port.admit_record("media.utterance.revised", {
+            **metadata, "event_class": "record", "committed": True}, scope=self.scope,
+            dedup_key=f"{event.utterance_id}:{event.revision}", noise_gate=self.scene.store.noise_gate)
+        if not self._current(action_epoch):
+            raise asyncio.CancelledError
+        if not receipt.admitted or receipt.scope != self.scope:
+            raise ServiceError("Transcript admission refused", code="media_admission_refused")
+        await self.notify(ModelStreamEvent("transcript", event.epoch, event.utterance_id,
+                                          event.revision, transcript.text, committed=True))
+        return await self._respond_voice(transcript, request_id=request_id, at=at, references=references)
+
+    async def respond_transcript(self, event: ModelStreamEvent, *, request_id: str,
+                                 action_epoch: int, at: float,
+                                 references: tuple[MediaReference, ...]) -> str:
+        attachment = self.service._session_registry.get(self.scope.session_id).realtime
+        from leapflow.domain.model_stream import ModelStreamStatus
+
+        status = attachment.asr.status() if isinstance(attachment.asr, ModelStreamStatus) else {}
+        transcript = VoiceTranscript(event.text, event.utterance_id, event.revision, event.epoch,
+            action_epoch, self.scope, str(status.get("service_id", "")),
+            int(status.get("generation", 0)), event.attempt_id, event.language or None)
+        if event.attempt_id:
+            from leapflow.llm.services.telemetry import (
+                InferenceAttempt, InferenceCapture, freeze_usage, record_attempt, use_inference_capture,
+            )
+
+            capture = InferenceCapture(scope=self.scope, sink=self.engine._usage_tracker)
+            spec = attachment.asr.spec
+            with use_inference_capture(capture):
+                record_attempt(InferenceAttempt(event.attempt_id, event.attempt_id, "specialist",
+                    spec.provider, spec.model, "returned", event.elapsed_ms,
+                    usage_json=freeze_usage({"completion_tokens": event.usage_tokens}),
+                    service_id=spec.service_id, generation=attachment.asr.generation, scope=self.scope,
+                    accounting_level="call_boundary"))
+            await self.engine._learning_bridge._retain_primary_capture(capture)
+        return await self._respond_voice(transcript, request_id=request_id, at=at, references=references)
+
+    async def _respond_voice(self, transcript: VoiceTranscript, *, request_id: str, at: float,
+                             references: tuple[MediaReference, ...]) -> str:
+        epoch = transcript.action_epoch
+        if not self._current(epoch):
+            raise asyncio.CancelledError
+        inputs = await self.scene.prepare(references)
+        with bind_voice(transcript, current=lambda: self._current(epoch)), self.scene.bind(
+                at=at, epoch=epoch, inputs=inputs):
+            return await self.respond(transcript.text, request_id=request_id, action_epoch=epoch)
 
     def model_status(self) -> dict[str, Any]:
-        return self.model.status() if self.model is not None else {}
+        primary = self.engine._llm
+        result = self.model.status() if self.model is not None else {}
+        primary_identity = {"model": getattr(primary, "model", ""),
+            "provider": getattr(primary, "active_provider_name", type(primary).__name__)}
+        context = self.service._session_registry.get(self.scope.session_id)
+        attachment = context.realtime if context is not None else None
+        from leapflow.domain.model_stream import ModelStreamStatus
+
+        transcription = (attachment.asr.status() if attachment is not None
+            and isinstance(attachment.asr, ModelStreamStatus) else result or None)
+        synthesis = (attachment.tts.status() if attachment is not None
+            and isinstance(attachment.tts, ModelStreamStatus) else
+            result if attachment is not None and attachment._native_audio else None)
+        return {**result, "role": "specialist", "primary": primary_identity, "roles": {
+            "primary": primary_identity, "transcription": transcription,
+            "perception": {"mode": "on_demand_model_query", "service_id": None},
+            "synthesis": synthesis}}
 
     async def refresh_model_status(self) -> None:
         if not self._closed and self.model is not None:
@@ -88,15 +163,15 @@ class DaemonRealtimeTurns:
                 await self.model.aclose()
 
     async def report_failure(self, error: ServiceError, *, action_epoch: int, effects_possible: bool) -> None:
-        from leapflow.engine.recovery import FailureEnvelope, Recoverability, SideEffectState, create_audit_entry
+        from leapflow.engine.recovery import FailureEnvelope, SideEffectState, create_audit_entry
         from leapflow.engine.recovery.failure_envelope import FailureContext, FailureSource
 
-        envelope = FailureEnvelope.create(source=FailureSource.SYSTEM, category=error.failure.category,
-            failure_class="realtime_attachment", failure_code=error.failure.code, message=str(error),
-            recoverability=Recoverability.NON_RECOVERABLE,
-            side_effect_state=(SideEffectState.UNKNOWN if effects_possible
-                               else SideEffectState(error.failure.side_effect_state)),
-            context=FailureContext(session_id=self.scope.session_id))
+        from dataclasses import replace
+
+        envelope = FailureEnvelope.from_service_failure(error.failure, message=str(error),
+            source=FailureSource.SYSTEM, context=FailureContext(session_id=self.scope.session_id))
+        if effects_possible and envelope.side_effect_state is SideEffectState.NONE:
+            envelope = replace(envelope, side_effect_state=SideEffectState.UNKNOWN)
         coordinator = self.engine._recovery_coordinator
         decision = coordinator.evaluate(envelope)
         self.engine._audit_sink.record(create_audit_entry(envelope, decision, coordinator.budget,
@@ -110,21 +185,29 @@ class DaemonRealtimeTurns:
             "realtime": self.service._realtime_status(self.scope.session_id)}))
 
     async def respond(self, text: str, *, request_id: str, action_epoch: int) -> str:
-        with ExitStack() as bindings:
-            if self.model is not None:
-                attachment = self.service._session_registry.get(self.scope.session_id).realtime
-                status = attachment.status()
-                sink = (lambda event: attachment.accept_speech(event, action_epoch=action_epoch)) if not status["muted"] else None
-                bindings.enter_context(bind_conversation(self.model, current=lambda: self._current(action_epoch),
-                    audio_sink=sink, output_epoch=status["output_epoch"]))
-            try:
-                return await self._respond(text, request_id=request_id, action_epoch=action_epoch)
-            except ServiceError as error:
-                # Revocation during an explicit takeover is expected cancellation,
-                # not a new attachment failure. Keep other failures actionable.
-                if error.failure.code == "model_capability_removed" and not self._current(action_epoch):
-                    raise asyncio.CancelledError from error
-                raise
+        attachment = self.service._session_registry.get(self.scope.session_id).realtime
+        output_epoch = attachment.status()["output_epoch"]
+        final = await self._respond(text, request_id=request_id, action_epoch=action_epoch)
+        if (final and self.model is not None and attachment._native_audio
+                and not attachment.status()["muted"]):
+            def current() -> bool:
+                return (self._current(action_epoch) and not attachment.status()["muted"]
+                        and attachment.status()["output_epoch"] == output_epoch)
+            if current():
+                try:
+                    event = await ConversationalVoiceSpecialist(self.model).synthesize(
+                        final, output_epoch=output_epoch, current=current)
+                    attachment.accept_speech(event, action_epoch=action_epoch)
+                except ServiceError as error:
+                    if not self._current(action_epoch):
+                        raise asyncio.CancelledError from error
+                    attachment._audio_failure = error
+                    await self.deliver(StreamChunk(request_id,
+                        "Speech output failed; the completed text answer remains available.",
+                        event_type="status", metadata={"session_id": self.scope.session_id,
+                            "action_epoch": action_epoch, "failure": error.failure.to_dict(),
+                            "realtime": attachment.status()}))
+        return final
 
     async def _respond(self, text: str, *, request_id: str, action_epoch: int) -> str:
         final = ""
@@ -143,8 +226,9 @@ class DaemonRealtimeTurns:
                 if chunk.event_type == "final":
                     final = chunk.content
                 elif chunk.event_type == "error":
-                    raise ServiceError("Semantic turn failed; inspect ordinary turn feedback before resuming",
-                                       code="realtime_turn_failed")
+                    # The engine already delivered its structured recovery decision.
+                    # Never replay the turn or render its error as a speech answer.
+                    return ""
         return final
 
     async def cancel(self, request_id: str) -> None:
@@ -155,7 +239,7 @@ class DaemonRealtimeTurns:
 
     async def notify(self, event: ModelStreamEvent) -> None:
         await self.deliver(StreamChunk("", event.text, event_type="status", metadata={
-            "session_id": self.scope.session_id, "realtime_transcript": True,
+            "session_id": self.scope.session_id, "realtime_transcript": event.kind == "transcript",
             "utterance_id": event.utterance_id, "revision": event.revision, "committed": event.committed}))
 
 
@@ -223,9 +307,6 @@ def _validate_realtime_models(config: MediaStreamConfig, owner: Any, playback: A
     if not config.enabled or not (config.conversation_service or config.asr_service):
         raise ServiceError("Configure a conversational model or compatibility ASR service; realtime.stream must be enabled",
                            code="media_capability_unavailable")
-    if config.audio_processing == "webrtc" and not config.conversation_service:
-        raise ServiceError("Host DSP turn boundaries require an audio conversational service; ASR uses its compatibility adapter",
-                           code="media_capability_unavailable")
     if not config.muted and not isinstance(playback, AudioPlayback):
         raise ServiceError("Unmuted interaction requires owned playback", code="media_capability_unavailable")
     native_audio = False
@@ -233,11 +314,11 @@ def _validate_realtime_models(config: MediaStreamConfig, owner: Any, playback: A
         entries = owner.describe(config.conversation_service)["services"]
         if (not entries or not entries[0]["usable"] or not entries[0].get("conversation", {}).get("audio_input")):
             raise ServiceError("Select an admitted audio conversational model", code="media_capability_unavailable")
-        native_audio = entries[0]["conversation"].get("audio_output", False)
+        native_audio = bool(entries[0]["conversation"].get("audio_output", False) and not config.tts_service)
     if not config.muted and not native_audio and not config.tts_service:
         raise ServiceError("Select native conversational audio or configured compatibility TTS",
                            code="media_capability_unavailable")
-    tasks = ([] if config.conversation_service else [(config.asr_service, "asr")])
+    tasks = ([(config.asr_service, "asr")] if config.asr_service else [])
     if not config.muted and not native_audio:
         tasks.append((config.tts_service, "tts"))
     for name, task in tasks:
@@ -281,9 +362,9 @@ async def _acquire_realtime_models(attachment: RealtimeSession, ctx: Any, config
                                    format: MediaFormat, authorize_model: Any) -> None:
     """Publish each returned resource on the session before the next acquisition."""
     scope = attachment.store.scope
+    await _prepare_host_processor(config, format, attachment.playback, attachment.processor,
+        retain=lambda processor: setattr(attachment, "processor", processor))
     if config.conversation_service:
-        await _prepare_host_processor(config, format, attachment.playback, attachment.processor,
-            retain=lambda processor: setattr(attachment, "processor", processor))
         from leapflow.tools.execution_context import ToolExecutionContext, reset_tool_context, set_tool_context
 
         token = set_tool_context(ToolExecutionContext.from_strings(
@@ -296,7 +377,7 @@ async def _acquire_realtime_models(attachment: RealtimeSession, ctx: Any, config
             reset_tool_context(token)
         attachment.turns.scene.local_processing = attachment.turns.model.handle.spec.processing_location == "local"
         attachment.turns.scene.processing_admitted = attachment.turns.scene.local_processing or authorize_model is not None
-    else:
+    if config.asr_service:
         attachment.asr = await ctx.model_services.acquire_stream(config.asr_service, scope=scope,
                                                                 resolver=attachment.store)
     if not config.muted and not attachment._native_audio:
@@ -327,8 +408,6 @@ async def attach_realtime(service: Any, *, session_id: str, workspace_root: str,
     config = MediaStreamConfig.from_json(ctx.settings.realtime_stream)
     owner = ctx.model_services
     native_audio = _validate_realtime_models(config, owner, playback)
-    if processor is not None and not config.conversation_service:
-        raise ServiceError("Inject host DSP only for an audio-first conversational session", code="media_invalid_attachment")
     context = await service._ensure_session_registry(ctx.engine).acquire(session_id, workspace_root)
     if context.realtime is not None and not context.realtime.replaceable:
         raise ServiceError("This session still owns an attachment; wait for disposal or reconcile its cleanup failure",

@@ -31,6 +31,9 @@ class ModelStreamEvent:
     sample_rate: int = 0
     channels: int = 0
     usage_tokens: int = 0
+    attempt_id: str = ""
+    language: str = ""
+    elapsed_ms: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -108,6 +111,20 @@ class ModelStreamFactory(Protocol):
     def tasks(self) -> tuple[str, ...]: ...
     async def create_stream(self, spec: ServiceSpec, *, scope: RecordScope,
                             credential: str, limits: ModelStreamLimits) -> ManagedModelStream: ...
+
+
+@runtime_checkable
+class ModelStreamGeneration(ModelStreamFactory, Protocol):
+    """Optional loaded factory owned by one service generation, not by a client."""
+
+    async def aclose(self) -> None: ...
+
+
+@runtime_checkable
+class ModelStreamGenerationFactory(Protocol):
+    """Create an unloaded generation; SDK loading belongs to its owned worker."""
+
+    def create_generation(self, spec: ServiceSpec) -> ModelStreamGeneration: ...
 
 
 class StreamTaskContract:

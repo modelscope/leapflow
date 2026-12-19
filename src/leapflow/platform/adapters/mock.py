@@ -232,6 +232,17 @@ class MockExecutionAdapter:
         except Exception as e:
             return {"ok": False, "error": str(e), "stdout": "", "stderr": ""}
 
+    async def open_file(self, path: str, app_id: str = "") -> Dict[str, Any]:
+        from pathlib import Path
+
+        target = Path(path)
+        if not target.is_absolute() or not target.is_file():
+            return {"ok": False, "dispatched": False, "side_effect_state": "none",
+                    "error": "A resolved regular local file is required.", "failure_code": "invalid_path"}
+        self.history.append({"type": "file_open", "path": str(target), "app_id": app_id})
+        return {"ok": True, "mock": True, "dispatched": True,
+                "visible_window_verified": False, "side_effect_state": "committed"}
+
     async def open_url(self, url: str) -> Dict[str, Any]:
         record = {"type": "open_url", "url": url}
         self.history.append(record)

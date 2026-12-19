@@ -390,6 +390,82 @@ async def test_declared_speech_language_is_node_owned_and_checked(unused_tcp_por
         await node.aclose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("speech_mode", [False, True])
+async def test_exact_text_speech_is_advertised_and_never_semantic_chat(unused_tcp_port, speech_mode):
+    rendered = []
+    async def respond(request):
+        assert request.url.path.endswith("/audio/speech"), "Synthesis must not reason through chat"
+        body = json.loads(request.content)
+        rendered.append(body["input"])
+        return httpx.Response(200, content=b"xx" * 240, headers={"content-type": "audio/pcm;rate=24000"})
+    node, host, _, _, _, _ = await pair(unused_tcp_port, respond=respond, speech_mode=speech_mode)
+    try:
+        provider = await host.acquire_conversation("omni", scope=RecordScope("p", "w", "a"), authorize_remote=admit)
+        transport = provider.handle.conversation_transport
+        assert transport.exact_text_speech is speech_mode
+        if speech_mode:
+            response = await transport.synthesize("Saved the photo. 照片已保存。")
+            assert response.content == rendered[0] == "Saved the photo. 照片已保存。"
+            assert response.audio is not None and not response.tool_calls
+        else:
+            with pytest.raises(ServiceError) as error:
+                await transport.synthesize("Saved the photo.")
+            assert error.value.failure.code == "model_capability_unavailable"
+            assert not rendered and transport.identity == 0
+        await provider.aclose()
+        assert transport.disposed and not host._handles and not node._handles
+    finally:
+        await host.aclose()
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields", [{}, {"text": ""}, {"text": "  "}, {"text": 1},
+                                   {"text": "final", "tools": []}, {"text": "final", "messages": []}])
+async def test_malformed_exact_text_requests_never_reach_provider(unused_tcp_port, fields):
+    async def refuse(request):
+        pytest.fail("Malformed speech must be rejected before provider invocation")
+    node, host, _, _, _, _ = await pair(unused_tcp_port, respond=refuse, speech_mode=True)
+    try:
+        async with ClientSession() as client:
+            async with client.ws_connect(f"http://127.0.0.1:{unused_tcp_port}/session",
+                    headers={"Authorization": "Bearer test-scoped-media-key"}) as ws:
+                await ws.send_bytes(pack({"kind": "open", "scope": asdict(RecordScope("p", "w", "a")),
+                                          "sources": [], "model": node._specs["omni"].model}, 65536))
+                ready = unpack((await ws.receive()).data, 65536)
+                assert ready["kind"] == "ready" and ready["exact_text_speech"]
+                await ws.send_bytes(pack({"kind": "speech", "id": 1, **fields}, 65536))
+                failure = unpack((await ws.receive()).data, 65536)
+                assert failure["kind"] == "error" and failure["code"] == "model_invalid_request"
+                assert unpack((await ws.receive()).data, 65536)["kind"] == "disposed"
+        assert not node._handles and not node._deployment._media["omni"].scopes
+    finally:
+        await host.aclose()
+        await node.aclose()
+
+
+class BoundaryPrimary:
+    """External primary-model boundary; production engine/tool wiring stays real."""
+
+    model = "configured-primary"
+
+    def __init__(self, respond):
+        self.respond = respond
+
+    async def achat(self, messages, **kwargs):
+        from leapflow.llm.base import ToolCallInfo
+
+        assert "input_audio" not in str(messages) and "data:image" not in str(messages)
+        response = await self.respond(httpx.Request("POST", "http://primary.test/chat", json={
+            "messages": messages, "tools": kwargs.get("tools", [])}))
+        choice = response.json()["choices"][0]
+        message = choice["message"]
+        return LLMChatResponse(content=message.get("content") or "", finish_reason=choice["finish_reason"],
+            tool_calls=[ToolCallInfo(item["id"], item["function"]["name"],
+                json.loads(item["function"]["arguments"])) for item in message.get("tool_calls", [])])
+
+
 class DelayedSearch:
     """Block only external search-process I/O; ordinary tool/ledger logic stays real."""
 
@@ -446,6 +522,12 @@ async def test_ordinary_engine_tool_and_speech_cycle_uses_binary_node_cameras(
             speech_entered.set()
             await speech_release.wait()
             return httpx.Response(200, content=spoken, headers={"content-type": "audio/pcm;rate=24000"})
+        transcription = recorded_response({})
+        transcription["choices"][0]["message"]["content"] = "Search the workspace for first and obsolete."
+        return httpx.Response(200, json=transcription)
+
+    async def respond_primary(request):
+        body = json.loads(request.content)
         semantic.append(body)
         result = recorded_response({"answer": "Both views received."})
         if len(semantic) == 1:
@@ -463,12 +545,14 @@ async def test_ordinary_engine_tool_and_speech_cycle_uses_binary_node_cameras(
             result["choices"][0]["finish_reason"] = "tool_calls"
         return httpx.Response(200, json=result)
 
+    primary = BoundaryPrimary(respond_primary)
+    service.context.engine._llm = primary
     node, host, stores, captures, approvals, _ = await pair(unused_tcp_port, respond=respond, speech_mode=True)
     profile = service.context.settings.profile_manifest.profile_id
     node._profile_id = host._profile_id = profile
     service.context.model_services = host
-    settings = replace(service.context.settings, llm_api_key="", agent_max_parallel_tools=1,
-        realtime_stream=json.dumps({
+    settings = replace(service.context.settings, agent_max_parallel_tools=1,
+        native_tool_calling_enabled=True, realtime_stream=json.dumps({
         "conversation_service": "omni", "audio_processing": "off", "muted": False,
         "node_cameras": [asdict(source) for source in SOURCES]}))
     service.context.settings = service.context.engine._settings = settings
@@ -566,12 +650,10 @@ async def test_ordinary_engine_tool_and_speech_cycle_uses_binary_node_cameras(
         assert playbacks["a"].played == [spoken] and not playbacks["b"].played
         assert a.status()["speech_output"] == "native_conversation" and a.status()["state"] == "speaking"
         for body in semantic:
-            parts = [part for message in body["messages"] for part in
-                     (message["content"] if isinstance(message.get("content"), list) else [])]
-            assert sum(part["type"] == "image_url" for part in parts) == 2
-            audio = next(part["input_audio"] for part in parts if part["type"] == "input_audio")
-            with wave.open(io.BytesIO(base64.b64decode(audio["data"])), "rb") as reader:
-                assert reader.getframerate() == 16000 and reader.readframes(reader.getnframes()) == pcm
+            assert "Search the workspace for first and obsolete." in str(body["messages"])
+            assert "Admitted voice provenance:" in str(body["messages"])
+            assert "input_audio" not in str(body) and "data:image" not in str(body)
+        assert service._session_registry.get("a").engine._llm is primary
         final_text = next(chunk.content for chunk in delivered if chunk.event_type == "final")
         assert rendering[0]["input"] == final_text
         # Independent speech mute discards output without revoking the action epoch.
@@ -642,14 +724,23 @@ async def test_rpc_controls_during_node_speech_rendering_keep_other_caller_live(
                 finally:
                     finished.set()
             return httpx.Response(200, content=spoken[sid], headers={"content-type": "audio/pcm;rate=24000"})
-        semantic.append(body)
         parts = [part for message in body["messages"] for part in
                  (message["content"] if isinstance(message.get("content"), list) else [])]
         assert sum(part["type"] == "image_url" for part in parts) == 2
+        assert not body.get("tools")
+        assert body.get("modalities", ["text"]) == ["text"]
         audio = next(part["input_audio"] for part in parts if part["type"] == "input_audio")
         with wave.open(io.BytesIO(base64.b64decode(audio["data"])), "rb") as reader:
             samples = reader.readframes(reader.getnframes())
         sid = next(sid for sid, data in pcm.items() if data == samples)
+        result = recorded_response({})
+        result["choices"][0]["message"]["content"] = f"Caller {sid} instruction."
+        return httpx.Response(200, json=result)
+
+    async def respond_primary(request):
+        body = json.loads(request.content)
+        semantic.append(body)
+        sid = next(sid for sid in pcm if f"Caller {sid} instruction." in str(body["messages"]))
         result = recorded_response({})
         message = result["choices"][0]["message"]
         if not any(message["role"] == "tool" for message in body["messages"]):
@@ -665,7 +756,10 @@ async def test_rpc_controls_during_node_speech_rendering_keep_other_caller_live(
     node, host, stores, captures, approvals, _ = await pair(unused_tcp_port, respond=respond, speech_mode=True)
     node._profile_id = host._profile_id = service.context.settings.profile_manifest.profile_id
     service.context.model_services = host
-    settings = replace(service.context.settings, llm_api_key="", realtime_stream=json.dumps({
+    primary = BoundaryPrimary(respond_primary)
+    service.context.engine._llm = primary
+    settings = replace(service.context.settings, native_tool_calling_enabled=True,
+        realtime_stream=json.dumps({
         "conversation_service": "omni", "audio_processing": "off", "muted": False,
         "node_cameras": [asdict(source) for source in SOURCES]}))
     service.context.settings = service.context.engine._settings = settings
@@ -698,7 +792,9 @@ async def test_rpc_controls_during_node_speech_rendering_keep_other_caller_live(
             try:
                 await feed("a", 1)
                 assert (await clients[0].realtime_control("a", str(tmp_path / "a"), "commit"))["ok"]
-                await asyncio.wait_for(entered.wait(), 2)
+                await asyncio.wait_for(wait_until(lambda: entered.is_set() or any(
+                    chunk.event_type == "error" for chunk in delivered)), 2)
+                assert entered.is_set(), [(chunk.event_type, chunk.content, chunk.metadata) for chunk in delivered]
                 assert len(semantic) == 2 and len(rendering) == 1 and not finished.is_set()
                 assert not playbacks["a"].played
                 # Both capture paths and another caller's tool/speech rounds run during rendering.
@@ -734,7 +830,7 @@ async def test_rpc_controls_during_node_speech_rendering_keep_other_caller_live(
                 await asyncio.wait_for(wait_until(lambda: a._active is None), 2)
                 assert not playbacks["a"].played and a.status()["speech_queue_bytes"] == 0
                 assert any(chunk.event_type == "final" and chunk.content == "Caller a final."
-                           for chunk in delivered) is (action == "mute")
+                           for chunk in delivered), "Accepted final is delivered before speech starts"
                 if action == "close":
                     assert a.replaceable and a.turns.model.handle.conversation_transport.disposed
                     assert all(captures[(a.store.scope, source.source)].closed for source in SOURCES)

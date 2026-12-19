@@ -54,6 +54,7 @@ SEMANTIC_TOOL_NAMES: FrozenSet[str] = frozenset({
     "list_apps",
     "list_windows",
     "open_url",
+    "file_open",
     "get_clipboard",
     "set_clipboard",
     "read_text",
@@ -73,7 +74,7 @@ _WAIT_TOOLS: FrozenSet[str] = frozenset({
     "wait", "wait_until", "wait_until_stable",
 })
 _MUTATING_TOOLS: FrozenSet[str] = frozenset({
-    "click", "type_text", "shortcut", "switch_app", "open_url",
+    "click", "type_text", "shortcut", "switch_app", "open_url", "file_open",
     "set_clipboard", "scroll", "select_text", "right_click",
 })
 
@@ -97,12 +98,15 @@ def _metadata_for(name: str) -> Dict[str, Any]:
         "risk_level": risk,
         "schema_cost": "high",
         "requires_approval": approval,
+        **({"mutates_state": True, "execution_policy": "mutating_once",
+            "approval_owner": "handler"} if name == "file_open" else {}),
     }
 
 
 def semantic_requires_approval(name: str) -> bool:
     """Return whether executing this semantic tool requires desktop approval."""
-    return name in _MUTATING_TOOLS
+    # File opening owns consent after resolving the exact file and native capability.
+    return name in _MUTATING_TOOLS and name != "file_open"
 
 
 def parse_param_spec(spec: str) -> ParamSpec:

@@ -196,10 +196,22 @@ class SessionMediaContext:
                 "action_epoch": epoch, "pixels_unavailable": unavailable}
 
     def input_messages(self, *, session_id: str, supports_vision: bool) -> list[dict[str, Any]]:
+        from dataclasses import asdict
+        from leapflow.domain.voice_turn import current_voice
+
+        binding = current_voice(self.store.scope)
+        provenance = []
+        if binding is not None and binding.current() and session_id == self.store.scope.session_id:
+            metadata = asdict(binding.transcript)
+            metadata.pop("text")
+            provenance = [{"role": "system", "content": "Admitted voice provenance: " + json.dumps(metadata),
+                           "_volatile_context": True}]
+            # Raw media egress is separate from the configured primary's text destination.
+            supports_vision = False
         current = self._input.get()
         if (self._closed or current is None or session_id != self.store.scope.session_id
                 or not current[2] and current[3] is None):
-            return []
+            return provenance
         at, epoch, inputs, audio = current
         if audio is not None:
             # Audio is the user's current turn and must lead the message; a
@@ -233,4 +245,4 @@ class SessionMediaContext:
         message: dict[str, Any] = {"role": "user", "content": parts}
         if audio is not None:
             message["_voice_turn"] = True
-        return [message]
+        return [*provenance, message]

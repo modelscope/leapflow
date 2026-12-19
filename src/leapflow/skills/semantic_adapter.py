@@ -367,6 +367,12 @@ class SemanticAdapter:
             cmd = f"open -a {shlex.quote(app_id)} {shlex.quote(url)}"
         return await self._execution.exec_shell(cmd)
 
+    async def file_open(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Resolve feasibility and file access before one desktop consent/dispatch."""
+        from leapflow.skills.file_open import open_local_file
+
+        return await open_local_file(self._execution, params)
+
     async def wait(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Wait for a specified duration (seconds)."""
         seconds = min(max(float(params.get("seconds", 1)), 0.1), 30.0)

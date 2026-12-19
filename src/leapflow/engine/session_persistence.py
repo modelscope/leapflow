@@ -513,9 +513,17 @@ class SessionPersistence:
                     source="cli",
                     cwd=str(getattr(self._engine._settings, "workspace_root", "") or ""),
                 )
-            self._persist_message(self._engine._current_session_id, "user", user_text, metadata={
-                "turn_id": self._engine._current_turn_id, "message_kind": "request",
-            })
+            from dataclasses import asdict
+            from leapflow.domain.voice_turn import current_voice
+
+            metadata = {"turn_id": self._engine._current_turn_id, "message_kind": "request"}
+            binding = current_voice()
+            if (binding is not None and binding.current() and binding.transcript.text == user_text
+                    and binding.transcript.scope.session_id == self._engine._current_session_id):
+                provenance = asdict(binding.transcript)
+                provenance.pop("text")
+                metadata["voice_transcript"] = provenance
+            self._persist_message(self._engine._current_session_id, "user", user_text, metadata=metadata)
             return self._engine._current_session_id
         except Exception:
             logger.debug("session.ensure failed", exc_info=True)

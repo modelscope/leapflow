@@ -349,6 +349,8 @@ class LLMProviderRegistry:
         from leapflow.llm.services.local_audio import EspeakStreamFactory, VoskStreamFactory
         self.register_stream_factory(VoskStreamFactory())
         self.register_stream_factory(EspeakStreamFactory())
+        from leapflow.llm.services.qwen_asr import QwenASRStreamFactory
+        self.register_stream_factory(QwenASRStreamFactory())
 
         # Anthropic: degrade gracefully when the SDK is absent from this
         # environment (a trimmed or vendored install).

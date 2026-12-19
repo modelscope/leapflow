@@ -64,8 +64,9 @@ def session_observation_messages(engine: Any) -> list[dict[str, Any]]:
         provider = providers[key]
         messages = provider.input_messages(session_id=str(engine._current_session_id or ""),
                                            supports_vision=supports_vision)
-        if not isinstance(messages, list) or any(not isinstance(m, Mapping) or m.get("role") != "user" for m in messages):
-            raise ValueError("Session observations require user-role messages from an admitted provider")
+        if not isinstance(messages, list) or any(
+                not isinstance(m, Mapping) or m.get("role") not in {"user", "system"} for m in messages):
+            raise ValueError("Session observations require user/system messages from an admitted provider")
         result.extend({**message, "_volatile_context": True, "_session_observation": True} for message in messages)
     return result
 

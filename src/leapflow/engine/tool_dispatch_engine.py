@@ -1183,7 +1183,7 @@ class ToolDispatchEngine:
         )
     def _check_proposal(self) -> None:
         """Use the admitted primary's exact scope/epoch, without another action owner."""
-        self._engine._learning_bridge.primary_provider(self._engine._llm)
+        self._engine._learning_bridge.check_primary_proposal()
 
     async def _execute_tool_scoped(
         self,

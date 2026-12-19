@@ -88,6 +88,17 @@ class DaemonRpcError(RuntimeError):
             side_effect_state=SideEffectState.UNKNOWN,
             context=FailureContext(tool_name=method, execution_id=request_id),
         )
+        raw = self.data.get("failure") if isinstance(self.data, dict) else None
+        if (isinstance(raw, dict) and all(isinstance(raw.get(key), str)
+                for key in ("source", "code", "category", "side_effect_state"))
+                and type(raw.get("recoverable")) is bool):
+            from leapflow.llm.services.protocol import ServiceFailure
+
+            self.failure = FailureEnvelope.from_service_failure(
+                ServiceFailure(**{key: raw[key] for key in (
+                    "source", "code", "category", "recoverable", "side_effect_state")}),
+                message=message, context=FailureContext(tool_name=method, execution_id=request_id),
+            )
         super().__init__(message)
 
 
