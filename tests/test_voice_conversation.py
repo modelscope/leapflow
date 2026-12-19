@@ -216,6 +216,73 @@ async def test_daemon_voice_persists_actual_transcripts_and_primary_answers(tmp_
 
 
 @pytest.mark.asyncio
+async def test_empty_voice_and_primary_failure_leave_next_voice_turn_usable(tmp_path, monkeypatch):
+    import openai
+
+    service, compatibility_owner, _, _, memory = await service_fixture(tmp_path, monkeypatch)
+    delivered, requests = [], []
+    texts = ["", "Hello, who are you?", "Hello again."]
+
+    class RecoveringPrimary(_OwnedCaptureLLM):
+        failed = True
+
+        async def achat(self, messages, **kwargs):
+            if self.failed:
+                self.calls.append(messages)
+                error = openai.APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
+                error.__cause__ = httpx.ConnectError("")
+                raise error
+            return await super().achat(messages, **kwargs)
+
+    primary = RecoveringPrimary(["I am LeapFlow."])
+    service.context.engine._llm = primary
+
+    def respond(request):
+        body = recorded_response({})
+        body["choices"][0]["message"]["content"] = texts[len(requests)]
+        requests.append(request)
+        return httpx.Response(200, json=body)
+
+    owner = owner_fixture(respond)
+    service.context.model_services = owner
+    settings = replace(service.context.settings, recovery_total_actions=0, realtime_stream=json.dumps({
+        "conversation_service": "omni", "muted": True, "audio_processing": "off"}))
+    service.context.settings = service.context.engine._settings = settings
+
+    async def deliver(chunk):
+        delivered.append(chunk)
+
+    async def hold(scope):
+        return True
+
+    try:
+        attachment = await service.attach_realtime(session_id="a", workspace_root=str(tmp_path / "a"),
+            source="microphone", channel="pcm", format=FORMAT, noise_gate=NoiseGate(), deliver=deliver, hold=hold)
+        for index in range(3):
+            await attachment.store.publish(attachment.audio.stream_id, b"\x01\x00" * 320,
+                sequence=index + 1, source_identity=f"voice-{index}", duration_s=.02)
+            await asyncio.wait_for(wait_until(lambda: attachment.status()["uncommitted_audio_bytes"] == 640), 2)
+            await attachment.commit_audio()
+            await asyncio.wait_for(wait_until(lambda: len(requests) == index + 1
+                and attachment.status()["state"] == "listening"), 5)
+            if index == 0:
+                assert not primary.calls and not any(chunk.event_type == "final" for chunk in delivered)
+            elif index == 1:
+                errors = [chunk for chunk in delivered if chunk.event_type == "error"]
+                assert errors and "ConnectError" in str(errors)
+                assert attachment.failure is None and primary.calls
+                primary.failed = False
+            else:
+                assert [chunk.content for chunk in delivered if chunk.event_type == "final"] == ["I am LeapFlow."]
+    finally:
+        if service._session_registry is not None:
+            await service._session_registry.drain_background()
+        await owner.aclose()
+        await compatibility_owner.aclose()
+        memory.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("finish_reason", [None, [], {}, 3, "", "unknown", "length", "max_tokens", "content_filter", "tool_calls"])
 async def test_transcription_requires_an_explicit_complete_finish(finish_reason):
     from leapflow.domain.model_stream import ModelStreamEvent

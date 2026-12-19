@@ -393,8 +393,16 @@ class RecoveryCoordinator:
             description = f"{description} {hint}"
         if attempted:
             description = f"{description} Recovery already tried: {attempted}."
+        label = {
+            "transient": "Check the network/proxy and provider availability, then retry the same request",
+            "system_network": "Restore network connectivity, then retry the same request",
+            "system_timeout": "Check service availability, then retry the same request",
+            "ssl_error": "Check proxy and certificate configuration; keep TLS verification enabled",
+            "rate_limited": "Wait for the provider rate limit to reset, then retry the same request",
+            "overloaded": "Wait for the provider to recover, then retry the same request",
+        }.get(envelope.category, "Rephrase or narrow the request and try again")
         actions = [
-            SuggestedAction(label="Rephrase or narrow the request and try again", is_default=True),
+            SuggestedAction(label=label, is_default=True),
             SuggestedAction(label="Check the daemon log for the full error", command="leap daemon logs"),
         ]
         return InteractionRequest.create(

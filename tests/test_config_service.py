@@ -117,6 +117,25 @@ def test_native_audio_mappings_roundtrip_to_discovery_without_opening(config_env
     assert load_config().hardware_media_audio_devices == "{}"
 
 
+def test_chat_transport_policy_is_discoverable_and_roundtrips(config_env, monkeypatch):
+    from leapflow.config import load_config
+
+    _, service = config_env
+    monkeypatch.delenv("LEAPFLOW_LLM_TRUST_ENV", raising=False)
+    assert load_config().llm_trust_env is True
+    spec = service.describe("llm.trust_env")
+    assert "proxies" in spec.description and "TLS verification" in spec.description
+    mutation = service.set("llm.trust_env", "false")
+    assert mutation.ok and load_config().llm_trust_env is False
+    assert yaml.safe_load(mutation.path.read_text())["llm"]["trust_env"] is False
+    before = mutation.path.read_text()
+    with pytest.raises(ValueError):
+        service.set("llm.trust_env", "automatic")
+    assert mutation.path.read_text() == before
+    service.unset("llm.trust_env")
+    assert load_config().llm_trust_env is True
+
+
 class TestNormalizeKey:
     """Test env-var and underscore-to-dot key normalization."""
 

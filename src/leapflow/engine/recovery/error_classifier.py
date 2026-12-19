@@ -12,9 +12,13 @@ from __future__ import annotations
 
 import logging
 import random
+import socket
+import ssl
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
+
+import httpx
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +116,10 @@ RECOVERY_MAP: Dict[ErrorCategory, RecoveryStrategy] = build_recovery_map()
 # loop so a failed turn explains *why* it failed and how to fix it, instead of
 # a generic "I've reached my processing limit." fallback.
 _FRIENDLY_MESSAGES: Dict[ErrorCategory, str] = {
+    ErrorCategory.TRANSIENT: (
+        "The LLM provider request failed temporarily. Check your network, proxy, and provider availability, "
+        "then retry the same request. Rephrasing does not fix a connection failure."
+    ),
     ErrorCategory.AUTH_ERROR: (
         "LLM authentication failed — the API key is missing or invalid. "
         "Set a valid LLM API key with `leap config llm key`, then retry. "
@@ -424,13 +432,24 @@ def _classify_tool_error_by_message(error: str) -> ErrorCategory:
     return ErrorCategory.TOOL_FAILURE
 
 
+def _exception_chain(exc: BaseException | None) -> tuple[BaseException, ...]:
+    """Walk explicit causes or unsuppressed context without looping on malformed chains."""
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        chain.append(exc)
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    return tuple(chain)
+
+
 class ErrorClassifier:
     """Classifies errors into categories and provides recovery strategies.
 
     Classification pipeline (priority order):
     1. HTTP status code + message refinement
-    2. Known keyword patterns (data-driven rule table)
-    3. SSL/transport errors
+    2. Typed certificate/transport failures through the exception chain
+    3. Known keyword patterns (data-driven rule table)
     4. Fallback to PERMANENT
     """
 
@@ -449,7 +468,25 @@ class ErrorClassifier:
             if category is not None:
                 return category
 
-        return _classify_by_message(msg)
+        chain = _exception_chain(exc)
+        # A SDK's generic 'Connection error.' must not hide a certificate verdict.
+        if any(isinstance(cause, ssl.SSLCertVerificationError) for cause in chain):
+            return ErrorCategory.SSL_ERROR
+        if any(isinstance(cause, (httpx.NetworkError, httpx.TimeoutException, httpx.ProxyError,
+                                  ConnectionError, TimeoutError, socket.gaierror))
+               for cause in chain):
+            return ErrorCategory.TRANSIENT
+        return _classify_by_message(" ".join(str(cause).lower() for cause in chain))
+
+    @staticmethod
+    def describe(exc: Exception) -> str:
+        """Retain bounded causal types without copying request URLs or secrets from causes."""
+        chain = _exception_chain(exc)
+        message = str(exc).strip() or type(exc).__name__
+        if len(chain) > 1:
+            causes = " -> ".join(type(cause).__name__ for cause in chain[1:])
+            message = f"{message} Cause: {causes}."
+        return message[:500]
 
     def classify_detailed(self, exc: Exception) -> ClassifiedError:
         """Classify with full context for advanced recovery logic."""
@@ -460,7 +497,7 @@ class ErrorClassifier:
         return ClassifiedError(
             category=category,
             status_code=status,
-            message=str(exc)[:500],
+            message=self.describe(exc),
             retryable=recovery.retry,
             should_compress=recovery.compress,
             should_fallback=recovery.should_fallback,

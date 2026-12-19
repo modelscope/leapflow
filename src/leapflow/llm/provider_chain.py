@@ -53,6 +53,7 @@ class ProviderConfig:
     supports_thinking: bool = False
     supports_vision: bool = False
     priority: int = 0
+    trust_env: bool = True
 
 
 @dataclass(frozen=True)
@@ -212,6 +213,7 @@ def _build_provider(config: ProviderConfig, api_key: str) -> LLMProvider:
         model=config.model,
         max_retries=config.max_retries,
         timeout_s=config.timeout_s,
+        trust_env=config.trust_env,
     )
 
 

@@ -106,6 +106,7 @@ class Settings:
     mock_host: bool
     duckdb_path: Path
     log_level: str
+    llm_trust_env: bool = True
     db_memory_limit: str = "1GB"
     db_threads: int = 4
     llm_services: tuple[ServiceSpec, ...] = ()
@@ -1987,6 +1988,7 @@ def _build_settings_from_env(
         llm_base_url=base_url.rstrip("/"),
         llm_model=model,
         llm_max_retries=max(1, max_retries),
+        llm_trust_env=os.getenv("LEAPFLOW_LLM_TRUST_ENV", "true").strip().lower() in {"true", "1", "yes", "on"},
         mock_host=mock_host,
         duckdb_path=_expand_path(duckdb),
         db_memory_limit=db_memory_limit,

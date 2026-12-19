@@ -252,7 +252,8 @@ class UnifiedErrorClassifier:
         recoverability, failure_class = self._registry.get(category_str)
 
         # Build recovery hint from the classifier's friendly message
-        friendly_msg = self._classifier.friendly_message(category, str(exc)[:200])
+        detail = self._classifier.describe(exc)
+        friendly_msg = self._classifier.friendly_message(category, detail[:200])
         hint = RecoveryHint(hint_text=friendly_msg) if friendly_msg else None
 
         return FailureEnvelope.create(
@@ -260,7 +261,7 @@ class UnifiedErrorClassifier:
             category=category_str,
             failure_class=failure_class,
             failure_code=f"llm_{category_str}",
-            message=str(exc)[:500],
+            message=detail,
             recoverability=recoverability,
             side_effect_state=SideEffectState.NONE,
             context=FailureContext.from_dict_args(

@@ -48,6 +48,62 @@ def test_sdk_clients_do_not_retry_on_their_own():
     assert provider._sync.max_retries == 0
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trust_env", [False, True])
+async def test_explicit_direct_transport_bypasses_ambient_proxy_without_changing_tls(monkeypatch, trust_env):
+    # Model the macOS system-proxy fallback even when no proxy env vars are set.
+    monkeypatch.setattr(httpx._client, "get_environment_proxies", lambda: {
+        "all://": "http://127.0.0.1:1"})
+    calls = []
+    body = json.dumps(_recorded_body()).encode()
+
+    async def handle(reader, writer):
+        try:
+            headers = await reader.readuntil(b"\r\n\r\n")
+            length = next(int(line.split(b":", 1)[1]) for line in headers.split(b"\r\n")
+                          if line.lower().startswith(b"content-length:"))
+            calls.append(json.loads(await reader.readexactly(length)))
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                         + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    provider = OpenAIChat(api_key="test", base_url=f"http://127.0.0.1:{port}/v1",
+                          model="test-model", max_retries=1, trust_env=trust_env)
+    try:
+        assert provider._sync._client._trust_env is trust_env
+        assert provider._async._client._trust_env is trust_env
+        if trust_env:
+            with pytest.raises(openai.APIConnectionError):
+                await provider.achat([{"role": "user", "content": "hello"}], stream=False, timeout=.5)
+            assert not calls
+        else:
+            result = await provider.achat([{"role": "user", "content": "hello"}], stream=False, timeout=.5)
+            assert result.content == _recorded_body()["choices"][0]["message"]["content"]
+            assert len(calls) == 1
+    finally:
+        await provider.aclose()
+        server.close()
+        await server.wait_closed()
+    assert provider._sync.is_closed() and provider._async.is_closed()
+
+
+@pytest.mark.asyncio
+async def test_direct_mode_keeps_an_injected_specialist_transport():
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200)))
+    provider = _provider(trust_env=False, async_http_client=client)
+    try:
+        assert provider._async._client is client
+        assert provider._sync._client._trust_env is False
+    finally:
+        await provider.aclose()
+    assert client.is_closed
+
+
 def test_provider_keeps_its_own_retry_policy():
     """Disabling SDK retry must not disable ours -- the policy just has one owner."""
     provider = _provider(max_retries=4)

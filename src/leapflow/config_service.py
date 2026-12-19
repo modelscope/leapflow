@@ -512,6 +512,11 @@ _FIELD_DESCRIPTIONS = {
     ),
     "llm.processing_location": "Declared primary-model processing locality; an undeclared locality is disclosed in each evidence consent, and loopback alone does not prove local processing.",
     "llm.max_retries": "Retry attempts for transient LLM provider failures.",
+    "llm.trust_env": (
+        "Honor environment/system proxies and certificate environment for primary, fallback, auxiliary and VLM chat clients "
+        "(default true). Set false for direct connections using the default certificate store; "
+        "TLS verification remains enabled. Specialist transports keep their declared policy."
+    ),
     "vlm.api_key": "VLM API key stored in the local secret vault.",
     "runtime.mock_host": "Use the in-process mock host when native OS control is unavailable.",
     "runtime.log_level": "Logging verbosity for CLI, TUI, and runtime diagnostics.",
@@ -1383,6 +1388,7 @@ def _examples_for_key(key: str) -> tuple[str, ...]:
     examples = {
         "llm.model": ("leap config set llm.model qwen3.7-plus",),
         "llm.context_length": ("leap config set llm.context_length 1000000",),
+        "llm.trust_env": ("leap config set llm.trust_env false",),
         "llm.supports_vision": ("leap config set llm.supports_vision true",),
         "runtime.mock_host": ("leap config set runtime.mock_host true",),
         "runtime.log_level": ("leap config set runtime.log_level DEBUG",),

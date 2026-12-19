@@ -802,6 +802,8 @@ class Context:
             fallback_json=settings.llm_fallback_providers,
             primary_context_length=settings.llm_context_length,
         )
+        from dataclasses import replace
+        provider_configs = [replace(config, trust_env=settings.llm_trust_env) for config in provider_configs]
         credential_pools = parse_credential_pools(
             provider_configs,
             cooldown_s=settings.llm_credential_cooldown_s,
@@ -815,7 +817,7 @@ class Context:
         scope = self._llm_client_scope.child("prepared-chat-clients")
 
         def create_chat(**options: Any) -> OpenAIChat:
-            client = OpenAIChat(**options)
+            client = OpenAIChat(**options, trust_env=settings.llm_trust_env)
             close = getattr(client, "aclose", None)
             if callable(close):
                 scope.async_effect(close)
@@ -1220,6 +1222,7 @@ class Context:
             or previous.llm_base_url != updated.llm_base_url
             or previous.llm_model != updated.llm_model
             or previous.llm_max_retries != updated.llm_max_retries
+            or previous.llm_trust_env != updated.llm_trust_env
             or previous.llm_context_length != updated.llm_context_length
             or previous.vlm_api_key != updated.vlm_api_key
             or previous.vlm_base_url != updated.vlm_base_url

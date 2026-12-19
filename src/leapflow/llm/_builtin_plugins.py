@@ -97,6 +97,7 @@ class OpenAICompatiblePlugin:
             timeout_s=float(config.get("timeout_s", 180.0)),
             provider=config.get("wire_profile", config.get("provider")),
             async_http_client=config.get("async_http_client"),
+            trust_env=config.get("trust_env", True),
         )
 
 

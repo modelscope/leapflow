@@ -36,6 +36,52 @@ def classifier() -> UnifiedErrorClassifier:
 # ===========================================================================
 
 
+@pytest.mark.parametrize("certificate", [False, True])
+@pytest.mark.parametrize("implicit", [False, True])
+def test_wrapped_transport_cause_survives_classification_and_terminal_guidance(certificate, implicit):
+    import ssl
+    import httpx
+    import openai
+    from leapflow.engine.recovery.recovery_coordinator import RecoveryCoordinator
+
+    root = ssl.SSLCertVerificationError("certificate verify failed") if certificate else httpx.ConnectError("")
+    cause = httpx.ConnectError("")
+    cause.__cause__ = root
+    error = openai.APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
+    if implicit:
+        error.__context__ = cause
+        error.__suppress_context__ = False
+    else:
+        error.__cause__ = cause
+    envelope = UnifiedErrorClassifier().classify_llm_error(error, model="test")
+    assert envelope.category == ("ssl_error" if certificate else "transient")
+    assert envelope.recoverability == (Recoverability.NON_RECOVERABLE if certificate else Recoverability.AUTO_RETRY)
+    assert "ConnectError" in envelope.message
+    assert ("SSLCertVerificationError" in envelope.message) is certificate
+    decision = RecoveryCoordinator().terminal_decision(envelope)
+    labels = " ".join(action.label for action in decision.interaction.suggested_actions)
+    assert "Rephrase" not in labels
+    assert "proxy" in labels.lower()
+    assert "TLS verification enabled" in labels if certificate else "same request" in labels
+
+
+def test_exception_chain_cycles_and_suppressed_context_do_not_leak_or_loop():
+    import ssl
+    from leapflow.engine.recovery.error_classifier import ErrorClassifier
+
+    error = Exception("Connection error.")
+    cause = ssl.SSLCertVerificationError("private endpoint credentials")
+    error.__context__ = cause
+    error.__suppress_context__ = True
+    assert ErrorClassifier().classify(error).value == "transient"
+    assert "SSLCertVerificationError" not in ErrorClassifier.describe(error)
+    error.__cause__ = cause
+    cause.__cause__ = error
+    assert ErrorClassifier().classify(error).value == "ssl_error"
+    assert "private endpoint credentials" not in ErrorClassifier.describe(error)
+    assert len(ErrorClassifier.describe(error)) <= 500
+
+
 class TestClassifyLlmError:
     def test_rate_limited(self, classifier: UnifiedErrorClassifier) -> None:
         exc = Exception("429 Too Many Requests: rate limit exceeded")

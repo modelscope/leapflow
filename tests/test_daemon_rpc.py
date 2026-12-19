@@ -2460,6 +2460,7 @@ async def test_runtime_service_hot_reloads_config_before_daemon_chat(
         settings.profile_layout.llm_config_path.write_text(
             "llm:\n"
             "  api_key: sk-daemon-hot-reload\n"
+            "  trust_env: false\n"
             "  context_length: 700000\n",
             encoding="utf-8",
         )
@@ -2478,6 +2479,9 @@ async def test_runtime_service_hot_reloads_config_before_daemon_chat(
         }
         assert service.context.settings.llm_api_key == "sk-daemon-hot-reload"
         assert service.context.settings.llm_context_length == 700_000
+        assert service.context.settings.llm_trust_env is False
+        assert service.context.llm._async._client._trust_env is False
+        assert service.context.llm._sync._client._trust_env is False
         assert service.context.engine._settings.llm_api_key == "sk-daemon-hot-reload"
         assert service.context.engine._settings.llm_context_length == 700_000
         status = await service.status()
@@ -2492,6 +2496,15 @@ async def test_runtime_service_hot_reloads_config_before_daemon_chat(
         assert status["runtime_source"] == str(leapflow.__file__)
         assert status["runtime_executable"]
         assert status["runtime_version"]
+        # Transport-only edits must rebuild clients, not merely publish new Settings.
+        previous_client = service.context.llm
+        settings.profile_layout.llm_config_path.write_text(
+            "llm:\n  api_key: sk-daemon-hot-reload\n  trust_env: true\n  context_length: 700000\n",
+            encoding="utf-8")
+        assert service.context.reload_runtime_config_if_changed(force=True)
+        assert service.context.llm is not previous_client
+        assert service.context.llm._async._client._trust_env is True
+        assert service.context.engine._settings.llm_trust_env is True
     finally:
         if stream is not None:
             await stream.aclose()

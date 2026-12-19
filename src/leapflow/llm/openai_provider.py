@@ -174,6 +174,7 @@ class OpenAIChat(LLMProvider):
         provider: Optional[str] = None,
         timeout_s: float = 180.0,
         async_http_client: httpx.AsyncClient | None = None,
+        trust_env: bool = True,
     ) -> None:
         timeout = httpx.Timeout(
             connect=30.0,
@@ -188,10 +189,17 @@ class OpenAIChat(LLMProvider):
         # which breaks the turn-level deadline and recovery-budget accounting that
         # assume ``timeout_s`` bounds one attempt. Measured: a 45s timeout failed after
         # 137s. One retry owner, and it is this class.
-        self._sync = OpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0)
+        if type(trust_env) is not bool:
+            raise ValueError("trust_env must be a boolean")
+        # SDK defaults preserve ambient routing; direct mode is an explicit operator
+        # choice, never a fallback that silently bypasses a required proxy.
+        sync_options = {} if trust_env else {"http_client": openai.DefaultHttpxClient(trust_env=False, timeout=timeout)}
+        self._sync = OpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0, **sync_options)
         async_options: Dict[str, Any] = {}
         if async_http_client is not None:
             async_options["http_client"] = async_http_client
+        elif not trust_env:
+            async_options["http_client"] = openai.DefaultAsyncHttpxClient(trust_env=False, timeout=timeout)
         try:
             self._async = AsyncOpenAI(
                 api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0,
