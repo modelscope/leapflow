@@ -298,6 +298,8 @@ def test_realtime_defaults_enable_capabilities_without_acquiring_resources():
     assert config.enabled and not config.muted
     assert not config.asr_service and not config.tts_service
     assert config.audio_processing == "auto" and not config.automatic_barge_in
+    assert config.barge_in_confirm_s == 0.2
+    assert config.speech_budget_s == 20.0 and config.speech_max_chars == 100
     assert config.vad_mode == 3 and config.vad_start_s == 0.2
     assert MediaStreamConfig(audio_turn_s=.01).audio_processing == "auto"
     assert MediaStreamConfig(audio_processing="off", audio_turn_s=.01).audio_processing == "off"
@@ -327,6 +329,9 @@ def test_default_vad_gate_rejects_transient_blips_and_admits_sustained_speech():
 @pytest.mark.parametrize("value", ['[]', '{"enabled": "true"}', '{"provider_fps": 0}',
     '{"audio_queue_s": NaN}', '{"max_bytes": true}', '{"unknown": 1}',
     '{"audio_processing": []}', '{"audio_processing": true}', '{"automatic_barge_in": 1}',
+    '{"barge_in_confirm_s": 0}', '{"barge_in_confirm_s": NaN}', '{"barge_in_confirm_s": true}',
+    '{"speech_budget_s": 0}', '{"speech_budget_s": NaN}', '{"speech_budget_s": true}',
+    '{"speech_max_chars": 0}', '{"speech_max_chars": 1.5}', '{"speech_max_chars": true}',
     '{"audio_sample_rate": 0}', '{"audio_sample_rate": 48000.0}', '{"audio_channels": true}',
     '{"vad_silence_s": 0}', '{"vad_preroll_s": NaN}',
     '{"vad_mode": 4}', '{"vad_mode": -1}', '{"vad_mode": 1.0}', '{"vad_mode": true}',

@@ -163,6 +163,11 @@ def _parse(name: str, value: Any) -> ServiceSpec:
     if "runtime" in data:
         runtime_data = _object(data["runtime"], "runtime")
         _only(runtime_data, {f.name for f in fields(OwnedModelRuntimeSpec)}, "runtime")
+        if "arguments" in runtime_data:
+            arguments = runtime_data["arguments"]
+            if not isinstance(arguments, list) or not all(isinstance(item, str) for item in arguments):
+                raise ValueError("runtime.arguments must be a list of launch argument strings")
+            runtime_data = {**runtime_data, "arguments": tuple(arguments)}
         try:
             runtime = OwnedModelRuntimeSpec(**runtime_data)
         except TypeError as exc:

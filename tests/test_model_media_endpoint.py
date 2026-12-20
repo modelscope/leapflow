@@ -523,7 +523,10 @@ async def test_ordinary_engine_tool_and_speech_cycle_uses_binary_node_cameras(
             await speech_release.wait()
             return httpx.Response(200, content=spoken, headers={"content-type": "audio/pcm;rate=24000"})
         transcription = recorded_response({})
-        transcription["choices"][0]["message"]["content"] = "Search the workspace for first and obsolete."
+        transcription["choices"][0]["message"]["content"] = json.dumps({
+            "utterance_kind": "speech", "speech_present": True,
+            "addressed_to_assistant": True,
+            "text": "Search the workspace for first and obsolete."})
         return httpx.Response(200, json=transcription)
 
     async def respond_primary(request):
@@ -734,7 +737,9 @@ async def test_rpc_controls_during_node_speech_rendering_keep_other_caller_live(
             samples = reader.readframes(reader.getnframes())
         sid = next(sid for sid, data in pcm.items() if data == samples)
         result = recorded_response({})
-        result["choices"][0]["message"]["content"] = f"Caller {sid} instruction."
+        result["choices"][0]["message"]["content"] = json.dumps({
+            "utterance_kind": "speech", "speech_present": True,
+            "addressed_to_assistant": True, "text": f"Caller {sid} instruction."})
         return httpx.Response(200, json=result)
 
     async def respond_primary(request):

@@ -228,6 +228,10 @@ def project_document_maturity(
     ledger = policy or PluginTrustLedger()
     verified = failures = unknown = 0
     for raw in records:
+        # Digest matching needs the full evidence decode; skip records that cannot
+        # belong to this document before paying that cost on a discovery hot path.
+        if document_digest not in raw:
+            continue
         try:
             outcome = SkillOutcomeEvidence.from_mapping(json.loads(raw))
         except (ValueError, TypeError, KeyError, AttributeError):

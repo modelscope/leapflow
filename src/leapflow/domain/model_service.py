@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import math
 import re
+import string
 from pathlib import PurePosixPath
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Mapping
 
 
 @dataclass(frozen=True)
@@ -123,9 +124,20 @@ class ModelArtifactSpec:
             raise ValueError("artifact.auth_ref must name a vault entry")
 
 
+_RUNTIME_PLACEHOLDERS = frozenset({
+    "artifact_dir", "context_size", "executable", "gpu_layers", "host",
+    "model", "model_path", "port", "projector_path", "source_revision", "working_directory",
+})
+
+
 @dataclass(frozen=True)
 class OwnedModelRuntimeSpec:
-    """Locally installed, digest-pinned executable. Preparation never installs it."""
+    """Locally installed, digest-pinned executable. Preparation never installs it.
+
+    `llama.cpp` keeps its built-in server command line. Any other engine is an
+    OpenAI-compatible launcher whose explicit `arguments` are expanded from the
+    declared artifact/endpoint placeholders, so expert backends stay data, not code.
+    """
 
     engine: str
     executable: str
@@ -136,11 +148,14 @@ class OwnedModelRuntimeSpec:
     startup_timeout_s: float = 120.0
     stop_timeout_s: float = 10.0
     minimum_build: int = 11960
+    arguments: tuple[str, ...] = ()
+    working_directory: str = ""
 
     def __post_init__(self) -> None:
-        if (self.engine != "llama.cpp" or not isinstance(self.executable, str)
+        if (not isinstance(self.engine, str) or not re.fullmatch(r"[a-z][a-z0-9_.-]{0,31}", self.engine)
+                or not isinstance(self.executable, str)
                 or not self.executable.startswith("/") or "\x00" in self.executable):
-            raise ValueError("runtime requires llama.cpp and an absolute installed executable")
+            raise ValueError("runtime requires a bounded engine identifier and an absolute installed executable")
         if not re.fullmatch(r"[a-fA-F0-9]{64}", self.executable_sha256):
             raise ValueError("runtime.executable_sha256 must be a SHA-256 digest")
         if not re.fullmatch(r"[a-fA-F0-9]{40}", self.source_revision):
@@ -152,6 +167,25 @@ class OwnedModelRuntimeSpec:
         for value in (self.startup_timeout_s, self.stop_timeout_s):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                 raise ValueError("runtime deadlines must be positive and finite")
+        if not isinstance(self.arguments, tuple) or len(self.arguments) > 64:
+            raise ValueError("runtime.arguments must be a tuple of up to 64 launch arguments")
+        for argument in self.arguments:
+            if not isinstance(argument, str) or "\x00" in argument or len(argument) > 4096:
+                raise ValueError("runtime.arguments must be bounded argument strings")
+            for _, field_name, format_spec, conversion in string.Formatter().parse(argument):
+                if field_name is not None and (field_name not in _RUNTIME_PLACEHOLDERS or format_spec or conversion):
+                    raise ValueError("runtime.arguments may only reference declared placeholder names")
+        if self.engine != "llama.cpp" and not self.arguments:
+            raise ValueError("non-llama.cpp runtimes require explicit launch arguments")
+        if (not isinstance(self.working_directory, str) or "\x00" in self.working_directory
+                or self.working_directory and not self.working_directory.startswith("/")):
+            raise ValueError("runtime.working_directory must be an absolute path or empty")
+
+    def expand_arguments(self, values: Mapping[str, str]) -> tuple[str, ...]:
+        """Substitute the declared placeholder set into the launch argument vector."""
+        if set(values) - _RUNTIME_PLACEHOLDERS:
+            raise ValueError("runtime placeholder values must use the declared names")
+        return tuple(argument.format(**values) for argument in self.arguments)
 
 
 @dataclass(frozen=True)

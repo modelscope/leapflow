@@ -41,6 +41,9 @@ class MediaStreamConfig:
     vad_preroll_s: float = 0.1
     vad_mode: int = 3
     automatic_barge_in: bool = False
+    barge_in_confirm_s: float = 0.2
+    speech_budget_s: float = 20.0
+    speech_max_chars: int = 100
     node_cameras: tuple[ModelCameraSource, ...] = ()
 
     @classmethod
@@ -78,13 +81,14 @@ class MediaStreamConfig:
             raise ValueError("audio_processing must be auto, webrtc or off")
         if any(not isinstance(v, str) or len(v) > 256 for v in (self.asr_service, self.tts_service, self.conversation_service)):
             raise ValueError("Model services must be bounded configured service ids")
-        if any(type(v) is not int or v <= 0 for v in (self.max_bytes, self.max_streams, self.max_revision_ids, self.max_text_bytes, self.max_audio_turn_bytes)):
+        if any(type(v) is not int or v <= 0 for v in (self.max_bytes, self.max_streams, self.max_revision_ids, self.max_text_bytes, self.max_audio_turn_bytes, self.speech_max_chars)):
             raise ValueError("media resource budgets must be positive integers")
         if any(type(v) is not int or v <= 0 for v in (self.audio_sample_rate, self.audio_channels)):
             raise ValueError("audio capture format must be positive integers")
         if any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in (
             self.reference_ttl_s, self.audio_queue_s, self.video_fps, self.provider_fps, self.operation_timeout_s, self.audio_turn_s,
-            self.vad_start_s, self.vad_silence_s, self.vad_preroll_s,
+            self.vad_start_s, self.vad_silence_s, self.vad_preroll_s, self.barge_in_confirm_s,
+            self.speech_budget_s,
         )):
             raise ValueError("media timing budgets must be positive and finite")
         if type(self.vad_mode) is not int or not 0 <= self.vad_mode <= 3:
@@ -250,9 +254,15 @@ class MediaConsumer(Protocol):
 
 @runtime_checkable
 class AudioPlayback(Protocol):
-    """Injected session-owned playback; stop discards pending audio immediately."""
+    """Injected session-owned playback; stop discards pending audio immediately.
+
+    ``pause`` suspends paced output without discarding it and ``resume``
+    continues from the exact offset; both must be safe while ``play`` is active.
+    """
 
     async def play(self, payload: bytes, *, sample_rate: int, channels: int) -> None: ...
+    async def pause(self) -> None: ...
+    async def resume(self) -> None: ...
     async def stop(self) -> None: ...
     async def aclose(self) -> None: ...
 
@@ -274,6 +284,20 @@ class AudioReferencePlayback(Protocol):
     """Playback supplies reverse PCM only alongside actual paced device writes."""
 
     def bind_processor(self, processor: AudioDuplexProcessor) -> None: ...
+
+
+@runtime_checkable
+class AudioCaptureLatency(Protocol):
+    """Capture exposes its measured device buffer latency once open."""
+
+    def capture_latency_s(self) -> float | None: ...
+
+
+@runtime_checkable
+class AudioReferenceDelay(Protocol):
+    """Playback combines capture latency into the reverse-reference delay hint."""
+
+    def set_capture_latency_s(self, latency_s: float) -> None: ...
 
 
 @runtime_checkable

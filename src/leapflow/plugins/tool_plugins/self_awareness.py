@@ -26,6 +26,7 @@ silently dark when a bootstrap wiring step is forgotten:
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import time
@@ -221,9 +222,11 @@ class SelfAwarenessPlugin:
             for f in _FACETS:
                 if f == "all":
                     continue
-                result[f] = self._build_facet(f, status)
+                result[f] = await self._capabilities_facet() if f == "capabilities" else self._build_facet(f, status)
             return result
 
+        if facet == "capabilities":
+            return await self._capabilities_facet()
         return self._build_facet(facet, status)
 
     async def _handle_runtime_snapshot(self, **_: Any) -> dict[str, Any]:
@@ -324,23 +327,38 @@ class SelfAwarenessPlugin:
         result["uptime"] = self._uptime(status)
         return result
 
-    def _facet_capabilities(self, _status: dict[str, Any]) -> dict[str, Any]:
-        """Tool/plugin inventory, trust summary, evolution readiness — from the
-        live registry, the same evidence source ``plugin_list`` uses."""
+    def _cached_capabilities_report(self) -> dict[str, Any] | None:
+        """Registry inventory gated by its version counter (cheap, in-memory)."""
         reg = self._registry_or_none()
         if reg is None:
-            return {"available": False, "reason": "tool registry unavailable"}
-
-        # Registry version gate: rebuild only on mismatch.
+            return None
         current_version = reg.version
         if current_version != self._registry_version:
             self._capabilities_cache = self._build_capabilities_report(reg)
             self._registry_version = current_version
+        return self._capabilities_cache
 
+    def _facet_capabilities(self, _status: dict[str, Any]) -> dict[str, Any]:
+        """Tool/plugin inventory, trust summary, evolution readiness — from the
+        live registry, the same evidence source ``plugin_list`` uses."""
+        report = self._cached_capabilities_report()
+        if report is None:
+            return {"available": False, "reason": "tool registry unavailable"}
         # Skills are enumerated live (they carry their own index cache) rather
         # than folded into the version-gated report, so a skill added without a
         # tool-registry change still shows up.
-        return {**self._capabilities_cache, "skills": self._skill_inventory(), "available": True}
+        return {**report, "skills": self._skill_inventory(), "available": True}
+
+    async def _capabilities_facet(self) -> dict[str, Any]:
+        """Capabilities facet with skill maturity replay kept off the event loop."""
+        report = self._cached_capabilities_report()
+        if report is None:
+            return {"available": False, "reason": "tool registry unavailable"}
+        # Skill maturity replays durable outcome evidence from the database;
+        # run it on a worker thread so a growing history cannot freeze the loop
+        # (and with it audio capture) during a normal tool call.
+        skills = await asyncio.to_thread(self._skill_inventory)
+        return {**report, "skills": skills, "available": True}
 
     def _build_capabilities_report(self, reg: Any) -> dict[str, Any]:
         """Construct the capability report from live registry state."""

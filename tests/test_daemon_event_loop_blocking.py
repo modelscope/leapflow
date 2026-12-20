@@ -27,6 +27,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 
 import asyncio
+import threading
 import time
 from pathlib import Path
 from typing import Any, List, Optional
@@ -441,3 +442,83 @@ def _serialized_off_loop() -> Any:
         return await asyncio.get_running_loop().run_in_executor(executor, fn)
 
     return _run
+
+
+# ════════════════════════════════════════════════════════════════
+# Skill maturity replay must not freeze the loop during tool calls
+# ════════════════════════════════════════════════════════════════
+
+
+async def test_self_describe_capabilities_runs_skill_inventory_off_loop() -> None:
+    """Skill maturity replay queries durable outcome evidence (and decodes it).
+
+    Run synchronously inside the async tool handler it froze audio capture long
+    enough for the microphone ring buffer to overflow, which surfaced as a false
+    `media_gap` interruption of the active voice turn.
+    """
+    from leapflow.plugins.tool_plugins.self_awareness import SelfAwarenessPlugin
+
+    plugin = SelfAwarenessPlugin()
+    started = threading.Event()
+    ticks = 0
+
+    def _slow_inventory() -> dict[str, Any]:
+        started.set()
+        time.sleep(0.25)
+        return {"available": True, "count": 1, "names": ["skill"]}
+
+    plugin._skill_inventory = _slow_inventory  # type: ignore[method-assign]
+
+    async def _tick() -> None:
+        nonlocal ticks
+        while not started.is_set():
+            await asyncio.sleep(0.005)
+        for _ in range(5):
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    ticker = asyncio.create_task(_tick())
+    result = await plugin._handle_self_describe(facet="capabilities")
+    ticks_during_inventory = ticks
+    await ticker
+
+    assert result["skills"]["count"] == 1
+    assert ticks_during_inventory > 0, (
+        "no other coroutine ran while skill inventory was collected, so it ran on "
+        "the event loop and would stall status RPCs and audio capture"
+    )
+
+
+async def test_skills_list_runs_discovery_off_loop(monkeypatch: Any) -> None:
+    """skills_list shares the same maturity replay path and must stay non-blocking."""
+    import leapflow.skills.discovery as discovery
+
+    started = threading.Event()
+    ticks = 0
+
+    def _slow_collect(*_args: Any) -> list[dict[str, Any]]:
+        started.set()
+        time.sleep(0.25)
+        return [{"name": "skill"}]
+
+    monkeypatch.setattr(discovery, "_skill_index", object())
+    monkeypatch.setattr(discovery, "_collect_skills", _slow_collect)
+
+    async def _tick() -> None:
+        nonlocal ticks
+        while not started.is_set():
+            await asyncio.sleep(0.005)
+        for _ in range(5):
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    ticker = asyncio.create_task(_tick())
+    result = await discovery.skills_list({"query": "skill"})
+    ticks_during_collect = ticks
+    await ticker
+
+    assert result == {"ok": True, "count": 1, "skills": [{"name": "skill"}]}
+    assert ticks_during_collect > 0, (
+        "no other coroutine ran while skill discovery was collected, so it ran on "
+        "the event loop and would stall status RPCs and audio capture"
+    )

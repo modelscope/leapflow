@@ -10,7 +10,7 @@ from leapflow.domain.events import RecordScope
 from leapflow.domain.media_stream import MediaFormat, MediaStreamConfig
 from leapflow.domain.model_service import ModelStreamLimits, ServiceSpec
 from leapflow.domain.model_stream import ModelStreamEvent
-from leapflow.engine.session.realtime import RealtimeSession
+from leapflow.engine.session.realtime import _CommittedInput, RealtimeSession, RealtimeTurnInterrupted
 from leapflow.llm.provider_registry import LLMProviderRegistry
 from leapflow.llm.services.protocol import ServiceError
 from leapflow.llm.services.runtime import ModelServiceRuntime
@@ -96,14 +96,29 @@ class Playback:
         self.stopped = 0
         self.fail_stop = False
         self.played = []
+        self.paused = asyncio.Event()
+        self.pauses = 0
+        self.resumes = 0
+        self.capture_latency_s = None
 
     def bind_processor(self, processor):
         self.processor = processor
+
+    def set_capture_latency_s(self, latency_s):
+        self.capture_latency_s = latency_s
 
     async def play(self, payload, **kwargs):
         self.played.append(payload)
         self.entered.set()
         await self.release.wait()
+
+    async def pause(self):
+        self.pauses += 1
+        self.paused.set()
+
+    async def resume(self):
+        self.resumes += 1
+        self.paused.clear()
 
     async def stop(self):
         self.stopped += 1
@@ -547,6 +562,81 @@ async def test_native_speech_is_bounded_across_pending_and_in_use_and_mute_disca
 
 
 @pytest.mark.asyncio
+async def test_speech_chunk_backpressure_is_bounded_and_abandoned_by_newer_input_or_mute():
+    session, owner, _, _, _, _ = await attachment(unmuted=True, native_audio=True,
+        config=MediaStreamConfig(max_audio_turn_bytes=640, audio_turn_s=.03))
+    speech = ModelStreamEvent("audio", 0, "native", payload=b"\x01\x00" * 320,
+                              sample_rate=16000, channels=1)
+    try:
+        assert await session.accept_speech_chunk(speech, action_epoch=0)
+        assert session.status()["speech_queue_bytes"] == 640
+        with pytest.raises(ServiceError) as error:
+            await session.accept_speech_chunk(speech, action_epoch=0)
+        assert error.value.failure.code == "model_stream_budget"
+        session._pending = _CommittedInput(speech, 0, 0.0, 0.0)
+        assert session.has_pending_input()
+        assert not await session.accept_speech_chunk(speech, action_epoch=0)
+        session._pending = None
+        waiting = asyncio.create_task(session.accept_speech_chunk(speech, action_epoch=0))
+        await asyncio.sleep(.005)
+        assert not waiting.done()
+        await session.set_muted(True)
+        assert not await waiting
+    finally:
+        await session.aclose()
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_queued_speech_is_dropped_when_newer_input_is_pending():
+    session, owner, _, turns, playback, _ = await attachment(unmuted=True, native_audio=True)
+    speech = ModelStreamEvent("audio", 0, "native", payload=b"\x01\x00" * 160,
+                              sample_rate=16000, channels=1)
+    try:
+        assert session.accept_speech(speech, action_epoch=0)
+        session._pending = _CommittedInput(speech, 0, 0.0, 0.0)
+        session.start()
+
+        async def drained():
+            while session.status()["speech_queue_bytes"]:
+                assert session.failure is None
+                await asyncio.sleep(.001)
+
+        await asyncio.wait_for(drained(), 1)
+        assert not playback.played and not playback.entered.is_set()
+        assert session._speech_bytes == 0 and session._speech_duration == 0.0
+        assert session._playing is None and turns.notifications == []
+        assert session.status()["failure"] is None
+    finally:
+        await session.aclose()
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_add_source_binds_capture_latency_into_playback_reference_delay():
+    session, owner, _, _, playback, _ = await attachment(unmuted=True, native_audio=True,
+        config=MediaStreamConfig(operation_timeout_s=5))
+    gate = asyncio.Event()
+
+    class Source:
+        def capture_latency_s(self):
+            return .037
+
+        async def read(self):
+            await gate.wait()
+
+        async def aclose(self):
+            gate.set()
+
+    try:
+        session.add_source(session.audio.stream_id, Source())
+        assert playback.capture_latency_s == pytest.approx(.037)
+    finally:
+        await session.aclose()
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("payload,rate,channels", [(b"x", 16000, 1), (b"xx", True, 1),
     (b"xx", 16000, 0), (b"", 16000, 1), (b"xx" * 161, 16000, 1)])
 async def test_native_speech_refuses_invalid_or_excessive_output(payload, rate, channels):
@@ -602,7 +692,7 @@ async def capture_frames(session, sequence, payload):
 @pytest.mark.asyncio
 async def test_host_vad_commits_bounded_turns_while_capture_continues_during_semantics(dsp_backend):
     config = MediaStreamConfig(muted=True, audio_processing="webrtc", vad_start_s=.03,
-                              vad_silence_s=.02, vad_preroll_s=.02)
+                              vad_silence_s=.02, vad_preroll_s=.02, automatic_barge_in=False)
     session, turns = await audio_attachment(config)
     try:
         for sequence in range(1, 5):
@@ -630,7 +720,7 @@ async def test_host_vad_commits_bounded_turns_while_capture_continues_during_sem
 @pytest.mark.asyncio
 async def test_playback_echo_and_silence_tail_cannot_commit_or_replace_turns(dsp_backend):
     config = MediaStreamConfig(muted=False, audio_processing="webrtc", vad_start_s=.01,
-                              vad_silence_s=.2, vad_preroll_s=.01, audio_queue_s=.5)
+                              vad_silence_s=.2, vad_preroll_s=.01, audio_queue_s=.5, automatic_barge_in=False)
     session, turns = await audio_attachment(config, unmuted=True, native_audio=True)
     playback = session.playback
     assert playback is not None
@@ -666,20 +756,296 @@ async def test_playback_echo_and_silence_tail_cannot_commit_or_replace_turns(dsp
 
 
 @pytest.mark.asyncio
-async def test_host_vad_opt_in_barge_in_uses_exact_hold_and_cancels_active_request(dsp_backend):
+async def test_host_vad_opt_in_barge_in_does_not_cancel_active_processing_turn(dsp_backend):
     session, turns = await audio_attachment(MediaStreamConfig(muted=True, audio_processing="webrtc",
         vad_start_s=.01, vad_silence_s=.01, vad_preroll_s=.01, automatic_barge_in=True))
     try:
         await capture_frames(session, 1, b"\x01\x00" * 160 + bytes(320))
         await next_started(turns)
         old_request = turns.calls[0][1]
+        assert session.status()["automatic_barge_in"] is True
+        # New speech during transcription or semantics is a pending turn; it must
+        # not hold or cancel the active request while the user is still speaking.
         await capture_frames(session, 2, b"\x03\x00" * 160 + bytes(320))
-        await next_started(turns)
-        assert turns.holds == 1 and turns.cancelled == [old_request]
-        assert session.action_epoch == 1 and session.status()["hold_verified"] is True
-        assert turns.calls[-1][2] == 1 and not session.processor.status()["barge_in_qualified"]
+        assert session.status()["pending"] and len(turns.calls) == 1
+        assert turns.holds == 0 and not turns.cancelled and session.action_epoch == 0
+        assert session.status()["hold_verified"] is None
+        turns.release.set()
+        newest = await next_started(turns)
+        assert newest.kind == "audio" and b"\x03\x00" in newest.payload
+        assert turns.calls[-1][1] != old_request and turns.calls[-1][2] == 0
+        assert session.committed_turns == 2 and turns.holds == 0 and not turns.cancelled
+        assert not session.processor.status()["barge_in_qualified"]
+        assert session.failure is None
     finally:
+        turns.release.set()
         await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_repeated_speech_during_processing_never_interrupts_active_turn(dsp_backend):
+    session, turns = await audio_attachment(MediaStreamConfig(muted=True, audio_processing="webrtc",
+        vad_start_s=.01, vad_silence_s=.01, vad_preroll_s=.01, automatic_barge_in=True))
+    try:
+        await capture_frames(session, 1, b"\x01\x00" * 160 + bytes(320))
+        await next_started(turns)
+        # Several committed utterances while the first turn is still in flight
+        # replace only the pending slot; none of them may interrupt the active turn.
+        for sequence, marker in enumerate((b"\x03\x00", b"\x04\x00", b"\x05\x00"), start=2):
+            await capture_frames(session, sequence, marker * 160 + bytes(320))
+            assert session.status()["pending"] and len(turns.calls) == 1
+        assert turns.holds == 0 and not turns.cancelled and session.action_epoch == 0
+        assert session.committed_turns == 1
+        turns.release.set()
+        newest = await next_started(turns)
+        assert len(turns.calls) == 2 and session.committed_turns == 2
+        assert b"\x05\x00" in newest.payload
+        assert b"\x03\x00" not in newest.payload and b"\x04\x00" not in newest.payload
+        assert turns.holds == 0 and not turns.cancelled and session.action_epoch == 0
+        assert not any(isinstance(event, RealtimeTurnInterrupted) for event in turns.notifications)
+        assert session.failure is None
+    finally:
+        turns.release.set()
+        await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_host_vad_barge_in_pauses_confirms_and_preempts_with_restored_onset(dsp_backend):
+    config = MediaStreamConfig(muted=False, audio_processing="webrtc", automatic_barge_in=True,
+                              vad_start_s=.01, vad_silence_s=.02, vad_preroll_s=.01, barge_in_confirm_s=.03)
+    session, turns = await audio_attachment(config, unmuted=True, native_audio=True)
+    playback = session.playback
+    try:
+        await capture_frames(session, 1, b"\x01\x00" * 160 + bytes(640))
+        await next_started(turns)
+        old_request = turns.calls[0][1]
+        speech = ModelStreamEvent("audio", session.status()["output_epoch"], "native",
+            payload=b"\x05\x00" * 1600, sample_rate=16000, channels=1)
+        session.accept_speech(speech, action_epoch=session.action_epoch)
+        await asyncio.wait_for(playback.entered.wait(), 1)
+        assert session.status()["state"] == "speaking"
+        # One voiced onset frame while speaking pauses output without interrupting.
+        await capture_frames(session, 2, b"\x06\x00" * 160)
+        async def paused():
+            while playback.pauses < 1 or session.status()["barge_in"]["phase"] != "confirming":
+                assert session.failure is None
+                await asyncio.sleep(.001)
+        await asyncio.wait_for(paused(), 1)
+        assert playback.paused.is_set() and not turns.holds and not turns.cancelled
+        # Post-pause sustained speech confirms barge-in and restores the onset.
+        await capture_frames(session, 3, b"\x07\x00" * 480)
+        async def confirmed():
+            while (session.action_epoch < 1 or session._capture._candidate is not None
+                   or len(session._audio_buffer) != 1280):
+                assert session.failure is None
+                await asyncio.sleep(.001)
+        await asyncio.wait_for(confirmed(), 1)
+        assert turns.holds == 1 and turns.cancelled == [old_request]
+        assert session.status()["hold_verified"] is True and playback.stopped == 1
+        assert session.status()["barge_in"] == {"enabled": True, "phase": "idle",
+            "pauses": 1, "resumes": 0, "confirmed": 1}
+        assert any(isinstance(event, ModelStreamEvent) and event.kind == "state"
+                   for event in turns.notifications)
+        await capture_frames(session, 4, bytes(640))
+        newest = await next_started(turns)
+        assert newest.kind == "audio" and newest.epoch == 0
+        assert turns.calls[-1][1] != old_request and turns.calls[-1][2] == 1
+        assert len(newest.payload) == 1920
+        assert newest.payload[:320] == b"\x02\x00" + b"\x06\x00" * 159
+        assert newest.payload[320:1280] == (b"\x02\x00" + b"\x07\x00" * 159) * 3
+        assert newest.payload[1280:] == bytes(640)
+    finally:
+        turns.release.set()
+        playback.release.set()
+        await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_host_vad_transient_echo_resumes_paused_playback_without_interrupt(dsp_backend):
+    config = MediaStreamConfig(muted=False, audio_processing="webrtc", automatic_barge_in=True,
+                              vad_start_s=.01, vad_silence_s=.02, vad_preroll_s=.01, barge_in_confirm_s=.03)
+    session, turns = await audio_attachment(config, unmuted=True, native_audio=True)
+    playback = session.playback
+    try:
+        await capture_frames(session, 1, b"\x01\x00" * 160 + bytes(640))
+        await next_started(turns)
+        speech = ModelStreamEvent("audio", session.status()["output_epoch"], "native",
+            payload=b"\x05\x00" * 1600, sample_rate=16000, channels=1)
+        session.accept_speech(speech, action_epoch=session.action_epoch)
+        await asyncio.wait_for(playback.entered.wait(), 1)
+        await capture_frames(session, 2, b"\x06\x00" * 160)
+        async def paused():
+            while playback.pauses < 1 or not playback.paused.is_set():
+                assert session.failure is None
+                await asyncio.sleep(.001)
+        await asyncio.wait_for(paused(), 1)
+        assert session.status()["barge_in"]["phase"] == "confirming"
+        await capture_frames(session, 3, bytes(960))
+        async def resumed():
+            while playback.resumes < 1:
+                assert session.failure is None
+                await asyncio.sleep(.001)
+        await asyncio.wait_for(resumed(), 1)
+        assert not playback.paused.is_set() and session.status()["state"] == "speaking"
+        assert session.status()["barge_in"] == {"enabled": True, "phase": "idle",
+            "pauses": 1, "resumes": 1, "confirmed": 0}
+        assert not turns.holds and not turns.cancelled and playback.stopped == 0
+        assert not session.status()["pending"] and session.status()["uncommitted_audio_bytes"] == 0
+        turns.release.set()
+        playback.release.set()
+        async def finished():
+            while session._playing is not None or session._active is not None:
+                assert session.failure is None
+                await asyncio.sleep(.001)
+        await asyncio.wait_for(finished(), 1)
+        assert session.committed_turns == 1 and len(turns.calls) == 1 and session.failure is None
+    finally:
+        turns.release.set()
+        playback.release.set()
+        await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_barge_in_pause_time_is_excluded_from_playback_timeout(dsp_backend):
+    config = MediaStreamConfig(muted=False, audio_processing="webrtc", automatic_barge_in=True,
+                              vad_start_s=.01, vad_silence_s=.01, vad_preroll_s=.01,
+                              barge_in_confirm_s=.02, operation_timeout_s=.15)
+    session, turns = await audio_attachment(config, unmuted=True, native_audio=True)
+    playback = session.playback
+    try:
+        await capture_frames(session, 1, b"\x01\x00" * 160 + bytes(320))
+        await next_started(turns)
+        speech = ModelStreamEvent("audio", session.status()["output_epoch"], "native",
+            payload=b"\x05\x00" * 320, sample_rate=16000, channels=1)
+        session.accept_speech(speech, action_epoch=session.action_epoch)
+        await asyncio.wait_for(playback.entered.wait(), 1)
+        await capture_frames(session, 2, b"\x06\x00" * 160)
+        async def paused():
+            while playback.pauses < 1 or not playback.paused.is_set():
+                assert session.failure is None
+                await asyncio.sleep(.001)
+        await asyncio.wait_for(paused(), 1)
+        # Longer than playback duration plus operation timeout; only paused time elapses.
+        await asyncio.sleep(.35)
+        assert session.failure is None and session.status()["state"] == "speaking"
+        assert session.status()["barge_in"]["phase"] == "confirming"
+        await capture_frames(session, 3, bytes(640))
+        async def resumed():
+            while playback.resumes < 1:
+                assert session.failure is None
+                await asyncio.sleep(.001)
+        await asyncio.wait_for(resumed(), 1)
+        assert session.failure is None and session.status()["state"] == "speaking"
+        turns.release.set()
+        playback.release.set()
+        async def finished():
+            while session._playing is not None:
+                assert session.failure is None
+                await asyncio.sleep(.001)
+        await asyncio.wait_for(finished(), 1)
+        assert session.failure is None and session.played_samples == 320
+    finally:
+        turns.release.set()
+        playback.release.set()
+        await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_interrupt_during_pending_barge_in_confirmation_clears_candidate(dsp_backend):
+    config = MediaStreamConfig(muted=False, audio_processing="webrtc", automatic_barge_in=True,
+                              vad_start_s=.01, vad_silence_s=.02, vad_preroll_s=.01, barge_in_confirm_s=.05)
+    session, turns = await audio_attachment(config, unmuted=True, native_audio=True)
+    playback = session.playback
+    try:
+        await capture_frames(session, 1, b"\x01\x00" * 160 + bytes(640))
+        await next_started(turns)
+        speech = ModelStreamEvent("audio", session.status()["output_epoch"], "native",
+            payload=b"\x05\x00" * 1600, sample_rate=16000, channels=1)
+        session.accept_speech(speech, action_epoch=session.action_epoch)
+        await asyncio.wait_for(playback.entered.wait(), 1)
+        await capture_frames(session, 2, b"\x06\x00" * 160)
+        async def paused():
+            while playback.pauses < 1 or not playback.paused.is_set():
+                assert session.failure is None
+                await asyncio.sleep(.001)
+        await asyncio.wait_for(paused(), 1)
+        await session.interrupt(reason="user")
+        assert session.status()["barge_in"] == {"enabled": True, "phase": "idle",
+            "pauses": 1, "resumes": 0, "confirmed": 0}
+        assert session._paused_at is None and session._capture._candidate is None
+        assert session.status()["hold_verified"] is True and session.failure is None
+        assert playback.stopped >= 1 and session.status()["uncommitted_audio_bytes"] == 0
+        async def idle():
+            while session._playing is not None or session._active is not None:
+                assert session.failure is None
+                await asyncio.sleep(.001)
+        await asyncio.wait_for(idle(), 1)
+        assert session.status()["state"] == "listening"
+    finally:
+        turns.release.set()
+        playback.release.set()
+        await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_natural_playback_completion_sets_guard_tail_with_barge_in_enabled(dsp_backend):
+    config = MediaStreamConfig(muted=False, audio_processing="webrtc", vad_start_s=.01,
+                              vad_silence_s=.5, vad_preroll_s=.01, automatic_barge_in=True)
+    session, turns = await audio_attachment(config, unmuted=True, native_audio=True)
+    playback = session.playback
+    try:
+        await capture_frames(session, 1, b"\x01\x00" * 160 + bytes(320))
+        await session.commit_audio()
+        await next_started(turns)
+        speech = ModelStreamEvent("audio", session.status()["output_epoch"], "native",
+            payload=b"\x05\x00" * 1600, sample_rate=16000, channels=1)
+        playback.release.set()
+        session.accept_speech(speech, action_epoch=session.action_epoch)
+        async def finished():
+            while session.played_samples < 1600 or session._playing is not None:
+                assert session.failure is None
+                await asyncio.sleep(.001)
+        await asyncio.wait_for(finished(), 1)
+        assert session.status()["barge_in"]["enabled"] is True
+        await capture_frames(session, 2, b"\x06\x00" * 160 + bytes(1600))
+        assert session.status()["pending"] is False
+        assert session.status()["uncommitted_audio_bytes"] == 0
+        assert not turns.holds
+        turns.release.set()
+        await asyncio.sleep(.01)
+        assert len(turns.calls) == 1 and session.failure is None
+    finally:
+        turns.release.set()
+        playback.release.set()
+        await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_without_host_dsp_speech_started_never_barges_in_over_playback():
+    session, owner, factory, turns, playback, _ = await attachment(unmuted=True, config=MediaStreamConfig(
+        enabled=True, muted=False, automatic_barge_in=True, operation_timeout_s=.5))
+    session.start()
+    try:
+        await session.accept_transcript(transcript("goal", "explain the plan"))
+        await next_started(turns)
+        factory.instances["tts"].events.put_nowait(ModelStreamEvent("audio", 0,
+            payload=b"\0" * 640, sample_rate=16000, channels=1))
+        await asyncio.wait_for(playback.entered.wait(), 1)
+        assert session.status()["state"] == "speaking"
+        assert session.status()["automatic_barge_in"] is False
+        assert session.status()["barge_in"]["enabled"] is False
+        await factory.instances["asr"].events.put(ModelStreamEvent("speech_started", 0))
+        await asyncio.sleep(.02)
+        assert session.status()["state"] == "speaking"
+        assert turns.holds == 0 and not turns.cancelled and playback.stopped == 0
+        assert session.failure is None
+        await session.interrupt()
+        assert turns.holds == 1 and playback.stopped == 1
+    finally:
+        turns.release.set()
+        playback.release.set()
+        await session.aclose()
+        await owner.aclose()
 
 
 @pytest.mark.asyncio

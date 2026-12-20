@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 import uuid
 from typing import TYPE_CHECKING
@@ -19,6 +20,15 @@ class RealtimeCapture:
     def __init__(self, session: RealtimeSession) -> None:
         self.session = session
         self.reference: MediaReference | None = None
+        self._candidate: list[bytes] | None = None
+        self._candidate_voiced = 0
+        self._candidate_silent = 0
+
+    def discard_barge_in(self) -> None:
+        """Drop an unconfirmed acoustic candidate; playback owns its own state."""
+        self._candidate = None
+        self._candidate_voiced = 0
+        self._candidate_silent = 0
 
     def reset(self) -> None:
         s = self.session
@@ -26,13 +36,16 @@ class RealtimeCapture:
         s._audio_format = None
         s._voiced_mono = None
         self.reference = None
+        self.discard_barge_in()
         if s._vad is not None:
             s._vad.reset()
 
     def suppressed(self) -> bool:
         s = self.session
-        return (not s.store.config.automatic_barge_in
-                and (s._playing is not None or time.monotonic() < s._playback_guard_until))
+        if s._playing is not None:
+            # Echo suppression is relaxed only when host DSP can confirm new speech.
+            return not (s.store.config.automatic_barge_in and s._vad is not None)
+        return time.monotonic() < s._playback_guard_until
 
     async def run(self) -> None:
         s = self.session
@@ -62,36 +75,99 @@ class RealtimeCapture:
         if s._vad is None:
             raise ServiceError("No admitted VAD processor", code="media_capability_unavailable")
         epoch = s.action_epoch
+        confirm = max(1, math.ceil(s.store.config.barge_in_confirm_s * 100))
         for pcm, voiced in frames:
             if epoch != s.action_epoch or s._closing:
                 return
+            if self._candidate is not None:
+                await self._confirm_barge_in(reference, pcm, voiced, confirm)
+                # Confirmation may interrupt the turn and advance the action epoch.
+                epoch = s.action_epoch
+                if s._closing:
+                    return
+                continue
             if self.suppressed():
                 s._vad.reset()
                 return
             started, accepted, ended = s._vad.feed(pcm, voiced)
+            # Automatic barge-in only preempts active playback. Speech while a turn
+            # is being processed is captured as a normal replaceable pending turn;
+            # interrupting on every VAD onset cancels turns during transcription and
+            # synthesis before the user has finished speaking.
             if (started and s.store.config.automatic_barge_in
-                    and (s._active is not None or s._playing is not None or s._pending is not None)):
-                await s.interrupt(preserve_input=True, reason="barge_in")
-                epoch = s.action_epoch
-                s._vad.active = True
-            for block in accepted:
-                limit = min(s.store.config.max_audio_turn_bytes, s.store.config.audio_turn_s *
-                            reference.format.sample_rate * reference.format.channels * 2)
-                if s._audio_buffer and len(s._audio_buffer) + len(block) > limit:
-                    await self.commit_captured(epoch)
-                if epoch != s.action_epoch or s._closing:
-                    return
-                if not s._audio_buffer and not voiced and not started:
+                    and s._playing is not None):
+                if await s.pause_playback():
+                    # Hold the onset until post-pause frames confirm real speech.
+                    self._candidate = list(accepted)
+                    self._candidate_voiced = 0
+                    self._candidate_silent = 0
                     continue
-                if voiced:
-                    s._voiced_mono = time.monotonic()
-                if s.asr is not None:
-                    await self.send_processed(reference, block, epoch)
-                    if epoch != s.action_epoch or s._closing:
-                        return
-                self.buffer(reference, block)
+                s._vad.reset()
+                self.discard_barge_in()
+                return
+            for block in accepted:
+                if not await self._store_block(reference, block, epoch, voiced=voiced, started=started):
+                    return
             if ended and s._audio_buffer:
                 await self.commit_captured(epoch)
+
+    async def _confirm_barge_in(self, reference: MediaReference, pcm: bytes,
+                                voiced: bool, confirm_frames: int) -> None:
+        """Decide a paused candidate from frames received after the pause."""
+        s = self.session
+        if s._playing is None:
+            self.discard_barge_in()
+            s._vad.reset()
+            return
+        candidate = self._candidate
+        assert candidate is not None
+        candidate.append(pcm)
+        if voiced:
+            self._candidate_voiced += 1
+            self._candidate_silent = 0
+        else:
+            self._candidate_silent += 1
+        if self._candidate_voiced < confirm_frames and self._candidate_silent < confirm_frames:
+            return
+        if self._candidate_silent >= confirm_frames:
+            # Echo, cough or transient noise: resume the reply at its exact offset.
+            self.discard_barge_in()
+            s._vad.reset()
+            await s.resume_playback()
+            return
+        restored = tuple(candidate)
+        self.discard_barge_in()
+        s._barge_in_confirmed += 1
+        await s.interrupt(preserve_input=True, reason="barge_in")
+        if s._closing:
+            return
+        epoch = s.action_epoch
+        s._vad.reset()
+        s._vad.active = True
+        s._voiced_mono = time.monotonic()
+        for block in restored:
+            if not await self._store_block(reference, block, epoch, voiced=True, started=True):
+                return
+
+    async def _store_block(self, reference: MediaReference, block: bytes, epoch: int,
+                           *, voiced: bool, started: bool) -> bool:
+        s = self.session
+        limit = min(s.store.config.max_audio_turn_bytes, s.store.config.audio_turn_s *
+                    reference.format.sample_rate * reference.format.channels * 2)
+        if s._audio_buffer and len(s._audio_buffer) + len(block) > limit:
+            await self.commit_captured(epoch)
+        if epoch != s.action_epoch or s._closing:
+            return False
+        if not s._audio_buffer and not voiced and not started:
+            return True
+        if voiced:
+            s._voiced_mono = time.monotonic()
+        if s.asr is not None:
+            await self.send_processed(reference, block, epoch)
+            if epoch != s.action_epoch or s._closing:
+                return False
+        self.buffer(reference, block)
+        return True
 
     async def send_processed(self, reference: MediaReference, payload: bytes, epoch: int) -> None:
         s = self.session

@@ -212,6 +212,16 @@ class ModelDeployment:
         digest = await asyncio.to_thread(hash_file, path)
         if digest.lower() != runtime.executable_sha256.lower():
             raise ServiceError("Installed serving executable differs from its pinned digest", code="model_runtime_mismatch")
+        if runtime.engine != "llama.cpp":
+            if runtime.working_directory and not Path(runtime.working_directory).is_dir():
+                raise ServiceError("Declared runtime working directory is missing", code="model_runtime_unavailable")
+            # A launcher script reports its own engine identity; only llama.cpp has the
+            # upstream `--version` format whose build/source can be compared here.
+            return {"engine": runtime.engine, "executable_sha256": digest, "source_revision": runtime.source_revision,
+                    "reported_version": "", "build": None,
+                    "machine": platform.machine(), "platform": platform.system(),
+                    "free_storage_bytes": shutil.disk_usage(path.parent).free,
+                    "cuda_jetpack_compatibility": "requires_node_conformance"}
         version = await self._runtime_version(spec)
         # Releases print semver before '(build N, commit HASH)'; older nightlies
         # print 'version: N (HASH)' or 'bN-HASH'. Semver is not a build count.
@@ -284,18 +294,13 @@ class ModelDeployment:
                     pass
                 else:
                     raise ServiceError("Endpoint already responds; leave its external owner untouched", code="model_busy")
-            command = [spec.runtime.executable, "--model", str(directory / spec.artifact.model_file),
-                       "--host", parts.hostname, "--port", str(port), "--ctx-size", str(spec.runtime.context_size),
-                       "--n-gpu-layers", str(spec.runtime.gpu_layers), "--alias", spec.model, "--no-webui", "--offline"]
-            if spec.artifact.projector_file:
-                command.extend(["--mmproj", str(directory / spec.artifact.projector_file)])
-            if spec.conversation is not None:
-                if spec.conversation.tool_output:
-                    command.append("--jinja")
-                if not spec.conversation.thinking:
-                    command.extend(["--reasoning", "off"])
+            command = self._runtime_command(spec, directory, parts.hostname, port)
+            spawn_options: dict[str, Any] = {}
+            if spec.runtime.working_directory:
+                spawn_options["cwd"] = spec.runtime.working_directory
             process = await create_owned_process(*command, env=environment, stdin=asyncio.subprocess.DEVNULL,
-                                                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                                                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                                                 **spawn_options)
             server = _OwnedServer(spec, process, lock)
             self._servers[spec.service_id] = server
             async with asyncio.timeout(spec.runtime.startup_timeout_s):
@@ -322,6 +327,30 @@ class ModelDeployment:
             else:
                 lock.close()
             raise
+
+    def _runtime_command(self, spec: ServiceSpec, directory: Path, host: str, port: int) -> list[str]:
+        """Build the declared launch vector: llama.cpp's fixed flags or expanded arguments."""
+        runtime = spec.runtime
+        if runtime.engine != "llama.cpp":
+            values = {
+                "artifact_dir": str(directory), "context_size": str(runtime.context_size),
+                "executable": runtime.executable, "gpu_layers": str(runtime.gpu_layers),
+                "host": host, "model": spec.model, "model_path": str(directory / spec.artifact.model_file),
+                "port": str(port), "projector_path": str(directory / spec.artifact.projector_file) if spec.artifact.projector_file else "",
+                "source_revision": runtime.source_revision, "working_directory": runtime.working_directory,
+            }
+            return [runtime.executable, *runtime.expand_arguments(values)]
+        command = [runtime.executable, "--model", str(directory / spec.artifact.model_file),
+                   "--host", host, "--port", str(port), "--ctx-size", str(runtime.context_size),
+                   "--n-gpu-layers", str(runtime.gpu_layers), "--alias", spec.model, "--no-webui", "--offline"]
+        if spec.artifact.projector_file:
+            command.extend(["--mmproj", str(directory / spec.artifact.projector_file)])
+        if spec.conversation is not None:
+            if spec.conversation.tool_output:
+                command.append("--jinja")
+            if not spec.conversation.thinking:
+                command.extend(["--reasoning", "off"])
+        return command
 
     async def _stop(self, service_id: str) -> None:
         task = self._stops.get(service_id)

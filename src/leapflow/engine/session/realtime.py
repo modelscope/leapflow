@@ -11,7 +11,10 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass, replace
 from typing import Awaitable, Callable, Literal, Protocol, TypeVar, runtime_checkable
 
-from leapflow.domain.media_stream import AudioDuplexProcessor, AudioPlayback, MediaConsumer, MediaFormat, MediaReference, MediaSource
+from leapflow.domain.media_stream import (
+    AudioCaptureLatency, AudioDuplexProcessor, AudioPlayback, AudioReferenceDelay,
+    MediaConsumer, MediaFormat, MediaReference, MediaSource,
+)
 from leapflow.domain.model_stream import ManagedModelStream, ModelStreamEvent, ModelStreamInput, ModelStreamStatus
 from leapflow.llm.services.protocol import ApprovalWaitObservation, ServiceError, observe_approval_wait
 from leapflow.perception.media_stream import SessionMediaPump, SessionMediaStore
@@ -156,6 +159,14 @@ class RealtimeSession:
         self._transcript_lock = asyncio.Lock()
         self._playing: asyncio.Task[None] | None = None
         self._playback_guard_until = 0.0
+        self._paused_at: float | None = None
+        self._playback_paused_total = 0.0
+        self._playback_running = asyncio.Event()
+        self._playback_running.set()
+        self._barge_in_phase = "idle"
+        self._barge_in_pauses = 0
+        self._barge_in_resumes = 0
+        self._barge_in_confirmed = 0
         self._tts_ready = asyncio.Event()
         self._tts_ready.set()
         self._cleanup: asyncio.Task[None] | None = None
@@ -205,6 +216,11 @@ class RealtimeSession:
         """Own an already admitted source; no device access is performed here."""
         if any(pump.stream_id == stream_id for pump in self._sources):
             raise ValueError("Source is already attached")
+        if (self.playback is not None and isinstance(source, AudioCaptureLatency)
+                and isinstance(self.playback, AudioReferenceDelay)):
+            latency_s = source.capture_latency_s()
+            if latency_s is not None:
+                self.playback.set_capture_latency_s(latency_s)
         pump = SessionMediaPump(self.store, stream_id, source)
         self._sources.append(pump)
         if self._closing:
@@ -278,11 +294,7 @@ class RealtimeSession:
             event = await self.asr.receive()
             if event.epoch != self._input_epoch:
                 continue
-            if event.kind == "speech_started":
-                if (self._vad is None and self.store.config.automatic_barge_in
-                        and (self._active is not None or self._playing is not None)):
-                    await self.interrupt(preserve_input=True, reason="barge_in")
-            elif event.kind == "gap":
+            if event.kind == "gap":
                 await self.interrupt(reason="media_gap")
             elif event.kind == "transcript":
                 await self.accept_transcript(event)
@@ -424,11 +436,14 @@ class RealtimeSession:
                 "mechanical_stop_latency_ms": None, "percentiles": summaries,
                 "sample_limit": self.store.config.max_revision_ids}
 
-    def accept_speech(self, event: ModelStreamEvent, *, action_epoch: int) -> None:
-        """Acknowledge bounded native output without waiting for playback-paced drain."""
+    def accept_speech(self, event: ModelStreamEvent, *, action_epoch: int) -> bool:
+        """Acknowledge bounded native output without waiting for playback-paced drain.
+
+        Returns False when the event belongs to a superseded or muted output epoch.
+        """
         if (self._closing or self._muted or action_epoch != self.action_epoch
                 or event.epoch != self._output_epoch):
-            return
+            return False
         if (not self._native_audio or event.kind != "audio" or not event.payload
                 or type(event.sample_rate) is not int or event.sample_rate <= 0
                 or type(event.channels) is not int or event.channels <= 0
@@ -444,6 +459,29 @@ class RealtimeSession:
         self._speech_duration += duration
         self._speech_queue.put_nowait(event)
         self.observe_output("first_audio_ms", request_id=self._request_id, action_epoch=action_epoch)
+        return True
+
+    def has_pending_input(self) -> bool:
+        """A newer committed input supersedes unspoken output of the current turn."""
+        return self._pending is not None
+
+    async def accept_speech_chunk(self, event: ModelStreamEvent, *, action_epoch: int) -> bool:
+        """Wait for the one-slot streamed playback queue; keep synthesis pipelined.
+
+        Waits are bounded by the configured audio turn budget and abandon waiting
+        as soon as output is muted, superseded, closed, or a newer input commits.
+        """
+        deadline = time.monotonic() + self.store.config.audio_turn_s
+        while True:
+            if (self._closing or self._muted or action_epoch != self.action_epoch
+                    or event.epoch != self._output_epoch or self._pending is not None):
+                return False
+            if not self._speech_queue.full():
+                return self.accept_speech(event, action_epoch=action_epoch)
+            if time.monotonic() >= deadline:
+                raise ServiceError("Native speech output queue did not drain within its budget",
+                                   code="model_stream_budget")
+            await asyncio.sleep(0.01)
 
     def _release_speech(self, event: ModelStreamEvent) -> None:
         self._speech_bytes -= len(event.payload)
@@ -475,6 +513,11 @@ class RealtimeSession:
     async def _play_speech(self, event: ModelStreamEvent) -> None:
         if event.epoch != self._output_epoch or event.kind != "audio" or self._muted:
             return
+        if self._pending is not None:
+            # A newer committed utterance is already waiting; do not speak stale text.
+            logger.info("Dropping superseded realtime speech chunk (session=%s)",
+                        self.store.scope.session_id)
+            return
         if (not event.payload or event.sample_rate <= 0 or event.channels <= 0
                 or len(event.payload) % (event.channels * 2)):
             raise ServiceError("Invalid PCM playback event", code="model_invalid_output")
@@ -483,14 +526,19 @@ class RealtimeSession:
         if event.epoch != self._output_epoch or self._muted:
             return
         epoch = self._output_epoch
-        if not self.store.config.automatic_barge_in:
-            self._reset_capture_window()
+        self._reset_capture_window()
+        self._playback_paused_total = 0.0
+        self._paused_at = None
+        self._playback_running.set()
+        self._barge_in_phase = "idle"
         self._playing = asyncio.create_task(self.playback.play(
             event.payload, sample_rate=event.sample_rate, channels=event.channels))
+        playing = self._playing
         completed = False
         try:
             duration = len(event.payload) / (event.sample_rate * event.channels * 2)
-            await asyncio.wait_for(self._playing, duration + self.store.config.operation_timeout_s)
+            await self._publish_status()
+            await self._await_playback(playing, duration + self.store.config.operation_timeout_s)
             if epoch == self._output_epoch:
                 self.played_samples += len(event.payload) // (event.channels * 2)
                 completed = True
@@ -498,10 +546,97 @@ class RealtimeSession:
             if self._closing or asyncio.current_task().cancelling() or epoch == self._output_epoch:
                 raise
         finally:
+            if not playing.done():
+                playing.cancel()
             self._playing = None
-            if completed and not self._closing and not self.store.config.automatic_barge_in:
+            self._clear_barge_in_state()
+            self._playback_paused_total = 0.0
+            if completed and not self._closing and epoch == self._output_epoch:
+                # Tail echo can never complete a turn, even with barge-in enabled.
                 self._playback_guard_until = time.monotonic() + self.store.config.vad_silence_s
                 self._reset_capture_window()
+            if not self._closing:
+                await self._publish_status()
+
+    async def _await_playback(self, playing: asyncio.Task[None], limit: float) -> None:
+        """Await paced playback, excluding confirmed barge-in pause time from its timeout."""
+        started = time.monotonic()
+        while True:
+            if playing.done():
+                await playing
+                return
+            now = time.monotonic()
+            paused = (now - self._paused_at) if self._paused_at is not None else 0.0
+            remaining = limit - ((now - started) - self._playback_paused_total - paused)
+            if remaining <= 0:
+                playing.cancel()
+                raise TimeoutError
+            if self._paused_at is not None:
+                await self._playback_running.wait()
+                continue
+            try:
+                await asyncio.wait_for(asyncio.shield(playing), remaining)
+                return
+            except TimeoutError:
+                # Re-check: the pause may have started while the timer ran.
+                continue
+
+    async def pause_playback(self) -> bool:
+        """Pause owned output while host VAD confirms sustained new speech."""
+        if (self.playback is None or self._playing is None or self._paused_at is not None
+                or self._closing):
+            return False
+        self._paused_at = time.monotonic()
+        self._barge_in_phase = "confirming"
+        self._barge_in_pauses += 1
+        self._playback_running.clear()
+        try:
+            await self.playback.pause()
+        except Exception:
+            logger.warning("Realtime playback pause failed; acoustic barge-in skipped", exc_info=True)
+            self._paused_at = None
+            self._barge_in_phase = "idle"
+            self._playback_running.set()
+            return False
+        if self._playing is None or self._closing or self._paused_at is None:
+            return False
+        await self._publish_status()
+        return True
+
+    async def resume_playback(self) -> None:
+        """Resume a paused reply from its exact offset after a rejected candidate."""
+        if self._paused_at is None or self.playback is None:
+            return
+        self._playback_paused_total += max(0.0, time.monotonic() - self._paused_at)
+        self._paused_at = None
+        self._barge_in_phase = "idle"
+        self._playback_running.set()
+        self._barge_in_resumes += 1
+        await self.playback.resume()
+        if not self._closing:
+            await self._publish_status()
+
+    def _clear_barge_in_state(self) -> None:
+        """Drop any pending acoustic candidate and release a paused playback wait."""
+        self._capture.discard_barge_in()
+        if self._paused_at is not None:
+            self._playback_paused_total += max(0.0, time.monotonic() - self._paused_at)
+            self._paused_at = None
+        self._barge_in_phase = "idle"
+        self._playback_running.set()
+
+    async def _publish_status(self) -> None:
+        """Push a status snapshot on playback/barge-in transitions without failing the turn."""
+        if self._closing or self._disposed:
+            return
+        try:
+            await asyncio.wait_for(self.turns.notify(ModelStreamEvent("state", self._output_epoch)),
+                                   self.store.config.operation_timeout_s)
+        except asyncio.CancelledError:
+            if self._closing or asyncio.current_task().cancelling():
+                raise
+        except Exception:
+            logger.debug("Realtime status push failed", exc_info=True)
 
     async def set_muted(self, muted: bool) -> None:
         """Session-owned output control; never cancels a turn or requests motion hold."""
@@ -523,6 +658,7 @@ class RealtimeSession:
             self._tts_ready.clear()
             if self._playing is not None:
                 self._playing.cancel()
+            self._clear_barge_in_state()
             stopping = asyncio.create_task(self._stop_output())
             try:
                 await asyncio.shield(stopping)
@@ -579,6 +715,7 @@ class RealtimeSession:
         self._tts_ready.clear()
         if self._playing is not None:
             self._playing.cancel()
+        self._clear_barge_in_state()
         timeout = self.store.config.operation_timeout_s
         stop = (asyncio.create_task(asyncio.wait_for(self.playback.stop(), timeout))
                 if self.playback is not None else None)
@@ -614,12 +751,17 @@ class RealtimeSession:
             self._holding = False
             self._hold_verified = held
             try:
-                if held and not errors and interrupted is not None and not self._closing:
-                    # Deliver before a pending new turn can emit output. The old
-                    # model stream is stale and cannot own cancellation feedback.
-                    logger.info("Realtime turn interrupted request_id=%s action_epoch=%s reason=%s",
-                                interrupted.request_id, interrupted.action_epoch, interrupted.reason)
-                    await asyncio.wait_for(self.turns.notify(interrupted), timeout)
+                if held and not errors and not self._closing:
+                    if interrupted is not None:
+                        # Deliver before a pending new turn can emit output. The old
+                        # model stream is stale and cannot own cancellation feedback.
+                        logger.info("Realtime turn interrupted request_id=%s action_epoch=%s reason=%s",
+                                    interrupted.request_id, interrupted.action_epoch, interrupted.reason)
+                        await asyncio.wait_for(self.turns.notify(interrupted), timeout)
+                    elif self._playing is not None:
+                        # Playback preemption has no interrupted turn to report;
+                        # clients still need the transition out of speaking.
+                        await self._publish_status()
             finally:
                 self._tts_ready.set()
         if not held or errors:
@@ -668,6 +810,9 @@ class RealtimeSession:
                 "audio_processing": self.processor.status() if self.processor is not None else None,
                 "vad": self._vad.status() if self._vad is not None else None,
                 "automatic_barge_in": self._vad is not None and self.store.config.automatic_barge_in,
+                "barge_in": {"enabled": self._vad is not None and self.store.config.automatic_barge_in,
+                             "phase": self._barge_in_phase, "pauses": self._barge_in_pauses,
+                             "resumes": self._barge_in_resumes, "confirmed": self._barge_in_confirmed},
                 "failure": self.failure.failure.to_dict() if self.failure else None,
                 "audio_failure": self._audio_failure.failure.to_dict() if self._audio_failure else None,
                 "media": self.store.status(), "sources": [pump.status() for pump in self._sources],

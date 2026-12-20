@@ -290,6 +290,78 @@ async def test_audio_and_two_cameras_use_primary_with_bounded_specialist(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_native_speech_streams_bounded_semantic_prefix_and_reports_truncation(tmp_path, monkeypatch):
+    service, compatibility_owner, _, _, memory = await service_fixture(tmp_path, monkeypatch)
+    rendered, delivered, requests = [], [], []
+    answer = "第一句很短。第二句也很短。第三句稍微长一些需要完整地继续讲下去。"
+    primary = _OwnedCaptureLLM([answer])
+    service.context.engine._llm = primary
+    playback = Playback()
+    playback.release.set()
+
+    async def respond(request):
+        body = json.loads(request.content)
+        if request.url.path.endswith("/audio/speech"):
+            text = body["input"]
+            assert body["model"] == "fixture-model" and body["voice"] == "alloy"
+            rendered.append(text)
+            samples = round(.15 * len(text) * 24000)
+            return httpx.Response(200, content=b"\x01\x00" * samples,
+                                  headers={"content-type": "audio/pcm;rate=24000"})
+        requests.append(body)
+        assert "input_audio" in str(body)
+        result = recorded_response({})
+        result["choices"][0]["message"]["content"] = json.dumps({
+            "utterance_kind": "speech", "speech_present": True,
+            "addressed_to_assistant": True, "text": "请回答。"})
+        return httpx.Response(200, json=result)
+
+    owner = owner_fixture(respond, model="fixture-model", conversation={
+        "audio_input": True, "image_input": True, "tool_output": True,
+        "audio_output": True, "audio_voice": "alloy", "audio_output_mode": "speech"})
+    service.context.model_services = owner
+    settings = replace(service.context.settings, realtime_stream=json.dumps({
+        "conversation_service": "omni", "muted": False, "audio_processing": "off",
+        "speech_budget_s": 2.4, "speech_max_chars": 100}))
+    service.context.settings = service.context.engine._settings = settings
+
+    async def deliver(chunk):
+        delivered.append(chunk)
+
+    async def hold(scope):
+        return True
+
+    attachment = None
+    try:
+        attachment = await service.attach_realtime(session_id="a",
+            workspace_root=str(tmp_path / "a"), source="microphone", channel="pcm",
+            format=FORMAT, noise_gate=NoiseGate(), deliver=deliver, hold=hold, playback=playback)
+        assert attachment.tts is None
+        pcm = b"\x01\x00" * 320
+        await attachment.store.publish(attachment.audio.stream_id, pcm,
+                                       sequence=1, source_identity="mac-samples", duration_s=.02)
+        await asyncio.wait_for(wait_until(
+            lambda: attachment.status()["uncommitted_audio_bytes"] == len(pcm)), 2)
+        assert (await service.realtime_control("a", str(tmp_path / "a"), "commit"))["ok"]
+        await asyncio.wait_for(wait_until(lambda: any(
+            (chunk.metadata or {}).get("realtime_speech_truncated") for chunk in delivered)), 3)
+        await asyncio.wait_for(wait_until(lambda: len(playback.played) == 2), 2)
+        assert [chunk.content for chunk in delivered if chunk.event_type == "final"] == [answer]
+        assert rendered == ["第一句很短。", "第二句也很短。"]
+        assert len(playback.played) == 2
+        assert sum(len(payload) for payload in playback.played) / 48000 == pytest.approx(1.95)
+        assert all("Speech output failed" not in chunk.content for chunk in delivered)
+        assert not compatibility_owner._streams and not owner._streams
+        await attachment.aclose()
+    finally:
+        if service._session_registry is not None:
+            await service._session_registry.drain_background()
+        await owner.aclose()
+        await compatibility_owner.aclose()
+        memory.close()
+
+
+@pytest.mark.asyncio
 async def test_host_vad_composes_with_model_owner_and_two_admitted_images(tmp_path, monkeypatch, dsp_backend):
     service, compatibility, _, _, memory = await service_fixture(tmp_path, monkeypatch)
     requests, delivered = [], []

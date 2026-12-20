@@ -22,6 +22,7 @@ from leapflow.llm.services.composition import (
 from leapflow.engine.session.realtime import RealtimeSession, RealtimeTurnInterrupted
 from leapflow.llm.services.protocol import ServiceError
 from leapflow.llm.services.conversation import ConversationProvider
+from leapflow.llm.services.speech_plan import SpeechPrefixPlanner
 from leapflow.llm.services.voice import ConversationalVoiceSpecialist
 from leapflow.perception.media_stream import SessionMediaStore
 from leapflow.perception.media_context import SessionMediaContext
@@ -224,20 +225,47 @@ class DaemonRealtimeTurns:
                 return (self._current(action_epoch) and not attachment.status()["muted"]
                         and attachment.status()["output_epoch"] == output_epoch)
             if current():
-                try:
-                    event = await ConversationalVoiceSpecialist(self.model).synthesize(
-                        final, output_epoch=output_epoch, current=current)
-                    attachment.accept_speech(event, action_epoch=action_epoch)
-                except ServiceError as error:
-                    if not self._current(action_epoch):
-                        raise asyncio.CancelledError from error
-                    attachment._audio_failure = error
-                    await self.deliver(StreamChunk(request_id,
-                        "Speech output failed; the completed text answer remains available.",
-                        event_type="status", metadata={"session_id": self.scope.session_id,
-                            "action_epoch": action_epoch, "failure": error.failure.to_dict(),
-                            "realtime": attachment.status()}))
+                await self._speak_native(attachment, final, request_id=request_id,
+                    action_epoch=action_epoch, output_epoch=output_epoch, current=current)
         return final
+
+    async def _speak_native(self, attachment: RealtimeSession, final: str, *, request_id: str,
+                            action_epoch: int, output_epoch: int,
+                            current: Callable[[], bool]) -> None:
+        """Synthesize a semantically bounded prefix in sentence chunks pipelined with playback."""
+        config = attachment.store.config
+        assert self.model is not None
+        planner = SpeechPrefixPlanner(final, budget_s=config.speech_budget_s,
+                                      max_chars=config.speech_max_chars)
+        specialist = ConversationalVoiceSpecialist(self.model)
+        try:
+            while current() and not attachment.has_pending_input() and not planner.done:
+                chunk = planner.next_chunk()
+                if chunk is None:
+                    break
+                event = await specialist.synthesize(
+                    chunk, output_epoch=output_epoch, current=current)
+                duration = len(event.payload) / (event.sample_rate * event.channels * 2)
+                if not planner.accept(duration):
+                    break
+                if not await attachment.accept_speech_chunk(event, action_epoch=action_epoch):
+                    break
+        except ServiceError as error:
+            if not self._current(action_epoch):
+                raise asyncio.CancelledError from error
+            attachment._audio_failure = error
+            await self.deliver(StreamChunk(request_id,
+                "Speech output failed; the completed text answer remains available.",
+                event_type="status", metadata={"session_id": self.scope.session_id,
+                    "action_epoch": action_epoch, "failure": error.failure.to_dict(),
+                    "realtime": attachment.status()}))
+            return
+        if current() and not attachment.has_pending_input() and planner.truncated:
+            await self.deliver(StreamChunk(request_id,
+                "Voice spoke the leading part only; the complete answer is on screen.",
+                event_type="status", metadata={"session_id": self.scope.session_id,
+                    "action_epoch": action_epoch, "realtime_speech_truncated": True,
+                    "realtime": attachment.status()}))
 
     async def _respond(self, text: str, *, request_id: str, action_epoch: int) -> str:
         final = ""
@@ -282,6 +310,11 @@ class DaemonRealtimeTurns:
                     "session_id": self.scope.session_id, "realtime_turn_terminal": "interrupted",
                     "interruption_reason": event.reason, "interrupted_action_epoch": event.action_epoch,
                     "action_epoch": realtime["action_epoch"], "realtime": realtime}))
+            return
+        if event.kind == "state":
+            await self.deliver(StreamChunk("", "", event_type="status", metadata={
+                "session_id": self.scope.session_id,
+                "realtime": self.service._realtime_status(self.scope.session_id)}))
             return
         await self.deliver(StreamChunk("", event.text, event_type="status", metadata={
             "session_id": self.scope.session_id, "realtime_transcript": event.kind == "transcript",

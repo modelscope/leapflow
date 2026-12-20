@@ -1129,6 +1129,10 @@ class LeapApp:
                 return
             if ref._close_completion(event.current_buffer):
                 return
+            if (getattr(ref._status, "realtime_state", "") == "speaking"
+                    and not event.current_buffer.text
+                    and ref._dispatch_control_text("/voice interrupt")):
+                return
             event.current_buffer.reset()
             ref._clear_paste_state()
 
@@ -1275,6 +1279,10 @@ class LeapApp:
         if getattr(self._status, "realtime_state", "") not in {"", "disposed"}:
             muted = bool(getattr(self._status, "realtime_muted", False))
             mute_control = "/voice unmute" if muted else "/voice mute"
+            if getattr(self._status, "realtime_state", "") == "speaking":
+                interrupt = ("speak or Esc to interrupt"
+                             if getattr(self._status, "realtime_barge_in", False) else "Esc to interrupt")
+                return f"Voice speaking · {interrupt} · {mute_control} · /voice stop"
             return f"Voice · /voice stop · {mute_control} · /voice commit · /voice interrupt"
         if self._prompt_mode == "learning":
             return "/teach stop · /teach status · /teach pause · /teach skip · /annotate <text>"

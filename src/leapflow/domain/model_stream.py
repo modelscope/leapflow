@@ -21,7 +21,7 @@ class ModelStreamInput:
 
 @dataclass(frozen=True)
 class ModelStreamEvent:
-    kind: Literal["transcript", "audio", "speech_started", "completed", "gap"]
+    kind: Literal["transcript", "audio", "speech_started", "completed", "gap", "state"]
     epoch: int
     utterance_id: str = ""
     revision: int = 0

@@ -714,6 +714,60 @@ async def test_host_dsp_missing_dependency_degrades_auto_but_refuses_explicit(mo
 
 
 @pytest.mark.asyncio
+async def test_playback_pause_suspends_paced_blocks_and_resumes_at_offset(backend, dsp_backend):
+    from leapflow.domain.media_stream import MediaFormat, MediaStreamConfig
+    from leapflow.hardware.audio_processing import WebRTCAudioProcessor
+    processor = await WebRTCAudioProcessor.create(MediaStreamConfig(), MediaFormat(
+        "audio", "pcm_s16le", sample_rate=16000, channels=1))
+    output = DeviceAudioPlayback("speaker")
+    output.bind_processor(processor)
+    payload = bytes(range(200)) * 8
+    try:
+        playing = asyncio.create_task(output.play(payload, sample_rate=16000, channels=1))
+        while not backend or not backend[0].written:
+            await asyncio.sleep(.001)
+        await output.pause()
+        await asyncio.sleep(.03)
+        held = len(backend[0].written)
+        assert 0 < held < len(payload) // 320
+        await asyncio.sleep(.08)
+        assert len(backend[0].written) == held
+        await output.resume()
+        await asyncio.wait_for(playing, 2)
+        written = backend[0].written
+        assert len(written) == len(payload) // 320
+        assert b"".join(written) == payload
+        assert len(dsp_backend[0].reverse) == len(written)
+    finally:
+        await output.aclose()
+        await processor.aclose()
+
+
+@pytest.mark.asyncio
+async def test_stop_while_paused_discards_remaining_payload(backend, dsp_backend):
+    from leapflow.domain.media_stream import MediaFormat, MediaStreamConfig
+    from leapflow.hardware.audio_processing import WebRTCAudioProcessor
+    processor = await WebRTCAudioProcessor.create(MediaStreamConfig(), MediaFormat(
+        "audio", "pcm_s16le", sample_rate=16000, channels=1))
+    output = DeviceAudioPlayback("speaker")
+    output.bind_processor(processor)
+    try:
+        playing = asyncio.create_task(output.play(bytes(1600), sample_rate=16000, channels=1))
+        while not backend or not backend[0].written:
+            await asyncio.sleep(.001)
+        await output.pause()
+        await asyncio.sleep(.03)
+        held = len(backend[0].written)
+        await output.stop()
+        await asyncio.wait_for(playing, 2)
+        assert 0 < held < 5 and len(backend[0].written) == held
+        assert backend[0].aborted.is_set() and backend[0].closed
+    finally:
+        await output.aclose()
+        await processor.aclose()
+
+
+@pytest.mark.asyncio
 async def test_reverse_reference_follows_paced_output_and_stop_discards_future_frames(backend, dsp_backend):
     from leapflow.domain.media_stream import MediaFormat, MediaStreamConfig
     from leapflow.hardware.audio_processing import WebRTCAudioProcessor
@@ -736,6 +790,32 @@ async def test_reverse_reference_follows_paced_output_and_stop_discards_future_f
     finally:
         await output.aclose()
         await processor.aclose()
+
+
+@pytest.mark.asyncio
+async def test_reverse_reference_delay_includes_measured_capture_latency(backend, dsp_backend):
+    from leapflow.domain.media_stream import MediaFormat, MediaStreamConfig
+    from leapflow.hardware.audio_processing import WebRTCAudioProcessor
+    processor = await WebRTCAudioProcessor.create(MediaStreamConfig(), MediaFormat(
+        "audio", "pcm_s16le", sample_rate=16000, channels=1))
+    source = await DeviceAudioSource(1, sample_rate=16000, channels=1, chunk_s=.02,
+                                     source_epoch="open").open()
+    output = DeviceAudioPlayback("speaker")
+    output.bind_processor(processor)
+    try:
+        capture_latency = source.capture_latency_s()
+        assert capture_latency == pytest.approx(.02)
+        output.set_capture_latency_s(capture_latency)
+        await output.play(bytes(320), sample_rate=16000, channels=1)
+        assert dsp_backend[0].delays == [40]
+        with pytest.raises(ValueError):
+            output.set_capture_latency_s(-.01)
+        with pytest.raises(ValueError):
+            output.set_capture_latency_s(float("nan"))
+    finally:
+        await output.aclose()
+        await processor.aclose()
+        await source.aclose()
 
 
 @pytest.mark.asyncio

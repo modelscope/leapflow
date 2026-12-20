@@ -837,7 +837,9 @@ _EXPLICIT_SPECS = {
                     "output are enabled by default; explicit session Start is required to open devices/models. "
                     "Processing/retention consent is separate. Newly attached sessions use changed budgets; "
                     "restart to disable existing attachments.",
-        value_hint='JSON object: {"enabled": true, "conversation_service": "", "asr_service": "", "tts_service": "", "muted": false}',
+        value_hint='JSON object: {"enabled": true, "conversation_service": "", "asr_service": "", "tts_service": "", '
+                   '"muted": false, "automatic_barge_in": false, "barge_in_confirm_s": 0.2, '
+                   '"speech_budget_s": 20.0, "speech_max_chars": 100}',
     ),
     "llm_services": ConfigFieldSpec(
         "llm.services", "llm", "services", dict, "llm.yaml",

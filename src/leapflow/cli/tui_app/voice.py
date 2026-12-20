@@ -22,7 +22,8 @@ from leapflow.hardware.media import MICROPHONE
 
 VOICE_HINT = (
     "Voice: /voice start listens with the declared local microphone · /voice stop · "
-    "/voice mute · /voice unmute · /voice commit · /voice interrupt"
+    "/voice mute · /voice unmute · /voice commit · Esc interrupts a reply · "
+    "/voice interrupt"
 )
 
 
@@ -166,9 +167,12 @@ class VoiceController:
                             self._console.system(
                                 "Voice listening but muted; use /voice unmute to speak, or /voice stop to end.")
                         else:
+                            interrupt = ("Speak over a reply or press Esc to interrupt it."
+                                         if realtime.get("automatic_barge_in") is True
+                                         else "Press Esc to interrupt a reply.")
                             self._console.system(
                                 "Voice listening — speak naturally; pause to send, or /voice commit. "
-                                "/voice stop ends voice.")
+                                f"{interrupt} /voice stop ends voice.")
                     self._app.invalidate()
         except asyncio.CancelledError:
             raise

@@ -122,6 +122,16 @@ class DeviceAudioSource:
         """A close request is not device disposal while native cleanup is pending."""
         return self._closed and self._stream is None and not self._lifecycle.locked()
 
+    def capture_latency_s(self) -> float | None:
+        """Report the open input stream's measured buffer latency when available."""
+        if self._closed or self._stream is None:
+            return None
+        try:
+            latency = float(self._stream.latency)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        return latency if math.isfinite(latency) and latency >= 0 else None
+
     async def open(self) -> DeviceAudioSource:
         async with self._lifecycle:
             if self._closed or self._stream is not None:
@@ -198,13 +208,31 @@ class DeviceAudioPlayback:
         self._closed = False
         self._lock = asyncio.Lock()
         self._io = asyncio.Lock()
+        self._running = asyncio.Event()
+        self._running.set()
         self._stopping: asyncio.Task[None] | None = None
         self._processor: AudioDuplexProcessor | None = None
+        self._capture_latency_s = 0.0
 
     def bind_processor(self, processor: AudioDuplexProcessor) -> None:
         if self._stream is not None or self._closed or self._processor is not None:
             raise ValueError("Bind audio DSP once before opening session playback")
         self._processor = processor
+
+    def set_capture_latency_s(self, latency_s: float) -> None:
+        """Include measured input buffer latency in the echo-reference delay hint."""
+        if (type(latency_s) not in (int, float) or not math.isfinite(latency_s)
+                or latency_s < 0):
+            raise ValueError("Capture latency must be finite and nonnegative")
+        self._capture_latency_s = float(latency_s)
+
+    async def pause(self) -> None:
+        """Suspend paced output without disposing the device or its audio."""
+        self._running.clear()
+
+    async def resume(self) -> None:
+        """Continue paused output from the exact block offset."""
+        self._running.set()
 
     async def play(self, payload: bytes, *, sample_rate: int, channels: int) -> None:
         MediaFormat("audio", "pcm_s16le", sample_rate=sample_rate, channels=channels)
@@ -217,6 +245,8 @@ class DeviceAudioPlayback:
         async with self._lock:
             if self._closed:
                 raise TransportError("Playback closed", failure_code="media_source_closed")
+            # Each play call owns its pacing state; a stale pause never stalls it.
+            self._running.set()
             epoch = self._epoch
             if self._stream is None or self._format != (sample_rate, channels):
                 await self.stop()
@@ -239,6 +269,11 @@ class DeviceAudioPlayback:
                     for offset in range(0, len(payload), size):
                         if self._closed or epoch != self._epoch:
                             return
+                        if not self._running.is_set():
+                            await self._running.wait()
+                            if self._closed or epoch != self._epoch:
+                                return
+                            due = time.monotonic()
                         block = payload[offset:offset + size]
                         latency = float(self._stream.latency)
                         if not math.isfinite(latency) or latency < 0:
@@ -246,7 +281,7 @@ class DeviceAudioPlayback:
                                                  failure_code="media_capability_unavailable")
                         await self._processor.render(block.ljust(size, b"\0"),
                             sample_rate=sample_rate, channels=channels,
-                            delay_ms=max(0, round(latency * 1000)))
+                            delay_ms=max(0, round((latency + self._capture_latency_s) * 1000)))
                         if self._closed or epoch != self._epoch:
                             return
                         await self._write(block, channels=channels, epoch=epoch)
@@ -267,6 +302,9 @@ class DeviceAudioPlayback:
             while offset < len(payload):
                 if self._closed or epoch != self._epoch or self._stream is None:
                     return
+                if not self._running.is_set():
+                    await self._running.wait()
+                    continue
                 stream = self._stream
                 frames = min((len(payload) - offset) // frame_bytes, stream.write_available)
                 if frames <= 0:
@@ -280,6 +318,8 @@ class DeviceAudioPlayback:
     async def stop(self) -> None:
         self._epoch += 1
         self._format = None
+        # Wake a paused writer so disposal can join the I/O lock.
+        self._running.set()
         # Stop cannot take the playback lock: a paced write holds it. All callers
         # join one exact shutdown instead of racing native close calls.
         if self._stopping is None or self._stopping.done():

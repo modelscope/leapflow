@@ -12,6 +12,7 @@ SkillIndex and SkillInjector instances without coupling to DI framework.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import os
@@ -134,7 +135,10 @@ async def skills_list(params: Dict[str, Any]) -> Dict[str, Any]:
     if _skill_index is None:
         return {"ok": False, "error": "Skill index not initialized"}
 
-    skills = _collect_skills(
+    # Maturity replay hits durable outcome rows and skill files; keep it off
+    # the event loop so status, RPC and audio capture stay responsive.
+    skills = await asyncio.to_thread(
+        _collect_skills,
         str(params.get("query", "")).strip(),
         str(params.get("category", "")).strip(),
         str(params.get("source", "")).strip(),
@@ -206,8 +210,9 @@ async def skill_view(params: Dict[str, Any]) -> Dict[str, Any]:
 
     metadata = leapflow_metadata(SkillDocParser().parse(content).metadata)
     result["revision"] = metadata.get("revision", 1)
-    result["maturity"] = document_evidence_status(_skill_library, str(metadata.get("skill_id", "")),
-                                                  hashlib.sha256(content.encode()).hexdigest())
+    result["maturity"] = await asyncio.to_thread(
+        document_evidence_status, _skill_library, str(metadata.get("skill_id", "")),
+        hashlib.sha256(content.encode()).hexdigest())
     if truncated:
         result["truncated"] = True
         result["total_chars"] = len(content)

@@ -858,3 +858,67 @@ async def test_inventory_lists_readwrite_channels_without_acquisition(tmp_path, 
     assert any("camera (local): rgb" in message for message in messages)
     assert not any("gain" in message for message in messages)
     assert not endpoint.calls and not controller.active
+
+
+def _escape(app):
+    from types import SimpleNamespace
+    from prompt_toolkit.keys import Keys
+
+    event = SimpleNamespace(current_buffer=app._input_area.buffer)
+    app._app.key_bindings.get_bindings_for_keys((Keys.Escape,))[-1].handler(event)
+
+
+def _speaking(app, status, *, barge_in=False):
+    status.update_realtime({"session_id": "a", "realtime": {
+        "session_id": "a", "state": "speaking", "muted": False,
+        "automatic_barge_in": barge_in}}, session_id="a")
+
+
+def test_escape_while_voice_speaking_interrupts_only_empty_draft(tmp_path):
+    app, _, status = ui(tmp_path)
+    controls = []
+    app._on_control = lambda text: controls.append(text) or True
+    _speaking(app, status)
+    assert "Esc to interrupt" in app._placeholder_text()
+    assert "speak or Esc" not in app._placeholder_text()
+    _speaking(app, status, barge_in=True)
+    assert "speak or Esc to interrupt" in app._placeholder_text()
+    _escape(app)
+    assert controls == ["/voice interrupt"] and app._input_area.buffer.text == ""
+    app._input_area.buffer.document = Document("typed draft")
+    _escape(app)
+    assert controls == ["/voice interrupt"]
+    assert app._input_area.buffer.text == ""
+
+
+def test_escape_falls_through_when_voice_interrupt_is_not_handled(tmp_path):
+    app, _, status = ui(tmp_path)
+    controls = []
+    app._on_control = lambda text: controls.append(text) or False
+    _speaking(app, status)
+    _escape(app)
+    assert controls == ["/voice interrupt"] and app._input_area.buffer.text == ""
+    status.update_realtime({"session_id": "a", "realtime": {
+        "session_id": "a", "state": "listening", "muted": False}}, session_id="a")
+    assert "Esc" not in app._placeholder_text()
+    _escape(app)
+    assert controls == ["/voice interrupt"]
+
+
+def test_escape_keeps_completion_and_approval_precedence_over_voice_interrupt(tmp_path):
+    from types import SimpleNamespace
+    from prompt_toolkit.keys import Keys
+
+    app, _, status = ui(tmp_path)
+    controls = []
+    app._on_control = lambda text: controls.append(text) or True
+    _speaking(app, status)
+    cancelled = []
+    fake_buffer = SimpleNamespace(text="", complete_state=object(), cancel_completion=lambda: cancelled.append(True))
+    handler = app._app.key_bindings.get_bindings_for_keys((Keys.Escape,))[-1].handler
+    handler(SimpleNamespace(current_buffer=fake_buffer))
+    assert cancelled == [True] and controls == []
+    denied = []
+    app._approval_modal = SimpleNamespace(deny=lambda: denied.append(True))
+    _escape(app)
+    assert denied == [True] and controls == []

@@ -723,3 +723,76 @@ async def test_version_probe_reads_split_output_and_bounds_oversize(monkeypatch,
         assert all(process.returncode is not None for process in processes)
     finally:
         await owner.aclose()
+
+
+def test_generic_runtime_declaration_and_placeholders(tmp_path):
+    """Non-llama engines are data: validated launch arguments plus an optional working directory."""
+    runtime = {"engine": "openai_bridge", "executable": str(Path(sys.executable)), "executable_sha256": "a" * 64,
+               "source_revision": "b" * 40, "arguments": ["--port", "{port}", "--alias", "{model}"],
+               "working_directory": str(tmp_path)}
+    data = {"schema_version": 1, "provider": "openai", "base_url": "http://127.0.0.1:8080/v1", "model": "omni",
+            "task": "decision", "auth": {"mode": "none"},
+            "artifact": {**asdict(artifact()), "required_files": list(FILES)}, "runtime": runtime}
+    spec = parse_services({"omni": data})[0]
+    assert spec.runtime.arguments == ("--port", "{port}", "--alias", "{model}")
+    assert spec.declaration()["runtime"]["arguments"] == ["--port", "{port}", "--alias", "{model}"]
+    assert spec.runtime.expand_arguments({"port": "9000", "model": "m"}) == ("--port", "9000", "--alias", "m")
+    for invalid in ({**runtime, "arguments": []}, {**runtime, "arguments": ["{unknown}"]},
+                    {**runtime, "arguments": ["{port:04d}"]}, {**runtime, "arguments": ["{model.real}"]},
+                    {**runtime, "arguments": "--port {port}"}, {**runtime, "arguments": ["{port"]},
+                    {**runtime, "working_directory": "relative/dir"}, {**runtime, "engine": "Bad Engine"},
+                    {**runtime, "arguments": ["--x"] * 65}):
+        with pytest.raises(ValueError):
+            parse_services({"omni": {**data, "runtime": invalid}})
+
+
+@pytest.mark.asyncio
+async def test_generic_runtime_launches_declared_command_in_working_directory(tmp_path):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    dump = tmp_path / "launch.json"
+    launcher = tmp_path / "bridge"
+    launcher.write_text(f"""#!{sys.executable}
+import json, os, sys
+from http.server import HTTPServer, BaseHTTPRequestHandler
+if "--version" in sys.argv:
+    sys.exit(2)
+json.dump({{"argv": sys.argv[1:], "cwd": os.getcwd()}}, open({str(dump)!r}, "w"))
+port = int(sys.argv[sys.argv.index("--port") + 1])
+H = type("H", (BaseHTTPRequestHandler,), {{"do_GET": lambda s: (s.send_response(200), s.end_headers()),
+                                          "log_message": lambda *a: None}})
+HTTPServer(("127.0.0.1", port), H).serve_forever()
+""")
+    launcher.chmod(0o755)
+    runtime = OwnedModelRuntimeSpec(
+        "openai_bridge", str(launcher), hash_file(launcher), "b" * 40, context_size=4096, gpu_layers=12,
+        startup_timeout_s=5, stop_timeout_s=5,
+        arguments=("--model-path", "{model_path}", "--artifact-dir", "{artifact_dir}", "--port", "{port}",
+                   "--alias", "{model}", "--ctx", "{context_size}", "--ngl", "{gpu_layers}",
+                   "--cwd", "{working_directory}"),
+        working_directory=str(tmp_path))
+    spec = ServiceSpec("omni", "openai", f"http://127.0.0.1:{port}/v1", "MiniCPM-o-4_5", "decision",
+                       artifact=artifact(), runtime=runtime)
+    owner = model_owner(tmp_path, spec=spec)
+    directory = artifact_directory(owner._cache_layout, spec.artifact)
+    directory.mkdir(parents=True)
+    for name, content in FILES.items():
+        (directory / name).write_bytes(content)
+    publish_manifest(directory, spec.artifact, metadata(spec.artifact))
+    try:
+        with pytest.raises(ServiceError) as failure:
+            await owner._deployment._prepare_runtime(replace(owner._specs["omni"], runtime=replace(
+                runtime, working_directory=str(tmp_path / "missing"))))
+        assert failure.value.failure.code == "model_runtime_unavailable"
+        result = await owner.model_operation("serve", "omni")
+        assert result["serving"] and result["runtime"]["engine"] == "openai_bridge"
+        assert result["runtime"]["build"] is None
+        launched = json.loads(dump.read_text())
+        assert launched["cwd"] == str(tmp_path)
+        assert launched["argv"] == ["--model-path", str(directory / "model.gguf"), "--artifact-dir", str(directory),
+                                    "--port", str(port), "--alias", "MiniCPM-o-4_5", "--ctx", "4096",
+                                    "--ngl", "12", "--cwd", str(tmp_path)]
+    finally:
+        await owner.aclose()
+

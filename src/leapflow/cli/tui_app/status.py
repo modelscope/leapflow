@@ -115,6 +115,7 @@ class StatusBar:
         self.realtime_muted = False
         self.realtime_model = ""
         self.realtime_hold_verified: bool | None = None
+        self.realtime_barge_in = False
 
     def update_realtime(self, metadata: Mapping[str, Any], *, session_id: str) -> bool:
         """Accept only the caller's pushed snapshot; absence never acquires media."""
@@ -127,6 +128,7 @@ class StatusBar:
         if realtime is None:
             self.realtime_state, self.realtime_model = "", ""
             self.realtime_muted, self.realtime_hold_verified = False, None
+            self.realtime_barge_in = False
             return True
         if not isinstance(realtime, Mapping) or realtime.get("session_id") != session_id:
             return False
@@ -136,6 +138,7 @@ class StatusBar:
         self.realtime_state = state
         self.realtime_muted = realtime.get("muted") is True
         self.realtime_hold_verified = realtime.get("hold_verified") if type(realtime.get("hold_verified")) is bool else None
+        self.realtime_barge_in = realtime.get("automatic_barge_in") is True
         model = realtime.get("semantic_model")
         self.realtime_model = str(model.get("model") or model.get("service_id") or "")[:160] if isinstance(model, Mapping) else ""
         if isinstance(model, Mapping) and model.get("role") == "specialist" and self.realtime_model:
