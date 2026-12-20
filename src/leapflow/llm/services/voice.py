@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
+import math
 import time
 import uuid
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Protocol, runtime_checkable
 
 from leapflow.domain.model_stream import ModelStreamEvent
-from leapflow.domain.voice_turn import VoiceTranscript
+from leapflow.domain.voice_turn import VOICE_UTTERANCE_KINDS, VoiceTranscript
 from leapflow.llm.base import LLMChatResponse, NativeSpeechProvider
 from leapflow.llm.services.conversation import _audio_event, _render_speech, bind_conversation
 from leapflow.llm.services.protocol import ServiceError
@@ -16,6 +20,91 @@ from leapflow.llm.services.protocol import ServiceError
 if TYPE_CHECKING:
     from leapflow.llm.services.conversation import ConversationProvider
     from leapflow.perception.media_context import SceneAudioInput
+
+logger = logging.getLogger(__name__)
+
+_TRANSCRIPTION_PROMPT = (
+    "Transcribe the supplied audio verbatim in its original language only when it contains intelligible speech. "
+    "Preserve names, file paths, and corrections. In the text field return only the spoken words; "
+    "do not answer the request, propose tools, or describe the scene. "
+    "Classify the audio first: speech (intelligible words), non_speech_vocal (coughing, clearing the throat, "
+    "sighing, humming, breathing, laughter), noise (keyboard, background, or environmental sounds), "
+    "or silence_or_unintelligible (silence, noise only, or unintelligible audio). "
+    "Put only the spoken words in text. Never put captions describing a sound or noise in text. "
+    "Set speech_present true only for intelligible words and false otherwise, with an empty text unless "
+    "utterance_kind is speech. Set addressed_to_assistant true when the speaker is talking to this assistant; "
+    "when uncertain, set it true. Return one JSON object with utterance_kind, speech_present, "
+    "addressed_to_assistant, and text; do not return anything else."
+)
+_PERCEPTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "utterance_kind": {"type": "string", "enum": [
+            "speech", "non_speech_vocal", "noise", "silence_or_unintelligible"]},
+        "speech_present": {"type": "boolean"},
+        "addressed_to_assistant": {"type": "boolean"},
+        "text": {"type": "string"},
+    },
+    "required": ["utterance_kind", "speech_present", "addressed_to_assistant", "text"],
+    "additionalProperties": False,
+}
+_PERCEPTION_RESPONSE_FORMAT = {"type": "json_schema", "json_schema": {
+    "name": "voice_perception", "strict": True, "schema": _PERCEPTION_SCHEMA}}
+
+
+@dataclass(frozen=True)
+class _Perception:
+    utterance_kind: str
+    speech_present: bool
+    addressed_to_assistant: bool
+    text: str
+    confidence: float | None = None
+
+
+_IGNORED_PERCEPTION = _Perception("silence_or_unintelligible", False, False, "")
+
+
+def _parse_perception(content: str) -> _Perception:
+    """Parse specialist perception; malformed or unstructured output never becomes speech."""
+    text = content.strip()
+    if not text:
+        return _IGNORED_PERCEPTION
+    if text in VOICE_UTTERANCE_KINDS:
+        return _Perception(text, False, False, "")
+    if text.startswith("```") and text.endswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 3 and lines[-1].strip() == "```":
+            text = "\n".join(lines[1:-1]).strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end < start:
+        return _IGNORED_PERCEPTION
+    try:
+        payload = json.loads(text[start:end + 1])
+    except (json.JSONDecodeError, ValueError):
+        return _IGNORED_PERCEPTION
+    if not isinstance(payload, dict):
+        return _IGNORED_PERCEPTION
+    kind = payload.get("utterance_kind")
+    if not isinstance(kind, str) or kind not in VOICE_UTTERANCE_KINDS:
+        return _IGNORED_PERCEPTION
+    speech_present = payload.get("speech_present")
+    addressed = payload.get("addressed_to_assistant")
+    if type(speech_present) is not bool or type(addressed) is not bool:
+        return _IGNORED_PERCEPTION
+    raw_text = payload.get("text", "")
+    if ("text" not in payload and kind == "speech") or not isinstance(raw_text, str):
+        return _IGNORED_PERCEPTION
+    confidence = payload.get("confidence")
+    if confidence is not None and (isinstance(confidence, bool)
+            or not isinstance(confidence, (int, float)) or not math.isfinite(confidence)
+            or not 0.0 <= confidence <= 1.0):
+        return _IGNORED_PERCEPTION
+    if kind != "speech":
+        speech_present = False
+    if not speech_present:
+        raw_text = ""
+    return _Perception(kind, speech_present, addressed, raw_text.strip(),
+                       float(confidence) if confidence is not None else None)
 
 
 @runtime_checkable
@@ -48,27 +137,33 @@ class ConversationalVoiceSpecialist:
         await self._authorize(current)
         provider = self.provider
         messages = [
-            {"role": "system", "content": (
-                "Transcribe the supplied audio verbatim in its original language. "
-                "Preserve names, file paths, and corrections. Return only the spoken words; "
-                "do not answer the request, propose tools, or describe the scene. "
-                "Return empty text when there is no intelligible speech.")},
+            {"role": "system", "content": _TRANSCRIPTION_PROMPT},
             {"role": "user", "content": [{"type": "input_audio", "input_audio": {
                 "data": audio.data, "format": "wav"}}]},
         ]
         with bind_conversation(provider, current=current):
-            response = await provider.handle.chat(messages, modalities=["text"], enable_thinking=False)
+            response = await provider.handle.chat(messages, modalities=["text"], enable_thinking=False,
+                                                  response_format=_PERCEPTION_RESPONSE_FORMAT)
         if not current():
             raise ServiceError("Transcript was superseded", code="model_capability_removed")
         from leapflow.skills.tool_call_parser import parse_tool_call
 
-        if (response.tool_calls or response.audio is not None or not isinstance(response.content, str)
-                or not isinstance(response.finish_reason, str) or response.finish_reason not in {"stop", "end_turn"}
-                or parse_tool_call(response.content) is not None):
-            raise ServiceError("Specialist did not return a complete transcript", code="model_invalid_output")
-        return VoiceTranscript(response.content.strip(), event.utterance_id, event.revision,
+        unusable = (bool(response.tool_calls) or response.audio is not None
+                    or not isinstance(response.content, str)
+                    or not isinstance(response.finish_reason, str) or response.finish_reason not in {"stop", "end_turn"}
+                    or parse_tool_call(response.content) is not None)
+        if unusable:
+            logger.info("Voice specialist output ignored (session=%s finish=%r tool_calls=%s audio=%s)",
+                        provider.scope.session_id, response.finish_reason, bool(response.tool_calls),
+                        response.audio is not None)
+            perception = _IGNORED_PERCEPTION
+        else:
+            perception = _parse_perception(response.content)
+        return VoiceTranscript(perception.text, event.utterance_id, event.revision,
             event.epoch, action_epoch, provider.scope, provider.handle.spec.service_id,
-            provider.handle.generation, response.inference_call_id or "")
+            provider.handle.generation, response.inference_call_id or "",
+            utterance_kind=perception.utterance_kind, speech_present=perception.speech_present,
+            addressed_to_assistant=perception.addressed_to_assistant, confidence=perception.confidence)
 
     async def synthesize(self, text: str, *, output_epoch: int,
                          current: Callable[[], bool]) -> ModelStreamEvent:

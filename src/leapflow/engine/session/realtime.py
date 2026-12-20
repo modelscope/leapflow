@@ -9,7 +9,7 @@ import time
 import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass, replace
-from typing import Awaitable, Callable, Protocol, TypeVar, runtime_checkable
+from typing import Awaitable, Callable, Literal, Protocol, TypeVar, runtime_checkable
 
 from leapflow.domain.media_stream import AudioDuplexProcessor, AudioPlayback, MediaConsumer, MediaFormat, MediaReference, MediaSource
 from leapflow.domain.model_stream import ManagedModelStream, ModelStreamEvent, ModelStreamInput, ModelStreamStatus
@@ -20,6 +20,15 @@ from leapflow.engine.session.realtime_capture import RealtimeCapture
 
 logger = logging.getLogger(__name__)
 _AdmissionResult = TypeVar("_AdmissionResult")
+
+
+@dataclass(frozen=True)
+class RealtimeTurnInterrupted:
+    """A settled caller-scoped cancellation, independent of stale model output."""
+
+    request_id: str
+    action_epoch: int
+    reason: Literal["user", "media_gap", "barge_in"]
 
 
 @runtime_checkable
@@ -34,7 +43,7 @@ class RealtimeTurnPort(Protocol):
     async def respond(self, text: str, *, request_id: str, action_epoch: int) -> str: ...
     async def cancel(self, request_id: str) -> None: ...
     async def hold(self) -> bool: ...
-    async def notify(self, event: ModelStreamEvent) -> None: ...
+    async def notify(self, event: ModelStreamEvent | RealtimeTurnInterrupted) -> None: ...
 
 
 @runtime_checkable
@@ -272,9 +281,9 @@ class RealtimeSession:
             if event.kind == "speech_started":
                 if (self._vad is None and self.store.config.automatic_barge_in
                         and (self._active is not None or self._playing is not None)):
-                    await self.interrupt(preserve_input=True)
+                    await self.interrupt(preserve_input=True, reason="barge_in")
             elif event.kind == "gap":
-                await self.interrupt()
+                await self.interrupt(reason="media_gap")
             elif event.kind == "transcript":
                 await self.accept_transcript(event)
 
@@ -540,13 +549,17 @@ class RealtimeSession:
             raise self._audio_failure
         self._audio_failure = None
 
-    async def interrupt(self, *, preserve_input: bool = False) -> None:
+    async def interrupt(self, *, preserve_input: bool = False,
+                        reason: Literal["user", "media_gap", "barge_in"] = "user") -> None:
         """Always attempt hold and cancellation, even when another cleanup fails."""
         started = time.monotonic()
         async with self._interrupt_lock:
-            await self._interrupt(started, preserve_input=preserve_input)
+            await self._interrupt(started, preserve_input=preserve_input, reason=reason)
 
-    async def _interrupt(self, started: float, *, preserve_input: bool = False) -> None:
+    async def _interrupt(self, started: float, *, preserve_input: bool = False,
+                         reason: Literal["user", "media_gap", "barge_in"] = "user") -> None:
+        interrupted = (RealtimeTurnInterrupted(self._request_id, self.action_epoch, reason)
+                       if self._request_id and self._active is not None and not self._active.done() else None)
         if not preserve_input:
             self._input_epoch += 1
         self.action_epoch += 1
@@ -586,6 +599,8 @@ class RealtimeSession:
                 operations.append(asyncio.wait_for(self.turns.cancel(self._request_id), timeout))
             if self._active is not None:
                 self._active.cancel()
+                operations.append(asyncio.wait_for(
+                    asyncio.gather(self._active, return_exceptions=True), timeout))
             if self.tts is not None:
                 operations.append(asyncio.wait_for(self.tts.cancel(self._output_epoch), timeout))
             if self.asr is not None and not preserve_input:
@@ -596,9 +611,17 @@ class RealtimeSession:
                 operations.append(stop)
             results = await asyncio.gather(*operations, return_exceptions=True)
             errors.extend(result for result in results if isinstance(result, BaseException))
-            self._tts_ready.set()
             self._holding = False
             self._hold_verified = held
+            try:
+                if held and not errors and interrupted is not None and not self._closing:
+                    # Deliver before a pending new turn can emit output. The old
+                    # model stream is stale and cannot own cancellation feedback.
+                    logger.info("Realtime turn interrupted request_id=%s action_epoch=%s reason=%s",
+                                interrupted.request_id, interrupted.action_epoch, interrupted.reason)
+                    await asyncio.wait_for(self.turns.notify(interrupted), timeout)
+            finally:
+                self._tts_ready.set()
         if not held or errors:
             failure = ServiceError(
                 "Controlled hold or cancellation is unverified; use the physical stop and verify before resuming",

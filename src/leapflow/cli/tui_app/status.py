@@ -138,6 +138,8 @@ class StatusBar:
         self.realtime_hold_verified = realtime.get("hold_verified") if type(realtime.get("hold_verified")) is bool else None
         model = realtime.get("semantic_model")
         self.realtime_model = str(model.get("model") or model.get("service_id") or "")[:160] if isinstance(model, Mapping) else ""
+        if isinstance(model, Mapping) and model.get("role") == "specialist" and self.realtime_model:
+            self.realtime_model = "speech:" + self.realtime_model
         return True
 
     def use_display_clock(self, clock: Callable[[], float]) -> None:

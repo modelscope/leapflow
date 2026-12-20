@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import aclosing
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
@@ -14,17 +15,19 @@ from leapflow.domain.media_stream import (
     MediaReference, MediaSource, MediaStreamConfig,
 )
 from leapflow.domain.model_stream import ModelStreamEvent
-from leapflow.domain.voice_turn import VoiceTranscript, bind_voice
+from leapflow.domain.voice_turn import VOICE_IGNORE_LABELS, VoiceTranscript, bind_voice
 from leapflow.llm.services.composition import (
     _acquire_context_source, compose_model_camera_factory as compose_model_camera_factory,
 )
-from leapflow.engine.session.realtime import RealtimeSession
+from leapflow.engine.session.realtime import RealtimeSession, RealtimeTurnInterrupted
 from leapflow.llm.services.protocol import ServiceError
 from leapflow.llm.services.conversation import ConversationProvider
 from leapflow.llm.services.voice import ConversationalVoiceSpecialist
 from leapflow.perception.media_stream import SessionMediaStore
 from leapflow.perception.media_context import SessionMediaContext
 from leapflow.layout import workspace_id_for_path
+
+logger = logging.getLogger(__name__)
 
 
 class DaemonRealtimeTurns:
@@ -62,13 +65,25 @@ class DaemonRealtimeTurns:
             raise ServiceError("Audio input requires a transcription specialist", code="media_capability_unavailable")
         audio = self.scene.prepare_audio(event.payload, sample_rate=event.sample_rate, channels=event.channels)
         capture = InferenceCapture(scope=self.scope, sink=self.engine._usage_tracker)
-        with use_inference_capture(capture):
-            transcript = await ConversationalVoiceSpecialist(self.model).transcribe(audio, event,
-                action_epoch=action_epoch, current=lambda: self._current(action_epoch))
+        try:
+            with use_inference_capture(capture):
+                transcript = await ConversationalVoiceSpecialist(self.model).transcribe(audio, event,
+                    action_epoch=action_epoch, current=lambda: self._current(action_epoch))
+        except ServiceError as error:
+            if error.failure.code != "model_invalid_output":
+                raise
+            logger.info("Voice specialist output ignored (session=%s code=%s)",
+                        self.scope.session_id, error.failure.code)
+            transcript = VoiceTranscript("", event.utterance_id, event.revision, event.epoch,
+                action_epoch, self.scope, self.model.handle.spec.service_id,
+                self.model.handle.generation, "", utterance_kind="silence_or_unintelligible",
+                speech_present=False, addressed_to_assistant=False)
         await self.engine._learning_bridge._retain_primary_capture(capture)
         if not self._current(action_epoch):
             raise asyncio.CancelledError
-        if not transcript.text:
+        refusal = transcript.admission_refusal
+        if refusal:
+            await self._notify_input_ignored(transcript, refusal, request_id=request_id)
             return ""
         if len(transcript.text.encode()) > self.scene.store.config.max_text_bytes:
             raise ServiceError("Transcript exceeds the session budget", code="model_stream_budget")
@@ -84,6 +99,21 @@ class DaemonRealtimeTurns:
         await self.notify(ModelStreamEvent("transcript", event.epoch, event.utterance_id,
                                           event.revision, transcript.text, committed=True))
         return await self._respond_voice(transcript, request_id=request_id, at=at, references=references)
+
+    async def _notify_input_ignored(self, transcript: VoiceTranscript, reason: str,
+                                    *, request_id: str) -> None:
+        label = VOICE_IGNORE_LABELS.get(reason, "non-speech input")
+        logger.info("Voice input ignored (session=%s reason=%s kind=%s)",
+                    self.scope.session_id, reason, transcript.utterance_kind)
+        await self.deliver(StreamChunk(request_id,
+            f"Voice input ignored ({label}); no turn started.", event_type="status", metadata={
+                "session_id": self.scope.session_id, "realtime_input_ignored": True,
+                "ignore_reason": reason, "utterance_id": transcript.utterance_id,
+                "revision": transcript.revision, "utterance_kind": transcript.utterance_kind,
+                "speech_present": transcript.speech_present,
+                "addressed_to_assistant": transcript.addressed_to_assistant,
+                "confidence": transcript.confidence, "action_epoch": transcript.action_epoch,
+                "realtime": self.service._realtime_status(self.scope.session_id)}))
 
     async def respond_transcript(self, event: ModelStreamEvent, *, request_id: str,
                                  action_epoch: int, at: float,
@@ -237,7 +267,22 @@ class DaemonRealtimeTurns:
     async def hold(self) -> bool:
         return await self._hold(self.scope)
 
-    async def notify(self, event: ModelStreamEvent) -> None:
+    async def notify(self, event: ModelStreamEvent | RealtimeTurnInterrupted) -> None:
+        if isinstance(event, RealtimeTurnInterrupted):
+            messages = {
+                "media_gap": "Voice turn interrupted because microphone audio was lost.",
+                "barge_in": "Voice turn interrupted by new speech.",
+                "user": "Voice turn interrupted at your request.",
+            }
+            realtime = self.service._realtime_status(self.scope.session_id)
+            await self.deliver(StreamChunk(event.request_id,
+                messages[event.reason] + " Owned hold verified; completed actions were not undone. "
+                "Tell me how to continue; check any uncertain action before repeating it.",
+                event_type="status", metadata={
+                    "session_id": self.scope.session_id, "realtime_turn_terminal": "interrupted",
+                    "interruption_reason": event.reason, "interrupted_action_epoch": event.action_epoch,
+                    "action_epoch": realtime["action_epoch"], "realtime": realtime}))
+            return
         await self.deliver(StreamChunk("", event.text, event_type="status", metadata={
             "session_id": self.scope.session_id, "realtime_transcript": event.kind == "transcript",
             "utterance_id": event.utterance_id, "revision": event.revision, "committed": event.committed}))

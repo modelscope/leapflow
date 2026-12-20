@@ -14,6 +14,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Protocol, runtime_ch
 
 from leapflow.cli.commands.registry import command_action_usage, resolve_command, resolve_command_action
 from leapflow.domain.media_stream import MediaFormat, MediaStreamConfig
+from leapflow.domain.voice_turn import VOICE_IGNORE_LABELS
 from leapflow.engine import StreamEvent
 from leapflow.cli.tui_app.stream import StreamRenderer
 from leapflow.hardware.media import MICROPHONE
@@ -129,7 +130,13 @@ class VoiceController:
                     self._apply_metadata(metadata)
                     if isinstance(realtime, dict):
                         self._muted = realtime.get("muted") is True
-                    if metadata.get("realtime_transcript"):
+                    if event.type == "error" or metadata.get("realtime_turn_terminal") == "interrupted":
+                        # Discard unfinished prose; never finish it as a successful answer.
+                        renderer.start()
+                        self._set_spinner("")
+                    if metadata.get("realtime_input_ignored"):
+                        self._input_ignored(metadata)
+                    elif metadata.get("realtime_transcript"):
                         self._transcript(event)
                     elif event.type == "chunk":
                         renderer.feed(event.content)
@@ -184,6 +191,11 @@ class VoiceController:
     def _set_spinner(self, text: str) -> None:
         if not self._app.agent_running:
             self._app.spinner_text = text
+
+    def _input_ignored(self, metadata: dict[str, Any]) -> None:
+        label = VOICE_IGNORE_LABELS.get(metadata.get("ignore_reason"), "non-speech input")
+        self._console.system(f"Voice input ignored ({label}); no turn started.")
+        self._set_spinner("")
 
     def _transcript(self, event: StreamEvent) -> None:
         metadata = event.metadata or {}

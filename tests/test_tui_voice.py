@@ -224,6 +224,22 @@ async def test_voice_slash_rejects_invalid_action_or_extra_arguments(tmp_path, m
     assert not endpoint.calls and not controller._actions and not controller.active
 
 
+@pytest.mark.parametrize("role", ["specialist", None])
+def test_voice_status_labels_specialist_without_replacing_primary(tmp_path, role):
+    _, _, status = ui(tmp_path)
+    status.model_name = "primary-model"
+    model = {"model": "audio-model", "primary": {"model": "primary-model"}}
+    if role:
+        model["role"] = role
+    assert status.update_realtime({"session_id": "a", "realtime": {
+        "session_id": "a", "state": "listening", "semantic_model": model}}, session_id="a")
+    assert status.model_name == "primary-model"
+    assert status.realtime_model == ("speech:audio-model" if role else "audio-model")
+    assert not status.update_realtime({"session_id": "b", "realtime": {
+        "session_id": "b", "state": "listening", "semantic_model": {"model": "foreign"}}}, session_id="a")
+    assert "foreign" not in status.realtime_model
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("revision_budget", [2, 64])
 async def test_revisions_are_in_place_bounded_and_committed_once(tmp_path, monkeypatch, revision_budget):
@@ -252,6 +268,90 @@ async def test_revisions_are_in_place_bounded_and_committed_once(tmp_path, monke
         controller._transcript(StreamEvent("status", "", metadata={"utterance_id": str(index), "revision": 1}))
     assert len(controller._revisions) == revision_budget
     assert list(controller._revisions) == [str(index) for index in range(100 - revision_budget, 100)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", ["interrupted", "error"])
+async def test_voice_terminal_discards_unfinished_rendering_and_clears_spinner(tmp_path, monkeypatch, terminal):
+    from leapflow.cli.tui_app.stream import StreamRenderer
+
+    app, console, _ = ui(tmp_path)
+    endpoint = Endpoint()
+    notices, errors, rendered, renderers = [], [], [], []
+    monkeypatch.setattr(console, "system", notices.append)
+    monkeypatch.setattr(console, "error", errors.append)
+    original_start = StreamRenderer.start
+    original_finish = StreamRenderer.finish
+
+    def start(renderer):
+        if renderer not in renderers:
+            renderers.append(renderer)
+        return original_start(renderer)
+
+    def finish(renderer):
+        rendered.append(renderer.text)
+        return original_finish(renderer)
+
+    monkeypatch.setattr(StreamRenderer, "start", start)
+    monkeypatch.setattr(StreamRenderer, "finish", finish)
+    controller = VoiceController(lambda: endpoint, app=app, console=console,
+        session_id=lambda: "a", workspace_root=str(tmp_path), apply_metadata=lambda _: None)
+    await controller.start(audio_selection("microphone pcm 16000 1"))
+    try:
+        await wait_for(lambda: bool(renderers))
+        await endpoint.events.put(StreamEvent("tool_start", "time_get", metadata={"session_id": "a"}))
+        await endpoint.events.put(StreamEvent("chunk", "Unfinished old answer", metadata={"session_id": "a"}))
+        await wait_for(lambda: bool(app.spinner_text) and bool(renderers[0].text))
+        metadata = {"session_id": "a", "realtime": dict(endpoint.state)}
+        if terminal == "interrupted":
+            metadata["realtime_turn_terminal"] = "interrupted"
+        await endpoint.events.put(StreamEvent("status" if terminal == "interrupted" else "error",
+            "The old turn stopped.", metadata=metadata))
+        await wait_for(lambda: "The old turn stopped." in notices + errors)
+        assert not app.spinner_text and not renderers[0].text and not renderers[0]._active_tools
+        assert not rendered, "Interrupted prose must never be rendered as a completed answer"
+        await endpoint.events.put(StreamEvent("chunk", "Fresh answer", metadata={"session_id": "a"}))
+        await endpoint.events.put(StreamEvent("final", "Fresh answer", metadata={"session_id": "a"}))
+        await wait_for(lambda: bool(rendered))
+        assert rendered == ["Fresh answer"] and controller.active
+    finally:
+        await controller.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ignored_voice_input_renders_dim_notice_without_user_transcript(tmp_path, monkeypatch):
+    app, console, _ = ui(tmp_path)
+    endpoint = Endpoint()
+    notices, calls = [], []
+
+    def system(message, **kwargs):
+        calls.append((message, kwargs))
+        notices.append(message)
+
+    monkeypatch.setattr(console, "system", system)
+    controller = VoiceController(lambda: endpoint, app=app, console=console,
+        session_id=lambda: "a", workspace_root=str(tmp_path), apply_metadata=lambda _: None)
+    await controller.start(audio_selection("microphone pcm 16000 1"))
+    try:
+        await wait_for(lambda: bool(endpoint.calls))
+        app.spinner_text = "Heard: A cough."
+        await endpoint.events.put(StreamEvent("status",
+            "Voice input ignored (non-speech vocal sound); no turn started.", metadata={
+                "session_id": "a", "realtime_input_ignored": True,
+                "ignore_reason": "non_speech_vocal", "utterance_id": "u1", "revision": 1,
+                "utterance_kind": "non_speech_vocal", "speech_present": False,
+                "addressed_to_assistant": False, "confidence": 0.99}))
+        await wait_for(lambda: bool(notices))
+        assert notices == ["Voice input ignored (non-speech vocal sound); no turn started."]
+        assert calls == [(notices[0], {})], "Ignored input must use the default dim system style"
+        assert not app.spinner_text
+        assert not any(line.startswith("You (voice):") for line in notices)
+        await endpoint.events.put(StreamEvent("status", "Hello.", metadata={
+            "session_id": "a", "realtime_transcript": True, "utterance_id": "u2",
+            "revision": 1, "committed": True}))
+        await wait_for(lambda: any(line.startswith("You (voice): Hello.") for line in notices))
+    finally:
+        await controller.aclose()
 
 
 @pytest.mark.asyncio
@@ -359,20 +459,12 @@ async def test_explicit_voice_restart_after_loss_keeps_draft_and_does_not_replay
         await controller.aclose()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["local", "rpc"])
-async def test_two_voice_controllers_use_real_named_sessions_and_cleanup(tmp_path, monkeypatch, mode):
-    from test_daemon_realtime import service_fixture
-    from test_daemon_rpc import _short_tempdir, _start_server
-    from test_realtime_session import transcript
-    from leapflow.daemon.client import DaemonClient
-    from leapflow.daemon._transport import get_transport
+async def _blocking_voice_surface(tmp_path, monkeypatch):
+    from test_daemon_realtime import Provider as MicrophoneProvider, service_fixture
+    from test_session_factory import _EchoLLM
     from leapflow.daemon.service import RuntimeLeapService
-    import leapflow.daemon.realtime as realtime
-    import tempfile
-
-    from test_daemon_realtime import Provider as MicrophoneProvider
     from leapflow.hardware.context import Channel, HardwareContext, TransportRef
+    import leapflow.daemon.realtime as realtime
 
     class Devices(MicrophoneProvider):
         def discover(self):
@@ -380,6 +472,19 @@ async def test_two_voice_controllers_use_real_named_sessions_and_cleanup(tmp_pat
                 Channel("rgb", "read", representation="frame", privacy="environment"),))
                 for name in ("global", "wrist")))
     service, owner, _, _, memory = await service_fixture(tmp_path, monkeypatch, hardware_provider=Devices())
+    entered = {text: asyncio.Event() for text in ("alpha", "bravo")}
+    release = asyncio.Event()
+
+    class BlockingPrimary(_EchoLLM):
+        async def achat(self, messages, **kwargs):
+            for message in reversed(messages):
+                if message.get("role") == "user" and message.get("content") in entered:
+                    entered[message["content"]].set()
+                    await release.wait()
+                    break
+            return await super().achat(messages, **kwargs)
+
+    service.context.engine._llm = BlockingPrimary()
     # The production service borrows, rather than initializes a second Context.
     service = RuntimeLeapService(service.context.settings, context=service.context, auto_start_deferred=False)
     sources = []
@@ -395,6 +500,21 @@ async def test_two_voice_controllers_use_real_named_sessions_and_cleanup(tmp_pat
         sources.append(source)
         return source
     monkeypatch.setattr(realtime, "_acquire_context_source", acquire)  # Device I/O boundary only.
+    return service, owner, memory, sources, entered, release
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["local", "rpc"])
+@pytest.mark.parametrize("interrupt", ["user", "media_gap"])
+async def test_two_voice_controllers_use_real_named_sessions_and_cleanup(tmp_path, monkeypatch, mode, interrupt):
+    from dataclasses import replace
+    from test_daemon_rpc import _short_tempdir, _start_server
+    from test_realtime_session import transcript
+    from leapflow.daemon.client import DaemonClient
+    from leapflow.daemon._transport import get_transport
+    import tempfile
+
+    service, owner, memory, sources, entered, release = await _blocking_voice_surface(tmp_path, monkeypatch)
     controllers = []
     try:
         async with AsyncExitStack() as stack:
@@ -409,10 +529,13 @@ async def test_two_voice_controllers_use_real_named_sessions_and_cleanup(tmp_pat
                 endpoints = [DaemonClient(get_transport().readiness_path(runtime_dir)) for _ in range(2)]
             else:
                 endpoints = [service, service]
-            statuses = []
+            statuses, notices, answers = [], {}, {}
             for sid, endpoint in zip(("a", "b"), endpoints):
                 app, console, status = ui(tmp_path / sid)
                 statuses.append(status)
+                notices[sid], answers[sid] = [], []
+                monkeypatch.setattr(console, "system", notices[sid].append)
+                monkeypatch.setattr(console, "markdown", lambda text, sid=sid, **kwargs: answers[sid].append(text))
                 controller = VoiceController(lambda endpoint=endpoint: endpoint, app=app, console=console,
                     session_id=lambda sid=sid: sid, workspace_root=str(tmp_path / sid),
                     apply_metadata=lambda meta, status=status, sid=sid: status.update_realtime(meta, session_id=sid))
@@ -428,9 +551,24 @@ async def test_two_voice_controllers_use_real_named_sessions_and_cleanup(tmp_pat
             assert len(sources) == 6
             a, b = [service._session_registry.get(sid).realtime for sid in ("a", "b")]
             await a.accept_transcript(transcript("a-one", "alpha"))
-            await wait_for(lambda: a.status()["committed_turns"] == 1)
-            await controllers[0].control("interrupt")
+            await b.accept_transcript(transcript("b-one", "bravo"))
+            await asyncio.wait_for(asyncio.gather(*(event.wait() for event in entered.values())), 5)
+            if interrupt == "user":
+                await controllers[0].control("interrupt")
+            else:
+                a.store.discontinue(a.audio.stream_id, "audio_overflow")
+            await wait_for(lambda: any("Voice turn interrupted" in text for text in notices["a"]))
             assert a.action_epoch == 1 and b.action_epoch == 0
+            assert not any("Voice turn interrupted" in text for text in notices["b"])
+            assert b.status()["state"] == "processing" and not answers["a"]
+            release.set()
+            await wait_for(lambda: bool(answers["b"]))
+            assert answers["b"] == ["bravo"]
+            await wait_for(lambda: b.status()["state"] == "listening")
+            await controllers[1].control("status")
+            await a.accept_transcript(replace(transcript("a-two", "fresh alpha"), epoch=1))
+            await wait_for(lambda: bool(answers["a"]))
+            assert answers["a"] == ["fresh alpha"]
             await controllers[0].control("mute")
             await controllers[0].aclose()
             assert statuses[0].realtime_state == "disposed"
@@ -443,6 +581,7 @@ async def test_two_voice_controllers_use_real_named_sessions_and_cleanup(tmp_pat
         assert all(source.closed for source in sources)
         assert not controllers[0].active and not controllers[1].active
     finally:
+        release.set()
         if service._session_registry is not None:
             await service._session_registry.drain_background()
         await owner.aclose()

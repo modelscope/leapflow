@@ -38,7 +38,7 @@ class RealtimeCapture:
         s = self.session
         async for item in s.audio.events():
             if isinstance(item, MediaGap):
-                await s.interrupt()
+                await s.interrupt(reason="media_gap")
                 self.reset()
                 if s.asr is not None:
                     await s.asr.send(ModelStreamInput("gap", s._input_epoch))
@@ -71,7 +71,7 @@ class RealtimeCapture:
             started, accepted, ended = s._vad.feed(pcm, voiced)
             if (started and s.store.config.automatic_barge_in
                     and (s._active is not None or s._playing is not None or s._pending is not None)):
-                await s.interrupt(preserve_input=True)
+                await s.interrupt(preserve_input=True, reason="barge_in")
                 epoch = s.action_epoch
                 s._vad.active = True
             for block in accepted:

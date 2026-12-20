@@ -178,7 +178,8 @@ async def test_audio_and_two_cameras_use_primary_with_bounded_specialist(tmp_pat
         await release.wait()
         assert not body.get("tools")
         assert body.get("modalities", ["text"]) == ["text"]
-        result["choices"][0]["message"]["content"] = transcript
+        result["choices"][0]["message"]["content"] = json.dumps({"utterance_kind": "speech",
+            "speech_present": True, "addressed_to_assistant": True, "text": transcript})
         return httpx.Response(200, json=result)
     remote_options = {"base_url": "http://192.0.2.10:8080/v1", "allow_remote": True,
         "processing_location": "remote", "auth": {"mode": "secret", "ref": "secret://profile/models/omni"},
@@ -299,7 +300,8 @@ async def test_host_vad_composes_with_model_owner_and_two_admitted_images(tmp_pa
     def respond(request):
         requests.append(json.loads(request.content))
         body = recorded_response({})
-        body["choices"][0]["message"]["content"] = "Describe the admitted views."
+        body["choices"][0]["message"]["content"] = json.dumps({"utterance_kind": "speech",
+            "speech_present": True, "addressed_to_assistant": True, "text": "Describe the admitted views."})
         return httpx.Response(200, json=body)
     owner = owner_fixture(respond)
     service.context.model_services = owner

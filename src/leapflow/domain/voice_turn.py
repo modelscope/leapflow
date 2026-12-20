@@ -1,7 +1,8 @@
 # Copyright (c) Alibaba, Inc. and its affiliates.
-"""Neutral persisted marker for admitted voice turns without a transcript."""
+"""Neutral voice-turn values; recognition evidence is not execution authority."""
 from __future__ import annotations
 
+import math
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -9,10 +10,18 @@ from typing import Callable, Iterator
 
 from leapflow.domain.events import RecordScope
 
+VOICE_UTTERANCE_KINDS = frozenset({"speech", "non_speech_vocal", "noise", "silence_or_unintelligible"})
+VOICE_IGNORE_LABELS = {
+    "non_speech_vocal": "non-speech vocal sound",
+    "noise": "background noise",
+    "silence_or_unintelligible": "silence or unintelligible audio",
+    "empty": "empty transcript",
+}
+
 
 @dataclass(frozen=True)
 class VoiceTranscript:
-    """Admitted spoken input; recognition provenance is not execution authority."""
+    """Specialist perception; recognition fields are evidence, not execution authority."""
 
     text: str
     utterance_id: str
@@ -24,6 +33,35 @@ class VoiceTranscript:
     generation: int = 0
     attempt_id: str = ""
     language: str = ""
+    utterance_kind: str = "speech"
+    speech_present: bool = True
+    addressed_to_assistant: bool = True
+    confidence: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.utterance_kind not in VOICE_UTTERANCE_KINDS:
+            raise ValueError(f"Unsupported voice utterance kind: {self.utterance_kind!r}")
+        if type(self.speech_present) is not bool or type(self.addressed_to_assistant) is not bool:
+            raise TypeError("Voice perception flags must be boolean")
+        if self.confidence is not None and (
+                isinstance(self.confidence, bool) or not isinstance(self.confidence, (int, float))
+                or not math.isfinite(self.confidence) or not 0.0 <= self.confidence <= 1.0):
+            raise ValueError("Voice transcription confidence must be between 0 and 1")
+
+    @property
+    def admission_refusal(self) -> str:
+        """Return the typed reason this input must not start a semantic turn."""
+        if self.utterance_kind != "speech":
+            return self.utterance_kind
+        if not self.speech_present:
+            return "silence_or_unintelligible"
+        if not any(character.isalnum() for character in self.text):
+            return "empty"
+        return ""
+
+    @property
+    def admissible(self) -> bool:
+        return not self.admission_refusal
 
 
 @dataclass(frozen=True)
