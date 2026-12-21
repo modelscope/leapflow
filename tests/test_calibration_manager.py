@@ -198,9 +198,16 @@ class TestTaskProgressMarker:
         mgr = CalibrationManager(engine)
         marker = mgr._task_progress_marker()
         assert isinstance(marker, tuple)
-        assert len(marker) == 7
+        assert len(marker) == 6
         assert marker[4] == 5  # evidence_count
         assert marker[5] == 3  # sources_seen
+
+    def test_repeated_read_counts_are_not_progress(self) -> None:
+        engine = _stub_engine(last_context_snapshot={"context_governance": {"repeated_reads": 1}})
+        mgr = CalibrationManager(engine)
+        before = mgr._task_progress_marker()
+        engine._last_context_snapshot["context_governance"]["repeated_reads"] = 50
+        assert mgr._task_progress_marker() == before
 
     def test_identical_state_produces_same_marker(self) -> None:
         engine = _stub_engine(last_context_snapshot={})

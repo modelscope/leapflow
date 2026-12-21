@@ -4,6 +4,7 @@ import asyncio
 import os
 import sys
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -24,12 +25,13 @@ class NativeStream:
         self.reads = 0
         self.written = []
         self.latency = .02
+        self.next_capture = 0.0
 
     @property
     def read_available(self):
         if self.available_frames <= 0:
             self.polled.set()
-        return self.available_frames
+        return self.available_frames if time.monotonic() >= self.next_capture else 0
 
     @property
     def write_available(self):
@@ -39,12 +41,14 @@ class NativeStream:
 
     def start(self):
         self.started = True
+        self.next_capture = time.monotonic() + self.options.get("blocksize", 0) / self.options["samplerate"]
 
     def read(self, frames):
         # CoreAudio's blocking read spins forever on an empty ring buffer even
         # after abort; the source may enter native read only for ready frames.
         assert 0 < frames <= self.available_frames
         self.reads += 1
+        self.next_capture = time.monotonic() + frames / self.options["samplerate"]
         return b"\0" * (frames * self.options["channels"] * 2), self.overflow
 
     def write(self, payload):
@@ -87,6 +91,76 @@ async def test_capture_is_lazy_ordered_and_reports_sample_gaps(backend):
     assert backend[0].closed and backend[0].aborted.is_set()
     with pytest.raises(TransportError):
         await source.read()
+
+
+@pytest.mark.asyncio
+async def test_capture_survives_event_loop_stall_with_bounded_sample_handoff(backend):
+    source = await DeviceAudioSource(1, sample_rate=16000, channels=1, chunk_s=.02,
+                                    source_epoch="stall", max_buffer_bytes=6400).open()
+    try:
+        first = await source.read()
+        before = backend[0].reads
+        # Reproduce a synchronous tool/DB stall on the session loop. The native
+        # reader must continue, retain ordered samples, and not invent a gap.
+        time.sleep(.12)
+        assert backend[0].reads >= before + 3
+        packets = [await source.read() for _ in range(4)]
+        assert [p.sequence for p in packets] == list(range(first.sequence + 1, first.sequence + 5))
+        assert not any(p.discontinuity for p in packets)
+        assert source._buffer_bytes <= source._buffer_limit
+        assert packets[0].arrival_monotonic < time.monotonic() - .05
+    finally:
+        reader = source._reader
+        await source.aclose()
+    assert source.closed and reader is not None and not reader.is_alive()
+
+
+@pytest.mark.asyncio
+async def test_capture_handoff_overflow_is_explicit_and_close_joins_reader(backend):
+    source = await DeviceAudioSource(1, sample_rate=16000, channels=1, chunk_s=.02,
+                                    source_epoch="bounded", max_buffer_bytes=1280).open()
+    try:
+        await source.read()
+        time.sleep(.12)
+        packet = await source.read()
+        assert packet.discontinuity == "audio_capture_overflow"
+        assert source._buffer_bytes <= 1280
+    finally:
+        await source.aclose()
+    assert source.closed and source._reader is None and not source._packets
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure,code", [(OSError("device gone"), "media_source_lost"),
+    (TypeError("broken native adapter"), "internal_defect")])
+async def test_capture_worker_failure_reaches_reader_and_releases_native_owner(backend, monkeypatch, failure, code):
+    def fail_read(self, frames):
+        raise failure
+    monkeypatch.setattr(NativeStream, "read", fail_read)
+    source = await DeviceAudioSource(1, sample_rate=16000, channels=1, chunk_s=.02,
+                                    source_epoch="failure").open()
+    try:
+        with pytest.raises(TransportError) as error:
+            await asyncio.wait_for(source.read(), 1)
+        assert error.value.failure_code == code and error.value.__cause__ is failure
+    finally:
+        await source.aclose()
+    assert source.closed and backend[0].closed
+
+
+@pytest.mark.asyncio
+async def test_capture_worker_start_failure_disposes_native_owner(backend, monkeypatch):
+    start = threading.Thread.start
+    def fail_start(self):
+        if self.name.startswith("audio-capture-"):
+            raise RuntimeError("worker unavailable")
+        return start(self)
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+    source = DeviceAudioSource(1, sample_rate=16000, channels=1, chunk_s=.02, source_epoch="failure")
+    with pytest.raises(RuntimeError, match="worker unavailable"):
+        await source.open()
+    await source.aclose()
+    assert source.closed and backend[0].closed and backend[0].aborted.is_set()
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,7 @@
 # Copyright (c) Alibaba, Inc. and its affiliates.
 """Portable turns through real private admission and managed stream ownership."""
 import asyncio
+import time
 from types import SimpleNamespace
 from dataclasses import replace
 
@@ -16,7 +17,7 @@ from leapflow.llm.services.protocol import ServiceError
 from leapflow.llm.services.runtime import ModelServiceRuntime
 from leapflow.perception.media_stream import SessionMediaStore
 from leapflow.platform.event_bus import EventBus
-from test_hardware_audio import dsp_backend as dsp_backend
+from test_hardware_audio import backend as backend, dsp_backend as dsp_backend
 
 
 class NoiseGate:
@@ -155,6 +156,53 @@ def transcript(identity, text, revision=1, committed=True):
 
 async def next_started(turns):
     return await asyncio.wait_for(turns.started.get(), 1)
+
+
+@pytest.mark.asyncio
+async def test_voice_turn_survives_loop_stall_and_slow_capture_consumer(backend, monkeypatch):
+    from leapflow.hardware.audio import DeviceAudioSource
+
+    session, owner, factory, turns, _, _ = await attachment(config=MediaStreamConfig(
+        audio_queue_s=.04, operation_timeout_s=1))
+    source = await DeviceAudioSource(1, sample_rate=16000, channels=1, chunk_s=.02,
+                                    source_epoch="voice", max_buffer_bytes=64000).open()
+    reader = source._reader
+    respond, send = turns.respond, factory.instances["asr"].send
+    consumed = asyncio.Event()
+
+    async def blocking_respond(text, **kwargs):
+        time.sleep(.12)
+        return await respond(text, **kwargs)
+
+    async def slow_capture(item):
+        if not factory.instances["asr"].sent:
+            await asyncio.sleep(.08)
+        await send(item)
+        if len(factory.instances["asr"].sent) >= 12:
+            consumed.set()
+
+    monkeypatch.setattr(turns, "respond", blocking_respond)
+    monkeypatch.setattr(factory.instances["asr"], "send", slow_capture)
+    session.start()
+    session.add_source(session.audio.stream_id, source)
+    try:
+        await session.accept_transcript(transcript("valid", "What can you do?"))
+        assert await next_started(turns) == "What can you do?"
+        await asyncio.wait_for(consumed.wait(), 2)
+        sent = factory.instances["asr"].sent[:12]
+        assert all(item.kind == "media" for item in sent)
+        assert [item.media.sequence for item in sent] == list(range(1, 13))
+        assert session.audio.dropped == 0 and session.action_epoch == 0
+        assert not turns.cancelled and not turns.holds and session.failure is None
+        turns.release.set()
+        while session.committed_turns < 1:
+            await asyncio.sleep(.001)
+        assert not any(isinstance(event, RealtimeTurnInterrupted) for event in turns.notifications)
+    finally:
+        turns.release.set()
+        await session.aclose()
+        await owner.aclose()
+    assert source.closed and reader is not None and not reader.is_alive()
 
 
 @pytest.mark.asyncio

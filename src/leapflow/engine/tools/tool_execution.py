@@ -150,6 +150,43 @@ def result_progress_key(result: Any) -> str:
     return text[:200] if text else ""
 
 
+def result_evidence_key(result: Any) -> str:
+    """Identify observed work, excluding call identity and other harness bookkeeping.
+
+    Process output is evidence even when the tool can also mutate: changing the
+    command without changing its output is not new evidence. Other observations
+    use their declared policy. Mutations with only an acknowledgement have no
+    evidence key; callers may still count distinct actions by their arguments.
+    Producers can disambiguate identical observations with ``task_progress``.
+    """
+    if result is None:
+        return ""
+    if (isinstance(result, Mapping) and (result.get("ok") is False
+            or result_is_control_signal(result) or result_is_consent_outcome(result))):
+        return ""
+    declared = result_progress_key(result)
+    if declared:
+        return f"progress:{declared}"
+    if not isinstance(result, Mapping):
+        payload = result
+    elif "stdout" in result or "stderr" in result:
+        if (not result.get("stdout") and not result.get("stderr")
+                and result.get("execution_policy") in EXECUTION_POLICIES - {"read_only"}
+                and not result_is_observation(result)):
+            return ""  # An output-free mutation acknowledges an action, not an observation.
+        payload = {"stdout": result.get("stdout", ""), "stderr": result.get("stderr", ""),
+                   "exit_code": exit_code_from(result)}
+    elif result.get("execution_policy") == "read_only" or result_is_observation(result):
+        bookkeeping = {"execution_id", "idempotency_key", "tool_call_id", "execution_status",
+                       "execution_policy", "completion_evidence", "task_completion_ready",
+                       "observed_at", "elapsed_ms", "duration_ms"}
+        payload = {key: value for key, value in result.items() if key not in bookkeeping}
+    else:
+        return ""
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str, separators=(",", ":"))
+    return "evidence:" + hashlib.sha256(encoded.encode()).hexdigest()
+
+
 def result_is_consent_outcome(result: Any) -> bool:
     """Return whether *result* reports a consent decision rather than an attempt.
 

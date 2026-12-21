@@ -34,7 +34,8 @@ attachment retirement; acquisition and reasoning remain outside dispatch.
 Runtime captures compact task-result references at this same boundary; its
 bounded projection does not encode media, perform I/O, or alter dispatch outcomes.
 Session-pinned proposal checks share this boundary and are rebound into tools so
-asynchronous approval cannot dispatch an obsolete instruction.
+asynchronous approval cannot dispatch an obsolete instruction. Typed service
+failures retain source and side-effect state across the shared handler boundary.
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional
 
 from leapflow.llm.message_builder import build_user_message_text
+from leapflow.llm.services.protocol import ServiceError
 from leapflow.engine.context.context_disclosure import build_capability_manifests
 from leapflow.engine.context.result_budget import (
     fit_result_to_budget as _truncate_result_for_budget,
@@ -1575,6 +1577,13 @@ class ToolDispatchEngine:
                 name, False, duration, tier=TIER_FAILED, failure_code="timeout"
             )
             return {"ok": False, "error": f"Tool '{name}' timed out after {timeout:.0f}s"}
+        except ServiceError as error:
+            logger.warning("tool service unavailable: %s/%s", name, error.failure.code, exc_info=True)
+            failure = error.failure
+            result = {"ok": False, "error": redact_sensitive_text(str(error), force=True),
+                      "failure_code": failure.code, "failure_class": failure.category,
+                      "failure_source": failure.source, "retryable": failure.recoverable,
+                      "side_effect_state": failure.side_effect_state}
         except Exception as e:
             duration = (time.perf_counter() - t0) * 1000
             self._engine._usage_tracker.record_tool_call(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import math
 import os
 from dataclasses import replace
@@ -118,6 +119,15 @@ async def open_local_file(execution: Any, params: dict[str, Any]) -> dict[str, A
                     "failure_code": "file_open_invalid_result", "retryable": False,
                     "side_effect_state": "unknown"}
         result.update(dispatched, path=str(path), visible_window_verified=False, retryable=False)
+        if result["ok"]:
+            identity_key = f"{path}:{app_id}:{identity.st_mtime_ns}:{identity.st_size}"
+            result.update(
+                opened_paths=[str(path)],
+                task_progress={"key": hashlib.sha256(identity_key.encode()).hexdigest()},
+                next_step=("Native file dispatch succeeded. Report it without claiming visible-window proof. "
+                           "Do not reopen it or launch visual checks unless the user requested them; "
+                           "continue only with other unfinished user-requested actions."),
+            )
         check_current_execution()
         return result
     except asyncio.CancelledError:

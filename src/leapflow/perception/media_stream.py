@@ -26,7 +26,9 @@ class StreamConsumer:
         self._duration = 0.0
         self._gap: MediaGap | None = None
         self._in_use: MediaReference | None = None
+        self._delivered = False
         self._ready = asyncio.Event()
+        self._space = asyncio.Event()
         self._closed = False
         self.dropped = 0
 
@@ -59,6 +61,7 @@ class StreamConsumer:
         self.dropped += len(self._items)
         self._items.clear()
         self._duration = 0.0
+        self._space.set()
         self._record_gap(epoch, reason, lost)
 
     def lose(self, ref: MediaReference, reason: str) -> None:
@@ -67,8 +70,16 @@ class StreamConsumer:
             return
         self._items.remove(ref)
         self._duration = max(0.0, self._duration - ref.duration_s)
+        self._space.set()
         self.dropped += 1
         self._record_gap(ref.epoch, reason, ref.duration_s)
+
+    async def wait_for_space(self, duration_s: float) -> None:
+        """Wake a local audio pump when this reader can accept its next packet."""
+        while (not self._closed and self._gap is None
+               and self._duration + duration_s > self._owner.config.audio_queue_s):
+            self._space.clear()
+            await self._space.wait()
 
     async def events(self) -> AsyncIterator[MediaReference | MediaGap]:
         while not self._closed:
@@ -79,6 +90,7 @@ class StreamConsumer:
             elif self._items:
                 ref = self._items.popleft()
                 self._duration = max(0.0, self._duration - ref.duration_s)
+                self._space.set()
                 if ref.expires_monotonic <= self._owner.clock() or ref.buffer_id not in self._owner._buffers:
                     self.dropped += 1
                     yield MediaGap(self.stream_id, ref.epoch, "reference_expired", ref.duration_s)
@@ -86,6 +98,7 @@ class StreamConsumer:
                     # Resuming this iterator acknowledges the previously delivered item.
                     # Its bytes remain protected while the receiver is processing it.
                     self._in_use = ref
+                    self._delivered = True
                     try:
                         yield ref
                     finally:
@@ -100,6 +113,7 @@ class StreamConsumer:
         self._gap = None
         self._in_use = None
         self._ready.set()
+        self._space.set()
         self._owner._consumers.discard(self)
 
 
@@ -155,6 +169,35 @@ class SessionMediaStore:
         consumer = StreamConsumer(self, stream_id)
         self._consumers.add(consumer)
         return consumer
+
+    async def wait_for_audio_space(self, stream_id: str, duration_s: float) -> None:
+        """Backpressure local capture against the fastest reader, within its budget.
+
+        Independent slow readers still receive explicit gaps. Native capture keeps
+        draining into its own bounded handoff while the signal consumer is busy.
+        """
+        if duration_s > self.config.audio_queue_s:
+            return  # publish owns the existing oversized-packet refusal.
+        while not self._closed and stream_id in self._streams:
+            # Dropping a slow reader's queue is not consumption. Its pending gap
+            # must not release backpressure for another reader's intact audio.
+            readers = [c for c in self._consumers if c.stream_id == stream_id
+                       and not c._closed and c._gap is None]
+            if not readers:
+                return
+            # A newly subscribed, unread queue cannot outrun an existing reader.
+            active = [c for c in readers if c._delivered]
+            fullest = max(c._duration for c in readers)
+            readers = active or [c for c in readers if c._duration == fullest]
+            if any(c._duration + duration_s <= self.config.audio_queue_s for c in readers):
+                return
+            waits = [asyncio.create_task(c.wait_for_space(duration_s)) for c in readers]
+            try:
+                await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in waits:
+                    task.cancel()
+                await asyncio.gather(*waits, return_exceptions=True)
 
     async def publish(self, stream_id: str, payload: bytes, *, sequence: int,
                       source_identity: str, duration_s: float = 0.0,
@@ -273,11 +316,11 @@ class SessionMediaStore:
                 await consumer.aclose()
         self._evict()
 
-    def restart(self, stream_id: str) -> None:
+    def restart(self, stream_id: str, *, reason: str = "source_restart") -> None:
         source, channel, format, epoch = self._streams[stream_id]
         self._streams[stream_id] = (source, channel, format, epoch + 1)
         self._last.pop(stream_id, None)
-        self.discontinue(stream_id, "source_restart")
+        self.discontinue(stream_id, reason)
         self._evict()
 
     def _remove_buffer(self, key: str, reason: str) -> None:
@@ -360,7 +403,12 @@ class SessionMediaPump:
                 raise ValueError("Source cannot change an admitted stream's modality")
             if packet.format != format or packet.discontinuity:
                 self.store._streams[self.stream_id] = (source, channel, packet.format, epoch)
-                self.store.restart(self.stream_id)
+                self.store.restart(self.stream_id, reason=packet.discontinuity or "source_format_changed")
+            if packet.format.modality == "audio":
+                await asyncio.wait_for(self.store.wait_for_audio_space(self.stream_id, packet.duration_s),
+                                       self.store.config.operation_timeout_s)
+                if self._closed:
+                    return
             self.captured += 1
             self.verified += int(packet.identity_verified)
             reference = await self.store.publish(self.stream_id, packet.payload, sequence=packet.sequence,

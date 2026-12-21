@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional
 
 from leapflow.platform.cua_client import CuaDriverClient
 from leapflow.platform.event_bus import EventBus
-from leapflow.platform.mock import MockBridge
+from leapflow.platform.mock import MockBridge, UnavailableHost
 from leapflow.config import Settings, _build_settings_from_env
 from leapflow.config_loader import config_signature, load_config_bundle
 from leapflow.engine.context.context_compressor import adaptive_tool_result_chars
@@ -558,12 +558,12 @@ class Context:
             working=self.wm,
             privacy_filter=self.privacy_manager,
         )
-        self.rpc: CuaDriverClient | MockBridge
+        self.rpc: CuaDriverClient | MockBridge | UnavailableHost
         if self.effective_mock or not settings.use_cua_driver:
             if not self.effective_mock:
                 _emit_status("cua-driver disabled by LEAPFLOW_USE_CUA_DRIVER=false")
-                _emit_status("Running in degraded mode (no OS execution)")
-            self.rpc = MockBridge()
+                _emit_status("Desktop observation unavailable; native local execution remains available")
+            self.rpc = MockBridge() if self.effective_mock else UnavailableHost()
             self.rpc.on_event(self.event_bus.handle_event)
         else:
             from leapflow.platform.cua_client import cua_driver_available
@@ -1386,10 +1386,9 @@ class Context:
                 stop_error = str(exc)
                 logger.debug("CuaDriverClient stop failed during host_backend_stop", exc_info=True)
 
-        mock_rpc = MockBridge()
-        mock_rpc.on_event(self.event_bus.handle_event)
-        manifest = PlatformManifest.default_darwin()
-        await self._rewire_host_backend(mock_rpc, manifest, bridge_online=False)
+        offline_rpc = MockBridge() if self.effective_mock else UnavailableHost()
+        manifest = await VirtualSystemInterface(offline_rpc).handshake()
+        await self._rewire_host_backend(offline_rpc, manifest, bridge_online=False)
         status = self._host_backend_snapshot()
         status.update({"ok": not stop_error, "changed": True})
         if stop_error:
@@ -1403,7 +1402,7 @@ class Context:
 
     async def _rewire_host_backend(
         self,
-        rpc: CuaDriverClient | MockBridge,
+        rpc: CuaDriverClient | MockBridge | UnavailableHost,
         manifest: PlatformManifest,
         *,
         bridge_online: bool,
@@ -1418,14 +1417,14 @@ class Context:
 
         perception: Any
         execution_adapter: Any
-        if not self.effective_mock and bridge_online:
+        if not self.effective_mock:
             perception = DarwinPerceptionAdapter(rpc, manifest)
             execution_adapter = DarwinExecutionAdapter(rpc, manifest)
             self.event_bus.subscribe(perception.enqueue_event)
             self._platform_event_callback = perception.enqueue_event
             home = str(Path.home())
             cwd = str(Path.cwd())
-            for watch_path in dict.fromkeys([home, cwd]):
+            for watch_path in (dict.fromkeys([home, cwd]) if bridge_online else ()):
                 try:
                     result = await rpc.call("fs.subscribe", {"path": watch_path})
                     logger.info("Subscribed to FS events after host switch: %s", watch_path)
@@ -1885,15 +1884,13 @@ class Context:
                     _emit_status(
                         "  Check permissions (macOS TCC) or run: leap host doctor"
                     )
-                _emit_status("Running in degraded mode (no OS execution)")
-                self.rpc = MockBridge()
-                self.rpc.on_event(self.event_bus.handle_event)
+                _emit_status("Desktop observation unavailable; native local execution remains available")
+                self.rpc = UnavailableHost()
                 vsi = VirtualSystemInterface(self.rpc)
-                manifest = PlatformManifest.default_darwin()
-                vsi._manifest = manifest
+                manifest = await vsi.handshake()
         else:
             manifest = await vsi.handshake()
-            bridge_online = True
+            bridge_online = False
 
         normalizer = EventNormalizer(manifest)
         self.event_bus.set_normalizer(normalizer)
@@ -1901,14 +1898,14 @@ class Context:
         perception: Any = None
         execution_adapter: Any = None
 
-        if not self.effective_mock and bridge_online:
+        if not self.effective_mock:
             perception = DarwinPerceptionAdapter(self.rpc, manifest)
             execution_adapter = DarwinExecutionAdapter(self.rpc, manifest)
             self.event_bus.subscribe(perception.enqueue_event)
             self._platform_event_callback = perception.enqueue_event
             home = str(Path.home())
             cwd = str(Path.cwd())
-            for watch_path in dict.fromkeys([home, cwd]):
+            for watch_path in (dict.fromkeys([home, cwd]) if bridge_online else ()):
                 try:
                     result = await self.rpc.call("fs.subscribe", {"path": watch_path})
                     logger.info("Subscribed to FS events: %s", watch_path)

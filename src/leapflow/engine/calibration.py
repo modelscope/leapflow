@@ -262,11 +262,10 @@ class CalibrationManager:
         """Fingerprint of task progress for stall detection (P0).
 
         Combines the research-ledger shape (findings / open questions /
-        decisions / next step) with governance evidence breadth (evidence count,
-        distinct sources, repeated reads). A change between rounds means the task
-        advanced; an unchanged marker across rounds indicates a stall. Including
-        repeated_reads ensures that growing re-reads (with no other progress)
-        keep the marker unchanged, so stalled_rounds increments correctly.
+        decisions / next step) with governance evidence breadth (evidence count
+        and distinct sources). A change between rounds means the task advanced;
+        an unchanged marker indicates a stall. Repeated-read counts are telemetry,
+        not progress: increasing them must not reset the stall counter.
         """
         d = self._engine._research_ledger.as_dict()
         gov = self._engine._last_context_snapshot.get("context_governance", {}) or {}
@@ -277,7 +276,6 @@ class CalibrationManager:
             d.get("next_step", ""),
             int(gov.get("evidence_count", 0) or 0),
             int(gov.get("sources_seen", 0) or 0),
-            int(gov.get("repeated_reads", 0) or 0),
         )
 
     def _cost_ceiling_notice(self) -> str:

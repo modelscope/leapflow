@@ -30,6 +30,34 @@ class _NoopCompressor:
         return messages
 
 
+def test_shell_evidence_counts_observations_not_invocations() -> None:
+    controller = ContextGovernanceController(evidence_builder=ToolEvidenceBuilder())
+    for n in range(30):
+        controller.compact_tool_result("shell_run", {"command": f"variant {n}"},
+            {"ok": True, "stdout": "already open", "stderr": "", "exit_code": 0,
+             "execution_id": str(n), "tool_call_id": str(n), "elapsed_ms": n})
+    assert controller.snapshot().evidence_count == 1
+    controller.compact_tool_result("shell_run", {}, {"ok": True, "stdout": "new observation", "exit_code": 0})
+    assert controller.snapshot().evidence_count == 2
+    controller.compact_tool_result("shell_run", {}, {"ok": False, "stdout": "failed", "exit_code": 1})
+    controller.compact_tool_result("shell_run", {}, {"ok": True, "duplicate_suppressed": True, "stdout": "duplicate"})
+    assert controller.snapshot().evidence_count == 2
+    controller.reset_turn_scope()
+    controller.compact_tool_result("shell_run", {}, {"ok": True, "stdout": "already open", "exit_code": 0})
+    assert controller.snapshot().evidence_count == 1
+
+
+def test_declared_observation_progress_excludes_harness_bookkeeping() -> None:
+    from leapflow.engine.tools.tool_execution import result_evidence_key
+
+    first = {"ok": True, "execution_policy": "read_only", "windows": [{"title": "Photo"}],
+             "execution_id": "a", "completion_evidence": [{"observed_at": 1}]}
+    second = {**first, "execution_id": "b", "completion_evidence": [{"observed_at": 2}]}
+    assert result_evidence_key(first) == result_evidence_key(second)
+    assert result_evidence_key(first) != result_evidence_key({**second, "windows": []})
+    assert result_evidence_key({"ok": True, "execution_policy": "mutating_once"}) == ""
+
+
 def test_context_estimator_counts_messages_and_tool_schemas() -> None:
     estimator = ContextBudgetEstimator()
     messages = [{"role": "user", "content": "hello 世界"}]

@@ -17,6 +17,8 @@ entry/exit adapters and retains a single OutputSink loop. Video evidence prepara
 is awaited at that loop's existing continuation boundary and retired on exit;
 projection, acquisition and presentation remain in focused helpers. Task-work
 convergence is a thin delegation to the existing invocation-local projection.
+The loop enforces terminal context/stall signals before inference; evidence
+identity stays in tools/ and final synthesis cannot dispatch more tools.
 Runtime adds one failure-contained routed-reference hook at context insertion;
 bounded provenance and cached observation remain in hardware/observability/.
 Conversational admission uses LearningBridge at the public entry boundary;
@@ -93,7 +95,9 @@ from leapflow.engine.tools.action_executor import ActionExecutor, RecordedAction
 from leapflow.engine.tools.tool_attachments import retire_tool_images
 from leapflow.engine.tools.tool_execution import (
     ToolExecutionLedger,
-    result_progress_key,
+    result_evidence_key,
+    result_is_consent_outcome,
+    result_is_control_signal,
 )
 from leapflow.engine.task_planning.graph_planner import GraphPlanner
 from leapflow.engine.task_planning.scheduler import TaskScheduler
@@ -1091,16 +1095,21 @@ class AgentEngine:
         and repeating an identical successful call adds nothing new; both leave
         the stall marker unchanged so a spinning turn still converges. A result
         that declares ``task_progress`` is keyed by that declaration rather than
-        by its arguments: two runs of the same program with different step counts
-        or observation arguments are one piece of work.
+        by its arguments. Observations use stable result evidence, not invocation
+        novelty; acknowledgement-only mutations still count distinct actions.
         """
         for item in results:
             result = item.get("result")
-            if isinstance(result, dict) and _tool_result_counts_as_failure(result):
+            if result is None:
                 continue
-            declared = result_progress_key(result)
-            if declared:
-                frame.executed_calls.add(f"{item.get('name')}:progress:{declared}")
+            if isinstance(result, dict) and (
+                result.get("ok") is False or _tool_result_counts_as_failure(result)
+                or result_is_control_signal(result) or result_is_consent_outcome(result)
+            ):
+                continue
+            identity = result_evidence_key(result)
+            if identity:
+                frame.executed_calls.add(f"{item.get('name')}:{identity}")
                 continue
             args = item.get("arguments")
             if isinstance(args, str):
@@ -2018,6 +2027,18 @@ class AgentEngine:
             )
             self._calibration_manager._widen_budget_for_difficulty(budget)
             self._update_progress_and_stall(frame)
+            stop_reason = ""
+            if frame.metadata.get("task_completion_ready"):
+                stop_reason = "required artifact evidence is complete"
+            elif self._last_context_snapshot.get("forced_final_answer"):
+                stop_reason = "the context budget remains critically high after compression"
+            elif frame.stalled_rounds >= self._stall_round_limit():
+                stop_reason = f"no new evidence or actions for {frame.stalled_rounds} consecutive rounds"
+            if stop_reason:
+                frame.metadata["tool_stop_reason"] = stop_reason
+                logger.info("unified_loop: tool selection stopped: %s", stop_reason)
+                content = ""
+                break  # Existing tool-free synthesis is the only remaining inference.
             self._calibration_manager._evaluate_prefix_commitment(budget)
             # PCD 2d: a posture upgrade or slash injection disrupts the frozen
             # prefix, so break enforcement and resume normal PCD next round.
@@ -2594,12 +2615,14 @@ class AgentEngine:
                 or _app_onboarding_recovery_message(messages)
                 or _last_tool_failures_recovery_message(messages, include_generic=False)
                 or await self._synthesize_forced_answer(
-                    messages, stop_reason=getattr(self._last_guardrail_halt, "reason", None)
+                    messages, stop_reason=frame.metadata.get("tool_stop_reason")
+                    or getattr(self._last_guardrail_halt, "reason", None)
                 )
-                or (self._budget_exhausted_response(messages) if self._last_guardrail_halt else "")
+                or (self._budget_exhausted_response(messages, stop_reason=frame.metadata.get("tool_stop_reason"))
+                    if self._last_guardrail_halt else "")
                 or _last_tool_failures_recovery_message(messages)
                 or fatal_error
-                or self._budget_exhausted_response(messages)
+                or self._budget_exhausted_response(messages, stop_reason=frame.metadata.get("tool_stop_reason"))
             )
         fallback = (await self._session_persistence.finalize_owned_turn(
             frame.user_text, fallback,
@@ -2753,6 +2776,8 @@ class AgentEngine:
                 self._llm, compressed, stream=False, enable_thinking=False
             )
             text = (resp.content or "").strip()
+            if getattr(resp, "tool_calls", None) or self._tool_dispatch._parse_tool_call_from_content(text):
+                return ""  # A provider ignoring finalization must never leak a tool request as an answer.
             if self._sanitizer:
                 text = self._sanitizer.sanitize(text)
             return text
@@ -2760,7 +2785,9 @@ class AgentEngine:
             logger.warning("forced final-answer synthesis failed", exc_info=True)
             return ""
 
-    def _budget_exhausted_response(self, messages: List[Dict[str, Any]]) -> str:
+    def _budget_exhausted_response(
+        self, messages: List[Dict[str, Any]], *, stop_reason: str | None = None
+    ) -> str:
         """Response when the iteration hard cap is reached.
 
         When the research ledger shows unfinished work, surface the remaining
@@ -2768,9 +2795,10 @@ class AgentEngine:
         continuable (not a bare dead-stop); otherwise the plain notice.
         """
         halt = getattr(self, "_last_guardrail_halt", None)
-        if halt is not None:
+        reason = stop_reason or getattr(halt, "reason", None)
+        if reason:
             base = (
-                f"This turn stopped: {halt.reason}. "
+                f"This turn stopped: {reason}. "
                 "Reply 'continue' to continue the remaining work in a new turn. "
                 "Completed or uncertain actions must be verified before they are repeated."
             )

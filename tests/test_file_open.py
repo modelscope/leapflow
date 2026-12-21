@@ -41,6 +41,172 @@ async def test_file_open_reports_dispatch_not_visibility_and_reuses_grant(previe
 
 
 @pytest.mark.asyncio
+async def test_dispatch_evidence_is_stable_and_not_whole_task_completion(preview_runtime):
+    from leapflow.engine.tools.tool_execution import TaskCompletionTracker
+
+    adapter, execution, target, _, _ = preview_runtime
+    first = await adapter.file_open({"path": str(target)})
+    second = await adapter.file_open({"path": str(target)})
+    assert first["task_progress"] == second["task_progress"]
+    assert first["opened_paths"] == [str(target)]
+    assert "other unfinished" in first["next_step"]
+    tracker = TaskCompletionTracker()
+    added = tracker.record(step_id="open-photo", tool_name="file_open", arguments={"path": str(target)}, result=first)
+    assert any(evidence.opened_paths == (str(target),) for evidence in added)
+    assert not tracker.ready_for_final_response()  # An open is not proof that unrelated work is done.
+    target.write_bytes(b"changed image")
+    third = await adapter.file_open({"path": str(target)})
+    assert first["task_progress"] != third["task_progress"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_mock", [False, True])
+async def test_offline_host_binding_never_impersonates_real_desktop(explicit_mock):
+    from unittest.mock import MagicMock
+    from leapflow.cli.context import Context
+    from leapflow.llm.services.protocol import ServiceError
+    from leapflow.platform.adapters.darwin import DarwinExecutionAdapter
+    from leapflow.platform.facade import VirtualSystemInterface
+    from leapflow.platform.mock import MockBridge, UnavailableHost
+
+    context = object.__new__(Context)
+    context.effective_mock = explicit_mock
+    context.engine = None
+    context.event_bus = MagicMock()
+    context._platform_event_callback = None
+    rpc = MockBridge() if explicit_mock else UnavailableHost()
+    manifest = await VirtualSystemInterface(rpc).handshake()
+    await context._rewire_host_backend(rpc, manifest, bridge_online=False)
+    adapter = SemanticAdapter(context._platform_perception, context._platform_execution)
+    if explicit_mock:
+        assert (await adapter.list_windows({}))["windows"][0]["title"] == "Mock Window"
+        assert isinstance(context._platform_execution, MockExecutionAdapter)
+        status = await context.host_backend_stop()
+        assert status["backend"] == "mock" and not status["started"]
+        assert (await adapter.list_windows({}))["windows"][0]["title"] == "Mock Window"
+        assert isinstance(context.rpc, MockBridge)
+    else:
+        assert not manifest.capabilities
+        assert isinstance(context._platform_execution, DarwinExecutionAdapter)
+        for operation in (adapter.list_windows({}), adapter.list_apps({}),
+                          adapter.screenshot({"pid": 1, "window_id": 1}),
+                          adapter.observe_ui({"pid": 1, "window_id": 1})):
+            with pytest.raises(ServiceError) as failure:
+                await operation
+            assert failure.value.failure.code == "host_backend_unavailable"
+            assert failure.value.failure.side_effect_state == "none"
+        status = await context.host_backend_stop()
+        assert status["backend"] == "unavailable" and not status["started"]
+        assert isinstance(context._platform_execution, DarwinExecutionAdapter)
+
+
+@pytest.mark.asyncio
+async def test_unavailable_host_failure_survives_tool_dispatch(tmp_path):
+    from test_agent_execution import _adaptive_engine
+    from leapflow.platform.adapters.darwin import DarwinExecutionAdapter, DarwinPerceptionAdapter
+    from leapflow.platform.facade import VirtualSystemInterface
+    from leapflow.platform.mock import UnavailableHost
+
+    engine, memory, _ = _adaptive_engine(str(tmp_path))
+    rpc = UnavailableHost()
+    manifest = await VirtualSystemInterface(rpc).handshake()
+    adapter = SemanticAdapter(DarwinPerceptionAdapter(rpc, manifest), DarwinExecutionAdapter(rpc, manifest))
+    try:
+        result = await engine._tool_dispatch._execute_tool_with_ledger(
+            {"name": "list_windows", "arguments": {}}, {"list_windows": adapter.list_windows})
+        assert result["failure_code"] == "host_backend_unavailable"
+        assert result["failure_class"] == "capability_unavailable"
+        assert result["failure_source"] == "desktop" and not result["retryable"]
+        assert result["side_effect_state"] == "none" and not result.get("side_effect_uncertain")
+    finally:
+        memory.close()
+
+
+@pytest.mark.asyncio
+async def test_offline_native_dispatch_keeps_real_argv_port(preview_runtime, monkeypatch):
+    from leapflow.platform.adapters.darwin import DarwinExecutionAdapter, DarwinPerceptionAdapter
+    from leapflow.platform.facade import VirtualSystemInterface
+    from leapflow.platform.mock import UnavailableHost
+    from unittest.mock import AsyncMock
+
+    _, _, target, human, _ = preview_runtime
+    rpc = UnavailableHost()
+    manifest = await VirtualSystemInterface(rpc).handshake()
+    execution = DarwinExecutionAdapter(rpc, manifest)
+    process = AsyncMock()
+    process.returncode = 0
+    launch = AsyncMock(return_value=process)
+    monkeypatch.setattr("asyncio.create_subprocess_exec", launch)
+    adapter = SemanticAdapter(DarwinPerceptionAdapter(rpc, manifest), execution)
+    result = await adapter.file_open({"path": str(target)})
+    assert result["ok"] and result["dispatched"] and not result["visible_window_verified"]
+    assert not result.get("mock") and len(human.requests) == 1
+    assert launch.call_args.args == ("/usr/bin/open", "--", str(target))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["native", "text", "stream"])
+async def test_photo_open_with_unavailable_observation_stops_without_relaunch(
+    preview_runtime, tmp_path, monkeypatch, mode,
+):
+    import json
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+    from test_agent_execution import _adaptive_engine
+    from leapflow.engine._stream_helpers import StreamSink
+    from leapflow.llm.base import LLMChatResponse, ToolCallInfo
+    from leapflow.platform.adapters.darwin import DarwinExecutionAdapter, DarwinPerceptionAdapter
+    from leapflow.platform.facade import VirtualSystemInterface
+    from leapflow.platform.mock import UnavailableHost
+
+    _, _, target, human, _ = preview_runtime
+    rpc = UnavailableHost()
+    manifest = await VirtualSystemInterface(rpc).handshake()
+    adapter = SemanticAdapter(DarwinPerceptionAdapter(rpc, manifest), DarwinExecutionAdapter(rpc, manifest))
+    process = AsyncMock()
+    process.returncode = 0
+    launch = AsyncMock(return_value=process)
+    monkeypatch.setattr("asyncio.create_subprocess_exec", launch)
+    engine, memory, _ = _adaptive_engine(str(tmp_path))
+    engine._settings = replace(engine._settings, native_tool_calling_enabled=mode == "native",
+        agent_admission_policy="legacy", agent_stall_rounds=2, llm_context_length=1_000_000)
+    engine._budget_config = replace(engine._budget_config, max_iterations=20, iter_ceiling=0)
+    engine._guardrail = None
+    requests = []
+
+    async def reply(messages, **kwargs):
+        requests.append(kwargs)
+        if not kwargs.get("tools") and any("This turn stopped because:" in str(m.get("content", ""))
+                                          for m in messages):
+            return LLMChatResponse(content="File dispatched; desktop observation is unavailable.")
+        name = "file_open" if len(requests) == 1 else "list_windows"
+        arguments = {"path": str(target)} if name == "file_open" else {}
+        if mode == "native":
+            return LLMChatResponse(content="", tool_calls=[ToolCallInfo(
+                id=str(len(requests)), name=name, arguments=arguments)])
+        return LLMChatResponse(content="<tool_call>" + json.dumps(
+            {"name": name, "arguments": arguments}) + "</tool_call>")
+
+    async def stream(messages, **kwargs):
+        yield (await reply(messages, **kwargs)).content
+
+    monkeypatch.setattr(engine._llm, "achat", reply)
+    monkeypatch.setattr(engine._llm, "achat_stream", stream)
+    monkeypatch.setattr(engine._tool_dispatch, "_unified_tool_handlers", lambda: {
+        "file_open": adapter.file_open, "list_windows": adapter.list_windows})
+    monkeypatch.setattr(engine._tool_dispatch, "_capability_unavailable", lambda name: None)
+    try:
+        frame = engine._build_root_frame("Open the photo")
+        answer = await engine._run_agent_loop(frame, sink=StreamSink() if mode == "stream" else None)
+        assert launch.call_count == 1 and len(human.requests) == 1
+        assert len(requests) < 10 and answer and "unavailable" in answer.lower()
+        assert not frame.metadata.get("task_completion_ready")
+    finally:
+        await engine.drain_background()
+        memory.close()
+
+
+@pytest.mark.asyncio
 async def test_denial_preserved_without_dispatch(preview_runtime):
     adapter, execution, target, human, _ = preview_runtime
     human.decision = ApprovalDecision.DENY

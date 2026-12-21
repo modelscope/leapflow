@@ -120,8 +120,11 @@ async def _acquire_context_source(ctx: Any, session_id: str, source: str,
             raise ServiceError("Device has no node-local stream-source capability; use its snapshot path",
                                code="media_capability_unavailable")
         config = MediaStreamConfig.from_json(ctx.settings.realtime_stream)
+        max_bytes = config.max_bytes
+        if format.modality == "audio":
+            max_bytes = min(max_bytes, int(config.reference_ttl_s * format.sample_rate * format.channels * 2))
         capture = await transport.open_media_source(channel, format=format,
-            timeout_s=config.operation_timeout_s, max_bytes=config.max_bytes)
+            timeout_s=config.operation_timeout_s, max_bytes=max_bytes)
         def current() -> None:
             if hardware.context(source) != declaration:
                 raise ServiceError("Source declaration changed; close and re-admit it", code="media_source_changed")

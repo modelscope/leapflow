@@ -241,7 +241,8 @@ class MediaTransport:
             if self._level_reader is not None or (self._audio_source is not None and not self._audio_source.closed):
                 raise TransportError("This microphone already has an active reader", failure_code="media_source_busy")
             source = DeviceAudioSource(self._audio_device, sample_rate=format.sample_rate,
-                channels=format.channels, chunk_s=chunk_s, source_epoch=uuid.uuid4().hex)
+                channels=format.channels, chunk_s=chunk_s, source_epoch=uuid.uuid4().hex,
+                max_buffer_bytes=max_bytes)
             self._audio_source = source
             try:
                 await asyncio.wait_for(source.open(), timeout_s)

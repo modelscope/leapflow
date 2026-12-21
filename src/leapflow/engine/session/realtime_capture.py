@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import time
 import uuid
@@ -14,6 +15,8 @@ from leapflow.llm.services.protocol import ServiceError
 
 if TYPE_CHECKING:
     from leapflow.engine.session.realtime import RealtimeSession
+
+logger = logging.getLogger(__name__)
 
 
 class RealtimeCapture:
@@ -51,6 +54,8 @@ class RealtimeCapture:
         s = self.session
         async for item in s.audio.events():
             if isinstance(item, MediaGap):
+                logger.warning("Realtime audio discontinuity session=%s stream=%s reason=%s dropped_s=%s",
+                               s.store.scope.session_id, item.stream_id, item.reason, item.dropped_duration_s)
                 await s.interrupt(reason="media_gap")
                 self.reset()
                 if s.asr is not None:

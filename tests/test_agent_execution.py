@@ -739,6 +739,132 @@ def _adaptive_engine(td):
     return engine, lt, settings
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["native", "text", "stream"])
+@pytest.mark.parametrize("stop", ["stall", "context", "completion", "productive", "actions"])
+async def test_terminal_tool_selection_cannot_resume_execution(tmp_path, monkeypatch, mode, stop):
+    """Replay runaway observations without shell execution or desktop operations."""
+    import json
+    from leapflow.engine._stream_helpers import StreamSink
+    from leapflow.llm.base import LLMChatResponse, ToolCallInfo
+
+    engine, memory, _ = _adaptive_engine(str(tmp_path))
+    calls = []
+    final_requests = []
+
+    async def observe(arguments):
+        calls.append(dict(arguments))
+        return {"ok": True, "stdout": "" if stop == "actions" else
+                str(len(calls)) if stop == "productive" else "already open",
+                "stderr": "", "exit_code": 0, "execution_policy": "mutating_idempotent"}
+
+    class LoopLLM(StubLLM):
+        async def achat(self, messages, **kwargs):
+            self._call_count += 1
+            finalizing = any("This turn stopped because:" in str(m.get("content", "")) for m in messages)
+            if finalizing:
+                final_requests.append(kwargs)
+                assert not kwargs.get("tools")
+                return LLMChatResponse(content="Dispatch completed; visibility was not verified.")
+            if stop in {"productive", "actions"} and len(calls) == 10:
+                return LLMChatResponse(content="All ten steps completed.")
+            arguments = {"command": f"observation variant {self._call_count}"}
+            if mode == "native":
+                assert kwargs.get("tools")
+                return LLMChatResponse(content="", tool_calls=[ToolCallInfo(
+                    id=f"call-{self._call_count}", name="shell_run", arguments=arguments)])
+            return LLMChatResponse(content='<tool_call>' + json.dumps(
+                {"name": "shell_run", "arguments": arguments}) + '</tool_call>')
+
+        async def achat_stream(self, messages, **kwargs):
+            yield (await self.achat(messages, **kwargs)).content
+
+    engine._llm = LoopLLM()
+    engine._settings = replace(engine._settings, native_tool_calling_enabled=mode == "native",
+        agent_stall_rounds=2, agent_admission_policy="legacy", llm_context_length=1_000_000)
+    engine._budget_config = replace(engine._budget_config, max_iterations=20, iter_ceiling=0,
+                                    soft_limit=16, warning_threshold=12)
+    engine._guardrail = None
+    monkeypatch.setattr(engine._tool_dispatch, "_unified_tool_handlers", lambda: {"shell_run": observe})
+    # This replay starts after capability disclosure; discovery has separate tests.
+    monkeypatch.setattr(engine._tool_dispatch, "_capability_unavailable", lambda name: None)
+    prepare = engine._prompt_assembler._prepare_llm_messages
+
+    def prepare_and_stop(messages, **kwargs):
+        prepared = prepare(messages, **kwargs)
+        if len(calls) == 1 and kwargs.get("round_number", 0) > 0:
+            if stop == "context":
+                engine._last_context_snapshot["forced_final_answer"] = True
+            elif stop == "completion":
+                engine._active_frame.metadata["task_completion_ready"] = True
+        return prepared
+
+    monkeypatch.setattr(engine._prompt_assembler, "_prepare_llm_messages", prepare_and_stop)
+    try:
+        frame = engine._build_root_frame("Open an image, then perform the requested remaining steps")
+        answer = await engine._run_agent_loop(frame, sink=StreamSink() if mode == "stream" else None)
+        if stop in {"productive", "actions"}:
+            assert len(calls) == 10 and answer == "All ten steps completed."
+            assert not final_requests
+        else:
+            assert len(calls) == (3 if stop == "stall" else 1)
+            assert len(final_requests) == 1 and "visibility was not verified" in answer
+            assert frame.metadata["tool_stop_reason"]
+    finally:
+        await engine.drain_background()
+        memory.close()
+
+
+def test_observation_identity_does_not_follow_command_spelling(tmp_path):
+    from leapflow.engine.agent_loop import AgentLoopFrame
+
+    engine, memory, _ = _adaptive_engine(str(tmp_path))
+    frame = AgentLoopFrame(user_text="open image")
+    try:
+        for n in range(30):
+            result = {"ok": True, "stdout": "already open", "stderr": "", "returncode": 0,
+                      "execution_id": str(n), "tool_call_id": str(n)}
+            engine._record_executed_calls(frame, [{"name": "shell_run", "arguments": {"command": str(n)},
+                                                  "result": result}])
+        assert len(frame.executed_calls) == 1
+        engine._record_executed_calls(frame, [{"name": "shell_run", "arguments": {},
+            "result": {"ok": True, "stdout": "new evidence", "exit_code": 0}}])
+        assert len(frame.executed_calls) == 2
+        engine._record_executed_calls(frame, [{"name": "shell_run", "arguments": {"command": "repeated"},
+            "result": {"ok": True, "duplicate_suppressed": True}}])
+        assert len(frame.executed_calls) == 2
+        engine._record_executed_calls(frame, [{"name": "shell_run", "arguments": {"command": "missing"}}])
+        assert len(frame.executed_calls) == 2
+    finally:
+        memory.close()
+
+
+def test_deterministic_finalization_retains_the_actual_stop_reason(tmp_path):
+    engine, memory, _ = _adaptive_engine(str(tmp_path))
+    try:
+        reason = "no new evidence or actions for 6 consecutive rounds"
+        answer = engine._budget_exhausted_response([], stop_reason=reason)
+        assert reason in answer and "reasoning step limit" not in answer
+        assert "uncertain actions" in answer and "continue" in answer
+    finally:
+        memory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True])
+async def test_forced_synthesis_rejects_tool_requests(tmp_path, native):
+    from leapflow.llm.base import LLMChatResponse, ToolCallInfo
+
+    engine, memory, _ = _adaptive_engine(str(tmp_path))
+    try:
+        engine._llm.achat = AsyncMock(return_value=LLMChatResponse(
+            content="" if native else '<tool_call>{"name":"shell_run","arguments":{}}</tool_call>',
+            tool_calls=[ToolCallInfo(id="ignored", name="shell_run", arguments={})] if native else []))
+        assert await engine._synthesize_forced_answer([{"role": "user", "content": "open image"}]) == ""
+    finally:
+        memory.close()
+
+
 def test_progress_gated_budget_extension_decision() -> None:
     """P0: extend the budget only when productively unfinished (open ledger work,
     not stalled, within resources); stop when stalled or the ledger is complete.
@@ -967,8 +1093,15 @@ async def test_execution_only_turn_is_not_misread_as_stalled(repeat_same_call) -
             engine._budget_config = replace(
                 engine._budget_config, max_iterations=6, soft_limit=5, warning_threshold=3, iter_ceiling=0,
             )
-            engine._settings = replace(engine._settings, native_tool_calling_enabled=False)
+            engine._settings = replace(engine._settings, native_tool_calling_enabled=False,
+                                       agent_validate_tool_args=False)
             engine._llm = ActionLLM()
+            engine._tool_dispatch._capability_unavailable = lambda name: None
+
+            async def action(args):
+                return {"ok": True, "task_progress": {"key": str(args["step"])}}
+
+            engine._tool_dispatch._unified_tool_handlers = lambda: {"time_get": action}
             answer = await engine._unified_tool_loop("Run the whole sequence")
             frame = engine._active_frame
             if repeat_same_call:

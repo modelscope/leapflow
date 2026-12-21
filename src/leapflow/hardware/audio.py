@@ -10,12 +10,17 @@ cannot wake it and shutdown would hang.
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
+import threading
 import time
+from collections import deque
 from typing import Any, Callable
 
 from leapflow.domain.media_stream import AudioDuplexProcessor, MediaFormat, MediaPacket
 from leapflow.hardware.transport import TransportError
+
+logger = logging.getLogger(__name__)
 
 _POLL_INTERVAL_S = 0.005
 """How often a pending device read or paced write re-checks frame availability."""
@@ -101,7 +106,7 @@ class DeviceAudioSource:
     """
 
     def __init__(self, device: int | str, *, sample_rate: int, channels: int,
-                 chunk_s: float, source_epoch: str) -> None:
+                 chunk_s: float, source_epoch: str, max_buffer_bytes: int | None = None) -> None:
         self.format = MediaFormat("audio", "pcm_s16le", sample_rate=sample_rate, channels=channels)
         if not source_epoch or not math.isfinite(chunk_s) or chunk_s <= 0:
             raise ValueError("Declared source epoch and positive audio chunk duration required")
@@ -116,11 +121,21 @@ class DeviceAudioSource:
         self._epoch = 0
         self._closed = False
         self._lifecycle = asyncio.Lock()
+        self._buffer_limit = self.frames * channels * 2 if max_buffer_bytes is None else max_buffer_bytes
+        if type(self._buffer_limit) is not int or self._buffer_limit < self.frames * channels * 2:
+            raise ValueError("Capture buffer must accommodate a complete declared chunk")
+        self._packets: deque[MediaPacket] = deque()
+        self._buffer_bytes = 0
+        self._buffer_lock = threading.Lock()
+        self._stop_capture = threading.Event()
+        self._reader: threading.Thread | None = None
+        self._capture_error: TransportError | None = None
 
     @property
     def closed(self) -> bool:
         """A close request is not device disposal while native cleanup is pending."""
-        return self._closed and self._stream is None and not self._lifecycle.locked()
+        return (self._closed and self._stream is None and self._reader is None
+                and not self._lifecycle.locked())
 
     def capture_latency_s(self) -> float | None:
         """Report the open input stream's measured buffer latency when available."""
@@ -148,7 +163,60 @@ class DeviceAudioSource:
                 await _drain_disposal(asyncio.create_task(_close_stream(
                     stream, lambda value: setattr(self, "_stream", value))))
                 raise TransportError("Audio source closed during opening", failure_code="media_source_closed")
+            self._reader = threading.Thread(target=self._capture, args=(stream,),
+                                            name=f"audio-capture-{self.source_epoch}", daemon=True)
+            try:
+                self._reader.start()
+            except RuntimeError:
+                self._reader = None
+                self._closed = True
+                await _drain_disposal(asyncio.create_task(_close_stream(
+                    stream, lambda value: setattr(self, "_stream", value))))
+                raise
             return self
+
+    def _capture(self, stream: Any) -> None:
+        """Drain ready native samples independently of model/tool scheduling.
+
+        The thread owns native reads only; the session's normal signal pump still
+        owns admission. No blocking read is entered without ready frames, and the
+        byte-bounded handoff reports loss rather than concealing an overrun.
+        """
+        backend = None
+        try:
+            backend = _backend()
+            while not self._stop_capture.is_set():
+                if stream.read_available < self.frames:
+                    self._stop_capture.wait(_POLL_INTERVAL_S)
+                    continue
+                data, overflow = stream.read(self.frames)
+                payload = bytes(data)
+                if len(payload) != self.frames * self.format.channels * 2:
+                    raise TransportError("Audio capture was incomplete", failure_code="media_source_lost")
+                with self._buffer_lock:
+                    overrun = self._buffer_bytes + len(payload) > self._buffer_limit
+                    if overflow or overrun:
+                        self._epoch += 1
+                        self._samples = 0
+                        self._packets.clear()
+                        self._buffer_bytes = 0
+                    start = self._samples
+                    self._samples += self.frames
+                    self._sequence += 1
+                    self._packets.append(MediaPacket(payload, self._sequence,
+                        f"{self.source_epoch}:{self._epoch}:{start}:{self._samples}", self.format,
+                        time.monotonic(), time.time(), duration_s=self.frames / self.format.sample_rate,
+                        identity_verified=True, discontinuity=("audio_device_overflow" if overflow else
+                            "audio_capture_overflow" if overrun else "")))
+                    self._buffer_bytes += len(payload)
+        except Exception as exc:
+            logger.exception("Native audio capture stopped")
+            native_failure = (isinstance(exc, TransportError)
+                              or backend is not None and isinstance(exc, backend.PortAudioError))
+            with self._buffer_lock:
+                self._capture_error = TransportError("Audio capture failed", failure_code=(
+                    "media_source_lost" if native_failure else "internal_defect"))
+                self._capture_error.__cause__ = exc
 
     async def read(self) -> MediaPacket:
         if self._closed or self._stream is None:
@@ -157,40 +225,29 @@ class DeviceAudioSource:
             raise TransportError("Audio reads must be ordered", failure_code="media_source_busy")
         self._reading = True
         try:
-            stream = self._stream
-            backend = _backend()
-            while True:
-                if self._closed or self._stream is not stream:
-                    raise TransportError("Audio capture was closed or incomplete", failure_code="media_source_lost")
-                try:
-                    if stream.read_available >= self.frames:
-                        data, overflow = stream.read(self.frames)
-                        break
-                except backend.PortAudioError as exc:
-                    raise TransportError("Audio capture failed", failure_code="media_source_lost") from exc
+            while not self._closed:
+                with self._buffer_lock:
+                    if self._capture_error is not None:
+                        raise self._capture_error
+                    if self._packets:
+                        packet = self._packets.popleft()
+                        self._buffer_bytes -= len(packet.payload)
+                        return packet
                 await asyncio.sleep(_POLL_INTERVAL_S)
-            # Ready frames are consumed synchronously so close cannot interleave
-            # with the native read; yield once so a full buffer cannot starve the loop.
-            await asyncio.sleep(0)
-            payload = bytes(data)
-            if self._closed or len(payload) != self.frames * self.format.channels * 2:
-                raise TransportError("Audio capture was closed or incomplete", failure_code="media_source_lost")
-            if overflow:
-                self._epoch += 1
-                self._samples = 0
-            start = self._samples
-            self._samples += self.frames
-            self._sequence += 1
-            return MediaPacket(payload, self._sequence,
-                f"{self.source_epoch}:{self._epoch}:{start}:{self._samples}", self.format,
-                time.monotonic(), time.time(), duration_s=self.frames / self.format.sample_rate,
-                identity_verified=True, discontinuity="audio_device_overflow" if overflow else "")
+            raise TransportError("Audio capture was closed", failure_code="media_source_lost")
         finally:
             self._reading = False
 
     async def aclose(self) -> None:
         self._closed = True
+        self._stop_capture.set()
         async with self._lifecycle:
+            if self._reader is not None:
+                await _drain_disposal(asyncio.create_task(asyncio.to_thread(self._reader.join)))
+                self._reader = None
+            with self._buffer_lock:
+                self._packets.clear()
+                self._buffer_bytes = 0
             stream = self._stream
             if stream is not None:
                 await _drain_disposal(asyncio.create_task(_close_stream(

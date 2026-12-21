@@ -272,7 +272,9 @@ def build_semantic_tool_entries(adapter: Any) -> List[SemanticToolEntry]:
         SemanticToolEntry(
             name="file_open",
             description=("Dispatch a local file to its native default or declared application. "
-                "Reports OS dispatch, not visible-window verification; use list_windows/observe_ui to verify."),
+                "Successful dispatch satisfies an open-file request; report it and do not reopen or "
+                "start visual checks unless requested. It does not prove window visibility. "
+                "Continue any other unfinished user-requested actions."),
             parameters={"path": "string (required) — exact local file path",
                         "app_id": "string (optional) — exact bundle ID from list_apps"},
             handler=adapter.file_open, mutates_state=True,

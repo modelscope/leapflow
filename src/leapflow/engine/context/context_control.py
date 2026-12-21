@@ -7,8 +7,8 @@ interactions get long-task resilience without exposing a separate user mode.
 
 Size note (>800-line registered exception per AGENTS.md): context
 accounting, overflow prevention, exploration-ledger tracking, and
-tool-result compaction (including bounded recovery guidance and atomic
-tool-owned evidence views) share the same
+tool-result compaction (including bounded recovery guidance, stable observation
+identities, and atomic tool-owned evidence views) share the same
 budget ledger; separating them would duplicate accounting state the
 governance depends on. Task-work counts are supplied by the owning session;
 this controller only suppresses the low-end heuristic, never task admission.
@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Protocol, Sequence, runtime_checkable
 
 from leapflow.engine.context.context_compressor import estimate_text_tokens as _estimate_text_tokens
-from leapflow.engine.tools.tool_execution import result_is_consent_outcome, result_progress_key
+from leapflow.engine.tools.tool_execution import result_evidence_key, result_is_consent_outcome, result_progress_key
 from leapflow.llm.audio_tokens import audio_part_tokens
 from leapflow.llm.image_tokens import IMAGE_PART_TYPES, image_part_tokens
 
@@ -840,6 +840,7 @@ class ContextGovernanceController:
         # Declared task progress (``task_progress`` on a tool result) already
         # counted as evidence, keyed by the producer's own identity of the work.
         self._progress_seen: set[str] = set()
+        self._observations_seen: set[str] = set()
 
     def reset_turn_scope(self) -> None:
         """Clear per-turn exploration state so posture never leaks across tasks."""
@@ -856,6 +857,7 @@ class ContextGovernanceController:
         self._last_tool_path = ""
         self._notices_sent.clear()
         self._progress_seen.clear()
+        self._observations_seen.clear()
 
     reset_task_scope = reset_turn_scope
 
@@ -942,8 +944,12 @@ class ContextGovernanceController:
                         f"Path: {path}]"
                     )
         elif tool_name in self.evidence_tools:
-            # shell_run and other non-path evidence tools: always new evidence
-            self._evidence_count += 1
+            # Invocation/argument novelty is not observation novelty.
+            identity = result_evidence_key(result)
+            scoped = f"{tool_name}:{identity}"
+            if identity and scoped not in self._observations_seen:
+                self._observations_seen.add(scoped)
+                self._evidence_count += 1
 
         # Track last tool for write-then-read exception
         self._last_tool_name = tool_name

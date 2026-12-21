@@ -12,6 +12,39 @@ from typing import Any, Dict, List, Optional
 from leapflow.platform.protocol import EventHandler, EventTypes, HostRpc, Methods
 
 
+class UnavailableHost(HostRpc):
+    """Offline host transport: no synthetic observations or simulated effects.
+
+    Native execution owned by an adapter (such as local file dispatch) remains
+    independent of this transport. Explicit test mode continues using MockBridge.
+    """
+
+    def on_event(self, handler: EventHandler) -> None:
+        """No live host exists to emit events."""
+
+    @property
+    def connected(self) -> bool:
+        return False
+
+    def status_snapshot(self) -> Dict[str, Any]:
+        return {"backend": "unavailable", "started": False, "pid": None,
+                "pid_source": "unavailable", "reason": "host_backend_off"}
+
+    async def call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Any:
+        if method == Methods.SYSTEM_MANIFEST:
+            return {"platform_id": "darwin_15", "os_version": "", "capabilities": [],
+                    "metadata": {"available": "false"}}
+        from leapflow.llm.services.protocol import ServiceError
+
+        raise ServiceError(
+            "Desktop host is unavailable. Native file dispatch does not verify windows; "
+            "do not treat unavailable observations as a missing application or reopen a dispatched file. "
+            "Use leap host doctor to restore desktop observation if the task requires it.",
+            service_id="desktop", code="host_backend_unavailable", category="capability_unavailable",
+            recoverable=False, side_effect_state="none",
+        )
+
+
 class MockBridge(HostRpc):
     """Deterministic stub that mimics platform RPC and can simulate pushed events."""
 

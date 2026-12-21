@@ -9,8 +9,8 @@ from types import SimpleNamespace
 import pytest
 
 from leapflow.domain.events import RecordScope
-from leapflow.domain.media_stream import MediaFormat, MediaGap, MediaStreamConfig
-from leapflow.perception.media_stream import SessionMediaStore
+from leapflow.domain.media_stream import MediaFormat, MediaGap, MediaPacket, MediaStreamConfig
+from leapflow.perception.media_stream import SessionMediaPump, SessionMediaStore
 from leapflow.perception.media_context import SessionMediaContext
 from leapflow.platform.event_bus import EventBus
 
@@ -102,6 +102,110 @@ async def test_ordered_audio_has_reserved_gap_capacity_and_expiry():
     assert owner.status()["bytes"] == 0
     await owner.aclose()
     await events.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slow_reader", [False, True, "late"])
+async def test_local_audio_backpressure_preserves_fast_reader_and_isolated_slow_gaps(slow_reader):
+    owner, _ = store(config=MediaStreamConfig(audio_queue_s=.04))
+    format = MediaFormat("audio", "pcm_s16le", sample_rate=16000, channels=1)
+    stream = await owner.open_stream("microphone", "pcm", format)
+    fast = owner.subscribe(stream, scope=owner.scope)
+    slow = owner.subscribe(stream, scope=owner.scope) if slow_reader is True else None
+    captured = 0
+    blocked = asyncio.Event()
+
+    class Source:
+        async def read(self):
+            nonlocal captured
+            captured += 1
+            if captured > 6:
+                await blocked.wait()
+            return MediaPacket(bytes(640), captured, str(captured), format, owner.clock(),
+                               0.0, duration_s=.02, identity_verified=True)
+
+        async def aclose(self):
+            blocked.set()
+
+    pump = SessionMediaPump(owner, stream, Source())
+    task = asyncio.create_task(pump.run())
+    events = fast.events()
+    try:
+        await asyncio.sleep(.05)
+        assert owner.received == 2 and not task.done()
+        if slow_reader == "late":
+            slow = owner.subscribe(stream, scope=owner.scope)
+        received = []
+        for _ in range(6):
+            item = await asyncio.wait_for(anext(events), 1)
+            assert not isinstance(item, MediaGap)
+            received.append(item.sequence)
+            await asyncio.sleep(.01)
+        assert received == list(range(1, 7)) and fast.dropped == 0
+        if slow is not None:
+            gap = await anext(slow.events())
+            assert isinstance(gap, MediaGap) and gap.reason == "audio_overflow"
+            assert slow.dropped > 0
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await pump.aclose()
+        await owner.aclose()
+        await events.aclose()
+
+
+@pytest.mark.asyncio
+async def test_native_discontinuity_is_reported_before_waiting_on_full_reader():
+    owner, _ = store(config=MediaStreamConfig(audio_queue_s=.04))
+    format = MediaFormat("audio", "pcm_s16le", sample_rate=16000, channels=1)
+    stream = await owner.open_stream("microphone", "pcm", format)
+    reader = owner.subscribe(stream, scope=owner.scope)
+    for sequence in (1, 2):
+        await owner.publish(stream, bytes(640), sequence=sequence,
+                            source_identity=str(sequence), duration_s=.02)
+    blocked, published = asyncio.Event(), asyncio.Event()
+
+    class Source:
+        async def read(self):
+            if published.is_set():
+                await blocked.wait()
+            published.set()
+            return MediaPacket(bytes(640), 3, "new-epoch", format, owner.clock(), 0.0,
+                               duration_s=.02, discontinuity="audio_device_overflow")
+        async def aclose(self):
+            blocked.set()
+
+    pump = SessionMediaPump(owner, stream, Source())
+    task = asyncio.create_task(pump.run())
+    try:
+        await asyncio.wait_for(published.wait(), 1)
+        await asyncio.sleep(.02)
+        assert owner.received == 3 and not task.done()
+        gap = await anext(reader.events())
+        assert isinstance(gap, MediaGap) and gap.reason == "audio_device_overflow"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await pump.aclose()
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_audio_capacity_wait_wakes_on_close_without_spinning():
+    owner, _ = store(config=MediaStreamConfig(audio_queue_s=.02))
+    stream = await owner.open_stream("mic", "pcm", MediaFormat("audio", "pcm_s16le", sample_rate=16000, channels=1))
+    reader = owner.subscribe(stream, scope=owner.scope)
+    await owner.publish(stream, bytes(640), sequence=1, source_identity="one", duration_s=.02)
+    waiting = asyncio.create_task(owner.wait_for_audio_space(stream, .02))
+    try:
+        await asyncio.sleep(.01)
+        assert not waiting.done()
+        await reader.aclose()
+        await asyncio.wait_for(waiting, 1)
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        await owner.aclose()
 
 
 @pytest.mark.asyncio
