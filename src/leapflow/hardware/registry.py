@@ -126,6 +126,7 @@ class HardwareSettings:
     # JSON array of monitor-only advisory limits (see ``leapflow.hardware.advisory``).
     hardware_advisory_limits: Any = ""
     hardware_observation: Any = "{}"
+    hardware_runtime: Any = "{}"
     # Profile-owned append-only audit destination for HardwareTools.
     audit_log_path: str = ""
     # Profile-owned record of which declarations an operator has reviewed, and
@@ -168,6 +169,7 @@ class HardwareSettings:
                 hardware_alert_policies=getattr(settings, "hardware_alert_policies", ""),
                 hardware_advisory_limits=getattr(settings, "hardware_advisory_limits", ""),
                 hardware_observation=getattr(settings, "hardware_observation", "{}"),
+                hardware_runtime=getattr(settings, "hardware_runtime", "{}"),
             )
         return cls(
             enabled=bool(getattr(settings, "hardware_enabled", True)),
@@ -218,6 +220,7 @@ class HardwareSettings:
             hardware_alert_policies=getattr(settings, "hardware_alert_policies", ""),
             hardware_advisory_limits=getattr(settings, "hardware_advisory_limits", ""),
             hardware_observation=getattr(settings, "hardware_observation", "{}"),
+            hardware_runtime=getattr(settings, "hardware_runtime", "{}"),
             audit_log_path=(
                 str(profile_layout.hardware.audit_log_path) if profile_layout is not None else ""
             ),
@@ -1183,7 +1186,16 @@ class HardwareRegistry:
             return await transport.read(channel_id)
 
     async def read_frame(self, device_id: str, channel_id: str, **kwargs: Any) -> Any:
-        """Read a frame from a camera channel. Requires FrameTransport."""
+        """Read a frame; optional cache-only observation never opens or claims it."""
+        if kwargs.get("cache_only"):
+            from leapflow.hardware.vision.frames import accepts_keyword
+
+            transport = self.get_open_transport(device_id)
+            if not getattr(transport, "frame_observe_supported", False) or not accepts_keyword(transport.read_frame, "cache_only"):
+                raise TransportError("Cache-only frame observation is unsupported", failure_code="unsupported_capability")
+            if self.device_io(device_id).locked():
+                raise TransportError("Task device I/O is busy; visualization skipped", failure_code="observer_busy")
+            return await transport.read_frame(channel_id, **kwargs)
         async with self.device_io(device_id):
             transport = await self.transport(device_id)
             from leapflow.hardware.transport import FrameTransport
@@ -1389,6 +1401,11 @@ class HardwareRegistry:
         """Read an existing streaming ring without claiming a device or doing I/O."""
         ring = self._sample_ring(device_id, channel_id)
         return ring.latest if ring is not None else None
+
+    def cached_samples(self, device_id: str, channel_id: str, *, limit: int = 128) -> tuple[Any, ...]:
+        """Bounded references from an existing ring; never create a source or read history."""
+        ring = self._sample_ring(device_id, channel_id)
+        return ring.window(max(0, min(128, limit))) if ring is not None else ()
 
     def _sample_ring(self, device_id: str, channel_id: str) -> Any | None:
         """Resolve an existing scalar or batch-owned ring without building sources."""
@@ -1624,13 +1641,20 @@ class HardwareRegistry:
         """
         if self._preview_broker is None:
             from leapflow.hardware.preview import PreviewBroker
+            from leapflow.hardware.observability.runtime import RuntimeMonitorSettings
 
+            budgets = RuntimeMonitorSettings.parse(self._settings.hardware_runtime)
             self._preview_broker = PreviewBroker(
                 self,
                 idle_timeout_s=self._settings.preview_idle_timeout_s,
                 max_fps=self._settings.preview_max_fps,
                 max_width=self._settings.preview_max_width,
                 quality=self._settings.preview_quality,
+                observer_channels=budgets.observer_channels, observer_workers=budgets.observer_workers,
+                observer_frame_bytes=budgets.observer_frame_bytes,
+                observer_decoded_pixels=budgets.observer_decoded_pixels,
+                observer_work_ms=budgets.work_ms, observer_confirm_samples=budgets.confirm_samples,
+                observer_recovery_s=budgets.recovery_s,
             )
         return self._preview_broker
 

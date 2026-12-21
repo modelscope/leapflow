@@ -260,6 +260,10 @@ class ApprovalOrchestrator:
         result = await self.evaluate(ActionDescriptor.shell(command))
         return result.approved
 
+    def has_existing_grant(self, action: ActionDescriptor) -> bool:
+        """Check reusable consent without prompting, auditing or creating a grant."""
+        return self._existing_grant(action) is not None
+
     def _existing_grant(self, action: ActionDescriptor) -> ApprovalGrant | None:
         for scope in (ApprovalScope.TURN, ApprovalScope.SESSION, ApprovalScope.PROFILE):
             existing = self._grants.get(grant_key(action, scope))

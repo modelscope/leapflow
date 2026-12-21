@@ -181,6 +181,75 @@ class _FrameNodeRegistry:
         await self.source.close()
 
 
+async def test_cache_only_lhp_capability_keeps_capture_ownership_and_frame_identity() -> None:
+    from leapflow.hardware.lhp.protocol import CAP_FRAME_OBSERVE_V1
+    from leapflow.hardware.preview import PreviewBroker
+
+    class Cached(_FrameNodeTransport):
+        frame_observe_supported = True
+
+        async def read_frame(self, channel_id: str, *, cache_only: bool = False, **kwargs: Any) -> FrameReading:
+            assert cache_only
+            self.requests.append((channel_id, 0, 0, 0))
+            return FrameReading("camera", channel_id, _FRAME_JPEG, width=4, height=2,
+                observed_at=123.0, sequence=9, metadata={"frame_id": "node-original", "future_optional_field": 1})
+
+    class Registry(_FrameNodeRegistry):
+        def get_open_transport(self, device_id: str) -> Any:
+            return self.source
+
+        async def read_frame(self, device: str, channel: str, **kwargs: Any) -> FrameReading:
+            return await self.source.read_frame(channel, **kwargs)
+
+        async def transport(self, device_id: str) -> Any:
+            raise AssertionError("cache-only must not open or hold a transport")
+
+    registry = Registry(Cached())
+    broker = registry.preview_broker = PreviewBroker(registry)
+    server = LhpNodeServer(registry, node_id="jetson", write_mode="trusted_v1")
+    transport = build_transport({"server": server, "remote_device_id": "camera"})
+    try:
+        await transport.open(_frame_host_context({}))
+        assert CAP_FRAME_OBSERVE_V1 in transport._capabilities and transport.frame_observe_supported
+        frame = await transport.read_frame("frame", cache_only=True)
+        assert frame.frame_id == "node-original" and frame.device_id == "jetson__camera"
+        assert frame.metadata["future_optional_field"] == 1
+        assert not transport._frame_channels and not broker._leases
+        refused = await server.handle_request(_read_frame_request(cache_only=True, min_sequence=10))
+        assert refused["error"]["code"] == ERR_UNSUPPORTED_CAPABILITY
+        invalid = await server.handle_request(_read_frame_request(cache_only="yes"))
+        assert invalid["error"]["code"] == ERR_BAD_REQUEST
+    finally:
+        await transport.close()
+        await broker.close()
+    assert registry.drops == 0 and registry.source.closes == 0
+
+
+@pytest.mark.parametrize("protocol", [1, 2], ids=["lhp-v1", "lhp-v2-without-observe"])
+async def test_old_lhp_nodes_refuse_cache_only_without_active_fallback(protocol: int) -> None:
+    calls = []
+
+    def respond(request):
+        assert request["method"] == "read", "No frame RPC may reach an old node"
+        calls.append(request["method"])
+        return ok_response(request["id"], {"device_id": "camera", "channel_id": "scalar",
+            "value": 21.5, "observed_at": 123.0})
+
+    server = _ScriptedServer(respond, protocol=protocol, capabilities=("read_frame", "release_frame"))
+    transport = build_transport({"server": server, "remote_device_id": "camera"})
+    await transport.open(_frame_host_context({}))
+    try:
+        with pytest.raises(TransportError) as caught:
+            await transport.read_frame("frame", cache_only=True)
+        assert caught.value.failure_code == ERR_UNSUPPORTED_CAPABILITY
+        assert not transport._frame_channels and not calls
+        # Optional imagery refusal cannot disable the existing scalar data plane.
+        assert (await transport.read("scalar")).value == 21.5
+        assert calls == ["read"]
+    finally:
+        await transport.close()
+
+
 def _frame_host_context(config: dict[str, Any]) -> HardwareContext:
     return HardwareContext(
         device_id="jetson__camera",

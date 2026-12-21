@@ -94,6 +94,27 @@ async def test_max_sessions_evicts_oldest_non_primary() -> None:
 
 
 @pytest.mark.asyncio
+async def test_session_eviction_releases_runtime_images_but_preserves_other_engine() -> None:
+    from leapflow.hardware.observability.runtime import projection_for
+
+    reg, _ = _make_registry(max_sessions=2)
+    primary = await reg.acquire("primary", workspace_root="/tmp/primary")
+    evicted = await reg.acquire("old", workspace_root="/tmp/old")
+    for owned in (primary, evicted):
+        owned.engine._current_session_id = owned.session_id
+        owned.engine._current_turn_id = "run"
+        projection_for(owned.engine).image({"source": "camera.rgb", "frame_id": owned.session_id},
+            tool_call_id="call", mime="image/jpeg", data="shared", presentation="included_in_context")
+    projection = evicted.engine._runtime_projection
+    timer = projection._expiry_handle
+    await reg.acquire("new", workspace_root="/tmp/new")
+    assert reg.get("old") is None and not projection.images and not projection.references
+    assert timer.cancelled() and evicted.engine._runtime_view_key is None
+    assert primary.engine._runtime_projection.images
+    primary.engine._runtime_projection.dispose()
+
+
+@pytest.mark.asyncio
 async def test_idle_ttl_evicts_only_non_primary() -> None:
     reg, _ = _make_registry(idle_ttl_s=0.05)
     await reg.acquire("primary", workspace_root="/tmp/primary")

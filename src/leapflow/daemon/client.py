@@ -421,6 +421,17 @@ class DaemonClient:
         result = await self.request("hardware.device", {"device": device})
         return dict(result or {})
 
+    async def hardware_runtime_snapshot(
+        self, session_id: str = "", run_id: str = "", sources: list[str] | None = None,
+        after: int = 0, workspace_root: str = "", runtime_key: str = "",
+    ) -> dict[str, Any]:
+        """Read one bounded cached task snapshot on the existing RPC stack."""
+        params = {"session_id": session_id, "run_id": run_id, "sources": sources or [],
+                  "after": after, "workspace_root": workspace_root}
+        if runtime_key:
+            params["runtime_key"] = runtime_key
+        return dict(await self.request("hardware.runtime_snapshot", params) or {})
+
     async def hardware_rescan(self) -> dict[str, Any]:
         """Re-run device discovery and converge on the new set."""
         result = await self.request("hardware.rescan")
@@ -437,6 +448,8 @@ class DaemonClient:
         viewer_id: str = "",
         session_id: str = "",
         on_stream_event: Callable[[StreamEvent], Any] | None = None,
+        cache_only: bool = False, workspace_root: str = "", runtime_key: str = "",
+        run_id: str = "", frame_id: str = "", image_reference: str = "",
     ) -> dict[str, Any]:
         """Return one base64 preview frame, or a structured refusal.
 
@@ -458,6 +471,8 @@ class DaemonClient:
                 "fps": fps,
                 "viewer_id": viewer_id,
                 "session_id": session_id,
+                **({"cache_only": True, "workspace_root": workspace_root, "runtime_key": runtime_key,
+                    "run_id": run_id, "frame_id": frame_id, "image_reference": image_reference} if cache_only else {}),
             },
             on_stream_event=on_stream_event,
         )
@@ -474,6 +489,7 @@ class DaemonClient:
         viewer_id: str = "",
         session_id: str = "",
         on_stream_event: Callable[[StreamEvent], Any] | None = None,
+        cache_only: bool = False, workspace_root: str = "", runtime_key: str = "", run_id: str = "",
     ) -> AsyncIterator[dict[str, Any]]:
         """Yield daemon preview-frame metadata over one socket until cancelled.
 
@@ -491,6 +507,8 @@ class DaemonClient:
                 "fps": fps,
                 "viewer_id": viewer_id,
                 "session_id": session_id,
+                **({"cache_only": True, "workspace_root": workspace_root, "runtime_key": runtime_key,
+                    "run_id": run_id} if cache_only else {}),
             },
         )
         reader, writer = await self._open()

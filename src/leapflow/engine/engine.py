@@ -16,7 +16,9 @@ Canonical turn finalization lives in SessionPersistence; this module adds only
 entry/exit adapters and retains a single OutputSink loop. Video evidence preparation
 is awaited at that loop's existing continuation boundary and retired on exit;
 projection, acquisition and presentation remain in focused helpers. Task-work
-convergence is a thin delegation to the existing invocation-local projection."""
+convergence is a thin delegation to the existing invocation-local projection.
+Runtime adds one failure-contained routed-reference hook at context insertion;
+bounded provenance and cached observation remain in hardware/observability/."""
 
 from __future__ import annotations
 
@@ -637,6 +639,9 @@ class AgentEngine:
                 lines.append(str(ev.get("content", ""))[:120])
         summary = "; ".join(lines)
         messages.append(build_system_message(f"[LIVE SIGNAL] {summary}"))
+        from leapflow.hardware.observability.runtime import record_routed_signals
+
+        record_routed_signals(self, relevant[-5:])
         watermark[0] = time.time()
 
     @staticmethod

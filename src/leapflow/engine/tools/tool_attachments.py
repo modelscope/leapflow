@@ -22,7 +22,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Sequence
 
 logger = logging.getLogger(__name__)
@@ -50,6 +50,7 @@ class ToolAttachment:
     mime: str
     data: str
     label: str = ""
+    observation: Mapping[str, Any] = field(default_factory=dict)
 
     @property
     def reference(self) -> str:
@@ -106,7 +107,18 @@ def _attachment(item: Any, *, tool_call_id: str, tool_name: str) -> ToolAttachme
     if not data or len(data) > _MAX_DATA_CHARS:
         return None
     label = " ".join(str(item.get("label") or "").split())[:_MAX_LABEL_CHARS]
-    return ToolAttachment(tool_call_id, tool_name, mime, data, label)
+    raw = item.get("observation")
+    observation = {}
+    if isinstance(raw, Mapping):
+        for key in ("source", "device_id", "channel_id", "node_id", "frame_id", "observation_id",
+                    "capture_id", "camera", "acquisition_epoch", "observed_at", "valid_for_s", "sequence",
+                    "depth_scale_m", "depth_min_m", "depth_max_m", "color_map"):
+            value = raw.get(key)
+            if isinstance(value, str):
+                observation[key] = value[:256]
+            elif type(value) in (int, float):
+                observation[key] = value
+    return ToolAttachment(tool_call_id, tool_name, mime, data, label, observation)
 
 
 def attachment_message(
@@ -215,7 +227,7 @@ async def present_attachments(
     vlm: Any = None,
     call_provider: Callable[..., Awaitable[Any]] | None = None,
     description_cache: OrderedDict[tuple[str, ...], str] | None = None,
-) -> None:
+) -> tuple[tuple[ToolAttachment, str], ...]:
     """Append one message showing a batch's images, or describing them in text.
 
     A model that can see images gets the newest ``keep`` of them, and older
@@ -225,19 +237,21 @@ async def present_attachments(
     image exists but cannot be shown.
     """
     if not attachments:
-        return
+        return ()
     budget = max(0, int(keep))
     if budget and sees_images:
         shown, omitted, repeated = _plan_images(messages, attachments, budget)
         retire_tool_images(messages, keep=budget - len(shown))
         messages.append(attachment_message(shown, omitted=omitted, repeated=repeated))
-        return
+        return tuple((item, "included_in_context" if item in shown else
+                      "already_in_context" if item in repeated else "omitted") for item in attachments)
     cache = description_cache if description_cache is not None else OrderedDict()
     descriptions = [
         await describe_image(vlm, item, call_provider=call_provider, description_cache=cache)
         for item in attachments
     ]
     messages.append(described_message(attachments, descriptions))
+    return tuple((item, "text_description_only") for item in attachments)
 
 
 def _plan_images(

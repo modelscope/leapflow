@@ -1134,3 +1134,37 @@ async def test_measurement_assumption_rides_exact_motion_review_and_denial_moves
         'purpose': 'measurement_assumption', 'target': QUALIFIED, 'plan_digest': plan['digest']}
     assert 'unknown precision' in ' '.join(prompt.display['task_review'])
     assert prompt.choices == ('allow_once', 'deny', 'show_details')
+
+
+async def test_runtime_feedback_follows_normal_skill_status_and_host_namespace(tmp_path, rigs):
+    from leapflow.tools.execution_context import ToolExecutionContext, set_tool_context, reset_tool_context
+    updates = []
+    rig = rigs(tmp_path, travel_reads=5)
+    token = set_tool_context(ToolExecutionContext.from_strings(
+        workspace_root=str(tmp_path), session_id="session-1", report_runtime=updates.append))
+    request = {"workcell": QUALIFIED, "skill": SEQUENCE, "args": {"steps": [
+        {"op": "wait", "seconds": .2}, {"op": "gripper", "width_mm": 30}]}}
+    try:
+        result = await rig.service.hw_skill_run(**request)
+        assert result["ok"], result
+        assert updates[0]["status"] == "planning"
+        progressing = [u for u in updates if u.get("progress")]
+        assert any(u["progress"]["completed"] == 0 for u in progressing)
+        assert progressing[-1]["progress"]["completed"] == 2
+        observations = progressing[-1]["observations"]
+        assert len(observations) > 12
+        assert any(row["channel_id"] == "gripper.position" for row in observations)
+        assert all(row["device_id"].startswith(NODE_ID + "__") for row in observations)
+        assert all(u["workcell"] == QUALIFIED for u in updates)
+        updates.clear()
+        await rig.service.hw_skill_status()
+        assert not updates  # aggregate status cannot become a caller's task
+        await rig.service.hw_skill_status(run_id=result["run_id"])
+        assert updates and updates[0]["run_id"] == result["run_id"]
+        attachment = {"_attachments": [{"observation": {"device_id": "camera", "channel_id": "",
+            "source": QUALIFIED + "/camera.wrist", "frame_id": "f1"}}]}
+        rig.service._qualify_attachments(NODE_ID, attachment)
+        row = attachment["_attachments"][0]["observation"]
+        assert row["device_id"] == NODE_ID + "__camera" and row["source"] == QUALIFIED + "/camera.wrist"
+    finally:
+        reset_tool_context(token)

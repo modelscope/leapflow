@@ -1305,6 +1305,214 @@ def test_only_a_rate_refusal_is_retried() -> None:
 # ── Bounded page profiles and consent families ──────────────────────────────
 
 
+async def test_runtime_cache_only_media_never_opens_or_releases_capture() -> None:
+    class Cached(_FakeFrameSource):
+        frame_observe_supported = True
+
+        async def read_frame(self, channel_id: str, *, cache_only: bool = False, **kwargs: Any) -> FrameReading:
+            assert cache_only
+            self.grabs += 1  # cached access, not acquisition
+            await asyncio.sleep(0.01)
+            return FrameReading("cam", channel_id, _JPEG, width=4, height=2, sequence=7, observed_at=123.0)
+
+    source = Cached()
+    registry = _registry(_camera_context(fps=30), source)
+    registry.get_open_transport = lambda _: source
+    broker = registry.preview_broker
+    try:
+        first, second = await asyncio.gather(broker.observed_frame("cam", FRAME_CHANNEL),
+                                             broker.observed_frame("cam", FRAME_CHANNEL))
+        assert first is second and source.grabs == 1
+        assert not broker._leases and source.opens == 0 and source.closes == 0
+        async with registry.device_io("cam"):
+            with pytest.raises(TransportError, match="busy"):
+                await registry.read_frame("cam", FRAME_CHANNEL, cache_only=True)
+        stream = broker.observed_stream("cam", FRAME_CHANNEL, viewer_id="runtime")
+        assert (await anext(stream)).frame_id == first.frame_id
+        await stream.aclose()
+        assert not broker._observer_profiles and not broker._observer_frames
+        assert source.closes == 0 and not broker._leases
+    finally:
+        await broker.close()
+    assert source.closes == 0
+
+
+async def test_runtime_cache_stream_cancellation_shares_codec_and_checks_scope_on_unchanged_frames() -> None:
+    class Cached(_FakeFrameSource):
+        frame_observe_supported = True
+        entered = asyncio.Event()
+        ready = asyncio.Event()
+
+        async def read_frame(self, channel_id: str, *, cache_only: bool = False, **kwargs: Any) -> FrameReading:
+            assert cache_only
+            self.grabs += 1
+            self.entered.set()
+            await self.ready.wait()
+            return FrameReading("cam", channel_id, _JPEG, width=4, height=2, sequence=7, observed_at=123.0)
+
+    source = Cached()
+    registry = _registry(_camera_context(fps=30), source)
+    registry.get_open_transport = lambda _: source
+    broker = registry.preview_broker
+    valid = True
+
+    def check() -> None:
+        if not valid:
+            raise TransportError("Session expired", failure_code="scope_denied")
+
+    first = broker.observed_stream("cam", FRAME_CHANNEL, viewer_id="first", scope_check=check)
+    second = broker.observed_stream("cam", FRAME_CHANNEL, viewer_id="second", scope_check=check)
+    try:
+        waiter = asyncio.create_task(anext(first))
+        await source.entered.wait()
+        survivor = asyncio.create_task(anext(second))
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert len(broker._observer_pending) == 1  # cancelled viewer cannot cancel another viewer's work
+        source.ready.set()
+        assert (await survivor).sequence == 7 and source.grabs == 1
+        valid = False
+        with pytest.raises(TransportError) as caught:
+            await asyncio.wait_for(anext(second), timeout=1)
+        assert caught.value.failure_code == "scope_denied"
+        assert not broker._observer_profiles and not broker._observer_frames
+        assert source.opens == source.closes == 0 and not broker._leases
+    finally:
+        source.ready.set()
+        await first.aclose()
+        await second.aclose()
+        await broker.close()
+
+
+async def test_runtime_missing_cache_capability_never_falls_back_to_capture() -> None:
+    source = _FakeFrameSource()
+    registry = _registry(_camera_context(), source)
+    registry.get_open_transport = lambda _: source
+    with pytest.raises(TransportError) as caught:
+        await registry.read_frame("cam", FRAME_CHANNEL, cache_only=True)
+    assert caught.value.failure_code == "unsupported_capability"
+    assert source.opens == source.grabs == source.closes == 0
+
+
+async def test_exact_attachment_thumbnail_shares_bounded_codec_without_device_io() -> None:
+    import base64
+    import io
+    from PIL import Image
+    from leapflow.hardware.preview import PreviewBroker
+
+    data = io.BytesIO()
+    Image.new("RGB", (640, 480), "red").save(data, format="PNG")
+    broker = PreviewBroker(None)
+    try:
+        args = ("generation:1", "image/png", base64.b64encode(data.getvalue()).decode(),
+                {"frame_id": "v1", "acquired_at": 123.0, "depth_scale_m": .001,
+                 "depth_min_m": 0, "depth_max_m": 3, "color_map": "blue-cyan-yellow-red"})
+        first, second = await asyncio.gather(broker.observed_attachment(*args), broker.observed_attachment(*args))
+        assert first is second and first.frame_id == "v1"
+        assert first.metadata["depth_max_m"] == 3 and first.metadata["depth_scale_m"] == .001
+        assert first.width == 320 and first.media_type == "image/jpeg"
+        assert first.size_bytes <= 100 * 1024 and not broker._leases
+        with Image.open(io.BytesIO(first.data)) as image:
+            assert image.format == "JPEG" and image.getpixel((10, 10))[0] > 240
+        assert not broker._observer_pending
+    finally:
+        await broker.close()
+
+
+async def test_disposed_exact_thumbnail_cannot_repopulate_after_codec_drains(monkeypatch) -> None:
+    import base64
+    import threading
+    import io
+    from PIL import Image
+    from leapflow.hardware.preview import PreviewBroker
+
+    image = io.BytesIO()
+    Image.new("RGB", (20, 10), "blue").save(image, format="JPEG")
+    broker = PreviewBroker(None)
+    entered, release = threading.Event(), threading.Event()
+    resize = broker._resize_observed
+
+    def blocked(frame, profile):
+        entered.set()
+        assert release.wait(2)
+        return resize(frame, profile)
+
+    monkeypatch.setattr(broker, "_resize_observed", blocked)
+    task = asyncio.create_task(broker.observed_attachment("retired:1", "image/jpeg",
+        base64.b64encode(image.getvalue()).decode(), {"frame_id": "exact"}))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        broker.discard_observed_attachments("retired")
+        assert not task.done()  # disposal does not cancel the codec or task owner
+        release.set()
+        assert (await task).frame_id == "exact"
+        await asyncio.sleep(0)
+        assert not broker._observer_frames and not broker._observer_pending and not broker._leases
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await broker.close()
+
+
+async def test_observer_attachment_admission_expiry_and_shutdown_are_bounded() -> None:
+    import base64
+    import time
+    from leapflow.hardware.preview import PreviewBroker
+
+    import io
+    from PIL import Image
+
+    image = io.BytesIO()
+    Image.new("RGB", (20, 10), "white").save(image, format="JPEG")
+    broker = PreviewBroker(None, observer_channels=1, observer_workers=1)
+    args = ("one", "image/jpeg", base64.b64encode(image.getvalue()).decode(), {"frame_id": "v1"})
+    try:
+        first = await broker.observed_attachment(*args)
+        broker._observer_pressure.level = 2
+        assert await broker.observed_attachment(*args) is first
+        with pytest.raises(TransportError) as caught:
+            await broker.observed_attachment("absent", *args[1:])
+        assert caught.value.failure_code == "observer_busy" and not broker._observer_pending
+        broker._observer_pressure.level = 0
+        with pytest.raises(TransportError) as caught:
+            await broker.observed_attachment("two", *args[1:])
+        assert caught.value.failure_code == "observer_busy"
+        key = ("runtime_attachment", "one")
+        held = broker._observer_frames[key]
+        broker._observer_frames[key] = (time.monotonic() - 10, held[1], held[2])
+        second = await broker.observed_attachment("two", *args[1:])
+        assert second is not first and len(broker._observer_frames) == 1
+        await broker.close()
+        assert not broker._observer_frames and not broker._observer_pending and broker._sweeper is None
+        with pytest.raises(TransportError) as caught:
+            await broker.observed_attachment(*args)
+        assert caught.value.failure_code == "observer_closed"
+    finally:
+        await broker.close()
+
+
+async def test_observer_rejects_compressed_raster_before_decode_without_affecting_task_bytes() -> None:
+    import base64
+    import io
+    from PIL import Image
+    from leapflow.hardware.preview import PreviewBroker
+
+    image = io.BytesIO()
+    Image.new("RGB", (200, 100), "white").save(image, format="PNG")
+    shared = base64.b64encode(image.getvalue()).decode()
+    broker = PreviewBroker(None, observer_decoded_pixels=100)
+    try:
+        with pytest.raises(TransportError) as caught:
+            await broker.observed_attachment("exact", "image/png", shared, {"frame_id": "original"})
+        assert caught.value.failure_code == "observer_raster_too_large"
+        assert shared == base64.b64encode(image.getvalue()).decode()
+        assert not broker._observer_pending and not broker._observer_frames and not broker._leases
+    finally:
+        await broker.close()
+
+
 class _FpsFrameSource(_FakeFrameSource):
     """A current FrameTransport that records the bounded page profile it actually gets."""
 
@@ -1407,6 +1615,33 @@ def test_local_environment_cameras_share_a_session_consent_family_but_not_a_micr
     assert first.summary != second.summary, "the prompt/audit must still name the actual camera"
     assert first.metadata["device_id"] == "cam"
     assert second.metadata["device_id"] == "desk_cam"
+
+
+def test_observer_jpeg_decodes_only_the_aspect_correct_thumbnail(monkeypatch) -> None:
+    import io
+    from PIL import Image, JpegImagePlugin
+    from leapflow.hardware.preview import PreviewBroker
+
+    with Image.new("RGB", (1280, 720), "#95704b") as image, io.BytesIO() as output:
+        image.save(output, format="JPEG")
+        data = output.getvalue()
+    frame = FrameReading("cam", FRAME_CHANNEL, data, width=1280, height=720,
+                         sequence=7, metadata={"frame_id": "task-owned"})
+    loaded = []
+    original = JpegImagePlugin.JpegImageFile.load
+
+    def load(image, *args, **kwargs):
+        loaded.append(image.size)
+        return original(image, *args, **kwargs)
+
+    monkeypatch.setattr(JpegImagePlugin.JpegImageFile, "load", load)
+    derived = PreviewBroker(None)._resize_observed(frame, (320, 60))
+    assert loaded and all(width <= 320 and height <= 180 for width, height in loaded)
+    assert (derived.width, derived.height) == (320, 180)
+    assert derived.frame_id == frame.frame_id and derived.sequence == frame.sequence
+    assert frame.data == data and (frame.width, frame.height) == (1280, 720)
+    with Image.open(io.BytesIO(derived.data)) as rendered:
+        assert rendered.size == (320, 180)
 
 
 def test_changing_page_profile_does_not_reuse_a_frame_encoded_for_the_old_profile() -> None:
