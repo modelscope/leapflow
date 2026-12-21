@@ -696,6 +696,9 @@ async def cmd_interactive(ctx: "Context", *, resume_id: Optional[str] = None) ->
             canonical = cmd_def.name
             cmd_args = invocation.args
 
+            if canonical == "recover":
+                await _stream_response(text)
+                return
             if canonical == "exit":
                 if ctx.session and ctx.session.mode == SessionMode.LEARNING:
                     try:
@@ -1553,6 +1556,10 @@ async def cmd_interactive_daemon(
         if invocation is not None:
             canonical = invocation.command.name
             cmd_args = invocation.args
+
+            if canonical == "recover":
+                await _stream_response(text)
+                return
 
             # Client-local commands: handled directly by the TUI
             if invocation.command.client_local:

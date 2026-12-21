@@ -109,6 +109,8 @@ class ConversationStore(Protocol):
     def unhide_session(self, session_id: str) -> None: ...
     def archive_session(self, session_id: str) -> None: ...
     def append_message(self, session_id: str, role: str, content: str, **kwargs: Any) -> ConversationMessage: ...
+    def get_task_continuations(self, session_id: str, *, key: str = "", limit: int = 2) -> list[dict[str, Any]]: ...
+    def get_turn_request(self, session_id: str, turn_id: str) -> str: ...
     def reserve_tool_execution(self, record: "ToolExecutionRecord") -> None: ...
     def complete_tool_execution(self, record: "ToolExecutionRecord") -> None: ...
     def get_tool_execution_by_key(self, session_id: str, idempotency_key: str) -> Optional["ToolExecutionRecord"]: ...
@@ -409,6 +411,35 @@ class DuckDBConversationStore:
             tool_call_id=tool_call_id, tool_calls_json=tc_json,
             token_count=token_count, metadata=metadata or {},
         )
+
+    def get_task_continuations(self, session_id: str, *, key: str = "", limit: int = 2) -> list[dict[str, Any]]:
+        """Project open continuations from final metadata, independent of chat compaction."""
+        rows = self._conn.execute("""
+            WITH events AS (
+                SELECT json_extract(metadata_json, '$.task_continuation') AS continuation,
+                       created_at, message_id
+                FROM conversation_messages
+                WHERE session_id = ? AND role = 'assistant'
+                    AND json_extract(metadata_json, '$.task_continuation') IS NOT NULL
+            ), latest AS (
+                SELECT * FROM events
+                WHERE ? = '' OR json_extract_string(continuation, '$.key') = ?
+                QUALIFY row_number() OVER (PARTITION BY json_extract_string(continuation, '$.key')
+                    ORDER BY created_at DESC, message_id DESC) = 1
+            )
+            SELECT continuation FROM latest WHERE json_extract_string(continuation, '$.closed') = 'false'
+            ORDER BY created_at DESC, message_id DESC LIMIT ?
+        """, [session_id, key, key, limit]).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    def get_turn_request(self, session_id: str, turn_id: str) -> str:
+        """Read one exact initiating request without restoring transcript or tool outputs."""
+        row = self._conn.execute("""
+            SELECT content FROM conversation_messages WHERE session_id = ? AND role = 'user'
+                AND json_extract_string(metadata_json, '$.turn_id') = ?
+            ORDER BY created_at, message_id LIMIT 1
+        """, [session_id, turn_id]).fetchone()
+        return row[0] if row else ""
 
     def reserve_tool_execution(self, record: "ToolExecutionRecord") -> None:
         """Reserve a tool execution idempotently."""

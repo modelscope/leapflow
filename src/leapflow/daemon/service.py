@@ -1134,6 +1134,10 @@ class RuntimeLeapService:
             outcome = getattr(engine, "_last_turn_outcome", None)
             if event.type == "final" and outcome is not None and outcome.turn_id == engine._current_turn_id:
                 metadata["terminal_status"] = outcome.status
+                if getattr(outcome, "task_state", ""):
+                    metadata["task_state"] = outcome.task_state
+                if getattr(outcome, "recovery_key", ""):
+                    metadata["recovery_key"] = outcome.recovery_key
                 if outcome.skill_outcome is not None:
                     metadata["task_status"] = outcome.skill_outcome.task_status
                     metadata["verified_success"] = outcome.skill_outcome.verified_success

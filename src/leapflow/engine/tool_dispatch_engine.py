@@ -33,6 +33,8 @@ Video-task presentation captures exact returned producer metadata here before
 attachment retirement; acquisition and reasoning remain outside dispatch.
 Runtime captures compact task-result references at this same boundary; its
 bounded projection does not encode media, perform I/O, or alter dispatch outcomes.
+Recovery returns a typed decision to session finalization; the dispatch boundary
+restricts checkpoint read-back to declared observation tools.
 """
 
 from __future__ import annotations
@@ -68,6 +70,7 @@ from leapflow.engine.tools.tool_attachments import (
 )
 from leapflow.engine.recovery.recovery_audit import create_audit_entry
 from leapflow.engine.recovery.recovery_decision import RecoveryAction
+from leapflow.engine.session.task_continuation import TerminalRecovery
 from leapflow.engine.recovery.failure_envelope import Recoverability
 from leapflow.tools.name_resolver import ToolResolution
 from leapflow.engine._tool_helpers import _default_tool_registry, _normalize_tool_call
@@ -177,7 +180,7 @@ class ToolDispatchEngine:
         failed_items: List[tuple[str, Dict[str, Any]]],
         *,
         turn_id: int,
-    ) -> Optional[str]:
+    ) -> Optional[TerminalRecovery]:
         """Single recovery decision point for tool-result failures.
 
         A tool failure is an OBSERVATION for autonomous diagnosis: the failed
@@ -190,7 +193,7 @@ class ToolDispatchEngine:
         Every classified failure enters the coordinator, including zero-cost
         tool feedback. Uncertain effects and denials retain their terminal
         decisions; clean recoverable failures continue with evidence, not blind
-        replay. Returns the actionable terminal description or None.
+        replay. Terminal decisions retain their operation reference for finalization.
         """
         coordinator = self._engine._recovery_coordinator
         if coordinator is None:
@@ -210,7 +213,7 @@ class ToolDispatchEngine:
             self._engine._audit_sink.record(create_audit_entry(envelope, decision, coordinator.budget,
                 session_id=session_id, turn_id=turn_id))
             if decision.is_terminal:
-                return decision.interaction.description if decision.interaction else decision.reason
+                return TerminalRecovery(decision, str(result.get("idempotency_key") or ""))
             if decision.action == RecoveryAction.SKIP_AND_CONTINUE:
                 coordinator.on_strategy_outcome(decision.decision_id, success=True)
         return None
@@ -1275,6 +1278,15 @@ class ToolDispatchEngine:
         args = dict(tool_call.get("arguments") or {})
         registry = _default_tool_registry()
         resolution = registry.resolve(proposed_name, args)
+        normalized = resolution.normalized_name or proposed_name
+        frame = self._engine._active_frame
+        target = frame.recovery_target if frame is not None else None
+        if target and target.read_only and (
+            not resolution.auto_executable or execution_policy_for(normalized, registry.specs.get(normalized)) != "read_only"
+        ):
+            return {"ok": False, "failure_code": "recovery_read_only", "side_effect_state": "none",
+                    "counts_as_failure": False, "error": "This recovery turn can only observe the target. "
+                    "Use a declared read-only tool; no operation was dispatched."}
         unavailable = self._capability_unavailable(resolution.normalized_name or proposed_name)
         if unavailable is not None:
             return unavailable
