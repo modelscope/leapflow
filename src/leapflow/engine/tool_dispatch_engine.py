@@ -33,6 +33,8 @@ Video-task presentation captures exact returned producer metadata here before
 attachment retirement; acquisition and reasoning remain outside dispatch.
 Runtime captures compact task-result references at this same boundary; its
 bounded projection does not encode media, perform I/O, or alter dispatch outcomes.
+Recovery read-only admission and typed probe receipts use this same boundary;
+no tool aliases or composite calls can grant replay of an uncertain operation.
 Recovery returns a typed decision to session finalization; the dispatch boundary
 restricts checkpoint read-back to declared observation tools.
 """
@@ -179,7 +181,7 @@ class ToolDispatchEngine:
         self,
         failed_items: List[tuple[str, Dict[str, Any]]],
         *,
-        turn_id: int,
+        turn_id: str,
     ) -> Optional[TerminalRecovery]:
         """Single recovery decision point for tool-result failures.
 
@@ -1442,6 +1444,9 @@ class ToolDispatchEngine:
                 tool_name=tool_name,
                 arguments=args,
                 result=result_for_ledger,
+            )
+            self._engine._session_persistence.continuation.retain_resolution(
+                result_for_ledger, policy=policy, started_at=record.created_at,
             )
             completed = self._engine._tool_execution_ledger.complete(record, result_for_ledger)
             delivered = dict(completed.result)

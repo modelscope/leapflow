@@ -527,6 +527,21 @@ class ToolExecutionLedger:
         return tuple(deepcopy(record) for record in self._history.values()
                      if record.turn_id == turn_id or invocation is not None and record.skill_invocation == invocation)
 
+    def restore_snapshot(self, records: tuple[ToolExecutionRecord, ...], *, invocation: SkillInvocation) -> None:
+        """Restore completed task evidence; the continuation separately owns its halted operation.
+
+        Failed/uncertain attempts remain immutable in storage, not current execution successes.
+        Restoring these references never changes deduplication or renews an approval.
+        """
+        for record in records:
+            result = record.result if isinstance(record.result, dict) else {}
+            if (record.session_id == invocation.scope.session_id and record.skill_invocation == invocation
+                    and record.status == "completed" and result.get("ok") is not False
+                    and not result.get("effect_uncertain") and not result.get("side_effect_uncertain")
+                    and (record.policy == "read_only" or result_reports_no_effect(result)
+                         or result.get("side_effect_state") == "committed")):
+                self._history.setdefault(record.execution_id, record)
+
     def reset(self, *, store: Any | None = None) -> None:
         self._records.clear()
         self._history.clear()

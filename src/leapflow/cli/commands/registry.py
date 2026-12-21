@@ -126,6 +126,7 @@ COMMAND_REGISTRY: Tuple[CommandDef, ...] = (
     CommandDef("skip", "Skip the current running task and continue the queue", "Task Control", client_local=True, effect=CommandEffect.SESSION, execution=CommandExecution.SHORT_OPERATION),
     CommandDef("pause", "Pause starting queued tasks", "Task Control", client_local=True, effect=CommandEffect.SESSION, execution=CommandExecution.INSTANT),
     CommandDef("resume", "Resume queued task execution", "Task Control", client_local=True, effect=CommandEffect.SESSION, execution=CommandExecution.INSTANT),
+    CommandDef("recover", "Continue saved work from scoped evidence", "Task Control", args_hint="[key] [--dismiss]", requires_llm=True, effect=CommandEffect.SESSION, execution=CommandExecution.STREAMING),
     CommandDef("queue", "Show or clear queued tasks", "Task Control", args_hint="[clear]", client_local=True, effect=CommandEffect.READ_ONLY),
     CommandDef("drop", "Remove a queued task by id", "Task Control", args_hint="<id>", client_local=True, effect=CommandEffect.SESSION),
     CommandDef("attach", "Resume receiving a turn that outlived a lost leapd connection", "Task Control", args_hint="[request_id]", client_local=True, effect=CommandEffect.READ_ONLY, execution=CommandExecution.STREAMING),

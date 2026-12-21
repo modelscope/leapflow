@@ -111,9 +111,11 @@ class ConversationStore(Protocol):
     def append_message(self, session_id: str, role: str, content: str, **kwargs: Any) -> ConversationMessage: ...
     def get_task_continuations(self, session_id: str, *, key: str = "", limit: int = 2) -> list[dict[str, Any]]: ...
     def get_turn_request(self, session_id: str, turn_id: str) -> str: ...
+    def get_turn_final(self, session_id: str, turn_id: str) -> Optional[ConversationMessage]: ...
     def reserve_tool_execution(self, record: "ToolExecutionRecord") -> None: ...
     def complete_tool_execution(self, record: "ToolExecutionRecord") -> None: ...
     def get_tool_execution_by_key(self, session_id: str, idempotency_key: str) -> Optional["ToolExecutionRecord"]: ...
+    def get_tool_executions(self, session_id: str, execution_ids: tuple[str, ...]) -> tuple["ToolExecutionRecord", ...]: ...
     def get_messages(
         self, session_id: str, *, limit: int = 100, active_only: bool = True, offset: int = 0,
         message_ids: Optional[List[str]] = None,
@@ -441,6 +443,16 @@ class DuckDBConversationStore:
         """, [session_id, turn_id]).fetchone()
         return row[0] if row else ""
 
+    def get_turn_final(self, session_id: str, turn_id: str) -> Optional[ConversationMessage]:
+        """Load one original final record on demand, including after chat compaction."""
+        row = self._conn.execute("""
+            SELECT * FROM conversation_messages WHERE session_id = ? AND role = 'assistant'
+                AND json_extract_string(metadata_json, '$.turn_id') = ?
+                AND json_extract_string(metadata_json, '$.message_kind') = 'final'
+            ORDER BY created_at, message_id LIMIT 1
+        """, [session_id, turn_id]).fetchone()
+        return self._row_to_message(row) if row else None
+
     def reserve_tool_execution(self, record: "ToolExecutionRecord") -> None:
         """Reserve a tool execution idempotently."""
         self._execute_write(
@@ -512,6 +524,21 @@ class DuckDBConversationStore:
         if row is None:
             return None
         return self._row_to_tool_execution(row)
+
+    def get_tool_executions(self, session_id: str, execution_ids: tuple[str, ...]) -> tuple["ToolExecutionRecord", ...]:
+        """Load exact referenced executions, never a different session's latest work."""
+        identities = tuple(dict.fromkeys(execution_ids))[:32]
+        if not session_id or not identities:
+            return ()
+        placeholders = ",".join("?" for _ in identities)
+        rows = self._conn.execute(f"""
+            SELECT execution_id, session_id, turn_id, command_id, tool_call_id,
+                   tool_name, idempotency_key, arguments_json, policy, status,
+                   result_json, created_at, completed_at, skill_attribution_json
+            FROM tool_executions WHERE session_id = ? AND execution_id IN ({placeholders})
+            ORDER BY created_at, execution_id
+        """, [session_id, *identities]).fetchall()
+        return tuple(self._row_to_tool_execution(row) for row in rows)
 
     def get_messages(
         self,

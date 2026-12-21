@@ -407,7 +407,8 @@ class PromptAssembler:
         subagent_status = self._active_subagent_status_section(plan)
         provider_context = self._provider_volatile_context(plan)
         volatile_context = "\n\n".join(
-            part for part in (memory_context, subagent_status, provider_context) if part
+            part for part in (memory_context, subagent_status, provider_context,
+                getattr(self._engine._active_frame, "continuation_context", "")) if part
         )
         # PCD cache-aware (5b): remember exactly what this turn assembled so the
         # turn-end persistence path can snapshot the committed prefix and the

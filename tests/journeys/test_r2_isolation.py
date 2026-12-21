@@ -308,7 +308,7 @@ async def _cancel_from_two_tuis(journey: Any, client_a: Any, client_b: Any,
         # A live attach transfers the pump's single subscriber. Keep A's original
         # stream attached until its terminal cancels; inspect the ledger afterward.
         async def observation_ready() -> bool:
-            text = a.drain()
+            text = " ".join(a.drain().split())
             return "Current condition:" in text and "/cancel stops the task" in text
         try:
             await await_for(observation_ready, timeout_s=10, what="A's human observation prompt")
