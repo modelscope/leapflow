@@ -34,11 +34,14 @@ LeapFlow 是**物理 RSI（recursive self-improvement，递归自我改进）基
 
 ### 动态
 
-- **v0.13.0（待发布）** — 持久化任务续接与有作用域的恢复、LeapBoard 实时任务监控，以及面向长周期软件与硬件任务的上下文管理改进。
+- **v0.13.0** — 持久化任务续接与有作用域的恢复，以及面向长周期软件与硬件任务的上下文管理改进。
+- **v0.12.1** — 中文 README、使用指南更新，以及可选依赖要求调整。
+- **v0.12.0** — LeapBoard 实时任务监控，支持会话级硬件观察与共享相机预览。
 
 <details>
-<summary>历史版本（v0.10.0 及以前）</summary>
+<summary>历史版本（v0.11.0 及以前）</summary>
 
+- **v0.11.0** — 精简快速开始与硬件指南、新增架构图，并整合离线回归与 journey 测试。
 - **v0.10.0** — 面向硬件的学习与演化：把视频与轨迹学习转化为可审阅的技能草稿，依据证据细化技能，并为长周期硬件任务提供经验证的任务结果。
 - **v0.9.0** — 可选的 VLA 与决策模型专家：声明式模型服务、只读模型查询、会话级证据共享，以及带同意的服务生命周期管理。
 - **v0.8.3** — 可配置的工具调用预算与护栏，覆盖重复调用与长周期任务。
@@ -63,11 +66,18 @@ LeapFlow 是**物理 RSI（recursive self-improvement，递归自我改进）基
 
 **扫码加入 LeapFlow 交流群**
 
-<img src="assets/readme/leapflow-wechat-group-qr.png" width="160" alt="LeapFlow 微信交流群二维码">
-&nbsp;&nbsp;&nbsp;&nbsp;
-<img src="assets/readme/leapflow-dingtalk-group-qr.png" width="160" alt="LeapFlow 钉钉交流群二维码">
-
-<sub>微信群&nbsp;·&nbsp;钉钉群</sub>
+<table align="center">
+  <tr>
+    <td align="center" width="240">
+      <img src="assets/readme/leapflow-wechat-group-qr.png" width="160" alt="LeapFlow 微信交流群二维码"><br>
+      <sub>微信群</sub>
+    </td>
+    <td align="center" width="240">
+      <img src="assets/readme/leapflow-dingtalk-group-qr.png" width="160" alt="LeapFlow 钉钉交流群二维码"><br>
+      <sub>钉钉群</sub>
+    </td>
+  </tr>
+</table>
 
 </div>
 

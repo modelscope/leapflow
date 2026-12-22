@@ -34,11 +34,14 @@ The same runtime doubles as a desktop agent for coding, office and document work
 
 ### News
 
-- **v0.13.0 (pending release)** — Durable task continuation with scoped recovery, live task monitoring in LeapBoard, and improved context management for long-running software and hardware tasks.
+- **v0.13.0** — Durable task continuation with scoped recovery and improved context management for long-running software and hardware tasks.
+- **v0.12.1** — Chinese README, refreshed usage guides, and updated optional dependency requirements.
+- **v0.12.0** — LeapBoard runtime task monitoring with session-scoped hardware observations and shared camera previews.
 
 <details>
-<summary>Previous releases (v0.10.0 and earlier)</summary>
+<summary>Previous releases (v0.11.0 and earlier)</summary>
 
+- **v0.11.0** — Streamlined quick-start and hardware guides, new architecture diagrams, and consolidated offline regression and journey tests.
 - **v0.10.0** — Learn & Evolve for hardware: video and trajectory learning into reviewable skill drafts, evidence-driven skill refinement, and verified task outcomes for long-running hardware tasks.
 - **v0.9.0** — Optional VLA and decision-model specialists: declarative model services, read-only model queries, session-scoped evidence sharing, and consent-aware service lifecycle management.
 - **v0.8.3** — Configurable tool-call budgets and guardrails for repeated calls and long-running tasks.
@@ -63,11 +66,18 @@ The same runtime doubles as a desktop agent for coding, office and document work
 
 **Scan to join the LeapFlow community group**
 
-<img src="assets/readme/leapflow-wechat-group-qr.png" width="160" alt="LeapFlow WeChat group QR code">
-&nbsp;&nbsp;&nbsp;&nbsp;
-<img src="assets/readme/leapflow-dingtalk-group-qr.png" width="160" alt="LeapFlow DingTalk group QR code">
-
-<sub>WeChat group&nbsp;·&nbsp;DingTalk group</sub>
+<table align="center">
+  <tr>
+    <td align="center" width="240">
+      <img src="assets/readme/leapflow-wechat-group-qr.png" width="160" alt="LeapFlow WeChat group QR code"><br>
+      <sub>WeChat group</sub>
+    </td>
+    <td align="center" width="240">
+      <img src="assets/readme/leapflow-dingtalk-group-qr.png" width="160" alt="LeapFlow DingTalk group QR code"><br>
+      <sub>DingTalk group</sub>
+    </td>
+  </tr>
+</table>
 
 </div>
 
