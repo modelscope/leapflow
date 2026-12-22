@@ -12,6 +12,8 @@ import asyncio
 import json
 import os
 
+import pytest
+
 from leapflow.engine._message_helpers import _validate_tool_arguments
 from leapflow.engine.context.result_budget import (
     fit_result_to_budget as _truncate_result_for_budget,
@@ -300,6 +302,124 @@ def test_shell_run_missing_command_has_stable_failure_contract() -> None:
     assert result["retryable"] is False and result["returncode"] is None
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell pipeline")
+def test_shell_run_finds_runtime_scripts_without_activating_environment(tmp_path, monkeypatch) -> None:
+    from leapflow.tools import shell_tools
+
+    scripts = tmp_path / "bin"
+    scripts.mkdir()
+    probe = scripts / "runtime_probe"
+    probe.write_text("#!/bin/sh\nprintf 'runtime-help\\n'\n", encoding="utf-8")
+    probe.chmod(0o755)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(shell_tools.sysconfig, "get_path", lambda name: str(scripts))
+
+    result = asyncio.run(shell_tools.shell_run({
+        "command": "which runtime_probe && runtime_probe --help 2>&1 | head -40",
+    }))
+
+    assert result["ok"] is True, result
+    assert str(probe) in result["stdout"]
+    assert "runtime-help" in result["stdout"]
+    assert os.environ["PATH"] == "/usr/bin:/bin"
+
+
+def test_shell_child_path_preserves_inherited_environment(monkeypatch) -> None:
+    from leapflow.tools.shell_tools import _shell_environment
+
+    monkeypatch.setenv("SHELL_TEST_MARKER", "inherited")
+    inherited = dict(os.environ)
+    env = _shell_environment()
+    assert env["SHELL_TEST_MARKER"] == "inherited"
+    assert os.environ == inherited
+    assert env["PATH"].endswith(inherited["PATH"])
+    monkeypatch.setenv("PATH", env["PATH"])
+    assert _shell_environment()["PATH"] == env["PATH"]
+
+
+@pytest.mark.parametrize("command,cwd,code", [
+    ("", None, "shell_command_required"),
+    ("echo ok", "absent", "shell_invalid_cwd"),
+    ("sudo echo ok", None, "approval_denied"),
+    ("reboot", None, "shell_command_blocked"),
+])
+def test_shell_pre_execution_failure_has_no_effect(command, cwd, code, tmp_path, monkeypatch) -> None:
+    from leapflow.engine.recovery.failure_envelope import SideEffectState
+    from leapflow.engine.recovery.recovery_coordinator import RecoveryCoordinator
+    from leapflow.engine.recovery.strategies import default_strategies
+    from leapflow.engine.recovery.unified_classifier import UnifiedErrorClassifier
+    from leapflow.plugins.tool_plugins.shell_terminal import ShellTerminalPlugin
+    from leapflow.tools import shell_tools
+
+    monkeypatch.setattr(shell_tools, "_approval_gate", None)
+    params = {"command": command}
+    if cwd:
+        params["cwd"] = str(tmp_path / cwd)
+    result = asyncio.run(shell_tools.shell_run(params))
+    assert result["failure_code"] == code
+    assert result["side_effect_state"] == "none"
+    spec = next(tool for tool in ShellTerminalPlugin().tools if tool.name == "shell_run")
+    envelope = UnifiedErrorClassifier().classify_tool_result(
+        result, tool_name=spec.name, execution_policy=spec.execution_policy)
+    assert envelope.side_effect_state is SideEffectState.NONE
+    decision = RecoveryCoordinator(strategies=default_strategies()).evaluate(envelope)
+    assert decision.strategy_key != "<side_effect_gated>"
+    if code in {"shell_command_required", "shell_invalid_cwd"}:
+        assert not decision.is_terminal
+    else:
+        assert decision.is_terminal
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell command sequence")
+def test_shell_mutation_then_nonzero_remains_effect_gated(tmp_path) -> None:
+    from leapflow.engine.recovery.failure_envelope import SideEffectState
+    from leapflow.engine.recovery.recovery_coordinator import RecoveryCoordinator
+    from leapflow.engine.recovery.unified_classifier import UnifiedErrorClassifier
+    from leapflow.tools.shell_tools import shell_run
+
+    result = asyncio.run(shell_run({"command": "printf changed > effect.txt; exit 1", "cwd": str(tmp_path)}))
+    assert (tmp_path / "effect.txt").read_text() == "changed"
+    assert result["side_effect_state"] == "unknown"
+    envelope = UnifiedErrorClassifier().classify_tool_result(
+        result, tool_name="shell_run", execution_policy="external_side_effect")
+    assert envelope.side_effect_state is SideEffectState.UNKNOWN
+    assert RecoveryCoordinator().evaluate(envelope).strategy_key == "<side_effect_gated>"
+
+
+@pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize("error_type", [OSError, FileNotFoundError])
+def test_shell_launch_error_distinguishes_started_process(started, error_type, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from leapflow.tools import shell_tools
+
+    process = SimpleNamespace(pid=os.getpid(), communicate=AsyncMock(side_effect=error_type("read failed")))
+    monkeypatch.setattr(shell_tools, "ProcessGroup", lambda: SimpleNamespace(attach=lambda pid: None))
+    spawn = AsyncMock(return_value=process) if started else AsyncMock(side_effect=error_type("spawn failed"))
+    monkeypatch.setattr(shell_tools.asyncio, "create_subprocess_shell", spawn)
+    result = asyncio.run(shell_tools.shell_run({"command": "echo ok"}))
+    assert result["failure_code"] == ("shell_invalid_cwd" if error_type is FileNotFoundError else "shell_execution_failed")
+    assert result["side_effect_state"] == ("unknown" if started else "none")
+
+
+def test_shell_timeout_keeps_uncertain_effect_and_kills_process(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from leapflow.tools import shell_tools
+
+    process = SimpleNamespace(pid=os.getpid(), communicate=AsyncMock(side_effect=asyncio.TimeoutError), kill=Mock())
+    group = SimpleNamespace(attach=Mock(), terminate=Mock(return_value=False))
+    monkeypatch.setattr(shell_tools, "ProcessGroup", lambda: group)
+    monkeypatch.setattr(shell_tools.asyncio, "create_subprocess_shell", AsyncMock(return_value=process))
+    result = asyncio.run(shell_tools.shell_run({"command": "echo ok"}))
+    assert result["failure_code"] == "shell_timeout"
+    assert result["side_effect_state"] == "unknown"
+    group.terminate.assert_called_once()
+    process.kill.assert_called_once()
+
+
 def test_shell_run_success_has_no_error_field() -> None:
     from leapflow.tools.shell_tools import shell_run
     result = asyncio.run(shell_run({"command": "echo ok"}))
@@ -371,6 +491,7 @@ def test_workspace_context_resolves_relative_paths_and_blocks_cross_workspace(tm
         assert blocked_shell["ok"] is False
         assert blocked_shell["error_type"] == "outside_workspace"
         assert blocked_shell["workspace_root"] == str(workspace.resolve())
+        assert blocked_shell["side_effect_state"] == "none"
     finally:
         reset_tool_context(token)
 
@@ -415,6 +536,7 @@ def test_shell_gate_blocks_expanded_and_relative_escapes(tmp_path, monkeypatch) 
             assert result["ok"] is False, command
             assert result["error_type"] == "outside_workspace", command
             assert result["resolved_path"].startswith(str(other.resolve())), command
+            assert result["side_effect_state"] == "none", command
 
         # Traversal that stays inside must still run: the gate judges the resolved
         # target, so `sub/../alpha.txt` is an ordinary in-workspace read, and the

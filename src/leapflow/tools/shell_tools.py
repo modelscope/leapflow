@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Optional, Protocol, runtime_checkable
 
@@ -72,19 +73,21 @@ def _shell_failure_result(
     failure_class: str,
     failure_code: str,
     retryable: bool,
+    side_effect_state: str,
     returncode: int | None = None,
     stdout: str = "",
     stderr: str = "",
     cwd: str | None = None,
     extra: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Build the stable failure contract for every ``shell_run`` exit path."""
+    """Build a failure contract with explicit evidence about this attempt's effects."""
     result: Dict[str, Any] = {
         "ok": False,
         "error": error,
         "failure_class": failure_class,
         "failure_code": failure_code,
         "retryable": retryable,
+        "side_effect_state": side_effect_state,
         "returncode": returncode,
         "stdout": stdout,
         "stderr": stderr,
@@ -105,6 +108,7 @@ def _annotate_shell_refusal(
         "failure_class": failure_class,
         "failure_code": failure_code,
         "retryable": False,
+        "side_effect_state": "none",
         "returncode": refusal.get("returncode"),
     }
 
@@ -372,6 +376,22 @@ def _command_workspace_escape_path(command: str, cwd: Path | None = None) -> Pat
     return None
 
 
+def _shell_environment() -> dict[str, str]:
+    """Expose this runtime's installed commands without mutating the host environment.
+
+    Daemons launched by absolute Python paths need not inherit an activated
+    environment. Derive its scripts directory from Python's installation scheme,
+    preserving the remaining PATH and every other inherited environment value.
+    """
+    env = dict(os.environ)
+    scripts = sysconfig.get_path("scripts")
+    paths = env.get("PATH", os.defpath).split(os.pathsep)
+    if scripts not in paths:
+        paths.insert(0, scripts)
+    env["PATH"] = os.pathsep.join(paths)
+    return env
+
+
 async def shell_run(params: Dict[str, Any]) -> Dict[str, Any]:
     """Execute a shell command with timeout protection and safety layers."""
     command = params.get("command", "")
@@ -389,6 +409,7 @@ async def shell_run(params: Dict[str, Any]) -> Dict[str, Any]:
             failure_class="invalid_request",
             failure_code="shell_command_required",
             retryable=False,
+            side_effect_state="none",
             cwd=cwd,
         )
 
@@ -401,8 +422,9 @@ async def shell_run(params: Dict[str, Any]) -> Dict[str, Any]:
             failure_class="safety_policy",
             failure_code="self_termination_blocked",
             retryable=False,
+            side_effect_state="none",
             cwd=cwd,
-            extra={"side_effect_state": "none", "next_step": _SELF_TERMINATION_NEXT_STEP},
+            extra={"next_step": _SELF_TERMINATION_NEXT_STEP},
         )
 
     if _is_hardline_blocked(command):
@@ -411,6 +433,7 @@ async def shell_run(params: Dict[str, Any]) -> Dict[str, Any]:
             failure_class="safety_policy",
             failure_code="shell_command_blocked",
             retryable=False,
+            side_effect_state="none",
             cwd=cwd,
         )
 
@@ -420,6 +443,7 @@ async def shell_run(params: Dict[str, Any]) -> Dict[str, Any]:
             failure_class="safety_policy",
             failure_code="shell_cwd_blocked",
             retryable=False,
+            side_effect_state="none",
             cwd=cwd,
         )
 
@@ -462,6 +486,7 @@ async def shell_run(params: Dict[str, Any]) -> Dict[str, Any]:
                 failure_class="authorization",
                 failure_code="approval_denied",
                 retryable=False,
+                side_effect_state="none",
                 cwd=cwd,
             )
 
@@ -478,6 +503,7 @@ async def shell_run(params: Dict[str, Any]) -> Dict[str, Any]:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
+            env=_shell_environment(),
             **_popen_kwargs,
         )
         # Attach immediately so the shell's descendants inherit group membership
@@ -526,6 +552,7 @@ async def shell_run(params: Dict[str, Any]) -> Dict[str, Any]:
                 failure_class=failure_class,
                 failure_code=failure_code,
                 retryable=False,
+                side_effect_state="unknown",
                 returncode=proc.returncode,
                 stdout=stdout_text,
                 stderr=stderr_text,
@@ -560,6 +587,7 @@ async def shell_run(params: Dict[str, Any]) -> Dict[str, Any]:
             failure_class="execution_timeout",
             failure_code="shell_timeout",
             retryable=True,
+            side_effect_state="unknown",
             cwd=cwd,
             extra=_shell_audit_metadata(command),
         )
@@ -569,15 +597,18 @@ async def shell_run(params: Dict[str, Any]) -> Dict[str, Any]:
             failure_class="invalid_request",
             failure_code="shell_invalid_cwd",
             retryable=False,
+            side_effect_state="none" if proc is None else "unknown",
             cwd=cwd,
             extra=_shell_audit_metadata(command),
         )
     except Exception as exc:
+        logger.warning("shell execution failed", exc_info=True)
         return _shell_failure_result(
             error=str(exc),
             failure_class="shell_execution_error",
             failure_code="shell_execution_failed",
             retryable=False,
+            side_effect_state="none" if proc is None else "unknown",
             cwd=cwd,
             extra=_shell_audit_metadata(command),
         )
