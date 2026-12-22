@@ -29,6 +29,7 @@ from leapflow.layout import (
     validate_profile_name,
     workspace_id_for_path,
 )
+from leapflow.llm_endpoint import normalize_openai_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -1084,10 +1085,10 @@ def _build_settings_from_env(
 ) -> Settings:
     """Build Settings from current os.environ."""
     api_key = os.getenv("LEAPFLOW_LLM_API_KEY", "").strip()
-    base_url = os.getenv(
+    base_url = normalize_openai_base_url(os.getenv(
         "LEAPFLOW_LLM_BASE_URL",
         "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    ).strip()
+    ))
     model = os.getenv("LEAPFLOW_LLM_MODEL", DEFAULT_LLM_MODEL).strip()
     max_retries = int(os.getenv("LEAPFLOW_LLM_MAX_RETRIES", "3"))
 
@@ -1162,7 +1163,7 @@ def _build_settings_from_env(
     visual_sample_strategy = os.getenv("LEAPFLOW_VISUAL_SAMPLE_STRATEGY", "keyframe").strip()
     vlm_model = os.getenv("LEAPFLOW_VLM_MODEL", "").strip() or model
     vlm_api_key = os.getenv("LEAPFLOW_VLM_API_KEY", "").strip()
-    vlm_base_url = os.getenv("LEAPFLOW_VLM_BASE_URL", "").strip()
+    vlm_base_url = normalize_openai_base_url(os.getenv("LEAPFLOW_VLM_BASE_URL", ""))
     privacy_sensitive_apps_raw = os.getenv("LEAPFLOW_PRIVACY_SENSITIVE_APPS", "").strip()
     privacy_sensitive_apps = (
         tuple(b.strip() for b in privacy_sensitive_apps_raw.split(",") if b.strip())
@@ -1772,7 +1773,9 @@ def _build_settings_from_env(
     compression_provider = os.getenv("LEAPFLOW_COMPRESSION_PROVIDER", "").strip()
     compression_model = os.getenv("LEAPFLOW_COMPRESSION_MODEL", "").strip()
     compression_api_key = os.getenv("LEAPFLOW_COMPRESSION_API_KEY", "").strip()
-    compression_base_url = os.getenv("LEAPFLOW_COMPRESSION_BASE_URL", "").strip()
+    compression_base_url = normalize_openai_base_url(
+        os.getenv("LEAPFLOW_COMPRESSION_BASE_URL", "")
+    )
     compression_protect_first_n = int(os.getenv("LEAPFLOW_COMPRESSION_PROTECT_FIRST_N", "3"))
     compression_keep_recent_n = int(os.getenv("LEAPFLOW_COMPRESSION_KEEP_RECENT_N", "6"))
 
@@ -1785,7 +1788,7 @@ def _build_settings_from_env(
     llm_fallback_providers = os.getenv("LEAPFLOW_LLM_FALLBACK_PROVIDERS", "").strip()
     llm_aux_model = os.getenv("LEAPFLOW_LLM_AUX_MODEL", "").strip()
     llm_aux_api_key = os.getenv("LEAPFLOW_LLM_AUX_API_KEY", "").strip()
-    llm_aux_base_url = os.getenv("LEAPFLOW_LLM_AUX_BASE_URL", "").strip()
+    llm_aux_base_url = normalize_openai_base_url(os.getenv("LEAPFLOW_LLM_AUX_BASE_URL", ""))
     llm_context_length = int(
         os.getenv("LEAPFLOW_LLM_CONTEXT_LENGTH", str(DEFAULT_LLM_CONTEXT_LENGTH))
     )

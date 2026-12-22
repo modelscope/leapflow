@@ -18,6 +18,7 @@ from openai import AsyncOpenAI, OpenAI
 
 from leapflow.llm.base import ChunkCallback, LLMChatResponse, LLMProvider, ToolCallInfo
 from leapflow.llm.services.telemetry import ProviderAttempt, new_call_id
+from leapflow.llm_endpoint import normalize_openai_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +180,13 @@ class OpenAIChat(LLMProvider):
             write=30.0,
             pool=30.0,
         )
+        canonical_base_url = normalize_openai_base_url(base_url)
+        if canonical_base_url != base_url:
+            logger.info(
+                "Normalized OpenAI base_url from %s to %s (SDK appends /chat/completions)",
+                base_url, canonical_base_url,
+            )
+            base_url = canonical_base_url
         # ``max_retries=0`` is load-bearing: the SDK retries twice by default, and this
         # class already owns a retry policy with backoff. Leaving the SDK's default in
         # place multiplies them -- effective attempts become ``max_retries * 3`` and a
