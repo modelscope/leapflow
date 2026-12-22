@@ -58,6 +58,18 @@ The same runtime doubles as a desktop agent for coding, office and document work
 
 </details>
 
+<div align="center">
+
+**Scan to join the LeapFlow community group**
+
+<img src="assets/readme/leapflow-wechat-group-qr.png" width="160" alt="LeapFlow WeChat group QR code">
+&nbsp;&nbsp;&nbsp;&nbsp;
+<img src="assets/readme/leapflow-dingtalk-group-qr.png" width="160" alt="LeapFlow DingTalk group QR code">
+
+<sub>WeChat group&nbsp;·&nbsp;DingTalk group</sub>
+
+</div>
+
 ## Quick Start
 
 **1. Install** — Python 3.10 or later:

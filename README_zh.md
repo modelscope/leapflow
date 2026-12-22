@@ -58,6 +58,18 @@ LeapFlow 是**物理 RSI（recursive self-improvement，递归自我改进）基
 
 </details>
 
+<div align="center">
+
+**扫码加入 LeapFlow 交流群**
+
+<img src="assets/readme/leapflow-wechat-group-qr.png" width="160" alt="LeapFlow 微信交流群二维码">
+&nbsp;&nbsp;&nbsp;&nbsp;
+<img src="assets/readme/leapflow-dingtalk-group-qr.png" width="160" alt="LeapFlow 钉钉交流群二维码">
+
+<sub>微信群&nbsp;·&nbsp;钉钉群</sub>
+
+</div>
+
 ## 快速开始
 
 **1. 安装** — 需要 Python 3.10 或更高版本：
