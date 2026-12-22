@@ -15,7 +15,7 @@
 [![prompt_toolkit](https://img.shields.io/badge/TUI-prompt__toolkit-1E8E3E?style=flat-square)](https://github.com/prompt-toolkit/python-prompt-toolkit)
 [![Ed25519](https://img.shields.io/badge/Plugins-Ed25519_signed-4B5563?style=flat-square)](https://cryptography.io/)
 
-[**快速开始**](#快速开始) · [**架构**](#架构) · [**核心功能**](#核心功能) · [**学习与演化**](#学习与演化) · [**Physical AI**](#physical-ai) · [**参考**](#参考)
+[**演示**](#演示) · [**快速开始**](#快速开始) · [**架构**](#架构) · [**核心功能**](#核心功能) · [**学习与演化**](#学习与演化) · [**Physical AI**](#physical-ai) · [**参考**](#参考)
 
 </div>
 
@@ -79,6 +79,10 @@ LeapFlow 是**物理 RSI（recursive self-improvement，递归自我改进）基
 </table>
 
 </div>
+
+## 演示
+
+[**LeapFlow 实机实验**](blogs/leapflow-on-real-hardware.zh.md)记录了 Piper X 机械臂上的三项实验：用通用大模型编排苹果抓放，用多模态决策模型选择移动口香糖盒的动作，以及从人工示范视频生成技能草稿并进行真机试跑。文章附有实机视频，并说明每项实验验证了什么、哪些结论还不能从录像中得出。
 
 ## 快速开始
 
