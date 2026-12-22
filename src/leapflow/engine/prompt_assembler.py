@@ -536,31 +536,10 @@ class PromptAssembler:
         count = max(0, plan.max_prior_turns) * 2
         return history[-count:] if count else []
 
-    def _planned_enable_thinking(self, plan: PromptAssemblyPlan, requested: bool) -> bool:
-        """Apply the plan-level reasoning gate and the model's declared capability.
-
-        The TUI's ``show_thinking`` preference is a display setting, not proof
-        that the active model accepts a thinking request. Asking a model whose
-        resolved capabilities say ``supports_thinking=False`` for reasoning
-        made OpenAI-compatible tool calls carry the provider's default
-        reasoning mode, which some gateways reject alongside function tools.
-        Unknown capability registries preserve the previous requested-only gate.
-        """
-        if not (requested and plan.reasoning.value != "off"):
-            return False
-        registry = getattr(self._engine, "_model_capabilities", None)
-        if registry is None:
-            return True
-        active_model = (
-            getattr(getattr(self._engine, "_llm", None), "model", None)
-            or getattr(getattr(self._engine, "_settings", None), "llm_model", "")
-        )
-        try:
-            caps = registry.resolve(active_model)
-        except Exception:
-            logger.debug("model capability lookup failed for thinking gate", exc_info=True)
-            return True
-        return bool(getattr(caps, "supports_thinking", True))
+    @staticmethod
+    def _planned_enable_thinking(plan: PromptAssemblyPlan, requested: bool) -> bool:
+        """Apply the plan-level reasoning gate to the provider request."""
+        return requested and plan.reasoning.value != "off"
 
     def _planned_tools_kwarg(self, plan: PromptAssemblyPlan) -> Dict[str, Any]:
         """Return provider tool schemas only when the plan discloses native tools."""
