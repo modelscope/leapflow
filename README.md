@@ -35,7 +35,6 @@ The same runtime doubles as a desktop agent for coding, office and document work
 ### News
 
 - **v0.13.0** — Durable task continuation with scoped recovery and improved context management for long-running software and hardware tasks.
-- **v0.12.1** — Chinese README, refreshed usage guides, and updated optional dependency requirements.
 - **v0.12.0** — LeapBoard runtime task monitoring with session-scoped hardware observations and shared camera previews.
 
 <details>
