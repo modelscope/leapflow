@@ -82,7 +82,7 @@ The same runtime doubles as a desktop agent for coding, office and document work
 
 ## Demos
 
-[**LeapFlow on Real Hardware**](blogs/leapflow-on-real-hardware.en.md) documents three experiments with the Piper X robot arm: a general-purpose LLM coordinates an apple pick-and-place task, a multimodal decision model selects how to move a gum box, and LeapFlow turns a human demonstration video into a draft skill for a trial on the arm. The article includes videos and explains what each run did and did not verify.
+[**LeapFlow on Real Hardware**](blogs/leapflow-on-real-hardware.en.md) documents four experiments with the Piper X robot arm: picking up and returning an apple with a general-purpose LLM, moving a gum box with a multimodal decision model, trying out a draft skill learned from one demonstration video, and writing “LEAP” in a notebook from a natural-language prompt. The article includes videos and explains what each run did and did not verify.
 
 ## Quick Start
 
