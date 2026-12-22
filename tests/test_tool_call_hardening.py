@@ -420,6 +420,104 @@ def test_shell_timeout_keeps_uncertain_effect_and_kills_process(monkeypatch) -> 
     process.kill.assert_called_once()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX tilde expansion")
+@pytest.mark.parametrize("command", [
+    "printf '%s\\n' ~141.7)",
+    "printf 'ok\\n' # ink would be ~141.7)",
+    "python3 - <<'EOF'\n# ink would be ~141.7)\nprint('calculation-ok')\nEOF",
+])
+def test_shell_literal_tilde_does_not_require_a_user_home(command, tmp_path) -> None:
+    from leapflow.tools.execution_context import ToolExecutionContext, reset_tool_context, set_tool_context
+    from leapflow.tools.shell_tools import _command_workspace_escape_path
+
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path)))
+    try:
+        assert _command_workspace_escape_path(command) is None
+    finally:
+        reset_tool_context(token)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell heredoc")
+def test_shell_heredoc_comment_executes_through_real_approval(tmp_path, monkeypatch) -> None:
+    from leapflow.security.orchestrator import ApprovalOrchestrator
+    from leapflow.tools import shell_tools
+    from leapflow.tools.execution_context import ToolExecutionContext, reset_tool_context, set_tool_context
+    from test_approval_layer import _Gate
+    from leapflow.security.approval import ApprovalDecision
+
+    gate = _Gate(ApprovalDecision.ALLOW_ONCE)
+    monkeypatch.setattr(shell_tools, "_approval_gate", ApprovalOrchestrator(gate))
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path), session_id="own"))
+    try:
+        result = asyncio.run(shell_tools.shell_run({
+            "command": "python3 <<'EOF'\n# ink would be ~141.7)\nprint('calculation-ok')\nEOF",
+        }))
+        assert result["ok"] is True, result
+        assert "calculation-ok" in result["stdout"]
+        assert len(gate.requests) == 1
+    finally:
+        reset_tool_context(token)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell tilde expansion")
+def test_shell_tilde_expansion_keeps_workspace_escape_checks(tmp_path, monkeypatch) -> None:
+    from leapflow.tools.execution_context import ToolExecutionContext, reset_tool_context, set_tool_context
+    from leapflow.tools.shell_tools import _command_workspace_escape_path
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "outside"))
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(workspace)))
+    try:
+        assert _command_workspace_escape_path("cat ~/secret.txt") == tmp_path / "outside" / "secret.txt"
+        # Unknown users stay literal, but their relative traversal is still scoped.
+        assert _command_workspace_escape_path("cat ~141.7/../../secret.txt") == tmp_path / "secret.txt"
+    finally:
+        reset_tool_context(token)
+
+
+def test_shell_unresolvable_cwd_returns_pre_execution_evidence(tmp_path) -> None:
+    from leapflow.engine.recovery.failure_envelope import SideEffectState
+    from leapflow.engine.recovery.recovery_coordinator import RecoveryCoordinator
+    from leapflow.engine.recovery.strategies import default_strategies
+    from leapflow.engine.recovery.unified_classifier import UnifiedErrorClassifier
+    from leapflow.tools.shell_tools import shell_run
+
+    result = asyncio.run(shell_run({"command": "echo ok", "cwd": "~141.7/absent"}))
+    assert result["ok"] is False and result["failure_code"] == "shell_invalid_cwd"
+    assert result["side_effect_state"] == "none"
+    envelope = UnifiedErrorClassifier().classify_tool_result(
+        result, tool_name="shell_run", execution_policy="external_side_effect")
+    assert envelope.side_effect_state is SideEffectState.NONE
+    assert not RecoveryCoordinator(strategies=default_strategies()).evaluate(envelope).is_terminal
+
+
+def test_shell_path_resolution_failure_does_not_dispatch(tmp_path, monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+    from leapflow.tools import shell_tools
+    from leapflow.tools.execution_context import ToolExecutionContext, reset_tool_context, set_tool_context
+
+    expanduser = os.path.expanduser
+
+    def unavailable_home(path):
+        if path == "~unavailable/file":
+            raise OSError("Home lookup unavailable")
+        return expanduser(path)
+
+    spawn = AsyncMock()
+    monkeypatch.setattr(shell_tools.asyncio, "create_subprocess_shell", spawn)
+    token = set_tool_context(ToolExecutionContext.from_strings(workspace_root=str(tmp_path)))
+    monkeypatch.setattr(os.path, "expanduser", unavailable_home)
+    try:
+        result = asyncio.run(shell_tools.shell_run({"command": "cat ~unavailable/file"}))
+        assert result["failure_code"] == "shell_invalid_path"
+        assert result["side_effect_state"] == "none"
+        assert "No command was started" in result["recovery_hint"]
+        spawn.assert_not_called()
+    finally:
+        reset_tool_context(token)
+
+
 def test_shell_run_success_has_no_error_field() -> None:
     from leapflow.tools.shell_tools import shell_run
     result = asyncio.run(shell_run({"command": "echo ok"}))

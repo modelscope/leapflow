@@ -364,13 +364,16 @@ def _command_workspace_escape_path(command: str, cwd: Path | None = None) -> Pat
         operand = _expand_operand(token)
         if not operand:
             continue
-        if operand.startswith(("/", "~")) or _WINDOWS_ABSOLUTE.match(operand):
-            path = Path(operand)
-        elif _has_parent_traversal(operand):
-            path = base / operand
+        # Shells leave an unknown ~user literal. Path.expanduser() raises instead,
+        # so approximate values in script comments could fail before execution.
+        expanded = Path(os.path.expanduser(operand))
+        if expanded.is_absolute() or _WINDOWS_ABSOLUTE.match(operand):
+            path = expanded
+        elif operand.startswith("~") or _has_parent_traversal(operand):
+            path = base / expanded
         else:
             continue
-        resolved = path.expanduser().resolve()
+        resolved = path.resolve()
         if not is_within_allowed_roots(resolved, ctx):
             return resolved
     return None
@@ -392,11 +395,26 @@ def _shell_environment() -> dict[str, str]:
     return env
 
 
+def _shell_path_failure(
+    exc: OSError | ValueError | RuntimeError, *, failure_code: str, cwd: str | None = None,
+) -> Dict[str, Any]:
+    """A failed path check cannot have dispatched this shell command."""
+    logger.warning("shell path resolution failed before execution", exc_info=True)
+    return _shell_failure_result(
+        error=str(exc), failure_class="invalid_request", failure_code=failure_code,
+        retryable=False, side_effect_state="none", cwd=cwd,
+        extra={"recovery_hint": "No command was started. Correct the path or use the active workspace."},
+    )
+
+
 async def shell_run(params: Dict[str, Any]) -> Dict[str, Any]:
     """Execute a shell command with timeout protection and safety layers."""
     command = params.get("command", "")
     raw_cwd = params.get("cwd") or None
-    cwd_path = resolve_workspace_path(raw_cwd, default=".") if raw_cwd else None
+    try:
+        cwd_path = resolve_workspace_path(raw_cwd, default=".") if raw_cwd else None
+    except (OSError, ValueError, RuntimeError) as exc:
+        return _shell_path_failure(exc, failure_code="shell_invalid_cwd")
     if cwd_path is None:
         ctx = current_tool_context()
         cwd_path = ctx.workspace_root if ctx is not None else None
@@ -462,7 +480,10 @@ async def shell_run(params: Dict[str, Any]) -> Dict[str, Any]:
                 failure_code="workspace_access_denied",
             )
 
-    escape_target = _command_workspace_escape_path(str(command), cwd=cwd_path)
+    try:
+        escape_target = _command_workspace_escape_path(str(command), cwd=cwd_path)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return _shell_path_failure(exc, failure_code="shell_invalid_path", cwd=cwd)
     if escape_target is not None:
         scope_error = await require_workspace_access(
             escape_target,
