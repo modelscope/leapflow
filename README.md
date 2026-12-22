@@ -82,24 +82,39 @@ The same runtime doubles as a desktop agent for coding, office and document work
 
 ## Demos
 
-**General-purpose models operate real hardware through LeapFlow.** The model plans from a natural-language instruction and checks feedback; the Piper X controller executes the motion.
+On the Piper X workcell, LeapFlow lets general-purpose models plan actions from natural-language instructions and check feedback. The robot controller executes the motion.
 
-<table>
+### From instructions to robot actions
+
+<table align="center">
 <tr>
-<th scope="col" align="left">01 · Pick-and-Place</th>
-<th scope="col" align="left">04 · Long-Horizon Contact-Rich Tasks</th>
+<td align="center"><a href="blogs/piper-x/videos/01-apple-pick-and-place.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/apple.png"><img src="blogs/piper-x/images/01-apple-pick-and-place-preview.webp" width="352" alt="Open the apple pick-and-place recording: Piper X and the LeapFlow TUI"></picture></a></td>
+<td align="center"><a href="blogs/piper-x/videos/04-write-leap.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/write-leap-result.jpg"><img src="blogs/piper-x/images/04-write-leap-preview.webp" width="352" alt="Open the handwriting recording: Piper X writes LEAP on paper"></picture></a></td>
 </tr>
 <tr>
-<td align="center"><a href="blogs/leapflow-on-real-hardware.en.md#demo-apple"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/apple.png"><img src="blogs/piper-x/images/01-apple-pick-and-place-preview.webp" width="352" alt="Apple pick-and-place experiment: Piper X and the LeapFlow TUI"></picture></a></td>
-<td align="center"><a href="blogs/leapflow-on-real-hardware.en.md#demo-handwriting"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/write-leap-result.jpg"><img src="blogs/piper-x/images/04-write-leap-preview.webp" width="352" alt="Handwriting experiment: Piper X writes LEAP on paper"></picture></a></td>
-</tr>
-<tr>
-<td valign="top"><strong>DeepSeek-V4.1-Flash-1214</strong><br>Sequences the grasp, lift, and return of an apple, checking feedback along the way.<br><a href="blogs/leapflow-on-real-hardware.en.md#demo-apple">Video and experiment notes →</a></td>
-<td valign="top"><strong>GPT-6.3-Astra</strong><br>Plans how to write LEAP in a notebook. The pen must stay in contact during each stroke and lift between strokes. A faint stroke is retraced and the page is checked.<br><a href="blogs/leapflow-on-real-hardware.en.md#demo-handwriting">Video and experiment notes →</a></td>
+<td valign="top"><strong><a href="blogs/leapflow-on-real-hardware.en.md#demo-apple">Pick-and-Place</a></strong><br><sub>DeepSeek-V4.1-Flash-1214</sub><br>Grasp, lift, and return an apple.</td>
+<td valign="top"><strong><a href="blogs/leapflow-on-real-hardware.en.md#demo-handwriting">Long-Horizon Contact-Rich Tasks</a></strong><br><sub>GPT-6.3-Astra</sub><br>Wrote a legible LEAP in the notebook.</td>
 </tr>
 </table>
 
-[**Full experiment report**](blogs/leapflow-on-real-hardware.en.md) · [02 Box pick-and-place with a specialist model](blogs/leapflow-on-real-hardware.en.md#demo-gum-box) · [03 Pick-and-place from a demonstration](blogs/leapflow-on-real-hardware.en.md#demo-teach)
+### Learn a skill by watching once
+
+Given one demonstration video and a task description, LeapFlow extracts the action sequence and drafts the [`pick-and-show-box` skill](blogs/leapflow-on-real-hardware.en.md#demo-teach).
+
+<table align="center">
+<tr>
+<td align="center"><a href="blogs/piper-x/videos/03a-human-box-demonstration.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/human-demo.png"><img src="blogs/piper-x/images/03a-human-box-demonstration-preview.webp" width="352" alt="Open the demonstration video: pick up, display, and return a box"></picture></a></td>
+<td align="center"><a href="blogs/piper-x/videos/03b-robot-box-skill-execution.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/robot-replay.png"><img src="blogs/piper-x/images/03b-robot-box-skill-execution-preview.webp" width="352" alt="Open the robot trial: Piper X executes the draft box-handling skill"></picture></a></td>
+</tr>
+<tr>
+<td valign="top"><strong>(a) Demonstration video</strong><br>Pick up the box, hold it up, then return it to the table.</td>
+<td valign="top"><strong>(b) Result on Piper X</strong><br>Piper X used the learned skill to pick up the box and hold it up for display.</td>
+</tr>
+</table>
+
+Short previews loop automatically. Select one to open the full recording.
+
+[**Full experiment report**](blogs/leapflow-on-real-hardware.en.md) · [Box pick-and-place with Decision 3.0 Nano](blogs/leapflow-on-real-hardware.en.md#demo-gum-box)
 
 ## Quick Start
 
