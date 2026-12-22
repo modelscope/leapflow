@@ -15,7 +15,7 @@
 [![prompt_toolkit](https://img.shields.io/badge/TUI-prompt__toolkit-1E8E3E?style=flat-square)](https://github.com/prompt-toolkit/python-prompt-toolkit)
 [![Ed25519](https://img.shields.io/badge/Plugins-Ed25519_signed-4B5563?style=flat-square)](https://cryptography.io/)
 
-[**Quick Start**](#quick-start) · [**Architecture**](#architecture) · [**Key Features**](#features) · [**Learn & Evolve**](#learn--evolve) · [**Physical AI**](#physical-ai) · [**Reference**](#reference)
+[**Demos**](#demos) · [**Quick Start**](#quick-start) · [**Architecture**](#architecture) · [**Key Features**](#features) · [**Learn & Evolve**](#learn--evolve) · [**Physical AI**](#physical-ai) · [**Reference**](#reference)
 
 </div>
 
@@ -79,6 +79,10 @@ The same runtime doubles as a desktop agent for coding, office and document work
 </table>
 
 </div>
+
+## Demos
+
+[**LeapFlow on Real Hardware**](blogs/leapflow-on-real-hardware.en.md) documents three experiments with the Piper X robot arm: a general-purpose LLM coordinates an apple pick-and-place task, a multimodal decision model selects how to move a gum box, and LeapFlow turns a human demonstration video into a draft skill for a trial on the arm. The article includes videos and explains what each run did and did not verify.
 
 ## Quick Start
 
