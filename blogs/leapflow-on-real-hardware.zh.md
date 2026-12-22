@@ -70,7 +70,7 @@
 </tr>
 <tr>
 <td><strong>图 3a</strong> · 演示视频<br><sub>2× 播放 · <a href="piper-x/videos/03a-human-box-demonstration.mp4">▶ 完整 MP4</a></sub></td>
-<td><strong>图 3b</strong> · Piper X 抓起盒子并举高展示<br><sub>2× 播放 · <a href="piper-x/videos/03b-robot-box-skill-execution.mp4">▶ 完整 MP4</a></sub></td>
+<td><strong>图 3b</strong> · Piper X 抓起盒子并举高展示<br><sub>学习模型：DeepSeek-V4.1-Flash-1214</sub><br><sub>2× 播放 · <a href="piper-x/videos/03b-robot-box-skill-execution.mp4">▶ 完整 MP4</a></sub></td>
 </tr>
 </table>
 

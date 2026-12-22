@@ -70,7 +70,7 @@ The result shows that different models can handle task planning and local action
 </tr>
 <tr>
 <td><strong>Fig. 3a</strong> · Demonstration video<br><sub>2× playback · <a href="piper-x/videos/03a-human-box-demonstration.mp4">▶ Full MP4</a></sub></td>
-<td><strong>Fig. 3b</strong> · Piper X lifts the box for display<br><sub>2× playback · <a href="piper-x/videos/03b-robot-box-skill-execution.mp4">▶ Full MP4</a></sub></td>
+<td><strong>Fig. 3b</strong> · Piper X lifts the box for display<br><sub>Model used to learn the skill: DeepSeek-V4.1-Flash-1214</sub><br><sub>2× playback · <a href="piper-x/videos/03b-robot-box-skill-execution.mp4">▶ Full MP4</a></sub></td>
 </tr>
 </table>
 

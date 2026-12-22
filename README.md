@@ -108,7 +108,7 @@ Given one demonstration video and a task description, LeapFlow extracts the acti
 </tr>
 <tr>
 <td valign="top"><strong>(a) Demonstration video</strong><br>Pick up the box, hold it up, then return it to the table.</td>
-<td valign="top"><strong>(b) Result on Piper X</strong><br>Piper X used the learned skill to pick up the box and hold it up for display.</td>
+<td valign="top"><strong>(b) Result on Piper X</strong><br><sub>Model used to learn the skill: DeepSeek-V4.1-Flash-1214</sub><br>Piper X used the learned skill to pick up the box and hold it up for display.</td>
 </tr>
 </table>
 

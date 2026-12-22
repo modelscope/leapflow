@@ -108,7 +108,7 @@ LeapFlow 是**物理 RSI（recursive self-improvement，递归自我改进）基
 </tr>
 <tr>
 <td valign="top"><strong>（a）演示视频</strong><br>抓起盒子，举高展示，再放回桌面。</td>
-<td valign="top"><strong>（b）Piper X 实机结果</strong><br>Piper X 用学到的技能抓起盒子并举高展示。</td>
+<td valign="top"><strong>（b）Piper X 实机结果</strong><br><sub>学习模型：DeepSeek-V4.1-Flash-1214</sub><br>Piper X 用学到的技能抓起盒子并举高展示。</td>
 </tr>
 </table>
 
