@@ -82,7 +82,24 @@ The same runtime doubles as a desktop agent for coding, office and document work
 
 ## Demos
 
-[**LeapFlow on Real Hardware**](blogs/leapflow-on-real-hardware.en.md) documents four experiments with the Piper X robot arm: picking up and returning an apple with a general-purpose LLM, moving a gum box with a multimodal decision model, trying out a draft skill learned from one demonstration video, and writing “LEAP” in a notebook from a natural-language prompt. The article includes videos and explains what each run did and did not verify.
+**General-purpose models operate real hardware through LeapFlow.** The model plans from a natural-language instruction and checks feedback; the Piper X controller executes the motion.
+
+<table>
+<tr>
+<th scope="col" align="left">01 · Pick-and-Place</th>
+<th scope="col" align="left">04 · Long-Horizon Contact-Rich Tasks</th>
+</tr>
+<tr>
+<td align="center"><a href="blogs/leapflow-on-real-hardware.en.md#demo-apple"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/apple.png"><img src="blogs/piper-x/images/01-apple-pick-and-place-preview.webp" width="352" alt="Apple pick-and-place experiment: Piper X and the LeapFlow TUI"></picture></a></td>
+<td align="center"><a href="blogs/leapflow-on-real-hardware.en.md#demo-handwriting"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/write-leap-result.jpg"><img src="blogs/piper-x/images/04-write-leap-preview.webp" width="352" alt="Handwriting experiment: Piper X writes LEAP on paper"></picture></a></td>
+</tr>
+<tr>
+<td valign="top"><strong>DeepSeek-V4.1-Flash-1214</strong><br>Sequences the grasp, lift, and return of an apple, checking feedback along the way.<br><a href="blogs/leapflow-on-real-hardware.en.md#demo-apple">Video and experiment notes →</a></td>
+<td valign="top"><strong>GPT-6.3-Astra</strong><br>Plans how to write LEAP in a notebook. The pen must stay in contact during each stroke and lift between strokes. A faint stroke is retraced and the page is checked.<br><a href="blogs/leapflow-on-real-hardware.en.md#demo-handwriting">Video and experiment notes →</a></td>
+</tr>
+</table>
+
+[**Full experiment report**](blogs/leapflow-on-real-hardware.en.md) · [02 Box pick-and-place with a specialist model](blogs/leapflow-on-real-hardware.en.md#demo-gum-box) · [03 Pick-and-place from a demonstration](blogs/leapflow-on-real-hardware.en.md#demo-teach)
 
 ## Quick Start
 

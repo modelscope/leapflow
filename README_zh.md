@@ -82,7 +82,24 @@ LeapFlow 是**物理 RSI（recursive self-improvement，递归自我改进）基
 
 ## 演示
 
-[**LeapFlow 实机实验**](blogs/leapflow-on-real-hardware.zh.md)记录了 Piper X 机械臂上的四项实验：用通用大模型编排苹果抓放，用多模态决策模型选择移动口香糖盒的动作，从人工示范视频生成技能草稿并真机试跑，以及根据自然语言指令在本子上写下「LEAP」。文章附有实机视频，并说明每项实验验证了什么、还有哪些结论不能从录像中得出。
+**通用模型通过 LeapFlow 控制真实硬件。** 模型根据自然语言指令规划动作、检查反馈；Piper X 的设备控制器负责执行运动。
+
+<table>
+<tr>
+<th scope="col" align="left">01 · 抓放<br><sub>Pick-and-Place</sub></th>
+<th scope="col" align="left">04 · 长时程富接触任务<br><sub>Long-Horizon Contact-Rich Tasks</sub></th>
+</tr>
+<tr>
+<td align="center"><a href="blogs/leapflow-on-real-hardware.zh.md#demo-apple"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/apple.png"><img src="blogs/piper-x/images/01-apple-pick-and-place-preview.webp" width="352" alt="苹果抓放实验：Piper X 机械臂与 LeapFlow TUI"></picture></a></td>
+<td align="center"><a href="blogs/leapflow-on-real-hardware.zh.md#demo-handwriting"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/write-leap-result.jpg"><img src="blogs/piper-x/images/04-write-leap-preview.webp" width="352" alt="纸面书写实验：Piper X 在本子上写 LEAP"></picture></a></td>
+</tr>
+<tr>
+<td valign="top"><strong>DeepSeek-V4.1-Flash-1214</strong><br>编排苹果的夹取、抬升与放回动作，并检查反馈。<br><a href="blogs/leapflow-on-real-hardware.zh.md#demo-apple">录像与实验记录 →</a></td>
+<td valign="top"><strong>GPT-6.3-Astra</strong><br>规划在本子上写下 LEAP。走笔时笔尖要贴住纸面，换笔画时抬笔；落墨不足就补写，再检查纸面。<br><a href="blogs/leapflow-on-real-hardware.zh.md#demo-handwriting">录像与实验记录 →</a></td>
+</tr>
+</table>
+
+[**完整实验报告**](blogs/leapflow-on-real-hardware.zh.md) · [02 专用模型参与盒子抓放](blogs/leapflow-on-real-hardware.zh.md#demo-gum-box) · [03 从示范中学习抓放](blogs/leapflow-on-real-hardware.zh.md#demo-teach)
 
 ## 快速开始
 
