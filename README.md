@@ -34,12 +34,13 @@ The same runtime doubles as a desktop agent for coding, office and document work
 
 ### News
 
-- **v0.10.0** — Learn & Evolve for hardware: video and trajectory learning into reviewable skill drafts, evidence-driven skill refinement, and verified task outcomes for long-running hardware tasks.
-- **v0.9.0** — Optional VLA and decision-model specialists: declarative model services, read-only model queries, session-scoped evidence sharing, and consent-aware service lifecycle management.
+- **v0.13.0 (pending release)** — Durable task continuation with scoped recovery, live task monitoring in LeapBoard, and improved context management for long-running software and hardware tasks.
 
 <details>
-<summary>Previous releases (v0.8.3 and earlier)</summary>
+<summary>Previous releases (v0.10.0 and earlier)</summary>
 
+- **v0.10.0** — Learn & Evolve for hardware: video and trajectory learning into reviewable skill drafts, evidence-driven skill refinement, and verified task outcomes for long-running hardware tasks.
+- **v0.9.0** — Optional VLA and decision-model specialists: declarative model services, read-only model queries, session-scoped evidence sharing, and consent-aware service lifecycle management.
 - **v0.8.3** — Configurable tool-call budgets and guardrails for repeated calls and long-running tasks.
 - **v0.8.2** — Backend RPC reliability, durable monitor delivery, and hardware stream / fleet recovery improvements.
 - **v0.8.1** — Report-only hardware observation policy and profile-scoped `leap hw stop` with explicit shutdown consequences.
