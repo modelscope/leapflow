@@ -28,6 +28,7 @@ if TYPE_CHECKING:  # imported lazily; never required at runtime for the value ob
     from leapflow.engine.prefix_commitment import PrefixCommitmentController
     from leapflow.engine.recovery.recovery_coordinator import RecoveryCoordinator
     from leapflow.engine.research_ledger import ResearchLedger
+    from leapflow.engine.session.task_continuation import TaskContinuation, TerminalRecovery
     from leapflow.engine.recovery.turn_recovery import TurnRecoveryState
     from leapflow.engine.turn_usage import TurnUsageTracker
     from leapflow.engine.tools.tool_execution import ToolExecutionRecord
@@ -49,6 +50,8 @@ class TurnOutcome:
     context_json: str = "{}"
     skill_invocation: Optional[SkillInvocation] = None
     skill_outcome: Optional[SkillOutcomeEvidence] = None
+    task_state: str = ""
+    recovery_key: str = ""
 
 
 @dataclass
@@ -107,6 +110,10 @@ class AgentLoopFrame:
     metadata: Dict[str, Any] = field(default_factory=dict)
     skill_invocation: Optional[SkillInvocation] = None
     skill_document: Optional[ResolvedSkillDocument] = None
+    terminal_recovery: Optional[TerminalRecovery] = None
+    recovery_target: Optional[TaskContinuation] = None
+    continuation_context: str = ""
+    dismiss_continuation: bool = False
 
     @property
     def is_root(self) -> bool:

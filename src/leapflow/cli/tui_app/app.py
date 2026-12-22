@@ -537,7 +537,13 @@ class LeapApp:
         if not bare:
             return False
         cmd = resolve_command(bare)
-        return cmd is not None and cmd.name in self._SIDE_COMMAND_NAMES
+        if cmd is None:
+            return False
+        # Only the read-only Runtime lens is concurrent-safe; preview/rescan and
+        # other Board verbs retain their ordinary queue and approval semantics.
+        if cmd.name == "board":
+            return bare.split() == ["board", "runtime"]
+        return cmd.name in self._SIDE_COMMAND_NAMES
 
     def _dispatch_side_command(self, text: str) -> TuiCommand:
         """Create a concurrent asyncio.Task for a side command.
@@ -559,7 +565,8 @@ class LeapApp:
             except asyncio.CancelledError:
                 pass
             except Exception as exc:
-                self._console.error(f"Side question failed: {exc}")
+                label = "Side question" if text.lstrip("/").split()[0] == "btw" else "Side command"
+                self._console.error(f"{label} failed: {exc}")
 
         task = asyncio.create_task(_run_side(), name=f"side-{command.id}")
         self._side_tasks.add(task)

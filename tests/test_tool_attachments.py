@@ -69,6 +69,35 @@ def test_attachments_are_popped_validated_and_counted() -> None:
     assert take_attachments({"ok": True}, tool_call_id="c2", tool_name="t") == ()
 
 
+async def test_exact_attachment_metadata_and_presentation_are_not_provider_receipts() -> None:
+    from leapflow.hardware.skill_results import share_frame
+    from leapflow.hardware.observability.runtime import record_image_presentations, projection_for
+
+    result = {"ok": True, "workcell": "node/cell", "result": {"frame": "v1", "camera": "camera.wrist",
+              "observed_at": 123.0, "capture_id": "c1", "image": _image()}}
+    share_frame(result, consent=True)
+    attachments = take_attachments(result, tool_call_id="call1", tool_name="hw_skill_run")
+    assert attachments[0].observation["frame_id"] == "v1"
+    assert attachments[0].observation["source"] == "node/cell/camera.wrist"
+    assert "channel_id" not in attachments[0].observation  # role is not an HCP channel
+    engine = SimpleNamespace(_current_session_id="s1", _current_turn_id="r1")
+    messages = []
+    presentations = await present_attachments(messages, attachments, keep=2, sees_images=True)
+    assert presentations[0][1] == "included_in_context"
+    record_image_presentations(engine, presentations)
+    projection = projection_for(engine)
+    reference = projection.references[-1]
+    assert reference["frame_id"] == "v1" and reference["image_presentation"] == "included_in_context"
+    assert projection.images[reference["image_reference"]][2] is attachments[0].data
+    repeated = await present_attachments(messages, attachments, keep=2, sees_images=True)
+    assert repeated[0][1] == "already_in_context"
+    omitted = await present_attachments([], [_attachment("old", data="old"), _attachment("new", data="new")],
+                                       keep=1, sees_images=True)
+    assert [status for _, status in omitted] == ["omitted", "included_in_context"]
+    text = await present_attachments([], attachments, keep=2, sees_images=False)
+    assert text[0][1] == "text_description_only"
+
+
 def test_only_the_newest_tool_images_stay_live() -> None:
     user_image = {
         "role": "user",

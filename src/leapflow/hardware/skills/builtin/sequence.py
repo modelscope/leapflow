@@ -409,12 +409,15 @@ class MotionSequence:
         if ("" if held is None else held.obj.object_id) != plan.basis["held"]:
             raise SkillError(FAILURE_PLAN_STALE, "what the gripper holds changed since planning")
         run = _Run(ctx, plan, objects, state)
+        total = len(plan.basis["steps"])
         for index, step in enumerate(plan.basis["steps"], 1):
+            ctx.note("progress", {"completed": index - 1, "total": total, "step": index, "op": step["op"]})
             try:
                 await run.step(index, step)
             except SkillError as error:
                 error.result = {**error.result, "step": index, "completed": index - 1}
                 raise
+            ctx.note("progress", {"completed": index, "total": total, "step": index, "op": step["op"]})
         held = ctx.scene.held
         return SkillOutcome.succeeded(
             {

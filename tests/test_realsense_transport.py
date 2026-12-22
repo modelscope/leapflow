@@ -706,6 +706,27 @@ def test_native_depth_preview_skips_sdk_blocks_but_task_capture_stays_aligned(
     assert sdk.colorizer_instance.calls == 0
 
 
+def test_cached_depth_has_metric_colorbar_without_changing_task_colorizer(monkeypatch) -> None:
+    sdk = _hub_sdk()
+    transport = _open_with(monkeypatch, sdk)
+
+    async def scenario():
+        active = await transport.read_frame("camera.depth.preview")
+        before = sdk.colorizer_instance.calls
+        cached = await transport.read_frame("camera.depth.preview", cache_only=True, max_width=320)
+        assert cached.metadata["depth_scale_m"] == .001
+        assert cached.metadata["depth_min_m"] == 0
+        assert cached.metadata["depth_max_m"] == pytest.approx(.5)
+        assert cached.metadata["color_map"] == "blue-cyan-yellow-red"
+        assert cached.metadata["encoding"] == "16UC1"
+        assert cached.metadata["aligned_to_color"]
+        assert sdk.colorizer_instance.calls == before
+        assert "color_map" not in active.metadata  # the ordinary preview is unchanged
+        assert all(future.done() for future in transport._hub._views.values())
+
+    asyncio.run(scenario())
+
+
 def test_default_preview_mode_remains_aligned_pillow(monkeypatch) -> None:
     sdk = _hub_sdk()
     transport = _open_with(monkeypatch, sdk)

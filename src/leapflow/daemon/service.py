@@ -3,7 +3,10 @@
 
 This module is the lightweight orchestrator: it assembles coordinators, manages
 lifecycle, and delegates domain work.  Pure utility logic lives in
-``_service_helpers``.
+``_service_helpers``. Size note (over 800 lines): domain coordinators remain
+separate; these public RPC delegations share one named-session, approval and
+request lifetime. Runtime additions retain that owner for cached media and
+bearer validation, with encoding and bounded observation delegated to hardware.
 """
 from __future__ import annotations
 
@@ -217,7 +220,7 @@ async def request_hardware_reading(
 
 
 async def _consent_for_observation(
-    ctx: Any, registry: Any, device: str, channel: str, *, session_id: str = ""
+    ctx: Any, registry: Any, device: str, channel: str, *, session_id: str = "", existing_only: bool = False
 ) -> dict[str, Any] | None:
     """Gate an observation of one channel; None means it may proceed.
 
@@ -284,6 +287,12 @@ async def _consent_for_observation(
             metadata=metadata,
         )
     try:
+        if existing_only:
+            check = getattr(gate, "has_existing_grant", None)
+            if callable(check) and check(descriptor):
+                return None
+            return {"ok": False, "code": "consent_required", "device": device, "channel": channel,
+                    "error": "No existing consent for this task. Request preview through the existing approval path."}
         result = await gate.evaluate(descriptor)
     except Exception as exc:  # noqa: BLE001 - a broken gate must deny, not open
         logger.error("daemon: preview approval gate raised: %s", exc, exc_info=True)
@@ -1125,6 +1134,10 @@ class RuntimeLeapService:
             outcome = getattr(engine, "_last_turn_outcome", None)
             if event.type == "final" and outcome is not None and outcome.turn_id == engine._current_turn_id:
                 metadata["terminal_status"] = outcome.status
+                if getattr(outcome, "task_state", ""):
+                    metadata["task_state"] = outcome.task_state
+                if getattr(outcome, "recovery_key", ""):
+                    metadata["recovery_key"] = outcome.recovery_key
                 if outcome.skill_outcome is not None:
                     metadata["task_status"] = outcome.skill_outcome.task_status
                     metadata["verified_success"] = outcome.skill_outcome.verified_success
@@ -1540,6 +1553,157 @@ class RuntimeLeapService:
 
         return build_device_view(registry, device)
 
+    async def hardware_runtime_snapshot(
+        self, session_id: str = "", run_id: str = "", sources: list[str] | None = None,
+        after: int = 0, workspace_root: str = "", runtime_key: str = "",
+    ) -> dict[str, Any]:
+        """Observe a named workspace-bound session without materializing it.
+
+        Direct daemon clients already own the full RPC surface. Board requests also
+        carry a session-bound bearer minted by the owning /board runtime command;
+        the shared Board token and editable query parameters cannot mint one.
+        """
+        from leapflow.hardware.observability.runtime import build_runtime_snapshot, fit_runtime_snapshot
+
+        session_id = str(session_id or "").strip()
+        engine, denial = self._runtime_scope_engine(session_id, workspace_root, runtime_key)
+        if denial is not None:
+            return denial
+        if sources is not None and (not isinstance(sources, list) or any(not isinstance(s, str) for s in sources)):
+            return {"ok": False, "code": "invalid_sources", "schema_version": 1}
+        hardware, _ = self._hardware_registry_or_error("the Runtime view")
+        try:
+            snapshot = build_runtime_snapshot(hardware, engine, session_id=session_id,
+                run_id=str(run_id or ""), sources=sources or (), after=max(0, int(after)))
+            bound_run = str(getattr(engine, "_current_turn_id", ""))
+            denied_sources = set()
+            for row in snapshot.get("sources", ()):
+                consent = await _consent_for_observation(self.context, hardware, row["device_id"], row["channel_id"],
+                                                        session_id=session_id, existing_only=True)
+                if consent is not None:
+                    denied_sources.add(row["source"])
+                    row.update(value=None, reading={}, cached_points=[], age_s=None, acquired_hz=None,
+                               consumed_hz=None, availability="consent_required", last_consumed=None,
+                               counts={}, state="available", task_state="unknown", attribution="unknown",
+                               device_capture={}, device_capture_age_s=None)
+                if row.get("media_status") != "not_media":
+                    try:
+                        transport = hardware.get_open_transport(row["device_id"])
+                        supported = bool(getattr(transport, "frame_observe_supported", False))
+                    except Exception:  # noqa: BLE001 - absent optional cache is a panel status
+                        supported = False
+                    row["media"] = {"observe_supported": supported,
+                                    "status": "consent_required" if consent else "cached" if supported else "unsupported"}
+            # Retained references may be outside the twelve visible channels. Check
+            # their declarations too, using existing grants only, never a new prompt.
+            checked = {r["source"] for r in snapshot.get("sources", ())}
+            denied_devices = {r["device_id"] for r in snapshot.get("sources", ())
+                              if r["source"] in denied_sources}
+            for reference in snapshot.get("references", ()):
+                if reference.get("image_reference") or reference["source"] in checked:
+                    continue  # exact task attachments already passed session-owned sharing
+                checked.add(reference["source"])
+                device, channel = reference["device_id"], reference["channel_id"]
+                context = hardware.context(device) if hardware is not None else None
+                channels = [channel] if channel else [c.channel_id for c in context.channels[:64]
+                                                     if c.is_media] if context else []
+                for channel_id in channels:
+                    consent = await _consent_for_observation(self.context, hardware, device, channel_id,
+                                                            session_id=session_id, existing_only=True) if hardware is not None else None
+                    if consent is not None:
+                        denied_sources.add(reference["source"])
+                        if not reference["channel_id"]:
+                            denied_devices.add(device)
+                        break
+            snapshot["references"] = [r for r in snapshot.get("references", ())
+                if r.get("image_reference") or (r["source"] not in denied_sources
+                    and (r.get("channel_id") or r.get("device_id") not in denied_devices))]
+            snapshot["consumed_images"] = [r for r in snapshot.get("consumed_images", ())
+                                         if r.get("image_reference")]
+            if snapshot.get("statistics"):
+                snapshot["statistics"]["source_phases"] = [r for r in snapshot["statistics"].get("source_phases", ())
+                    if r["source"] not in denied_sources and r["source"] not in denied_devices]
+            current, denial = self._runtime_scope_engine(session_id, workspace_root, runtime_key)
+            if denial is not None or current is not engine or str(getattr(engine, "_current_turn_id", "")) != bound_run:
+                return denial or {"ok": False, "code": "run_changed"}
+            broker = getattr(hardware, "_preview_broker", None)
+            if broker is not None:
+                snapshot["node_observer"] = broker.observer_status()
+            return fit_runtime_snapshot(snapshot)
+        except Exception:  # noqa: BLE001 - observer failures cannot affect execution
+            logger.debug("daemon: runtime snapshot unavailable", exc_info=True)
+            return {"ok": False, "code": "runtime_unavailable", "schema_version": 1}
+
+    def _runtime_scope_engine(self, session_id: str, workspace_root: str, runtime_key: str,
+                              *, require_key: bool = False) -> tuple[Any, dict[str, Any] | None]:
+        """Resolve an existing named session and its Board bearer, never an execution slot."""
+        import secrets
+        import time
+
+        registry = self._session_coordinator.registry
+        owned = registry.get(session_id) if registry is not None and session_id else None
+        if owned is None:
+            return None, {"ok": False, "code": "session_not_found", "schema_version": 1}
+        if not workspace_root or Path(workspace_root).expanduser().resolve() != owned.workspace_root:
+            return None, {"ok": False, "code": "scope_mismatch", "schema_version": 1}
+        engine = self._active_engine(session_id)
+        if engine is not owned.engine or str(getattr(engine, "_current_session_id", "")) != session_id:
+            return None, {"ok": False, "code": "session_not_found", "schema_version": 1}
+        if runtime_key or require_key:
+            grant = getattr(engine, "_runtime_view_key", None)
+            if (not runtime_key or not isinstance(grant, tuple) or len(grant) != 2
+                    or time.monotonic() >= grant[1]
+                    or not secrets.compare_digest(str(runtime_key), grant[0])):
+                return None, {"ok": False, "code": "scope_denied", "schema_version": 1}
+        return engine, None
+
+    async def _cached_runtime_frame(self, registry: Any, device: str, channel: str, *,
+                                    session_id: str, workspace_root: str, runtime_key: str,
+                                    run_id: str, max_width: int, frame_id: str = "",
+                                    image_reference: str = "") -> dict[str, Any]:
+        """Authorize cached media using the task's existing scope and consent only."""
+        import base64
+
+        engine, denial = self._runtime_scope_engine(session_id, workspace_root, runtime_key, require_key=True)
+        if denial is not None:
+            return denial
+        if run_id and str(getattr(engine, "_current_turn_id", "")) != run_id:
+            return {"ok": False, "code": "run_changed"}
+        bound_run = str(getattr(engine, "_current_turn_id", ""))
+        try:
+            if image_reference:
+                from leapflow.hardware.observability.runtime import projection_for
+
+                projection = projection_for(engine)
+                if projection is not None:
+                    projection.expire(time.time())
+                retained = projection.images.get(image_reference) if projection is not None else None
+                if retained is None:
+                    return {"ok": False, "code": "frame_reference_unavailable",
+                            "error": "The exact presented image is unavailable; no newer frame was substituted."}
+                # These bytes already passed task-owned frame sharing at the attachment seam.
+                # The bearer authorizes only that same session/run, not a hardware grant.
+                projection.image_cleanup = registry.preview_broker.discard_observed_attachments
+                frame = await registry.preview_broker.observed_attachment(image_reference, retained[1], retained[2], retained[3])
+            else:
+                consent = await _consent_for_observation(self.context, registry, device, channel,
+                                                        session_id=session_id, existing_only=True)
+                if consent is not None:
+                    return consent
+                frame = await registry.preview_broker.observed_frame(device, channel, max_width=max_width or 640)
+            current, denial = self._runtime_scope_engine(session_id, workspace_root, runtime_key, require_key=True)
+            if denial is not None or current is not engine or str(getattr(engine, "_current_turn_id", "")) != bound_run:
+                return denial or {"ok": False, "code": "run_changed"}
+            if frame_id and frame.frame_id != frame_id:
+                return {"ok": False, "code": "frame_reference_unavailable",
+                        "error": "The exact task-consumed frame is no longer cached; no newer image was substituted."}
+            return {"ok": True, **frame.to_metadata(), "session_id": session_id,
+                    "run_id": str(getattr(engine, "_current_turn_id", "")), "image_reference": image_reference,
+                    "data_b64": base64.b64encode(frame.data).decode("ascii")}
+        except Exception as exc:  # noqa: BLE001 - cached observation cannot fail execution
+            return {"ok": False, "code": getattr(exc, "failure_code", "frame_cache_unavailable"),
+                    "error": str(exc) or "No task-owned image cache is available."}
+
     async def hardware_rescan(self) -> dict[str, Any]:
         """Re-run discovery and converge on the new device set.
 
@@ -1591,6 +1755,12 @@ class RuntimeLeapService:
         fps: float = 0.0,
         viewer_id: str = "",
         session_id: str = "",
+        cache_only: bool = False,
+        workspace_root: str = "",
+        runtime_key: str = "",
+        run_id: str = "",
+        frame_id: str = "",
+        image_reference: str = "",
     ) -> dict[str, Any]:
         """Return one frame from a previewable channel, base64-encoded.
 
@@ -1613,6 +1783,10 @@ class RuntimeLeapService:
         registry, refusal = self._hardware_registry_or_error("a preview")
         if refusal is not None:
             return {**refusal, "device": device, "channel": channel}
+        if cache_only:
+            return await self._cached_runtime_frame(registry, device, channel, session_id=session_id,
+                workspace_root=workspace_root, runtime_key=runtime_key, run_id=run_id,
+                max_width=max_width, frame_id=frame_id, image_reference=image_reference)
         return await request_hardware_frame(
             self.context,
             registry,
@@ -1634,11 +1808,22 @@ class RuntimeLeapService:
         fps: float = 0.0,
         viewer_id: str = "",
         session_id: str = "",
+        cache_only: bool = False,
+        workspace_root: str = "",
+        runtime_key: str = "",
+        run_id: str = "",
     ) -> AsyncIterator[StreamChunk]:
         """Relay a daemon-owned latest-frame stream without reopening the device per frame."""
         registry, refusal = self._hardware_registry_or_error("a preview stream")
         if refusal is not None:
             yield _preview_stream_error({**refusal, "device": device, "channel": channel})
+            return
+        if cache_only:
+            async with aclosing(self._runtime_preview_stream(registry, device, channel, session_id=session_id,
+                    workspace_root=workspace_root, runtime_key=runtime_key, run_id=run_id,
+                    max_width=max_width, fps=fps, viewer_id=viewer_id)) as stream:
+                async for chunk in stream:
+                    yield chunk
             return
         consent = await _consent_for_observation(
             self.context, registry, device, channel, session_id=session_id
@@ -1681,6 +1866,54 @@ class RuntimeLeapService:
                 "channel": channel,
                 "error": str(exc) or "The preview stream stopped unexpectedly.",
             })
+
+    async def _runtime_preview_stream(self, registry: Any, device: str, channel: str, *,
+                                      session_id: str, workspace_root: str, runtime_key: str, run_id: str,
+                                      max_width: int, fps: float, viewer_id: str) -> AsyncIterator[StreamChunk]:
+        """Scope is rechecked per delivered frame; disconnect releases no capture hold."""
+        import base64
+
+        engine, denial = self._runtime_scope_engine(session_id, workspace_root, runtime_key, require_key=True)
+        if denial is not None:
+            yield _preview_stream_error(denial)
+            return
+        bound_run = str(getattr(engine, "_current_turn_id", ""))
+        if run_id and bound_run != run_id:
+            yield _preview_stream_error({"ok": False, "code": "run_changed"})
+            return
+        consent = await _consent_for_observation(self.context, registry, device, channel,
+                                                session_id=session_id, existing_only=True)
+        if consent is not None:
+            yield _preview_stream_error(consent)
+            return
+        def scope_check() -> None:
+            from leapflow.hardware.transport import TransportError
+
+            current, denied = self._runtime_scope_engine(session_id, workspace_root, runtime_key, require_key=True)
+            if denied is not None or current is not engine or str(getattr(engine, "_current_turn_id", "")) != bound_run:
+                raise TransportError("Runtime scope ended; only observer work was released",
+                                     failure_code=denied["code"] if denied else "run_changed")
+
+        try:
+            async with aclosing(registry.preview_broker.observed_stream(device, channel,
+                    viewer_id=viewer_id or uuid.uuid4().hex, max_width=max_width or 640, fps=fps or 5.0,
+                    scope_check=scope_check)) as stream:
+                async for frame in stream:
+                    current, denial = self._runtime_scope_engine(session_id, workspace_root, runtime_key, require_key=True)
+                    if denial is not None or current is not engine or str(getattr(engine, "_current_turn_id", "")) != bound_run:
+                        yield _preview_stream_error(denial or {"ok": False, "code": "run_changed"})
+                        return
+                    consent = await _consent_for_observation(self.context, registry, device, channel,
+                                                            session_id=session_id, existing_only=True)
+                    if consent is not None:
+                        yield _preview_stream_error(consent)
+                        return
+                    yield StreamChunk(request_id="", content="", event_type="frame", metadata={
+                        **frame.to_metadata(), "session_id": session_id, "run_id": bound_run,
+                        "viewer_id": viewer_id, "data_b64": base64.b64encode(frame.data).decode("ascii")})
+        except Exception as exc:  # noqa: BLE001 - a cache failure affects only the panel
+            yield _preview_stream_error({"ok": False, "code": getattr(exc, "failure_code", "frame_cache_unavailable"),
+                                         "error": str(exc) or "Cached media unavailable"})
 
     async def hardware_preview_release(
         self, device: str = "", channel: str = "", viewer_id: str = ""
@@ -1889,6 +2122,8 @@ class RuntimeLeapService:
         self, name: str, args: str = "", session_id: str = "", workspace_root: str = "",
     ) -> dict[str, Any]:
         from leapflow.cli.commands.slash_handlers import build_status_payload, command_execute
+        if f"{name} {args}".strip() == "board runtime":
+            return await self._open_runtime_board(session_id, workspace_root)
         if name == "status":
             engine = self._active_engine(session_id) if session_id else None
             if engine is not None and str(getattr(engine, "_current_session_id", "") or "") != session_id:
@@ -1922,6 +2157,67 @@ class RuntimeLeapService:
             root = str(session.workspace_root) if session is not None else ""
             return await command_execute(self.context, name, args, session_id=session_id, workspace_root=root)
         return await command_execute(self.context, name, args, session_id=session_id)
+
+    async def _open_runtime_board(self, session_id: str, workspace_root: str) -> dict[str, Any]:
+        """Bind the owning client's session and mint its Board observation scope.
+
+        Fresh clients have no engine until their first task. This trusted command
+        may initialize their idle session or restore persisted history after unload;
+        snapshot/media requests remain read-only. Live turns never acquire an
+        execution slot or session lock. Reopening preserves existing tabs' bearer.
+        """
+        import secrets
+        import time
+
+        from leapflow.daemon.session_registry import WorkspaceMismatchError
+
+        session_id = str(session_id or "").strip()
+        if not session_id or not workspace_root:
+            return {"ok": False, "code": "scope_required",
+                    "error": "The TUI must supply its own session and workspace to open Runtime."}
+        requested = Path(workspace_root).expanduser().resolve()
+        ctx = self.context
+        base = getattr(ctx, "engine", None)
+        if base is None:
+            return {"ok": False, "code": "runtime_unavailable",
+                    "error": "leapd is still initializing; retry /board runtime once it is ready."}
+        registry = self._session_coordinator.registry
+        owned = registry.get(session_id) if registry is not None else None
+        persisted_root = persisted_session_workspace(base, session_id) if owned is None else ""
+        expected = owned.workspace_root if owned is not None else (
+            Path(persisted_root).expanduser().resolve() if persisted_root else requested)
+        if requested != expected:
+            return {"ok": False, "code": "workspace_mismatch",
+                    "error": str(WorkspaceMismatchError(session_id, expected, requested))}
+        try:
+            if owned is None:
+                if persisted_root:
+                    restored = await self.session_resume(session_id)
+                    if not restored.get("found"):
+                        return {"ok": False, "code": "session_unavailable",
+                                "error": "The named session's history could not be restored. "
+                                         "Check leapd's log and retry /board runtime."}
+                    owned = self._session_coordinator.registry.get(session_id)
+                else:
+                    owned = await self._ensure_session_registry(base).acquire(session_id, requested)
+            else:
+                owned.touch()
+        except WorkspaceMismatchError as exc:
+            return {"ok": False, "code": "workspace_mismatch", "error": str(exc)}
+        except RuntimeError as exc:
+            logger.warning("daemon: Runtime session initialization failed", exc_info=True)
+            return {"ok": False, "code": "session_unavailable", "error": str(exc)}
+        if owned is None:
+            return {"ok": False, "code": "session_unavailable",
+                    "error": "The named session could not be restored; retry /board runtime."}
+        engine = self._active_engine(session_id)
+        if engine is not owned.engine or str(getattr(engine, "_current_session_id", "")) != session_id:
+            return {"ok": False, "error": "The named task session is no longer active."}
+        grant = getattr(engine, "_runtime_view_key", None)
+        key = grant[0] if isinstance(grant, tuple) and time.monotonic() < grant[1] else secrets.token_urlsafe(32)
+        engine._runtime_view_key = (key, time.monotonic() + 3600.0)
+        return {"ok": True, "view": "dashboard", "mode": "open", "template": "runtime",
+                "session_id": session_id, "workspace_root": str(owned.workspace_root), "runtime_key": key}
 
     # ── Delegate: gateway (stubs) ────────────────────────────────────
 

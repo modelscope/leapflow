@@ -87,6 +87,7 @@ class ROS2Transport:
 
     kind: str = "ros2"
     frame_reads_concurrent = True
+    frame_observe_supported = True
     """Image reads look at per-topic frame hubs and need no device I/O lock."""
 
     def __init__(
@@ -341,6 +342,7 @@ class ROS2Transport:
         fps: float = 0.0,
         min_sequence: int = 0,
         after_monotonic: float | None = None,
+        cache_only: bool = False,
     ) -> FrameReading:
         """Return the newest image on a frame channel's topic as a bounded JPEG.
 
@@ -356,13 +358,20 @@ class ROS2Transport:
                 f"channel {channel_id!r} is not a subscribed ROS2 image channel",
                 failure_code="unknown_channel",
             )
-        hub = self._frame_hubs.hub(channel_id)
+        hub = self._frame_hubs.peek_hub(channel_id) if cache_only else self._frame_hubs.hub(channel_id)
+        if hub is None:
+            raise TransportError("No existing ROS image cache", failure_code="frame_cache_unavailable")
         try:
-            frameset = await hub.latest(
-                min_sequence=int(min_sequence or 0),
-                after_monotonic=after_monotonic,
-                timeout_s=_FIRST_FRAME_TIMEOUT_S,
-            )
+            if cache_only:
+                frameset = hub.peek(min_sequence=int(min_sequence or 0), after_monotonic=after_monotonic)
+                if frameset is None:
+                    raise TransportError("No already-acquired ROS image", failure_code="frame_cache_unavailable")
+            else:
+                frameset = await hub.latest(
+                    min_sequence=int(min_sequence or 0),
+                    after_monotonic=after_monotonic,
+                    timeout_s=_FIRST_FRAME_TIMEOUT_S,
+                )
         except TransportError as exc:
             if exc.failure_code != FAILURE_FRAME_TIMEOUT or hub.peek() is not None:
                 raise
@@ -379,6 +388,7 @@ class ROS2Transport:
                 lambda held: ros2_image.encode_preview(
                     held.native, max_width=width, quality=jpeg_quality
                 ),
+                observer=cache_only,
             )
         except ros2_image.ImageConversionError as exc:
             raise TransportError(str(exc), failure_code="ros2_frame_unsupported") from exc

@@ -732,6 +732,15 @@ class WorkcellScene:
             raise SkillError(
                 FAILURE_DEVICE_FAULT, f"camera {camera!r} capture failed: {exc}"
             ) from exc
+        # A FrameSource acquisition is device-level RGB-D evidence, not proof
+        # that every declared preview/infrared channel produced an image.
+        try:
+            self._note("runtime_observations", {"device_id": camera, "channel_id": "",
+                "source": camera, "frame_id": str(frame.sequence), "sequence": frame.sequence,
+                "sequence_scope": "device", "observed_at": frame.observed_at,
+                "quality": "ok", "acquisition_kind": "rgbd"})
+        except Exception:  # noqa: BLE001 - optional metadata cannot fail perception
+            pass
         if flange is not None:
             after = (await self._motion.state()).flange
             limits = self._spec.grasp_verify

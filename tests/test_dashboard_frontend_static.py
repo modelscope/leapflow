@@ -290,6 +290,8 @@ def test_preview_lifecycle_executes_across_notification_rerenders() -> None:
 const assert = require('node:assert/strict');
 const _previews = new Set();
 let _carryPreviews = null, _evolutionLiveControllers = [], figSeq = 0, tblSeq = 0;
+let _runtimePaused = false;
+const window = {LeapRuntime: {dispose() {}}};
 const rootEl = {innerHTML: '', appendChild() {}};
 const document = {title: ''};
 const el = () => ({}), esc = x => x, t = x => x;
@@ -332,6 +334,342 @@ assert.equal(_previews.size, 0);
     result = subprocess.run(
         [node, "-"], input=script, text=True, capture_output=True, timeout=10, check=False,
     )
+    assert result.returncode == 0, result.stderr
+
+
+def test_runtime_incremental_renderer_and_bounds_execute() -> None:
+    """Run the shipped module: keyed nodes, gaps, scope and observer lifecycle."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for Runtime execution")
+    source = (_STATIC / "runtime.js").read_text(encoding="utf-8")
+    app = _app()
+    translations = app[app.index("const I18N ="):app.index("function applyLocale()")]
+    script = r"""
+const supportedLocales = ['en', 'zh', 'fr', 'es', 'ar', 'ru'];
+let locale = 'en';
+""" + translations + r"""
+const assert = require('node:assert/strict');
+const timers = new Set();
+global.setInterval = fn => { timers.add(fn); return fn; };
+global.clearInterval = fn => timers.delete(fn);
+global.document = {hidden: false};
+global.location = {origin:'http://127.0.0.1:8765', protocol:'http:'};
+let sockets = 0, clock = 0, renderCost = 0;
+const socketURLs = [];
+global.performance = {now() { clock += renderCost; return clock; }};
+global.WebSocket = class { constructor(url) { sockets++; socketURLs.push(url); } close() {} };
+class Element {
+  constructor(tag, cls) {
+    this.tag = tag; this.cls = cls || ''; this.children = []; this.style = {};
+    this.dataset = {}; this.events = {}; this.attributes = {}; this.textContent = '';
+    this.classList = {toggle() {}};
+  }
+  append(...children) { children.forEach(c => this.appendChild(c)); }
+  appendChild(c) { if (c.parent) c.remove(); c.parent = this; this.children.push(c); }
+  remove() { if (this.parent) this.parent.children = this.parent.children.filter(c => c !== this); this.parent = null; }
+  replaceChildren(...c) { this.children.forEach(c => { c.parent = null; }); this.children = []; this.append(...c); }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  removeAttribute(k) { delete this.attributes[k]; if (k === 'src') delete this.src; }
+  get firstChild() { return this.children[0]; }
+  get parentNode() { return this.parent; }
+  querySelector(selector) { return walk(this).slice(1).find(e => e.cls.split(' ').includes(selector.slice(1))) || null; }
+  querySelectorAll() { return walk(this).slice(1).filter(e => e.dataset.i18n !== undefined); }
+  addEventListener(k, v) { this.events[k] = v; }
+}
+function walk(n) { return [n, ...n.children.flatMap(walk)]; }
+""" + source + r"""
+const {History, geometry} = LeapRuntime;
+const history = new History();
+for (let i = 0; i < 10000; i++) history.append('joint', i * 2, i);
+assert.equal(history.series.get('joint').length, 300);
+for (let i = 0; i < 30; i++) history.append(String(i), 20000, 1);
+assert.equal(history.series.size, 12);
+const spike = new History(); spike.append('x', 100, 1); spike.append('x', 101, 10); spike.append('x', 101.5, 2);
+assert.deepEqual(spike.series.get('x')[0], {x:100,y:2,min:1,max:10,samples:3});
+spike.append('x', 104, null); spike.append('x', 106, 3);
+const drawn = geometry(spike.points('x', 108, 30), 108, 30, {});
+assert.equal((drawn.line.match(/M/g) || []).length, 2);
+const wide = geometry([{x:108,y:1,min:1,max:1}], 108, 30, {}, 960);
+assert.equal(wide.last.x, 956); // plot geometry follows width, text stays uniform
+assert.ok(drawn.excursions);
+let selected = '', paused = false;
+const deps = {el:(tag, cls) => new Element(tag, cls), svgEl:tag => new Element(tag), token:'test',
+  scope:() => ({session_id:'s1',workspace_root:'/w1',runtime_key:'key'}), selectSources:v => { selected = v; }, pause:v => { paused = v; }};
+const snapshot = (time, generation = 'g1', value = 1) => ({ok:true,session_id:'s1',run_id:'r1',generation,
+  generated_at:time,delivered_at:time,status:'running',sources:[{source:'arm.joint',device_id:'arm',channel_id:'joint',
+    quantity:'angle',unit:'rad',value,age_s:0.1,media_status:'not_media',availability:'available',state:'available'}],
+  statistics:{counts:{},sample_count:0,latency:{sample_count:0},source_phases:[]}});
+const root = LeapRuntime.mount({data:snapshot(100)}, deps);
+const find = cls => walk(root).find(e => e.cls.split(' ').includes(cls));
+assert.deepEqual(find('runtime-main').children.map(e => e.dataset.figure), ['A', 'C']);
+assert.deepEqual(find('runtime-side').children.map(e => e.dataset.figure), ['B', 'D', 'E']);
+const chart = find('runtime-trace'), row = find('runtime-utilization').children[1].children[0];
+for (let i = 1; i < 40; i++) LeapRuntime.update(snapshot(100 + i, 'g1', i));
+assert.equal(find('runtime-trace'), chart);
+assert.equal(find('runtime-utilization').children[1].children[0], row);
+assert.equal(sockets, 0); // a cached scalar view never starts a media acquisition
+LeapRuntime.update({...snapshot(140), phase:'inspect', statistics:{revision:1,phases:[{phase:'inspect',duration_s:2}]}});
+assert.match(find('runtime-phase-segment').textContent, /inspect/);
+LeapRuntime.update({...snapshot(141), phase:'execute', statistics:{revision:2,phases:[{phase:'execute',duration_s:1}]}});
+assert.match(find('runtime-phase-segment').textContent, /execute/); // phase completion bypasses 10-second cadence
+LeapRuntime.update({...snapshot(142),statistics:{revision:3,sample_count:1,counts:{completed:1},latency:{
+  sample_count:3,p50_ms:10,p95_ms:20,histogram:[{label:'≤ 10 ms',count:2},{label:'≤ 20 ms',count:1},{label:'≤ 50 ms',count:0}]},
+  windows:{'30':{sample_count:0,counts:{},latency:{sample_count:1,p50_ms:20,p95_ms:20,histogram:[{label:'≤ 20 ms',count:1}]}}}}});
+let bins = walk(root).filter(e=>e.cls.split(' ').includes('runtime-latency-bin'));
+assert.equal(bins.length,3);
+assert.deepEqual(bins.map(e=>e.children[1].children[0].style.width),['100%','50%','0%']);
+assert.equal(bins[0].attributes['aria-label'],'≤ 10 ms: 2 samples');
+assert.match(find('runtime-latency').children[1].textContent,/n = 3 · p50 10.0 · p95 20.0/);
+const summary = walk(find('runtime-assessment-controls')).find(e => e.tag === 'select');
+summary.value='30'; summary.events.change();
+bins = walk(root).filter(e=>e.cls.split(' ').includes('runtime-latency-bin'));
+assert.equal(bins.length,1); assert.equal(bins[0].children[1].children[0].style.width,'100%');
+summary.value='run'; summary.events.change();
+assert.equal(walk(root).filter(e=>e.cls.split(' ').includes('runtime-latency-bin')).length,3);
+LeapRuntime.update({...snapshot(200),session_id:'other'});
+assert.match(find('runtime-identity').textContent, /s1/);
+const button = walk(root).find(e => e.tag === 'button'); button.events.click();
+assert.equal(paused, true); LeapRuntime.update(snapshot(201, 'g1', 999));
+assert.doesNotMatch(find('runtime-trace-value').textContent, /999/);
+button.events.click(); assert.equal(paused, false);
+const sourceSelect = walk(root).filter(e => e.tag === 'select')[1];
+sourceSelect.value = 'arm.joint'; sourceSelect.events.change(); assert.equal(selected, 'arm.joint');
+const hostSource = {...snapshot(205).sources[0],source:'host.cpu',quantity:'cpu',unit:'%'};
+sourceSelect.value = ''; LeapRuntime.update({...snapshot(205),sources:[snapshot(205).sources[0],hostSource]});
+sourceSelect.value = 'host.cpu'; sourceSelect.events.change();
+LeapRuntime.update({...snapshot(206),sources:[hostSource]});
+assert.ok(sourceSelect.children.some(o => o.value === 'arm.joint')); // filtered snapshot preserves choices
+assert.ok(!walk(root).includes(chart)); // obsolete plot disappears immediately
+sourceSelect.value = ''; sourceSelect.events.change();
+LeapRuntime.update({...snapshot(208),sources:[snapshot(208).sources[0],hostSource]});
+assert.equal(selected, ''); assert.equal(find('runtime-utilization').children[1].children.length, 2);
+LeapRuntime.update(snapshot(210, 'g2')); assert.notEqual(find('runtime-trace'), chart);
+const secondChart = find('runtime-trace');
+LeapRuntime.update({...snapshot(212, 'g2'),sources:[]});
+assert.ok(!walk(root).includes(secondChart));
+const imageSnapshot = {...snapshot(214, 'g2'), consumed_images:[{source:'node/cell/camera', frame_id:'v1', image_reference:'g2:7', thumbnail_status:'retained', image_presentation:'included_in_context'}]};
+LeapRuntime.update(imageSnapshot);
+const thumbnail = find('runtime-consumed-thumbnail');
+const url = new URL(thumbnail.src);
+assert.equal(url.pathname, '/api/media/frame'); assert.equal(url.searchParams.get('cache_only'), '1');
+assert.equal(url.searchParams.get('image_reference'), 'g2:7'); assert.equal(url.searchParams.get('frame_id'), 'v1');
+assert.equal(url.searchParams.get('workspace_root'), '/w1'); assert.equal(url.searchParams.get('runtime_key'), 'key');
+assert.equal(thumbnail.parentNode.parentNode, find('runtime-media-grid')); // exact evidence is the primary visual
+assert.equal(find('runtime-media-grid').dataset.count, '1');
+assert.match(find('runtime-media-title').textContent, /exact task-shared image/);
+LeapRuntime.update({...imageSnapshot, generated_at:216}); assert.equal(find('runtime-consumed-thumbnail'), thumbnail);
+assert.equal(thumbnail.hidden, true); // do not display a placeholder while loading
+thumbnail.events.load(); assert.equal(thumbnail.hidden, false);
+const completedURL = thumbnail.src;
+for (let i = 0; i < 30; i++) {
+  document.hidden = true; LeapRuntime.visibility(); assert.equal(thumbnail.hidden, true);
+  document.hidden = false; LeapRuntime.visibility(); assert.equal(thumbnail.hidden, false);
+  assert.equal(thumbnail.src, completedURL); // loaded still never refetches on focus
+}
+const deniedTaskCameras = ['color','depth'].map(channel => ({source:'task_camera.'+channel,
+  device_id:'task_camera',channel_id:channel,media_status:'cache_reference_only',
+  media:{observe_supported:true,status:'consent_required'},availability:'consent_required'}));
+LeapRuntime.update({...imageSnapshot,sources:deniedTaskCameras,consumed_images:[
+  {...imageSnapshot.consumed_images[0],image_reference:'g2:6'},imageSnapshot.consumed_images[0]]});
+assert.equal(find('runtime-consumed-thumbnail'), thumbnail); // newest frame per source, no old-image substitution
+assert.equal(find('runtime-media-grid').children.length, 1);
+assert.equal(walk(root).filter(e=>e.tag==='canvas').length, 0); // no large blank consent-gated panels
+assert.equal(sockets, 0); assert.equal(thumbnail.hidden, false); // already-shared bytes need no new capture grant
+LeapRuntime.update({...imageSnapshot,consumed_images:[{...imageSnapshot.consumed_images[0],image_reference:'g2:8'}]});
+const failedThumbnail = find('runtime-consumed-thumbnail'); failedThumbnail.events.error();
+assert.equal(failedThumbnail.hidden, true);
+const failedURL = failedThumbnail.src;
+LeapRuntime.update({...imageSnapshot,consumed_images:[{...imageSnapshot.consumed_images[0],image_reference:'g2:8'}]});
+assert.equal(failedThumbnail.src, failedURL); assert.equal(failedThumbnail.hidden, true);
+assert.match(find('runtime-reference').textContent, /unavailable.*no substitution/);
+LeapRuntime.update({...snapshot(220,'g3'),consumed_images:[]}); assert.ok(!walk(root).includes(failedThumbnail));
+assert.equal(failedThumbnail.src, undefined);
+const vector = {...snapshot(222,'g3').sources[0],source:'arm.joints',value:[1,2,3],chart_timebase:'local_reception',
+  cached_points:[{x:222,values:{'0':{y:1,lo:-4,hi:99}}}]};
+LeapRuntime.update({...snapshot(222,'g3'),sources:[vector]});
+assert.equal(walk(root).filter(e=>e.cls.split(' ').includes('runtime-trace')).length,4); // three joints plus availability
+assert.equal(find('runtime-utilization').children[1].children.length,1); // one channel, no invented consumption
+assert.ok(walk(root).some(e=>e.attributes['aria-label']==='arm.joints[0] (rad)'));
+assert.ok(walk(root).some(e=>e.textContent==='99.0 rad')); // cached excursion survives latest value of 1
+LeapRuntime.update({...snapshot(224,'g3'),sources:[{...vector,value:null,availability:'unavailable'}]});
+assert.ok(walk(root).some(e=>e.attributes['aria-label']==='arm.joints[0] (rad)')); // missing vector keeps measured axes
+LeapRuntime.update({...snapshot(226,'g3'),sources:[{...vector,value:Array(100).fill(1)}]});
+assert.equal(walk(root).filter(e=>e.cls.split(' ').includes('runtime-trace')).length,12);
+const fidelityBadge = walk(root).find(e => e.cls === 'badge');
+LeapRuntime.update({...snapshot(228,'g3'),board_observer:{fidelity:'last'}});
+assert.equal(fidelityBadge.textContent, 'cached · last');
+const quality = walk(root).filter(e => e.tag === 'select')[2];
+quality.value = 'balanced'; quality.events.change();
+assert.equal(fidelityBadge.textContent, 'cached · last'); // selector cannot override server pressure
+LeapRuntime.update({...snapshot(229,'g3'),node_observer:{fidelity:'economy'}});
+assert.equal(fidelityBadge.textContent, 'cached · economy');
+quality.value = 'balanced'; quality.events.change();
+assert.equal(fidelityBadge.textContent, 'cached · economy'); // node cap cannot be overridden
+LeapRuntime.update(snapshot(230,'g3'));
+assert.equal(fidelityBadge.textContent, 'cached · balanced');
+renderCost = 30;
+for (let i=0;i<4;i++) LeapRuntime.update(snapshot(232+i,'g3'));
+assert.equal(fidelityBadge.textContent, 'cached · economy');
+for (let i=0;i<4;i++) LeapRuntime.update(snapshot(240+i,'g3'));
+assert.equal(fidelityBadge.textContent, 'cached · last');
+renderCost = 0;
+for (let i=0;i<59;i++) LeapRuntime.update(snapshot(250+i,'g3'));
+assert.equal(fidelityBadge.textContent, 'cached · last');
+LeapRuntime.update(snapshot(309,'g3'));
+assert.equal(fidelityBadge.textContent, 'cached · economy'); // sustained one-step recovery
+for (let i=0;i<60;i++) LeapRuntime.update(snapshot(310+i,'g3'));
+assert.equal(fidelityBadge.textContent, 'cached · balanced');
+const cameraSource = (device, channel, consent) => ({source:device+'.'+channel,device_id:device,
+  channel_id:channel,quantity:'image',value:null,age_s:null,media_status:'cache_reference_only',
+  media:{observe_supported:true,status:consent},state:'available',availability:'unavailable'});
+const blocked = ['rgb','depth'].map(channel=>cameraSource('other_camera',channel,'consent_required'));
+const authorized = ['rgb','depth'].map(channel=>cameraSource('task_camera',channel,'cached'));
+LeapRuntime.update({...snapshot(380,'g3'),sources:[...blocked,...authorized]});
+assert.equal(sockets,2); // denied inventory entries cannot occupy the authorized preview slots
+assert.ok(socketURLs.every(url=>new URL(url).searchParams.get('device')==='task_camera'));
+assert.ok(socketURLs.every(url=>new URL(url).searchParams.get('cache_only')==='1'));
+assert.deepEqual(walk(root).filter(e=>e.cls==='runtime-media-title').map(e=>e.textContent),
+  ['task_camera.rgb · latest cached preview','task_camera.depth · latest cached preview']);
+LeapRuntime.update({...snapshot(382,'g3'),sources:blocked});
+assert.equal(sockets,2); // denied previews never start a capture or occupy a visual slot
+assert.equal(find('runtime-media-grid').children.length,0);
+assert.match(find('runtime-media-grid').parentNode.querySelector('.empty-inline').textContent,/no existing task consent/);
+const shared = {...imageSnapshot.consumed_images[0],image_reference:'g3:6',frame_id:'f6'};
+LeapRuntime.update({...snapshot(384,'g3'),sources:blocked,consumed_images:[shared]});
+const primary = find('runtime-consumed-thumbnail'); primary.events.load();
+assert.equal(primary.hidden,false); assert.equal(sockets,2);
+assert.equal(find('runtime-media-grid').children.length,1); // user's real screenshot: exact frame, no gray panes
+LeapRuntime.update({...snapshot(386,'g3'),sources:authorized,consumed_images:[shared]});
+assert.equal(sockets,3); assert.equal(find('runtime-media-grid').children.length,2); // shared image + one cache slot
+assert.equal(walk(root).filter(e=>e.tag==='canvas').length,1);
+const currentURL = primary.src;
+LeapRuntime.update({...snapshot(388,'g3'),session_id:'other',consumed_images:[{...shared,image_reference:'other:1'}]});
+assert.equal(primary.src,currentURL); // another session cannot replace current-task imagery
+// Exercise the real dictionaries in all six locales, not a fake translator.
+// The exact image, selected source, paused observer and disclosure state survive.
+LeapRuntime.dispose();
+let localePause = false, localeSources = '';
+const localized = LeapRuntime.mount({data:{...snapshot(400),status:'completed',phase:'execute',
+  skill:{workcell:'piper_cell',skill_id:'pick-and-show-box',status:'succeeded',elapsed_s:15.6,progress:{completed:9,total:9,op:'verify'}},
+  sources:[{...snapshot(400).sources[0],state:'consumed',attribution:'task_evidence'}],
+  consumed_images:[{...shared,image_reference:'g1:6'}]}}, {...deps,t:runtimeText,locale:() => locale,
+    pause:v => {localePause=v;},selectSources:v => {localeSources=v;}});
+const lookup = cls => walk(localized).find(e => e.cls.split(' ').includes(cls));
+const disclosure = walk(localized).find(e => e.dataset.figure === 'C');
+assert.equal(disclosure.tag, 'details'); assert.ok(!disclosure.open);
+assert.equal(disclosure.children[0].tag, 'summary');
+disclosure.open = true; disclosure.events.toggle();
+const sameRow = lookup('runtime-utilization').children[1].children[0];
+const sameImage = lookup('runtime-consumed-thumbnail'); sameImage.events.load();
+const sameURL = sameImage.src, socketCount = sockets;
+const pauseButton = walk(localized).find(e => e.tag === 'button'); pauseButton.events.click();
+const selector = walk(localized).filter(e=>e.tag==='select')[1]; selector.value='arm.joint'; selector.events.change();
+const titles = ['Visual observation','视觉观察','Observation visuelle','Observación visual','الرصد البصري','Визуальное наблюдение'];
+for (const [index, lang] of supportedLocales.entries()) {
+  locale=lang; LeapRuntime.localize();
+  assert.equal(lookup('runtime-panel-title').textContent, 'A · '+titles[index]);
+  assert.equal(sameRow.children[2].textContent, runtimeText('available')+' · '+runtimeText('consumed')+' · '+runtimeText('task_evidence'));
+  assert.match(lookup('runtime-task').textContent, /pick-and-show-box/);
+  assert.ok(lookup('runtime-task').textContent.includes(runtimeText('succeeded')));
+  for (const [status, label] of [['planning','Planning'],['succeeded','Succeeded'],['halted','Halted'],['escalated','Escalated']]) {
+    assert.equal(runtimeText(status), t(label));
+    assert.notEqual(runtimeText(status), status);
+  }
+  assert.equal(runtimeText('custom.phase'), 'custom.phase');
+  assert.equal(pauseButton.textContent, t('Resume visualization'));
+  assert.equal(selector.children[0].textContent, t('All selected sources'));
+  assert.equal(disclosure.open,true); assert.equal(selector.value,'arm.joint');
+  assert.equal(localePause,true); assert.equal(localeSources,'arm.joint');
+  assert.equal(lookup('runtime-utilization').children[1].children[0], sameRow);
+  assert.equal(lookup('runtime-consumed-thumbnail'),sameImage); assert.equal(sameImage.src,sameURL);
+  assert.equal(sockets,socketCount); // changing locale creates no stream or acquisition
+  assert.equal(timers.size,1);
+  assert.ok(!lookup('runtime-utilization-summary').textContent.includes('{'));
+  assert.ok(!lookup('runtime-panel-title').textContent.includes('{'));
+}
+locale='zh'; LeapRuntime.localize();
+assert.match(lookup('runtime-task').textContent,/已完成 9 \/ 9 步/);
+assert.match(lookup('runtime-reference').textContent,/尚未确认模型服务已接收/);
+assert.match(lookup('runtime-utilization-summary').textContent,/1 个信号源/);
+disclosure.open=false; disclosure.events.toggle(); pauseButton.events.click();
+LeapRuntime.update({...snapshot(402),statistics:{revision:4,phases:[{phase:'inspect',duration_s:2}]}});
+assert.equal(disclosure.open,false); assert.match(lookup('runtime-utilization-summary').textContent,/1 个阶段/);
+LeapRuntime.dispose(); LeapRuntime.dispose(); assert.equal(timers.size, 0);
+"""
+    result = subprocess.run([node, "-"], input=script, text=True, capture_output=True,
+                            timeout=10, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_removed_pages_leave_no_frontend_implementation() -> None:
+    src = _app()
+    css = _STYLES.read_text(encoding="utf-8")
+    for token in ("signalTimeline", "SignalTimeline", "_signalStream", "SignalAutoRefresh", "SubagentAutoRefresh", "subagent.started", "subagent.completed", "subagent.failed", '"signal.stream"'):
+        assert token not in src
+    for token in (".signal-timeline", ".signal-tabs", ".signal-counter-badge", ".refresh-btn"):
+        assert token not in css
+
+
+def test_runtime_layout_is_content_sized_and_restores_mobile_figure_order() -> None:
+    css = _STYLES.read_text(encoding="utf-8")
+    assert ".runtime-column { display: flex; flex-direction: column;" in css
+    assert ".runtime-column { display: contents; }" in css
+    assert ".runtime-state-traces { display: grid;" in css
+    assert '.runtime-media-grid[data-count="1"] { grid-template-columns: minmax(0, 1fr); }' in css
+    assert ".runtime-consumed-thumbnail { display: block; width: 100%;" in css
+    assert ".runtime-consumed-thumbnail[hidden], .runtime-media-canvas[hidden] { display: none; }" in css
+    assert "width: 120px; max-height: 100px" not in css
+    assert "runtime-span-" not in css
+    for order, figure in enumerate("ABCDE", start=1):
+        assert f'.runtime-panel[data-figure="{figure}"] {{ order: {order}; }}' in css
+
+
+def test_runtime_socket_scope_pause_and_reconnect_execute() -> None:
+    """Existing websocket owner releases only observation and rejects stale sockets."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for Runtime lifecycle execution")
+    src = _app()
+    lifecycle = src[src.index("function retireViewSocket() {"):src.index("// ── Approval prompts raised")]
+    script = r"""
+const assert = require('node:assert/strict');
+let current = {template:'runtime',session_id:'s1',workspace_root:'/w1',runtime_key:'key',sources:'arm.joint'};
+let _viewSocket = null, _viewSocketKey = '', _viewRetry = null, _pageLeaving = false, _runtimePaused = false, _runtimeReduced = false;
+const document = {hidden:false}, location = {origin:'http://127.0.0.1:8765',protocol:'http:'}, TOKEN = 'board';
+let updates = 0, fetches = 0, status = '';
+const window = {LeapRuntime:{update() {updates++;}}}, timers = new Map();
+function setTimeout(fn) { timers.set(fn, fn); return fn; }
+function clearTimeout(fn) { timers.delete(fn); }
+function setConnectionStatus(value) { status = value; }
+function fetchView() { fetches++; }
+class WebSocket {
+  static all = [];
+  constructor(url) { this.url = url; this.closed = false; WebSocket.all.push(this); }
+  close() { this.closed = true; if (this.onclose) this.onclose(); }
+}
+""" + lifecycle + r"""
+connectWS(); const first = _viewSocket; first.onopen();
+assert.equal(status, 'live'); assert.equal(fetches, 0);
+const url = new URL(first.url); assert.equal(url.pathname, '/ws');
+assert.equal(url.searchParams.get('runtime_key'), 'key'); assert.equal(url.searchParams.get('sources'), 'arm.joint');
+connectWS(); assert.equal(WebSocket.all.length, 1);
+first.onmessage({data:JSON.stringify({type:'runtime.snapshot',payload:{}})}); assert.equal(updates, 1);
+_runtimePaused = true; connectWS(); assert.equal(first.closed, true); assert.equal(timers.size, 0);
+_runtimePaused = false; connectWS(); const resumed = _viewSocket;
+first.onmessage({data:JSON.stringify({type:'runtime.snapshot',payload:{}})}); assert.equal(updates, 1);
+document.hidden = true; connectWS(); assert.equal(resumed.closed, true); assert.equal(timers.size, 0);
+document.hidden = false; connectWS(); const shown = _viewSocket;
+shown.onmessage({data:JSON.stringify({type:'view.resync'})}); assert.equal(shown.closed, true); assert.equal(fetches, 0);
+current.sources = 'camera.rgb'; connectWS(); assert.equal(new URL(_viewSocket.url).searchParams.get('sources'), 'camera.rgb');
+_runtimeReduced = true; connectWS(); assert.equal(_viewSocket, null); assert.equal(status, 'reduced fidelity');
+const count = WebSocket.all.length;
+connectWS(); assert.equal(WebSocket.all.length, count); assert.equal(timers.size, 0);
+_runtimeReduced = false; connectWS(); assert.ok(_viewSocket);
+_pageLeaving = true; connectWS(); assert.equal(_viewSocket, null); assert.equal(timers.size, 0);
+"""
+    result = subprocess.run([node, "-"], input=script, text=True, capture_output=True,
+                            timeout=10, check=False)
     assert result.returncode == 0, result.stderr
 
 

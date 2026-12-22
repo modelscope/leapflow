@@ -748,7 +748,10 @@ async def test_grasp_response_budget_uses_exact_outcome_without_consuming_handle
     memory._clock = lambda: now
     first = await _read(runtime, "grasp.propose", {"object": "o1", "top_k": 1})
     assert first.ok
-    size = len(encoded({"outcome": first.to_dict()}).encode("utf-8"))
+    # Optional Runtime metadata may be shed; the exact primary response is what
+    # the planner validates before publishing handles.
+    primary = replace(first, evidence={k: v for k, v in first.evidence.items() if k != "runtime"})
+    size = len(encoded({"outcome": primary.to_dict()}).encode("utf-8"))
     assert size >= 1024
     runtime._settings = replace(runtime._settings, planning=PlanningSettings(max_bytes=size - 1))
     refused = await _read(runtime, "grasp.propose", {"object": "o1", "top_k": 1})

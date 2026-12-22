@@ -12,6 +12,34 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
+from leapflow.domain.events import RecordScope
+from leapflow.engine.recovery.failure_envelope import SideEffectState
+
+
+@dataclass(frozen=True)
+class EffectResolution:
+    """Producer-owned, operation-bound proof from a qualified read-only probe.
+
+    A JSON echo or ordinary telemetry cannot construct this native receipt.
+    Resolution does not amend the failed execution or confer execution authority.
+    """
+
+    scope: RecordScope
+    execution_key: str
+    state: SideEffectState
+    evidence_refs: tuple[str, ...]
+    observed_at: float
+    expires_at: float
+
+    def __post_init__(self) -> None:
+        import math
+
+        if (not self.execution_key or self.state not in (SideEffectState.NONE, SideEffectState.COMMITTED)
+                or not self.evidence_refs or any(not isinstance(ref, str) or not ref for ref in self.evidence_refs)
+                or not all(math.isfinite(value) for value in (self.observed_at, self.expires_at))
+                or self.observed_at < 0 or self.expires_at <= self.observed_at):
+            raise ValueError("Effect resolution requires fresh, operation-bound native evidence")
+
 
 class CheckpointState(Enum):
     """Lifecycle states of a recovery checkpoint."""

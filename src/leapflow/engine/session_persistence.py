@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Dict, Iterator, Literal, Optional
 
 from leapflow.engine.agent_loop import TurnOutcome
+from leapflow.engine.session.task_continuation import ContinuationManager, TerminalRecovery
 from leapflow.domain.events import RecordScope
 from leapflow.domain.skill_types import PostconditionEvidence
 
@@ -48,6 +49,35 @@ class SessionPersistence:
 
     def __init__(self, engine: "AgentEngine") -> None:
         self._engine = engine
+        self.continuation = ContinuationManager(engine)
+
+    async def finalize_terminal(self, terminal: TerminalRecovery, sink: Any, *,
+            answer: str = "", status: Literal["failed", "refused"] = "failed") -> str:
+        """All terminal producers retain one decision and finish through the same writer."""
+        from leapflow.engine._message_helpers import _interaction_metadata, _terminal_failure_text
+        from leapflow.security.redact import redact_sensitive_text
+
+        engine = self._engine
+        frame = engine._active_frame
+        frame.terminal_recovery = terminal
+        text = redact_sensitive_text(answer or _terminal_failure_text(terminal.decision), force=True, file_read=True)
+        outcome = await self.finalize_owned_turn(frame.user_text, text, status=status)
+        try:
+            engine._audit_sink.update_outcome(terminal.decision.decision_id, "failure", reason="Terminal halt")
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
+            logger.warning("recovery.terminal_audit_unavailable", exc_info=True)
+        metadata = _interaction_metadata(terminal.decision)
+        if metadata:
+            interaction = metadata["interaction"]
+            interaction["resumption_key"] = outcome.recovery_key
+            interaction["context"] = {}  # The audit owns failure internals, not client context.
+            if outcome.recovery_key:
+                interaction["suggested_actions"] = [{"label": "Inspect saved work", "command":
+                    f"/recover {outcome.recovery_key}", "description": "Continue from scoped evidence", "is_default": True}]
+        metadata.update(task_state=outcome.task_state, recovery_key=outcome.recovery_key)
+        await sink.emit_error(outcome.final_answer, metadata)
+        await sink.emit_final(outcome.final_answer)
+        return outcome.final_answer
 
     def reporting_context(self, progress: TaskProgress) -> str:
         """Project current invocation evidence before generation, without finalizing a turn."""
@@ -108,6 +138,8 @@ class SessionPersistence:
         observer = getattr(engine, "_user_outcome_observer", None)
         if (invocation is not None and observer is not None and status == "completed"
                 and not engine._cancel_requested and getattr(engine._active_frame, "is_root", True)
+                and not (getattr(engine._active_frame, "recovery_target", None)
+                         and engine._active_frame.recovery_target.read_only)
                 and (previous is None or previous.turn_id != engine._current_turn_id)):
             from leapflow.learning.skill_outcome import assemble_skill_outcome, collect_user_observations
 
@@ -152,6 +184,9 @@ class SessionPersistence:
                 user_observations=user_observations if status == "completed" else ())
             if answer and getattr(engine._active_frame, "is_root", True):
                 answer += "\n\n" + outcome_notice(skill_outcome)
+        answer, task_state, recovery_key = self._persist_final(
+            session_id, answer, status=status, executions=executions, invocation=invocation, skill_outcome=skill_outcome,
+        )
         outcome = TurnOutcome(
             scope=RecordScope(str(getattr(engine._settings, "profile", "") or ""),
                               workspace_id_for_path(engine._settings.workspace_root), session_id),
@@ -161,16 +196,13 @@ class SessionPersistence:
             usage_json=json.dumps(engine._usage_tracker.to_learning_signal(), default=str),
             context_json=json.dumps(engine._last_context_snapshot or {}, default=str),
             skill_invocation=invocation, skill_outcome=skill_outcome,
+            task_state=task_state, recovery_key=recovery_key,
         )
         engine._last_turn_outcome = outcome
-        engine._wm.remember_chat(build_assistant_message(answer), turn_id=turn_id, kind="final")
-        from dataclasses import asdict
+        from leapflow.hardware.observability.runtime import finish_runtime
 
-        self._persist_message(session_id, "assistant", answer, metadata={
-            "turn_id": turn_id, "message_kind": "final", "terminal_status": status,
-            "skill_invocation": asdict(outcome.skill_invocation) if outcome.skill_invocation else None,
-            "skill_outcome": outcome.skill_outcome.to_dict() if outcome.skill_outcome else None,
-        })
+        finish_runtime(engine, status)
+        engine._wm.remember_chat(build_assistant_message(answer), turn_id=turn_id, kind="final")
         engine._active_skill_invocation = None
         self._persist_session_snapshot(session_id)
         if getattr(engine._active_frame, "is_root", True):
@@ -182,6 +214,35 @@ class SessionPersistence:
             engine._active_frame.skill_invocation = None
             engine._active_frame.skill_document = None
         return outcome
+
+    def _persist_final(self, session_id: str, answer: str, *, status: str,
+                       executions: Any, invocation: Any, skill_outcome: Any) -> tuple[str, str, str]:
+        """Offer a durable action only after the final metadata write is acknowledged."""
+        from dataclasses import asdict
+
+        engine = self._engine
+        item = self.continuation.project(records=executions, outcome=skill_outcome, status=status) \
+            if getattr(engine._active_frame, "is_root", True) else None
+        metadata = {"turn_id": engine._current_turn_id, "message_kind": "final", "terminal_status": status,
+                    "skill_invocation": asdict(invocation) if invocation else None,
+                    "skill_outcome": skill_outcome.to_dict() if skill_outcome else None}
+        if (item is not None and item.state != "verified" and engine._active_frame is not None
+                and engine._active_frame.recovery_target is not None
+                and not engine._active_frame.terminal_recovery and not engine._active_frame.dismiss_continuation):
+            answer = ("Recovery remains blocked. Read-back did not provide qualified proof of the previous operation's effect."
+                if item.read_only else f"Saved work remains {item.state}; the task outcome is not verified.")
+        candidate = answer
+        if item is not None:
+            metadata.update(task_state=item.state, task_continuation=asdict(item))
+            candidate += "\n\n" + self.continuation.notice(item, durable=True)
+        acknowledged = self._persist_message(session_id, "assistant", candidate, metadata=metadata)
+        if item is None:
+            return answer, "", ""
+        if not acknowledged:
+            if engine._active_frame is not None and engine._active_frame.dismiss_continuation:
+                return "Dismissal was not saved; the checkpoint remains open. Retry when storage is available.", "unverified", ""
+            return answer + "\n\n" + self.continuation.notice(item, durable=False), item.state, ""
+        return candidate, item.state, item.key if not item.closed else ""
 
     def _schedule_background(self, work: Any) -> None:
         """Keep deferred work bounded, timed, and owned by this engine."""
@@ -488,6 +549,9 @@ class SessionPersistence:
 
         if not self._engine._current_session_id:
             self._engine._current_session_id = _uuid.uuid4().hex[:16]
+        from leapflow.hardware.observability.runtime import begin_runtime
+
+        begin_runtime(self._engine)
         if (
             not self._engine._conversation_store
             or not self._engine._settings.session_persistence_enabled
@@ -526,8 +590,8 @@ class SessionPersistence:
         tool_calls: Optional[list] = None,
         metadata: Optional[Dict[str, Any]] = None,
         evidence_payload: Any = None,
-    ) -> None:
-        """Persist dialogue or bounded evidence independently of provider replay budget."""
+    ) -> bool:
+        """Persist dialogue/evidence, returning only an acknowledged message write."""
         metadata = {"turn_id": self._engine._current_turn_id, **(metadata or {})}
         if role == "tool" and evidence_payload is not None:
             from leapflow.engine.context.result_budget import fit_result_to_budget
@@ -545,7 +609,7 @@ class SessionPersistence:
             if role == "tool":
                 self.retain_evidence(str(self._engine._current_session_id or ""), content,
                                      tool_name=tool_name or "", tool_call_id=tool_call_id or "", metadata=metadata)
-            return
+            return False
         try:
             row = self._engine._conversation_store.append_message(
                 session_id,
@@ -562,6 +626,7 @@ class SessionPersistence:
         if role == "tool":
             self.retain_evidence(session_id, content, message_id=retained_id,
                                  tool_name=tool_name or "", tool_call_id=tool_call_id or "", metadata=metadata)
+        return bool(retained_id)
 
     def _persist_session_snapshot(self, session_id: Optional[str]) -> None:
         """Persist the current committed prefix for cache-priority resume (5b).

@@ -180,6 +180,9 @@ async def _open_dashboard_view(settings: Any, console: Any, payload: dict[str, A
             # was meant, and dropping it here would silently discard that answer.
             device=str(payload.get("device") or ""),
             channel=str(payload.get("channel") or ""),
+            session_id=str(payload.get("session_id") or ""),
+            workspace_root=str(payload.get("workspace_root") or ""),
+            runtime_key=str(payload.get("runtime_key") or ""),
         )
     if launcher.open_in_browser(url):
         console.system(f"Opened dashboard in your browser: {url}")
@@ -693,6 +696,9 @@ async def cmd_interactive(ctx: "Context", *, resume_id: Optional[str] = None) ->
             canonical = cmd_def.name
             cmd_args = invocation.args
 
+            if canonical == "recover":
+                await _stream_response(text)
+                return
             if canonical == "exit":
                 if ctx.session and ctx.session.mode == SessionMode.LEARNING:
                     try:
@@ -1551,6 +1557,10 @@ async def cmd_interactive_daemon(
             canonical = invocation.command.name
             cmd_args = invocation.args
 
+            if canonical == "recover":
+                await _stream_response(text)
+                return
+
             # Client-local commands: handled directly by the TUI
             if invocation.command.client_local:
                 if canonical == "exit":
@@ -1594,6 +1604,7 @@ async def cmd_interactive_daemon(
                         canonical,
                         cmd_args,
                         session_id=active_session_id,
+                        workspace_root=str(Path.cwd().resolve()) if canonical.split(" ", 1)[0] == "board" else "",
                         on_stream_event=_handle_daemon_human_request,
                         observe_outcomes=True,
                     ),
@@ -1793,7 +1804,7 @@ async def cmd_interactive_daemon(
             console.success(f"Resumed session {active_session_id}")
         else:
             console.warning(f"Session '{resume_id}' not found; starting a new session.")
-            active_session_id = ""
+            active_session_id = uuid.uuid4().hex[:16]
 
     try:
         _apply_daemon_runtime_metadata(await bridge.call(

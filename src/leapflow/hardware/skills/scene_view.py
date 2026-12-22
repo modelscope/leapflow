@@ -608,6 +608,8 @@ class SceneViewer:
             "width": width,
             "height": height,
             "observed_at": capture.frame.observed_at,
+            "device_id": capture.frame.device_id,
+            "sequence": capture.frame.sequence,
             "liftable_for_s": remaining,
             "valid_for_s": remaining,
             "validity_timebase": "node_remaining_duration",

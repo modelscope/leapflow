@@ -10,6 +10,7 @@ dependency itself so it stays importable everywhere.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -19,12 +20,15 @@ import subprocess
 import sys
 import time
 import webbrowser
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
 
 from leapflow.dashboard import instances
 from leapflow.dashboard.revision import board_revision
+from leapflow.utils.file_lock import lock_fd, unlock_fd
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +142,9 @@ def build_view_url(
     template: str = "",
     device: str = "",
     channel: str = "",
+    session_id: str = "",
+    workspace_root: str = "",
+    runtime_key: str = "",
 ) -> str:
     """Build a token-scoped URL that selects a board template and optional target.
 
@@ -153,7 +160,9 @@ def build_view_url(
     wrong page.
     """
     url = build_url(bind, port, token)
-    for key, value in (("template", template), ("device", device), ("channel", channel)):
+    for key, value in (("template", template), ("device", device), ("channel", channel),
+                       ("session_id", session_id), ("workspace_root", workspace_root),
+                       ("runtime_key", runtime_key)):
         if value:
             url += f"&{key}={quote(str(value), safe='')}"
     return url
@@ -379,6 +388,34 @@ def _retire_stale_server(settings: Any) -> None:
     clear_state(settings)
 
 
+@contextmanager
+def _server_lifecycle_lock(settings: Any, *, wait_s: float) -> Iterator[None]:
+    """Serialize shared-profile start/stop transactions, including child readiness.
+
+    The stable lock inode stays separate from discovery state, which is replaced
+    or removed. File close releases ownership even if a launching client crashes.
+    Async callers run this bounded wait in their existing worker thread.
+    """
+    path = state_path(settings).with_suffix(".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as handle:
+        deadline = time.monotonic() + max(0.0, wait_s)
+        while True:
+            try:
+                lock_fd(handle, blocking=False)
+                break
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EAGAIN}:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("LeapBoard startup is busy; retry /board runtime.") from exc
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        try:
+            yield
+        finally:
+            unlock_fd(handle)
+
+
 def stop_servers(
     settings: Any, *, everything: bool = False,
 ) -> tuple[list[instances.StopResult], list[instances.BoardServerProcess]]:
@@ -390,6 +427,14 @@ def stop_servers(
     field, or not answering), are left running and returned so the caller can name
     them; ``everything`` stops every board server of the current user instead.
     """
+    with _server_lifecycle_lock(settings, wait_s=8.0):
+        return _stop_servers_locked(settings, everything=everything)
+
+
+def _stop_servers_locked(
+    settings: Any, *, everything: bool,
+) -> tuple[list[instances.StopResult], list[instances.BoardServerProcess]]:
+    """Stop attributed servers while the profile's lifecycle lock is held."""
     owner = server_owner(settings)
     state = load_state(settings) or {}
     recorded = int(state.get("pid") or 0)
@@ -427,6 +472,14 @@ def ensure_server(settings: Any, *, wait_s: float = 8.0) -> dict[str, Any]:
     builder never supplies renders nothing at all, which is how the hardware board became
     a bare title that survived every reopen, because reuse was unconditional.
     """
+    # Every TUI shares this profile's server; read-check-retire-spawn must be one
+    # transaction or simultaneous opens can cross-kill children or collide on a port.
+    with _server_lifecycle_lock(settings, wait_s=wait_s):
+        return _ensure_server_locked(settings, wait_s=wait_s)
+
+
+def _ensure_server_locked(settings: Any, *, wait_s: float) -> dict[str, Any]:
+    """Recheck and publish discovery state under the shared lifecycle lock."""
     existing = server_running(settings)
     if existing and not server_is_stale(existing):
         return existing

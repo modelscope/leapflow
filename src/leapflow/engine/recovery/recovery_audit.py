@@ -29,7 +29,7 @@ class RecoveryAuditEntry:
 
     timestamp: float
     session_id: str
-    turn_id: int
+    turn_id: str | int
 
     # Input (from FailureEnvelope)
     envelope_id: str
@@ -150,7 +150,7 @@ def create_audit_entry(
     decision: "RecoveryDecision",
     budget: "RecoveryBudget",
     session_id: str = "",
-    turn_id: int = 0,
+    turn_id: str | int = 0,
 ) -> RecoveryAuditEntry:
     """Factory function to create an audit entry from coordinator outputs.
 

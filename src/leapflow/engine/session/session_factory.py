@@ -384,8 +384,12 @@ def build_session_engine(
     # workspace, so ``file_read`` in a second workspace reports "File not found".
     # Re-bind each delegate onto a copy pointing at this engine, preserving any
     # state injected via ``set_*`` while fixing the back-reference.
+    from leapflow.engine.session_persistence import SessionPersistence
+
+    # Persistence owns a nested continuation manager; both must bind to this session.
+    engine._session_persistence = SessionPersistence(engine)
     for _attr in (
-        "_session_persistence", "_calibration_manager", "_learning_bridge",
+        "_calibration_manager", "_learning_bridge",
         "_skill_dispatcher", "_prompt_assembler",
     ):
         _delegate = getattr(engine, _attr, None)
@@ -438,6 +442,8 @@ def build_session_engine(
     engine._child_tasks = set()
     engine._background_tasks = set()
     engine._last_turn_outcome = None
+    engine._runtime_projection = None
+    engine._runtime_view_key = None
     engine._session_evidence = {}
     engine._completed_history = []
     if getattr(engine, "_learning_bridge", None) is not None:

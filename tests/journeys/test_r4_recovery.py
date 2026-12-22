@@ -20,7 +20,9 @@ engine's native-tool round is non-streaming.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +34,7 @@ from tests._harness.cassette import (
     rate_limited_response,
     server_error_response,
 )
-from tests._harness.cassette_proxy import answer, scripted
+from tests._harness.cassette_proxy import answer, scripted, tool_call
 from tests._harness.journey import Journey, JourneyFactory
 from tests._harness.leapd import await_for
 
@@ -40,6 +42,8 @@ from tests._harness.leapd import await_for
 SUBJECT_PATHS = (
     "src/leapflow/engine/",
     "src/leapflow/llm/",
+    "src/leapflow/daemon/",
+    "src/leapflow/cli/",
 )
 
 # Cannot run live at all: every response it asserts on is an injected failure,
@@ -200,8 +204,136 @@ async def test_r4_failure_and_recovery(journeys: JourneyFactory) -> None:
         assert status["context_used"] > 0
 
     journey.finish()
+    await _durable_recovery_through_restart_and_two_tuis(journeys)
 
 
 async def _await_audit(path: Path) -> list[dict[str, Any]]:
     """Return audit entries once the daemon has flushed at least one."""
     return _audit_entries(path)
+
+
+async def _durable_recovery_through_restart_and_two_tuis(journeys: JourneyFactory) -> None:
+    """Real non-hardware effects are never replayed by RPC or the terminal queue."""
+    from tests._harness.leapd import start_leapd
+
+    restarted = None
+    session_a, session_b = "r4-durable-a", "r4-durable-b"
+    script = scripted(
+        tool_call("shell_run", command="printf 'effect\\n' >> effects.log; exit 255"),
+        answer("Workspace B is usable."),
+        tool_call("shell_run", command="printf 'DUPLICATE\\n' >> effects.log; exit 254"),
+        tool_call("file_list", path="."),
+        answer("UNSUPPORTED_COMPLETION: task completed; previous effect did not land."),
+    )
+    # Background teachers share the primary provider; keep their exact prompt in its own lane.
+    script.system_turns["You are a trajectory evaluator with perfect hindsight."] = [answer("{}")]
+    script.model_turns["recovery-aux"] = [answer("{}")]
+    env = {"LEAPFLOW_AGENT_ADMISSION_POLICY": "legacy", "LEAPFLOW_LLM_AUX_MODEL": "recovery-aux"}
+
+    async def turn(client, message, session, workspace):
+        events = []
+        async for event in client.engine_chat(message, session_id=session, workspace_root=str(workspace)):
+            events.append(event)
+            if event.type == "approval_request":
+                approval = event.metadata["approval"]
+                assert approval["action"]["session_id"] == session_a
+                await client.approval_resolve(approval["pending_id"], "allow_once", reason="Owned R4 local fixture")
+        return events
+
+    try:
+        journey = journeys("r4_durable", script=script, max_llm_calls=12, max_llm_tokens=100_000,
+            deadline_s=90.0, requires_scripted_responses=True,
+            skill_tools={"operation-fixture": ("shell_run", "file_list")}, extra_env=env)
+        workspace_a, workspace_b = journey.workspace("alpha"), journey.workspace("beta")
+        client_a, client_b = journey.client(), journey.client()
+        with journey.phase("uncertain local effect: halt once and persist a scoped action"):
+            events = await turn(client_a, "/operation-fixture Append one effect and verify the request.", session_a, workspace_a)
+            final = next(event for event in events if event.type == "final")
+            assert final.metadata["task_state"] == "blocked", events
+            key = final.metadata["recovery_key"]
+            assert key and final.metadata["session_id"] == session_a
+            assert (workspace_a / "effects.log").read_text() == "effect\n"
+            errors = _errors(events)
+            assert len(errors) == 1 and errors[0].metadata["interaction"]["resumption_key"] == key
+            execution = next(event for event in events if event.type == "tool_complete" and event.content == "shell_run")
+            original = await client_a.session_execution_detail(session_a, execution.metadata["idempotency_key"],
+                workspace_root=str(workspace_a))
+            assert [event.content for event in events if event.type == "tool_complete"] == ["shell_run"]
+
+        with journey.phase("other client stays usable without inheriting the checkpoint"):
+            events_b = await turn(client_b, "Acknowledge workspace B.", session_b, workspace_b)
+            assert not _errors(events_b)
+            assert next(event for event in events_b if event.type == "final").metadata["session_id"] == session_b
+            calls = journey.proxy.stats.call_count
+            missing = await turn(client_b, f"/recover {key}", session_b, workspace_b)
+            assert "No open durable checkpoint" in _answer_text(missing)
+            assert journey.proxy.stats.call_count == calls
+
+        with journey.phase("restart: named sessions resume from the existing DuckDB"):
+            journey.daemon.stop()
+            restarted = start_leapd(root=journey.daemon.data_dir.parent, llm_base_url=journey.proxy.base_url,
+                extra_env={"LEAPFLOW_HARDWARE_ENABLED": "0", **env})
+            journey.daemon = restarted
+            client_a, client_b = journey.client(), journey.client()
+            assert (await client_a.session_resume(session_a))["found"]
+            assert (await client_b.session_resume(session_b))["found"]
+            assert (await client_a.status())["pid"] != os.getpid()
+
+        with journey.phase("read-back and changed arguments: no replay or unsupported streamed claim"):
+            recovery = asyncio.create_task(turn(client_a, f"/recover {key}", session_a, workspace_a))
+            status_a, status_b, missing = await asyncio.gather(client_a.status(session_a), client_b.status(session_b),
+                turn(client_b, f"/recover {key}", session_b, workspace_b))
+            events = await recovery
+            assert status_a["session_id"] == session_a and status_b["session_id"] == session_b
+            assert "No open durable checkpoint" in _answer_text(missing)
+            assert "UNSUPPORTED_COMPLETION" not in _answer_text(events)
+            tools = [event for event in events if event.type == "tool_complete"]
+            refused = next((event for event in tools if event.content == "shell_run"), None)
+            assert refused is not None and refused.metadata["failure_code"] == "recovery_read_only", events
+            assert not refused.metadata.get("idempotency_key")  # Refused before execution reservation.
+            assert [event.content for event in tools] == ["shell_run", "file_list"]
+            assert all((event.metadata or {}).get("session_id", session_a) == session_a for event in events)
+            final = next(event for event in events if event.type == "final")
+            assert final.metadata["task_state"] == "blocked" and final.metadata["recovery_key"] == key
+            assert (workspace_a / "effects.log").read_text() == "effect\n"
+            assert await client_a.session_execution_detail(session_a, execution.metadata["idempotency_key"],
+                workspace_root=str(workspace_a)) == original
+
+        await _recover_through_two_tuis(journey, workspace_a, workspace_b, session_a, session_b, key)
+        assert not (await client_a.approval_status()).get("pending")
+        journey.finish()
+    finally:
+        if restarted is not None:
+            restarted.stop()
+
+
+async def _recover_through_two_tuis(journey: Journey, workspace_a: Path, workspace_b: Path,
+                                   session_a: str, session_b: str, key: str) -> None:
+    """Exercise the real turn queue while another workspace renders its own state."""
+    from tests._harness.leapd import TuiTerminal
+
+    terminals = []
+    try:
+        with journey.phase("two real TUI queues: A recovers while B renders only its own status"):
+            for workspace, session in ((workspace_a, session_a), (workspace_b, session_b)):
+                terminals.append(TuiTerminal(journey.daemon, workspace, session))
+            a, b = terminals
+            async def ready():
+                return all("Ask LeapFlow" in terminal.drain() for terminal in terminals)
+            await await_for(ready, timeout_s=15, what="both isolated TUI prompts")
+            offsets = [len(terminal.drain()) for terminal in terminals]
+            a.send(f"/recover {key}\r")
+            b.send("/status\r")
+            async def rendered():
+                return ("Recovery remains blocked" in a.drain()[offsets[0]:]
+                    and session_b in b.drain()[offsets[1]:] and str(workspace_b) in b.drain()[offsets[1]:])
+            try:
+                await await_for(rendered, timeout_s=15, what="recovery through A's queue and B's scoped status")
+            except AssertionError as exc:
+                raise AssertionError([terminal.drain()[offset:] for terminal, offset in zip(terminals, offsets)]) from exc
+            assert "UNSUPPORTED_COMPLETION" not in a.drain()[offsets[0]:]
+            assert str(workspace_a) not in b.drain()[offsets[1]:]
+            assert (workspace_a / "effects.log").read_text() == "effect\n"
+    finally:
+        for terminal in terminals:
+            terminal.close()

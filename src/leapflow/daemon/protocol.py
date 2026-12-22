@@ -353,6 +353,13 @@ class LeapService(Protocol):
         """
         ...
 
+    async def hardware_runtime_snapshot(
+        self, session_id: str = "", run_id: str = "", sources: List[str] | None = None,
+        after: int = 0, workspace_root: str = "", runtime_key: str = "",
+    ) -> Dict[str, Any]:
+        """Read bounded cached observations for a named workspace-bound run."""
+        ...
+
     async def hardware_rescan(self) -> Dict[str, Any]:
         """Re-run discovery and converge on the new device set.
 
@@ -556,6 +563,7 @@ METHOD_REGISTRY: Dict[str, str] = {
     "hardware.resume": "hardware_resume",
     "hardware.inventory": "hardware_inventory",
     "hardware.device": "hardware_device",
+    "hardware.runtime_snapshot": "hardware_runtime_snapshot",
     "hardware.rescan": "hardware_rescan",
     "hardware.fleet_reconnect": "hardware_fleet_reconnect",
     "hardware.frame": "hardware_frame",

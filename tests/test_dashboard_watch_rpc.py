@@ -162,7 +162,8 @@ async def test_board_status_and_templates_are_discoverable(tmp_path: Path) -> No
     assert templates["mode"] == "templates"
     names = {t["name"] for t in templates["templates"]}
     # Only visible (non-hidden) templates are listed.
-    assert {"generic", "signals"}.issubset(names)
+    assert {"generic", "runtime", "hardware", "capability", "evolution"}.issubset(names)
+    assert not {"signals", "subagents"}.intersection(names)
     assert "finance" not in names
     assert "research" not in names
     assert "sentiment" not in names

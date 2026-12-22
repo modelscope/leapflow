@@ -47,6 +47,7 @@ from leapflow.hardware.lhp.client import (
 from leapflow.hardware.lhp.permit import PERMIT_PARAM, request_digest
 from leapflow.hardware.lhp.protocol import (
     CAP_FRAME_FRESHNESS_V1,
+    CAP_FRAME_OBSERVE_V1,
     CAP_PERMIT_V1,
     ERR_UNSUPPORTED_CAPABILITY,
     FAILURE_PERMIT_REQUIRED,
@@ -208,6 +209,7 @@ class LhpTransport:
         fps: float = 0.0,
         min_sequence: int = 0,
         after_monotonic: float | None = None,
+        cache_only: bool = False,
     ) -> FrameReading:
         """Fetch one bounded frame while preserving host-side identity and timebase.
 
@@ -217,7 +219,7 @@ class LhpTransport:
         own clock -- stricter by the link latency, never looser.
         """
         client = self._require_client()
-        required = {"read_frame", "release_frame"}
+        required = {"read_frame", CAP_FRAME_OBSERVE_V1} if cache_only else {"read_frame", "release_frame"}
         if not required.issubset(self._capabilities):
             raise TransportError(
                 "LHP node does not advertise bounded frame read and release capabilities",
@@ -242,14 +244,21 @@ class LhpTransport:
             "quality": int(quality),
             "fps": float(fps),
         }
+        if cache_only:
+            params["cache_only"] = True
         params.update(self._freshness_params(min_sequence, after_monotonic))
         try:
             result = await client.request("read_frame", params)
         except LhpRemoteError as exc:
             raise TransportError(str(exc) or exc.code, failure_code=exc.code) from exc
         frame = self._frame_from_payload(result, channel_id)
-        self._frame_channels.add(channel_id)
+        if not cache_only:
+            self._frame_channels.add(channel_id)
         return frame
+
+    @property
+    def frame_observe_supported(self) -> bool:
+        return CAP_FRAME_OBSERVE_V1 in self._capabilities
 
     def _freshness_params(
         self, min_sequence: int, after_monotonic: float | None
@@ -796,7 +805,9 @@ class LhpTransport:
             monotonic_at=time.monotonic(),
             sequence=sequence,
             quality=str(payload.get("quality") or Quality.OK.value),
-            metadata=_frame_metadata(payload.get("metadata")),
+            metadata={**_frame_metadata(payload.get("metadata")),
+                      **({"frame_id": str(payload["frame_id"])[:160]} if payload.get("frame_id") else {}),
+                      **({"acquisition_epoch": str(payload["acquisition_epoch"])[:160]} if payload.get("acquisition_epoch") else {})},
         )
 
     def _outcome_from_payload(self, payload: Mapping[str, Any]) -> WriteOutcome:

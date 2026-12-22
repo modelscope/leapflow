@@ -116,6 +116,12 @@ class TopicHubs:
             )
         return source[1]
 
+    def peek_hub(self, channel_id: str) -> FrameHub | None:
+        """Return an existing topic pump without starting one."""
+        with self._lock:
+            source = self._hubs.get(channel_id)
+            return source[1] if source is not None and not self._closed else None
+
     def stats(self) -> dict[str, Any]:
         """Every topic's pump folded into one ``FrameHub.stats()``-shaped snapshot."""
         with self._lock:
