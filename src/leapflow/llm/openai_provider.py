@@ -10,7 +10,7 @@ import random
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Mapping, Optional
 
 import httpx
 import openai
@@ -90,17 +90,24 @@ def _parse_provider_usage(usage: Any) -> Dict[str, int]:
 
 @dataclass(frozen=True)
 class _ProviderProfile:
-    """Provider-specific behavior flags."""
+    """Provider-specific behavior flags.
+
+    ``tools_reasoning_effort`` is the ``reasoning_effort`` value that keeps
+    native function tools valid on an OpenAI-compatible ``/chat/completions``
+    endpoint whose default reasoning mode rejects tools. It is ``None`` for
+    profiles that own a different thinking contract or expose no such knob.
+    """
 
     name: str
     stream_options: bool = True
     thinking_param: Optional[str] = None
     thinking_type_toggle: bool = False
     thinking_content_field: Optional[str] = None
+    tools_reasoning_effort: Optional[str] = None
 
 
 _PROVIDERS: Dict[str, _ProviderProfile] = {
-    "openai": _ProviderProfile("openai"),
+    "openai": _ProviderProfile("openai", tools_reasoning_effort="none"),
     "azure": _ProviderProfile("azure"),
     "anthropic_proxy": _ProviderProfile("anthropic_proxy"),
     "dashscope": _ProviderProfile(
@@ -115,7 +122,7 @@ _PROVIDERS: Dict[str, _ProviderProfile] = {
         thinking_content_field="reasoning_content",
     ),
     "groq": _ProviderProfile("groq"),
-    "generic": _ProviderProfile("generic"),
+    "generic": _ProviderProfile("generic", tools_reasoning_effort="none"),
 }
 
 
@@ -211,6 +218,11 @@ class OpenAIChat(LLMProvider):
         self._max_retries = max(1, int(max_retries))
         self._base_url = base_url
         self._profile = _profile_for(provider, base_url)
+        # Learned compatibility of the profile's tools/reasoning contract:
+        # disabled when an endpoint rejects the parameter, and forced on after
+        # an endpoint reports that function tools cannot use default reasoning.
+        self._tools_reasoning_effort_supported = True
+        self._tools_reasoning_effort_required = False
         logger.info("LLM provider profile selected: %s", self._profile.name)
 
     @property
@@ -243,6 +255,114 @@ class OpenAIChat(LLMProvider):
         if not self._profile.stream_options:
             return {}
         return {"stream_options": {"include_usage": True}}
+
+    def _build_create_kwargs(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        enable_thinking: bool,
+        stream: bool,
+        **kwargs: Any,
+    ) -> tuple[Dict[str, Any], bool]:
+        """Assemble SDK request kwargs and apply the tools/reasoning contract."""
+        create_kwargs: Dict[str, Any] = {
+            "model": kwargs.pop("model", self._model),
+            "messages": messages,
+        }
+        if stream:
+            create_kwargs["stream"] = True
+            create_kwargs.update(self._stream_options())
+        create_kwargs.update(self._thinking_kwargs(enable_thinking))
+        create_kwargs.update(kwargs)
+        injected = self._inject_tools_reasoning_effort(create_kwargs, enable_thinking)
+        return create_kwargs, injected
+
+    def _inject_tools_reasoning_effort(
+        self, create_kwargs: Dict[str, Any], enable_thinking: bool,
+    ) -> bool:
+        """Send the profile's tools-safe reasoning value when thinking is off.
+
+        The value is injected only for requests that actually carry function
+        tools and never overrides an explicit ``reasoning_effort`` chosen by
+        the caller. After an endpoint requires it for tools, it is also sent
+        while thinking is requested so the next turn does not repeat the 400.
+        """
+        effort = self._profile.tools_reasoning_effort
+        if (
+            not effort
+            or not self._tools_reasoning_effort_supported
+            or not create_kwargs.get("tools")
+            or (enable_thinking and not self._tools_reasoning_effort_required)
+        ):
+            return False
+        if "reasoning_effort" in create_kwargs:
+            return False
+        extra_body = create_kwargs.get("extra_body")
+        if isinstance(extra_body, Mapping) and "reasoning_effort" in extra_body:
+            return False
+        create_kwargs["reasoning_effort"] = effort
+        return True
+
+    def _recover_reasoning_effort(
+        self,
+        create_kwargs: Dict[str, Any],
+        injected: bool,
+        exc: openai.BadRequestError,
+    ) -> bool:
+        """Adapt the reasoning contract after one corrective 400 response.
+
+        Two endpoint behaviors are recoverable without losing native tool
+        calling: a tools request that requires ``reasoning_effort="none"``,
+        and an endpoint that rejects the parameter altogether even though the
+        profile declares the contract. Returns True when kwargs changed for a
+        single corrective retry.
+        """
+        message = str(exc).lower()
+        if "reasoning_effort" not in message:
+            return False
+        effort = self._profile.tools_reasoning_effort
+        if not effort or not create_kwargs.get("tools"):
+            return False
+        if injected:
+            create_kwargs.pop("reasoning_effort", None)
+            self._tools_reasoning_effort_supported = False
+            logger.info(
+                "Provider rejected reasoning_effort=%s for function tools; retrying without it",
+                effort,
+            )
+            return True
+        if "reasoning_effort" in create_kwargs:
+            return False
+        conflict = ("function" in message or "tool" in message) and (
+            "none" in message or "not supported" in message
+        )
+        if not conflict:
+            return False
+        create_kwargs["reasoning_effort"] = effort
+        self._tools_reasoning_effort_required = True
+        logger.info(
+            "Provider requires reasoning_effort=%s with function tools; retrying with it",
+            effort,
+        )
+        return True
+
+    async def _create_completion_async(
+        self, create_kwargs: Dict[str, Any], injected: bool,
+    ) -> Any:
+        try:
+            return await self._async.chat.completions.create(**create_kwargs)
+        except openai.BadRequestError as exc:
+            if not self._recover_reasoning_effort(create_kwargs, injected, exc):
+                raise
+            return await self._async.chat.completions.create(**create_kwargs)
+
+    def _create_completion_sync(self, create_kwargs: Dict[str, Any], injected: bool) -> Any:
+        try:
+            return self._sync.chat.completions.create(**create_kwargs)
+        except openai.BadRequestError as exc:
+            if not self._recover_reasoning_effort(create_kwargs, injected, exc):
+                raise
+            return self._sync.chat.completions.create(**create_kwargs)
 
     def _extract_text_and_thinking(self, message: Any) -> tuple[str, Optional[str]]:
         content = getattr(message, "content", None) or ""
@@ -306,14 +426,11 @@ class OpenAIChat(LLMProvider):
         accounting: ProviderAttempt | None = None,
         **kwargs: Any,
     ) -> OpenAIChatResponse:
-        create_kwargs = {
-            "model": kwargs.pop("model", self._model),
-            "messages": messages,
-            **self._thinking_kwargs(enable_thinking),
-            **kwargs,
-        }
+        create_kwargs, injected_reasoning_effort = self._build_create_kwargs(
+            messages, enable_thinking=enable_thinking, stream=False, **kwargs
+        )
         t0 = time.monotonic()
-        resp = await self._async.chat.completions.create(**create_kwargs)
+        resp = await self._create_completion_async(create_kwargs, injected_reasoning_effort)
         dt_ms = int((time.monotonic() - t0) * 1000)
         usage_map = _parse_provider_usage(getattr(resp, "usage", None))
         if accounting is not None:
@@ -361,16 +478,11 @@ class OpenAIChat(LLMProvider):
         accounting: ProviderAttempt | None = None,
         **kwargs: Any,
     ) -> OpenAIChatResponse:
-        create_kwargs = {
-            "model": kwargs.pop("model", self._model),
-            "messages": messages,
-            "stream": True,
-            **self._stream_options(),
-            **self._thinking_kwargs(enable_thinking),
-            **kwargs,
-        }
+        create_kwargs, injected_reasoning_effort = self._build_create_kwargs(
+            messages, enable_thinking=enable_thinking, stream=True, **kwargs
+        )
         t0 = time.monotonic()
-        stream = await self._async.chat.completions.create(**create_kwargs)
+        stream = await self._create_completion_async(create_kwargs, injected_reasoning_effort)
 
         parts: List[str] = []
         thinking_parts: List[str] = []
@@ -430,21 +542,18 @@ class OpenAIChat(LLMProvider):
         **kwargs: Any,
     ) -> AsyncIterator[str]:
         messages = _sanitize_messages(messages)
-        create_kwargs = {
-            "model": kwargs.pop("model", self._model),
-            "messages": messages,
-            "stream": True,
-            **self._stream_options(),
-            **self._thinking_kwargs(enable_thinking),
-            **kwargs,
-        }
+        create_kwargs, injected_reasoning_effort = self._build_create_kwargs(
+            messages, enable_thinking=enable_thinking, stream=True, **kwargs
+        )
 
         call_id = new_call_id()
         last_err: Optional[BaseException] = None
         for attempt in range(self._max_retries):
             try:
                 with ProviderAttempt(call_id, attempt + 1, self._profile.name, create_kwargs["model"]) as accounting:
-                    stream = await self._async.chat.completions.create(**create_kwargs)
+                    stream = await self._create_completion_async(
+                        create_kwargs, injected_reasoning_effort
+                    )
                     async for chunk in stream:
                         accounting.observe(_parse_provider_usage(getattr(chunk, "usage", None)),
                                            getattr(chunk, "model", None))
@@ -512,14 +621,11 @@ class OpenAIChat(LLMProvider):
         accounting: ProviderAttempt | None = None,
         **kwargs: Any,
     ) -> OpenAIChatResponse:
-        create_kwargs = {
-            "model": kwargs.pop("model", self._model),
-            "messages": messages,
-            **self._thinking_kwargs(enable_thinking),
-            **kwargs,
-        }
+        create_kwargs, injected_reasoning_effort = self._build_create_kwargs(
+            messages, enable_thinking=enable_thinking, stream=False, **kwargs
+        )
         t0 = time.monotonic()
-        resp = self._sync.chat.completions.create(**create_kwargs)
+        resp = self._create_completion_sync(create_kwargs, injected_reasoning_effort)
         dt_ms = int((time.monotonic() - t0) * 1000)
         usage_map = _parse_provider_usage(getattr(resp, "usage", None))
         if accounting is not None:
@@ -566,16 +672,11 @@ class OpenAIChat(LLMProvider):
         accounting: ProviderAttempt | None = None,
         **kwargs: Any,
     ) -> OpenAIChatResponse:
-        create_kwargs = {
-            "model": kwargs.pop("model", self._model),
-            "messages": messages,
-            "stream": True,
-            **self._stream_options(),
-            **self._thinking_kwargs(enable_thinking),
-            **kwargs,
-        }
+        create_kwargs, injected_reasoning_effort = self._build_create_kwargs(
+            messages, enable_thinking=enable_thinking, stream=True, **kwargs
+        )
         t0 = time.monotonic()
-        stream = self._sync.chat.completions.create(**create_kwargs)
+        stream = self._create_completion_sync(create_kwargs, injected_reasoning_effort)
 
         parts: List[str] = []
         thinking_parts: List[str] = []
