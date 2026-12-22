@@ -4,11 +4,11 @@
 
 This blog records LeapFlow experiments on real hardware, one workcell at a time. Each hardware topology has its own setup, observations, and limits on what the results establish.
 
-## Piper X workcell: From a natural-language instruction to a learned skill
+## Piper X workcell: Pick-and-place, learning by demonstration, and handwriting
 
 “Pick up the apple without damaging it, lift it 10 cm, then put it back where it was.” For a person, that’s one instruction. For a robot arm, it leaves several questions open: Where is the apple? Is it actually held once the gripper closes? After putting it down, what evidence shows the task is done?
 
-Three hands-on experiments with LeapFlow and Piper X explored whether a general-purpose model could sequence actions, whether a specialist could handle local decisions, and what could be learned from one demonstration. The tasks differ, so these are exploratory experiments, not a performance comparison.
+The first two experiments use pick-and-place to explore how a general-purpose model sequences actions and whether a specialist can handle local choices. The third uses a demonstration video to draft a skill. The fourth switches to handwriting: instead of moving an object, the arm must put the pen down, trace strokes, lift the pen between them, and check the marks on the page. The four tasks and setups differ, so these runs are not a performance comparison.
 
 ### Experimental setup
 
@@ -55,12 +55,30 @@ The draft’s `SKILL.md` is for human review; `task.json` describes machine-read
 
 The clip on the right shows one trial on the real arm. The skill status was still `active · draft`, with **0 checks verified and 9 unverified**. One trial shows the draft can be taken to the test bench; it does not establish reliable reuse with a different object or in a different workcell.
 
+### Experiment 4: From a natural-language instruction to handwriting on paper
+
+> Original prompt: 在本子上写“LEAP”四个大写字母
+>
+> Translation: Write the four uppercase letters “LEAP” in the notebook.
+
+This run used `gpt-6.3-astra`. At the start of the recording, the Piper X gripper already held a blue pen and the notebook was already on the table. In pick-and-place, we check whether the object is held. In handwriting, even if the tip follows its intended path, we still have to check whether it left ink on the page.
+
+![Close-up of the result: a blue pen held above the notebook, with LEAP legible on the page](piper-x/images/write-leap-result.jpg)
+
+[Watch: Piper X writes LEAP](piper-x/videos/04-write-leap.mp4) (53.37 seconds, 6× throughout, silent) · [View the LeapFlow TUI run summary](piper-x/images/write-leap-tui.webp)
+
+**Recording and result photo.** The recording shows the gripper moving the pen, lifting it, and repositioning it. `L`, `E`, `A`, and `P` are legible in the photo. The bottom stroke of `L` is thinner and has a gap. The roughly 320-second source recording plays at one constant speed in the demo; pauses and rework were not cut. The `speedup x6` label refers only to playback speed.
+
+**Run summary.** The TUI reports a dry run above the page before writing. It describes tracing the diagonal strokes of `A` with coordinated XY motion and approximating the curve of `P` with short straight segments. The first pass on `L` left too little ink, so the system adjusted the writing height and retraced it in the opposite direction, then checked the result with the D405 wrist camera. The summary reports that all 6 motion batches completed, with 62 steps and about 141.4 seconds of cumulative arm motion. Those figures describe motion within one run: they are neither six independent trials nor an end-to-end duration.
+
+The record shows that the arm wrote four legible letters with a pen already in its gripper and a notebook already in place. It provides no measurements of pen-tip contact force or path error, and no repeat trials with other pens, paper, or workcells. The final photo shows the resulting marks; by itself, it cannot quantify any improvement from retracing the stroke.
+
 ### How do we know the task is done?
 
 | [LeapBoard wrist camera preview](piper-x/images/leapboard-wrist-camera.png) | [LeapBoard robot arm channel readings](piper-x/images/leapboard-channels.png) |
 | --- | --- |
 | ![Wrist camera view of the box and fruit near the gripper](piper-x/images/leapboard-wrist-camera.png) | ![Joint and end-effector channels with sample values, units, declared limits, and signal quality](piper-x/images/leapboard-channels.png) |
 
-LeapBoard’s joint channels show sample values, units, declared limits, and signal quality. The wrist preview shows objects near the gripper. These answer different questions: joint readings can confirm the arm reached its pose; confirming that an object was released and stayed at the intended location takes a post-action image or an on-site check. The screenshots illustrate the available observations; they are not synchronized logs of the three experiments.
+LeapBoard’s joint channels show sample values, units, declared limits, and signal quality. The wrist preview shows objects near the gripper. These answer different questions: joint readings can confirm the arm reached its pose; confirming that an object was released and stayed at the intended location takes a post-action image or an on-site check. Handwriting has the same distinction: reaching a pose does not show whether the pen made a complete stroke. For that, inspect the page. The screenshots illustrate the available observations; they are not synchronized logs of these experiments.
 
 LeapFlow uses the Hardware Context Protocol (HCP) to describe devices, channels, limits, and connection settings. In a multi-node deployment, the LeapFlow Hardware Protocol (LHP) routes requests to the node that owns the device. This article makes no claims about end-to-end performance across nodes. Camera previews are fetched on demand, with privacy consent where applicable. Plans that move hardware go through separate review and approval, and the device side still checks safety conditions.
