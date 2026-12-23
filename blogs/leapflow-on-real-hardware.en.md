@@ -116,7 +116,7 @@ Reuse with other objects or workcells has not been verified.
 **Inputs:** GPT-6.3-Astra uses a text instruction, robot feedback, and images of the page.
 
 - **Text instruction:** The prompt specifies what to write and where. The model uses it to plan letter layout, strokes, and pen lifts.
-- **Robot feedback (Piper X):** End-effector pose, gripper opening, and motion-batch outcomes return as structured tool results so the model can check the arm’s state and which motions ran.
+- **Robot feedback (Piper X):** End-effector pose, gripper opening, and motion-batch outcomes return as structured tool results. Drive enable status, fault codes, and motion status help verify whether the arm is ready and whether motions ran as expected.
 - **Page images (D405):** The wrist camera captures the page on demand. Selected snapshots enter as image inputs for inspecting the ink marks; no continuous video feed is required.
 
 **In brief:** Robot readings show whether the motions ran. Images of the page show whether those motions left visible strokes. Reaching the intended pose is not enough to establish that a letter was written.
