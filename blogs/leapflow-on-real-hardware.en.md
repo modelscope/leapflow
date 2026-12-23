@@ -21,6 +21,8 @@ Handwriting is a **Long-Horizon Contact-Rich Task**. The pen tip needs to stay o
 | Jetson Orin NX | Edge compute node |
 | LeapFlow | Coordinates observations, model decisions, plan approval, and hardware skill execution; exposes device state in LeapBoard |
 
+**How signals enter the model.** Task instructions enter as text. Device readings and action outcomes return as structured tool results for subsequent reasoning. Camera frames are captured on demand: localization tools return observations such as position and size, while selected frames can be attached as images for visual inspection. The models do not receive a continuous video feed.
+
 Playback-speed labels are retained. The footage shows the sequence of actions and interactions; it does not measure latency, accuracy, or repeatability. The short previews loop automatically unless your system is set to reduce motion. Select a preview or “Full MP4” to open the full recording file.
 
 <a name="demo-apple"></a>
@@ -28,6 +30,14 @@ Playback-speed labels are retained. The footage shows the sequence of actions an
 ### Experiment 1: Perception and control in the physical world with a general-purpose LLM
 
 **Piper X picked up the apple, lifted it, and returned it to the table.** DeepSeek-V4.1-Flash-1214 (shown as `deepseek-flash` in the interface) sequenced the actions and checked feedback through LeapFlow. The robot controller executed the motion.
+
+**Inputs:** a text instruction, two camera views, and on-demand robot state readings.
+
+- **Text instruction:** The task prompt tells DeepSeek-Flash which object to grasp, how high to lift it, and where to return it.
+- **Tabletop and wrist views (D435iF and D405):** One camera gives a wide view of the apple and tabletop; the other shows the area around the gripper. Perception tools take frames on demand and return structured observations such as the apple’s position and size.
+- **Robot state (Piper X):** The end-effector pose and gripper opening return as on-demand tool readings. DeepSeek-Flash uses them to decide whether to proceed with lifting or returning the apple.
+
+**In brief:** DeepSeek-Flash combines the text goal, object geometry, and robot state to choose the next action. The controller executes the motion.
 
 <table>
 <tr><td align="center">
@@ -42,7 +52,15 @@ Playback-speed labels are retained. The footage shows the sequence of actions an
 
 ### Experiment 2: Using a multimodal decision model for local action selection
 
-**Piper X moved the blue gum box away from the orange.** `deepseek-flash` coordinated the task; Decision 3.0 Nano used camera views to choose among candidate actions.
+**Piper X moved the blue gum box away from the orange.** `deepseek-flash` coordinated the task; Decision 3.0 Nano chose among candidate actions.
+
+**Inputs:** the text goal, two camera views, and execution feedback are split between two models.
+
+- **Task goal → DeepSeek-Flash:** The instruction specifies which object to move and its relation to the orange. DeepSeek-Flash breaks the goal into subtasks and passes the current subtask to the local decision model.
+- **Visual observations and candidate actions → Decision 3.0 Nano:** The D435iF shows the tabletop layout; the D405 shows the area near the gripper. Selected frames go to Nano together with the subtask goal and candidate actions, so it can choose the next action.
+- **Choice and execution feedback → DeepSeek-Flash:** The selected action and the controller’s execution outcome return as structured tool results so DeepSeek-Flash can track progress.
+
+**In brief:** Decision 3.0 Nano uses images to choose local actions. DeepSeek-Flash coordinates the task from the goal and feedback without needing a fresh camera view for every step.
 
 <table>
 <tr><td align="center">
@@ -51,13 +69,20 @@ Playback-speed labels are retained. The footage shows the sequence of actions an
 <tr><td><strong>Fig. 2</strong> · Moving the gum box away from the orange<br><sub>Robot footage at 1× · <a href="piper-x/videos/02-gum-box-with-decision-model.mp4">▶ Full MP4</a></sub></td></tr>
 </table>
 
-The result shows that different models can handle task planning and local action selection. The two pick-and-place runs used different objects and goals, with no same-task baseline. Clip length cannot establish a speedup.
+The two pick-and-place runs used different objects and goals, with no same-task baseline. Clip length cannot establish a speedup.
 
 <a name="demo-teach"></a>
 
 ### Experiment 3: Learning a skill from one demonstration video
 
-**Piper X used the learned skill to pick up the box and hold it up for display.** LeapFlow drafted `pick-and-show-box` from one demonstration video and a task description.
+**Piper X used the learned skill to pick up the box and hold it up for display.** LeapFlow drafted `pick-and-show-box` from this demonstration.
+
+**Inputs:** The learning phase uses only a written task description and one demonstration video.
+
+- **Written task description:** The goal tells DeepSeek-Flash which actions to learn from the video: pick up the box, hold it up for display, and put it back.
+- **Demonstration video:** LeapFlow samples reference frames along the timeline and sends the images, their timing, and the written goal to DeepSeek-Flash. The model uses them to identify the action phases and the task’s start and end conditions.
+
+**In brief:** The model derives task steps from a written goal and a sequence of images. It needs no live camera feed or robot state during learning and does not copy a joint trajectory from the demonstration.
 
 <table>
 <tr>
@@ -74,7 +99,7 @@ The result shows that different models can handle task planning and local action
 </tr>
 </table>
 
-The skill captures the task steps and the start and end conditions, not a fixed joint trajectory. Reuse with other objects or workcells has not been verified.
+Reuse with other objects or workcells has not been verified.
 
 <a name="demo-handwriting"></a>
 
@@ -82,11 +107,19 @@ The skill captures the task steps and the start and end conditions, not a fixed 
 
 **Task family: Long-Horizon Contact-Rich Tasks**
 
-**Piper X wrote a legible “LEAP” in the notebook, with a gap in the bottom stroke of `L`.** GPT-6.3-Astra planned the motion. The pen was already in the gripper and the notebook was already in place.
+**Piper X wrote a legible “LEAP” in the notebook.** GPT-6.3-Astra planned the motion. The pen was already in the gripper and the notebook was already in place.
 
 > Original prompt: 在本子上写“LEAP”四个大写字母
 >
 > Translation: Write the four uppercase letters “LEAP” in the notebook.
+
+**Inputs:** GPT-6.3-Astra uses a text instruction, robot feedback, and images of the page.
+
+- **Text instruction:** The prompt specifies what to write and where. The model uses it to plan letter layout, strokes, and pen lifts.
+- **Robot feedback (Piper X):** End-effector pose, gripper opening, and motion-batch outcomes return as structured tool results so the model can check the arm’s state and which motions ran.
+- **Page images (D405):** The wrist camera captures the page on demand. Selected snapshots enter as image inputs for inspecting the ink marks; no continuous video feed is required.
+
+**In brief:** Robot readings show whether the motions ran. Images of the page show whether those motions left visible strokes. Reaching the intended pose is not enough to establish that a letter was written.
 
 <table>
 <tr><td align="center">
@@ -96,23 +129,23 @@ The skill captures the task steps and the start and end conditions, not a fixed 
 </table>
 
 <table>
-<tr><td align="center"><a href="piper-x/images/write-leap-result.jpg"><img src="piper-x/images/write-leap-result.jpg" width="720" alt="Handwriting close-up: LEAP is legible, with a gap in the bottom stroke of L"></a></td></tr>
-<tr><td><strong>Fig. 5</strong> · Close-up of the handwriting<br><sub>Open the full-size image to inspect the strokes and the gap in L.</sub></td></tr>
+<tr><td align="center"><a href="piper-x/images/write-leap-result.jpg"><img src="piper-x/images/write-leap-result.jpg" width="720" alt="Handwriting close-up: LEAP is legible"></a></td></tr>
+<tr><td><strong>Fig. 5</strong> · Close-up of the handwriting<br><sub>Open the full-size image to inspect the strokes.</sub></td></tr>
 </table>
 
 <details>
 <summary>Fig. 6 · Expand the LeapFlow TUI run summary</summary>
 
 <table>
-<tr><td align="center"><a href="piper-x/images/write-leap-tui.webp"><img src="piper-x/images/write-leap-tui.webp" width="720" alt="TUI summary: handwriting results, motion batches, retracing, and arm state"></a></td></tr>
+<tr><td align="center"><a href="piper-x/images/write-leap-tui.webp"><img src="piper-x/images/write-leap-tui.webp" width="720" alt="TUI summary: handwriting results, motion batches, and arm state"></a></td></tr>
 <tr><td><sub>Values are as reported by the TUI. Open the image at full size to read the details.</sub></td></tr>
 </table>
 
-The TUI reports 6 motion batches, 62 steps, and about 141.4 seconds of cumulative arm motion. That is motion time within one run, not end-to-end duration. The summary also records retracing the `L` and checking the page with the D405 camera.
+The TUI reports 6 motion batches, 62 steps, and about 141.4 seconds of cumulative arm motion. That is motion time within one run, not end-to-end duration. The summary also records a check of the page with the D405 camera.
 
 </details>
 
-The record does not include measurements of pen-tip contact force or path error, or repeat trials with other pens, paper, or workcells. The final photo cannot quantify the benefit of retracing the stroke.
+The record does not include measurements of pen-tip contact force or path error, or repeat trials with other pens, paper, or workcells.
 
 ### How do we know the task is done?
 
