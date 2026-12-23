@@ -445,6 +445,8 @@
       ["Cache-only imagery unsupported or unavailable. Use the existing explicit preview path to request capture.", "仅缓存图像不受支持或不可用。请通过现有显式预览流程申请采集。", "Images en cache seules non prises en charge ou indisponibles. Demandez une capture via l’aperçu explicite habituel.", "Imágenes solo en caché no compatibles o no disponibles. Solicite captura mediante la vista previa explícita habitual.", "صور الذاكرة المؤقتة غير مدعومة أو غير متاحة. اطلب الالتقاط عبر مسار المعاينة الصريح المعتاد.", "Режим только кеша не поддерживается или недоступен. Запросите захват через обычный явный предпросмотр."],
       ["device RGB-D capture {frame} ({age} s since receipt; channel preview not certified)", "设备 RGB-D 采集 {frame}（接收后 {age} s；未确认该通道预览）", "capture RGB-D {frame} (reçue il y a {age} s ; aperçu du canal non certifié)", "captura RGB-D {frame} ({age} s desde recepción; vista del canal no certificada)", "التقاط RGB-D {frame} (منذ الاستلام {age} s؛ معاينة القناة غير مثبتة)", "захват RGB-D {frame} ({age} s после получения; предпросмотр канала не подтверждён)"],
       ["{count} additional channels exceed the visible limit; retained task channels are in the Source selector.", "另有 {count} 个通道超出显示上限；保留的任务通道可在信号源选择器中查看。", "{count} canaux supplémentaires dépassent la limite visible ; les canaux conservés figurent dans le sélecteur de sources.", "{count} canales adicionales superan el límite visible; los canales retenidos están en el selector de fuentes.", "{count} قنوات إضافية تتجاوز حد العرض؛ قنوات المهمة المحفوظة في محدد المصادر.", "Ещё {count} каналов превышают предел отображения; сохранённые каналы задачи доступны в списке источников."],
+      ["scope required", "需要任务授权", "Autorisation requise", "Se requiere autorización", "يلزم إذن المهمة", "Требуется доступ к задаче"],
+      ["In the TUI running the task, enter /board runtime and use the browser tab it opens. The task can keep running.", "请在运行该任务的终端界面输入 /board runtime，并使用新打开的浏览器标签页。任务可继续运行。", "Dans le terminal où la tâche s’exécute, saisissez /board runtime et utilisez l’onglet qui s’ouvre. La tâche peut continuer.", "En la terminal donde se ejecuta la tarea, escribe /board runtime y usa la pestaña que se abre. La tarea puede continuar.", "في واجهة الطرفية التي تشغّل المهمة، أدخل /board runtime واستخدم علامة التبويب التي تفتح. يمكن أن تستمر المهمة.", "Введите /board runtime в терминале, где выполняется задача, и используйте открывшуюся вкладку. Задача может продолжаться."],
       ["Runtime unavailable; task execution is unaffected.", "运行监测不可用；任务执行不受影响。", "Suivi indisponible ; l’exécution de la tâche n’est pas affectée.", "Monitoreo no disponible; la ejecución no se ve afectada.", "الرصد غير متاح؛ تنفيذ المهمة لا يتأثر.", "Мониторинг недоступен; выполнение задачи не затронуто."],
       ["Session {session} / run {run} · {status} · phase {phase} · elapsed {elapsed} s", "会话 {session} / 运行 {run} · {status} · 阶段 {phase} · 已用时 {elapsed} s", "Session {session} / exécution {run} · {status} · phase {phase} · durée {elapsed} s", "Sesión {session} / ejecución {run} · {status} · fase {phase} · transcurrido {elapsed} s", "جلسة {session} / تنفيذ {run} · {status} · مرحلة {phase} · المدة {elapsed} s", "Сеанс {session} / запуск {run} · {status} · этап {phase} · прошло {elapsed} s"],
       ["{completed} / {total} steps completed · {op}", "已完成 {completed} / {total} 步 · {op}", "{completed} / {total} étapes terminées · {op}", "{completed} / {total} pasos completados · {op}", "اكتملت {completed} / {total} خطوات · {op}", "Завершено {completed} / {total} шагов · {op}"],
@@ -870,11 +872,25 @@
       d.appendChild(el("div", "chart-placeholder", esc(data.length + " " + t("Series")))); return d; },
     gauge: (p) => renderGaugeValue(p.label || "Gauge", p.data),
     evolutionLive: renderEvolutionLive,
-    runtime: (p) => window.LeapRuntime.mount(p, {
-      el, svgEl, t: runtimeText, locale: () => locale === "zh" ? "zh-CN" : locale, token: TOKEN, scope: () => current,
-      selectSources: (sources) => { current.sources = sources; connectWS(); },
-      pause: (paused) => { _runtimePaused = paused; connectWS(); },
-    }),
+    runtime: (p) => {
+      if (p.data?.code === "scope_required") {
+        const notice = el("div", "card");
+        const heading = el("div", "card-title");
+        const guidance = el("div", "summary");
+        heading.dataset.i18n = "scope required";
+        guidance.dataset.i18n = "In the TUI running the task, enter /board runtime and use the browser tab it opens. The task can keep running.";
+        heading.textContent = t(heading.dataset.i18n);
+        guidance.textContent = t(guidance.dataset.i18n);
+        notice.setAttribute("role", "status");
+        notice.append(heading, guidance);
+        return notice;
+      }
+      return window.LeapRuntime.mount(p, {
+        el, svgEl, t: runtimeText, locale: () => locale === "zh" ? "zh-CN" : locale, token: TOKEN, scope: () => current,
+        selectSources: (sources) => { current.sources = sources; connectWS(); },
+        pause: (paused) => { _runtimePaused = paused; connectWS(); },
+      });
+    },
   };
 
   function asArray(value) { return Array.isArray(value) ? value : []; }
@@ -2050,9 +2066,10 @@
 
   function connectWS() {
     const runtime = current.template === "runtime";
-    if (_pageLeaving || (runtime && (document.hidden || _runtimePaused || _runtimeReduced || !current.runtime_key))) {
+    const hasScope = [current.session_id, current.workspace_root, current.runtime_key].every((value) => value?.trim());
+    if (_pageLeaving || (runtime && (!hasScope || document.hidden || _runtimePaused || _runtimeReduced))) {
       retireViewSocket();
-      if (runtime) setConnectionStatus(_runtimeReduced ? "reduced fidelity" : _runtimePaused ? "paused" : document.hidden ? "hidden" : "scope required");
+      if (runtime) setConnectionStatus(!hasScope ? "scope required" : _runtimeReduced ? "reduced fidelity" : _runtimePaused ? "paused" : "hidden");
       return;
     }
     const url = new URL("/ws", location.origin);

@@ -89,6 +89,68 @@ async def test_react_loop_tool_then_answer() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "wire", "corrected"), [
+    ("file_read", "{}", True),
+    ("file_read", "{}", False),
+    ("file_read", '{"path":', False),
+    ("time_get", "[]", False),
+])
+async def test_native_call_repair_does_not_dispatch_until_corrected(tmp_path, monkeypatch, name, wire, corrected) -> None:
+    import json
+
+    from leapflow.llm.base import LLMChatResponse, ToolCallInfo
+    from leapflow.platform.mock import MockBridge
+
+    settings = replace(make_settings(str(tmp_path)), native_tool_calling_enabled=True,
+                       llm_context_length=131_072, agent_admission_policy="legacy")
+    rpc = MockBridge()
+    llm = StubLLM([])
+    tool = AsyncMock(return_value={"ok": True, "content": "verified"})
+
+    async def complete(messages, **kwargs):
+        round_no = llm.achat.await_count
+        if round_no == 3:
+            return LLMChatResponse(content="Read completed.")
+        if round_no == 2:
+            tool.assert_not_awaited()
+            feedback = next(json.loads(msg["content"]) for msg in reversed(messages) if msg["role"] == "tool")
+            assert feedback["failure_code"] == (
+                "missing_required_fields" if wire == "{}" else "malformed_tool_arguments"
+            )
+            assert feedback["side_effect_state"] == "none"
+            if name == "file_read":
+                assert "top-level keys: path" in feedback["recovery_hint"]
+            assert "Do not guess" in feedback["recovery_hint"]
+        arguments = '{"path":"note.txt"}' if round_no == 2 and corrected else wire
+        return LLMChatResponse(content="", tool_calls=[ToolCallInfo.from_wire(str(round_no), name, arguments)])
+
+    monkeypatch.setattr(llm, "achat", AsyncMock(side_effect=complete))
+    wm = WorkingMemoryProvider(max_tokens=1024)
+    lt = SemanticMemoryProvider(source=settings.duckdb_path)
+    try:
+        reg = build_default_registry(rpc, llm, wm, lt)
+        engine = AgentEngine(settings, rpc, llm, wm, lt, EpisodicMemoryProvider(), reg, _FixedClassifier("complex"))
+        monkeypatch.setattr(engine._tool_dispatch, "_execute_general_tool", tool)
+        out = await engine.run("Read note.txt")
+    finally:
+        lt.close()
+
+    if corrected:
+        tool.assert_awaited_once()
+        assert tool.call_args.args[0]["arguments"] == {"path": "note.txt"}
+        assert out == "Read completed."
+    else:
+        tool.assert_not_awaited()
+        assert llm.achat.await_count == 2
+        assert "neither attempt was dispatched" in out
+        if name == "file_read":
+            assert "missing required parameter(s): path" in out
+        else:
+            assert "arguments were not a JSON object" in out
+        assert "retry with a model" in out
+
+
+@pytest.mark.asyncio
 async def test_native_tool_evidence_survives_into_follow_up_turn() -> None:
     """A later question sees references without replaying historical tool speech."""
     from leapflow.llm.base import LLMChatResponse, LLMProvider, ToolCallInfo

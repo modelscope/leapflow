@@ -792,6 +792,87 @@ async def test_runtime_existing_http_and_binary_media_endpoints_preserve_exact_s
         await fixture.broker.close()
 
 
+async def test_runtime_tui_urls_stream_only_their_active_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
+    from urllib.parse import parse_qsl, urlsplit
+
+    from aiohttp.test_utils import TestClient, TestServer
+    from leapflow.cli.commands.interactive import _open_dashboard_view
+    from leapflow.dashboard import launcher
+    from leapflow.dashboard.server import DashboardServer
+    from leapflow.hardware.observability.runtime import record_tool_observations
+
+    fixture = await _runtime_fixture_client()
+    service = fixture.runtime_service
+    registry = service._session_coordinator.registry
+    first, second = registry.get("s1"), registry.get("s2")
+    board = DashboardServer(client=fixture, token="fixture")
+    opened: list[str] = []
+    try:
+        async with TestClient(TestServer(board.build_app())) as browser, first.lock, second.lock:
+            unscoped = {"token": "fixture", "template": "runtime"}
+            response = await browser.get("/api/view", params=unscoped)
+            assert response.status == 200
+            shell = await response.text()
+            assert "scope_required" in shell and "consumed-s" not in shell
+            async with browser.get("/ws", params=unscoped) as refused:
+                assert refused.status == 400
+            assert not board._runtime._groups and board._hub.subscriber_count == 0
+
+            root = browser.make_url("/")
+            state = {"bind": root.host, "port": root.port, "token": "fixture"}
+            monkeypatch.setattr(launcher, "ensure_server", lambda settings: state)
+            monkeypatch.setattr(launcher, "open_in_browser", lambda url: opened.append(url) or True)
+            console = SimpleNamespace(system=lambda message: None)
+            scopes = []
+            for owned, sid in ((first, "s1"), (second, "s2")):
+                reply = await service.command_execute("board", "runtime", sid, str(owned.workspace_root))
+                assert reply["ok"]
+                await _open_dashboard_view(None, console, reply)
+                scopes.append(dict(parse_qsl(urlsplit(opened[-1]).query)))
+
+            sockets = []
+            for scope, run, own_frame, other_frame in zip(scopes, ("r1", "r2"),
+                    ("consumed-s1", "consumed-s2"), ("consumed-s2", "consumed-s1"), strict=True):
+                response = await browser.get("/api/view", params=scope)
+                assert response.status == 200
+                view = await response.text()
+                assert own_frame in view and other_frame not in view
+                ws = await browser.ws_connect("/ws", params=scope)
+                message = await ws.receive_json(timeout=2)
+                assert message["type"] == "runtime.snapshot"
+                snapshot = message["payload"]
+                assert (snapshot["session_id"], snapshot["run_id"], snapshot["status"]) == (scope["session_id"], run, "running")
+                sockets.append((ws, snapshot["sequence"]))
+
+            for owned, frame in ((first, "live-a"), (second, "live-b")):
+                record_tool_observations(owned.engine, {"device_id": "arm", "channel_id": "joint.0",
+                                                      "frame_id": frame, "value": 1})
+
+            async def next_observation(ws: Any, before: int) -> dict[str, Any]:
+                async with asyncio.timeout(3):
+                    while True:
+                        message = await ws.receive_json()
+                        assert message["type"] == "runtime.snapshot"
+                        update = message["payload"]
+                        if update["sequence"] > before:
+                            return update
+
+            updates = await asyncio.gather(*(next_observation(ws, before) for ws, before in sockets))
+            for update, sid, own_frame, other_frame in zip(updates, ("s1", "s2"),
+                    ("live-a", "live-b"), ("live-b", "live-a"), strict=True):
+                assert update["session_id"] == sid
+                assert own_frame in repr(update) and other_frame not in repr(update)
+            for scope in ({**scopes[0], "workspace_root": scopes[1]["workspace_root"]},
+                          {**scopes[0], "runtime_key": scopes[1]["runtime_key"]}):
+                for endpoint in ("/api/view", "/ws"):
+                    async with browser.get(endpoint, params=scope) as refused:
+                        assert refused.status == 403
+            assert first.lock.locked() and second.lock.locked()
+            assert fixture.broker._registry.acquisitions == 0
+    finally:
+        await fixture.broker.close()
+
+
 @pytest.mark.parametrize("code", ["rpc_unavailable", "scope_denied", "scope_mismatch", "session_not_found", "runtime_unavailable"])
 async def test_runtime_view_falls_back_only_for_unsupported_rpc(code: str) -> None:
     from aiohttp.test_utils import TestClient, TestServer

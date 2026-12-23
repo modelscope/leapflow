@@ -625,30 +625,52 @@ def test_runtime_layout_is_content_sized_and_restores_mobile_figure_order() -> N
         assert f'.runtime-panel[data-figure="{figure}"] {{ order: {order}; }}' in css
 
 
-def test_runtime_socket_scope_pause_and_reconnect_execute() -> None:
-    """Existing websocket owner releases only observation and rejects stale sockets."""
+def test_runtime_navigation_scope_pause_and_reconnect_execute() -> None:
+    """Unscoped navigation gives guidance; an authorized view keeps its live lifecycle."""
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required for Runtime lifecycle execution")
     src = _app()
+    nav = src[src.index("function renderNav(meta) {"):src.index("async function postAction(action)")]
+    renderers = src[src.index("const CUSTOM_RENDERERS = {"):src.index("function asArray(value)")]
     lifecycle = src[src.index("function retireViewSocket() {"):src.index("// ── Approval prompts raised")]
     script = r"""
 const assert = require('node:assert/strict');
-let current = {template:'runtime',session_id:'s1',workspace_root:'/w1',runtime_key:'key',sources:'arm.joint'};
+let current = {template:'generic'};
 let _viewSocket = null, _viewSocketKey = '', _viewRetry = null, _pageLeaving = false, _runtimePaused = false, _runtimeReduced = false;
-const document = {hidden:false}, location = {origin:'http://127.0.0.1:8765',protocol:'http:'}, TOKEN = 'board';
-let updates = 0, fetches = 0, status = '';
-const window = {LeapRuntime:{update() {updates++;}}}, timers = new Map();
+const nav = {appendChild(child) { this.child = child; }};
+const document = {hidden:false, getElementById: () => nav};
+const location = {origin:'http://127.0.0.1:8765',protocol:'http:'}, TOKEN = 'board';
+const HIDDEN_NAV_TEMPLATES = [], t = x => x, runtimeText = t, svgEl = () => {}, renderEvolutionLive = () => {};
+function el() {
+  return {dataset:{}, setAttribute() {}, append(...children) { this.children = children; },
+          addEventListener(_event, handler) { this.click = handler; }};
+}
+let updates = 0, fetches = 0, mounts = 0, status = '';
+const window = {LeapRuntime:{update() {updates++;}, mount() {mounts++;}}}, timers = new Map();
 function setTimeout(fn) { timers.set(fn, fn); return fn; }
 function clearTimeout(fn) { timers.delete(fn); }
 function setConnectionStatus(value) { status = value; }
-function fetchView() { fetches++; }
+function fetchView(intent) { fetches++; Object.assign(current, intent || {}); }
 class WebSocket {
   static all = [];
   constructor(url) { this.url = url; this.closed = false; WebSocket.all.push(this); }
   close() { this.closed = true; if (this.onclose) this.onclose(); }
 }
-""" + lifecycle + r"""
+""" + nav + renderers + lifecycle + r"""
+renderNav({templates:['runtime'], active_template:'generic'});
+nav.child.click({preventDefault() {}});
+assert.equal(current.template, 'runtime');
+const notice = CUSTOM_RENDERERS.runtime({data:{code:'scope_required'}});
+assert.match(notice.children[1].textContent, /TUI running the task.*\/board runtime/);
+assert.equal(mounts, 0);
+for (const scope of [{}, {runtime_key:'key'}, {session_id:'s1',workspace_root:'/w1',runtime_key:' '}]) {
+  current = {template:'runtime', ...scope};
+  connectWS(); assert.equal(status, 'scope required'); assert.equal(WebSocket.all.length, 0);
+}
+fetches = 0;
+Object.assign(current, {session_id:'s1',workspace_root:'/w1',runtime_key:'key',sources:'arm.joint'});
+CUSTOM_RENDERERS.runtime({data:{ok:true}}); assert.equal(mounts, 1);
 connectWS(); const first = _viewSocket; first.onopen();
 assert.equal(status, 'live'); assert.equal(fetches, 0);
 const url = new URL(first.url); assert.equal(url.pathname, '/ws');

@@ -220,3 +220,15 @@ def test_board_stop_needs_no_web_dependency(monkeypatch: pytest.MonkeyPatch) -> 
 
     assert command.cmd_dashboard(argparse.Namespace(template="stop", all=True, serve=False)) == 0
     assert calls == [{"everything": True}]
+
+
+@pytest.mark.parametrize("no_open", [False, True])
+def test_standalone_runtime_redirects_to_the_owning_tui(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], no_open: bool,
+) -> None:
+    from leapflow.cli.commands import dashboard as command
+
+    monkeypatch.setattr(command, "load_config", lambda: pytest.fail("Runtime needs no standalone setup"))
+    monkeypatch.setattr(command.launcher, "ensure_server", lambda settings: pytest.fail("Must not launch Board"))
+    assert command.cmd_dashboard(argparse.Namespace(template="runtime", serve=False, no_open=no_open)) == 1
+    assert "TUI running the task, enter /board runtime" in capsys.readouterr().out

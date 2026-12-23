@@ -19,7 +19,7 @@ Handwriting is a **Long-Horizon Contact-Rich Task**. The pen tip needs to stay o
 | Piper X with a parallel gripper | Executes pick-and-place and pen motions; reports joint and end-effector state |
 | RealSense D435iF / D405 | Provide a wide view of the tabletop and a close-up from the wrist |
 | Jetson Orin NX | Edge compute node |
-| LeapFlow | Coordinates observations, model decisions, plan approval, and hardware skill execution; exposes device state in LeapBoard |
+| LeapFlow | Coordinates observations, model decisions, plan approval, and hardware skill execution; exposes live task signals and device state in LeapBoard |
 
 **How signals enter the model.** Task instructions enter as text. Device readings and action outcomes return as structured tool results for subsequent reasoning. Camera frames are captured on demand: localization tools return observations such as position and size, while selected frames can be attached as images for visual inspection. The models do not receive a continuous video feed.
 
@@ -84,18 +84,18 @@ The two pick-and-place runs used different objects and goals, with no same-task 
 
 **In brief:** The model derives task steps from a written goal and a sequence of images. It needs no live camera feed or robot state during learning and does not copy a joint trajectory from the demonstration.
 
-<table>
+<table align="center">
 <tr>
-<td align="center">
-<a href="piper-x/videos/03a-human-box-demonstration.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="piper-x/images/human-demo.png"><img src="piper-x/images/03a-human-box-demonstration-preview.webp" width="352" alt="Play the demonstration video: pick up, display, and return a box"></picture></a>
+<td align="center" valign="top">
+<a href="piper-x/videos/03a-human-box-demonstration.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="piper-x/images/human-demo.png"><img src="piper-x/images/03a-human-box-demonstration-preview.webp" width="384" alt="Play the demonstration video: pick up, display, and return a box"></picture></a>
 </td>
-<td align="center">
-<a href="piper-x/videos/03b-robot-box-skill-execution.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="piper-x/images/robot-replay.png"><img src="piper-x/images/03b-robot-box-skill-execution-preview.webp" width="352" alt="See the result on Piper X: the robot lifts the box for display"></picture></a>
+<td align="center" valign="top">
+<a href="piper-x/videos/03b-robot-box-skill-execution.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="piper-x/images/robot-replay.png"><img src="piper-x/images/03b-robot-box-skill-execution-preview.webp" width="384" alt="See the result on Piper X: the robot lifts the box for display"></picture></a>
 </td>
 </tr>
 <tr>
-<td><strong>Fig. 3a</strong> · Demonstration video<br><sub>2× playback · <a href="piper-x/videos/03a-human-box-demonstration.mp4">▶ Full MP4</a></sub></td>
-<td><strong>Fig. 3b</strong> · Piper X lifts the box for display<br><sub>Model used to learn the skill: DeepSeek-V4.1-Flash-1214</sub><br><sub>2× playback · <a href="piper-x/videos/03b-robot-box-skill-execution.mp4">▶ Full MP4</a></sub></td>
+<td align="center"><strong>Video 1</strong> · Demonstration video<br><sub>2× playback · <a href="piper-x/videos/03a-human-box-demonstration.mp4">▶ Full MP4</a></sub></td>
+<td align="center"><strong>Video 2</strong> · Piper X lifts the box for display<br><sub>Model used to learn the skill: DeepSeek-V4.1-Flash-1214</sub><br><sub>2× playback · <a href="piper-x/videos/03b-robot-box-skill-execution.mp4">▶ Full MP4</a></sub></td>
 </tr>
 </table>
 
@@ -160,6 +160,17 @@ The record does not include measurements of pen-tip contact force or path error,
 </tr>
 </table>
 
-Joint readings can confirm that the arm reached its pose. To see whether it released the box or left ink on the page, check a post-action image or look at the workcell. The LeapBoard screenshots illustrate these two kinds of evidence; they are not synchronized logs of the experiments.
+Joint readings can confirm that the arm reached its pose. To see whether it released the box or left ink on the page, check a post-action image or look at the workcell. Fig. 7a and 7b illustrate these two kinds of evidence; they are not synchronized logs of the experiments.
 
-LeapFlow uses the Hardware Context Protocol (HCP) to describe devices, channels, limits, and connection settings. In a multi-node deployment, the LeapFlow Hardware Protocol (LHP) routes requests to the node that owns the device. This article makes no claims about end-to-end performance across nodes. Camera previews are fetched on demand, with privacy consent where applicable. Plans that move hardware go through separate review and approval, and the device side still checks safety conditions.
+LeapFlow uses the Hardware Context Protocol (HCP) to describe devices, channels, limits, and connection settings. In a multi-node deployment, the LeapFlow Hardware Protocol (LHP) routes requests to the node that owns the device. This article makes no claims about end-to-end performance across nodes. Camera frames reach the model on demand or update the task monitor when the task publishes them; independent previews use cached frames and do not start capture, with privacy consent where applicable. Plans that move hardware go through separate review and approval, and the device side still checks safety conditions.
+
+### Real-time task monitoring in LeapBoard
+
+While a task is running, LeapBoard feeds selected live vision and hardware-state signals into the runtime monitor. In Fig. 8, the vision pane updates from the task-shared camera frame, while the robot-state pane plots live channels such as gripper position, control mode, motion status, and error codes over a rolling five-minute window. The status bar reports the active session, turn, stage, elapsed time, and observer/board/render timings. Independent previews use cached frames and do not start capture.
+
+This monitoring stream is separate from what the model receives: the model still gets selected frames and structured tool observations on demand during its turn.
+
+<table>
+<tr><td align="center"><a href="piper-x/images/leapboard-runtime-monitor.png"><img src="piper-x/images/leapboard-runtime-monitor.png" width="960" alt="LeapBoard task runtime monitor: live camera observation on the left and robot state channels on the right"></a></td></tr>
+<tr><td><strong>Fig. 8</strong> · LeapBoard real-time task monitoring<br><sub>Live vision and robot-state signals are fed into the LeapBoard runtime. Open the full-size image to read the channel details.</sub></td></tr>
+</table>

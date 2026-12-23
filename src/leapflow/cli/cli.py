@@ -334,7 +334,7 @@ def main(argv: list[str] | None = None) -> int:
     dashboard_parser = subparsers.add_parser("board", help="Open the LeapBoard session analysis board")
     dashboard_parser.add_argument(
         "template", nargs="?", default="",
-        help="Template lens to render (default: generic), or 'stop' / 'status' to manage board servers",
+        help="Template lens (default: generic), or 'stop' / 'status'. For Runtime, enter /board runtime in the task TUI.",
     )
     dashboard_parser.add_argument(
         "--all", action="store_true",

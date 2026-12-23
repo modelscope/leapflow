@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import random
 import re
@@ -421,15 +420,7 @@ class OpenAIChat(LLMProvider):
             if fn is None:
                 continue
             fn_name = getattr(fn, "name", "") or ""
-            fn_args_raw = getattr(fn, "arguments", "{}") or "{}"
-            try:
-                fn_args = json.loads(fn_args_raw) if isinstance(fn_args_raw, str) else fn_args_raw
-            except (json.JSONDecodeError, TypeError):
-                fn_args = {}
-            tool_calls_parsed.append(ToolCallInfo(
-                id=tc_id, name=fn_name, arguments=fn_args,
-                raw_arguments=fn_args_raw if isinstance(fn_args_raw, str) else None,
-            ))
+            tool_calls_parsed.append(ToolCallInfo.from_wire(tc_id, fn_name, getattr(fn, "arguments", None)))
 
         return OpenAIChatResponse(
             content=text or "",
@@ -647,15 +638,7 @@ class OpenAIChat(LLMProvider):
             if fn is None:
                 continue
             fn_name = getattr(fn, "name", "") or ""
-            fn_args_raw = getattr(fn, "arguments", "{}") or "{}"
-            try:
-                fn_args = json.loads(fn_args_raw) if isinstance(fn_args_raw, str) else fn_args_raw
-            except (json.JSONDecodeError, TypeError):
-                fn_args = {}
-            tool_calls_parsed.append(ToolCallInfo(
-                id=tc_id, name=fn_name, arguments=fn_args,
-                raw_arguments=fn_args_raw if isinstance(fn_args_raw, str) else None,
-            ))
+            tool_calls_parsed.append(ToolCallInfo.from_wire(tc_id, fn_name, getattr(fn, "arguments", None)))
 
         return OpenAIChatResponse(
             content=text or "",

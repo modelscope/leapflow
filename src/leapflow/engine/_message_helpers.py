@@ -8,8 +8,9 @@ Size note (>800-line registered exception per AGENTS.md): long because
 message building, parsing, fallback-text selection, and interaction
 rendering are numerous small pure helpers, not because any concern is
 misplaced; shared outcome-reporting prompts remain stateless alongside
-fallback selection. Each cluster is a candidate for extraction the day it grows
-state.
+fallback selection. Argument repair messages are also pure projections of the
+schema and provider verdict; dispatch owns their lifecycle. Each cluster is a
+candidate for extraction the day it grows state.
 """
 
 from __future__ import annotations
@@ -461,38 +462,46 @@ def _should_stop_after_tool_result(tool_name: str, payload: Dict[str, Any]) -> b
     return str(payload.get("execution_policy") or "") in _SIDE_EFFECT_STOP_POLICIES
 
 
-def _validate_tool_arguments(spec: Any, args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _validate_tool_arguments(
+    spec: Any, args: Dict[str, Any], *, tool_name: str = "", argument_error: str | None = None,
+) -> Optional[Dict[str, Any]]:
     """Pre-execution argument check against a tool's declared required params.
 
-    Returns a structured ``invalid_arguments`` result (for in-turn self-repair) if
-    a required parameter key is absent, else ``None``. Presence-only (an empty but
-    present value is the handler's concern) to avoid rejecting legitimately empty
-    values. The result is marked non-failing and carries no execution_policy, so it
-    neither trips the side-effect batch-stop gate nor penalizes failure budgets —
-    the model simply sees the missing fields plus the accepted schema and retries.
+    Returns a structured result for in-turn self-repair if a native argument
+    object is malformed or a required key is absent. Schema validation checks
+    presence only; the handler decides whether a present value may be empty.
+    A first miss does not trip the batch-stop gate or penalize failure budgets.
 
     A missing key found one level down, inside an object argument, is named as
     misplaced (which argument holds it) so the retry moves it rather than guessing.
     When every missing key sits inside the tool's declared ``payload_parameter``,
     the check defers to the handler, which owns that payload's envelope repair.
     """
-    if spec is None:
-        return None
     required = getattr(spec, "required", frozenset()) or frozenset()
-    if not required:
-        return None
-    missing = [name for name in required if name not in args]
-    if not missing:
+    missing = sorted(name for name in required if name not in args)
+    if not missing and not argument_error:
         return None
     misplaced = _nested_argument_owners(args, missing)
     payload = str(getattr(spec, "payload_parameter", "") or "")
-    if payload and len(misplaced) == len(missing) and set(misplaced.values()) == {payload}:
+    if not argument_error and payload and len(misplaced) == len(missing) and set(misplaced.values()) == {payload}:
         return None
     accepted = sorted((getattr(spec, "parameters", frozenset()) or frozenset()) | set(required))
-    tool_name = str(getattr(spec, "name", "") or "")
-    error = f"Invalid arguments for {tool_name}: missing required parameter(s): {', '.join(sorted(missing))}"
+    tool_name = str(getattr(spec, "name", "") or tool_name)
+    detail = f"missing required parameter(s): {', '.join(missing)}"
+    if argument_error:
+        detail = f"{argument_error}; {detail}" if missing else argument_error
+    elif not args:
+        detail = f"empty argument object; {detail}"
+    error = f"Invalid arguments for {tool_name}: {detail}"
     hint = "Call the tool again with every required parameter using the declared schema."
-    if misplaced:
+    if not args or argument_error:
+        hint = f"No call was dispatched. Regenerate {tool_name} with one complete JSON argument object."
+        if missing:
+            hint += f" Supply these top-level keys: {', '.join(missing)}."
+        if payload:
+            hint += f" Put only the tool's payload fields inside {payload}."
+        hint += " Use values established by the request or tool evidence; if missing, look them up or ask. Do not guess."
+    elif misplaced:
         where = ", ".join(f"{key} (inside {owner})" for key, owner in sorted(misplaced.items()))
         error += f"; found nested instead of top-level: {where}"
         hint = (
@@ -504,12 +513,13 @@ def _validate_tool_arguments(spec: Any, args: Dict[str, Any]) -> Optional[Dict[s
         "error": error,
         "error_type": "invalid_arguments",
         "failure_class": "invalid_request",
-        "failure_code": "missing_required_fields",
+        "failure_code": "malformed_tool_arguments" if argument_error else "missing_required_fields",
         "tool_name": tool_name,
-        "missing": sorted(missing),
+        "missing": missing,
         "required": sorted(required),
         "accepted_parameters": accepted,
         "recovery_hint": hint,
+        "side_effect_state": "none",
         "retryable": True,
         "counts_as_failure": False,
     }

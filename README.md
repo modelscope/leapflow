@@ -56,11 +56,11 @@ The same runtime doubles as a desktop agent for coding, office and document work
 
 <table align="center">
 <tr>
-<td align="center" valign="top"><a href="blogs/piper-x/videos/04-write-leap.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/write-leap-result.jpg"><img src="blogs/piper-x/images/04-write-leap-preview.webp" width="384" alt="Video preview of Piper X writing LEAP in a notebook"></picture></a></td>
+<td align="center" valign="top"><a href="blogs/piper-x/videos/04-write-leap-readme.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/write-leap-result.jpg"><img src="blogs/piper-x/images/04-write-leap-preview.webp" width="384" alt="Video preview of Piper X writing LEAP in a notebook"></picture></a></td>
 <td align="center" valign="top"><a href="blogs/piper-x/images/write-leap-result.jpg"><img src="blogs/piper-x/images/write-leap-result.jpg" width="384" alt="The letters LEAP written in blue ink in a notebook, with the pen held by Piper X"></a></td>
 </tr>
 <tr>
-<td align="center"><a href="blogs/piper-x/videos/04-write-leap.mp4"><strong>Writing video (MP4)</strong></a></td>
+<td align="center"><a href="blogs/piper-x/videos/04-write-leap-readme.mp4"><strong>Handwriting</strong></a></td>
 <td align="center"><strong>Handwriting close-up</strong></td>
 </tr>
 </table>
@@ -76,8 +76,8 @@ The same runtime doubles as a desktop agent for coding, office and document work
 
 <table align="center">
 <tr>
-<td align="center" valign="top"><a href="blogs/piper-x/videos/03a-human-box-demonstration.mp4"><img src="blogs/piper-x/images/human-demo.png" width="384" alt="Demonstration video of picking up and displaying the box"></a></td>
-<td align="center" valign="top"><a href="blogs/piper-x/videos/03b-robot-box-skill-execution.mp4"><img src="blogs/piper-x/images/robot-replay.png" width="384" alt="Piper X workcell during the box-handling trial"></a></td>
+<td align="center" valign="top"><a href="blogs/piper-x/videos/03a-human-box-demonstration.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/human-demo.png"><img src="blogs/piper-x/images/03a-human-box-demonstration-preview.webp" width="384" alt="Demonstration video of picking up and displaying the box"></picture></a></td>
+<td align="center" valign="top"><a href="blogs/piper-x/videos/03b-robot-box-skill-execution.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/robot-replay.png"><img src="blogs/piper-x/images/03b-robot-box-skill-execution-preview.webp" width="384" alt="Piper X workcell during the box-handling trial"></picture></a></td>
 </tr>
 <tr>
 <td align="center"><strong>Demonstration video</strong></td>
