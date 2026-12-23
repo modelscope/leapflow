@@ -30,9 +30,69 @@ LeapFlow 是**物理 RSI（recursive self-improvement，递归自我改进）基
 
 同一套运行时同时充当桌面智能体，覆盖编码、办公与文档处理以及第三方应用（飞书、钉钉、Telegram、Slack）。由此，软件任务与物理任务共享同一执行循环、同一记忆与同一审批模型。
 
----
+## 演示
 
-### 动态
+**让通用 LLM 进入物理世界。** LeapFlow 将模型接入 Piper X 工作单元。模型根据相机观测和设备反馈规划动作，机械臂控制器负责执行。
+
+### 从一句指令到实机行动
+
+**任务类型：** 抓放任务（Pick-and-Place Task）<br>
+**结果：** Piper X 夹起苹果、抬升，再放回桌面。
+
+<sub>规划模型：<strong><em>DeepSeek-V4.1-Flash-1214</em></strong></sub>
+
+<p align="center">
+<a href="blogs/piper-x/videos/01-apple-pick-and-place.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/apple.png"><img src="blogs/piper-x/images/01-apple-pick-and-place-preview.webp" width="720" alt="苹果抓放：左侧是 Piper X 工作单元，右侧是 LeapFlow 终端界面"></picture></a>
+</p>
+
+[查看苹果抓放案例](blogs/leapflow-on-real-hardware.zh.md#demo-apple) · [观看录像](blogs/piper-x/videos/01-apple-pick-and-place.mp4)
+
+### 从一次抓放到多步任务
+
+**任务类型：** 长时程富接触任务（Long-Horizon Contact-Rich Task）<br>
+**结果：** Piper X 在本子上写下「LEAP」。
+
+<sub>规划模型：<strong><em>GPT-6.3-Astra</em></strong></sub>
+
+<table align="center">
+<tr>
+<td align="center" valign="top"><a href="blogs/piper-x/videos/04-write-leap.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/write-leap-result.jpg"><img src="blogs/piper-x/images/04-write-leap-preview.webp" width="384" alt="书写视频预览：Piper X 在本子上写下 LEAP"></picture></a></td>
+<td align="center" valign="top"><a href="blogs/piper-x/images/write-leap-result.jpg"><img src="blogs/piper-x/images/write-leap-result.jpg" width="384" alt="本子上有蓝色墨水写成的 LEAP 四个字母，Piper X 夹着笔"></a></td>
+</tr>
+<tr>
+<td align="center"><a href="blogs/piper-x/videos/04-write-leap.mp4"><strong>书写视频（MP4）</strong></a></td>
+<td align="center"><strong>书写结果特写</strong></td>
+</tr>
+</table>
+
+[查看纸面书写案例](blogs/leapflow-on-real-hardware.zh.md#demo-handwriting)
+
+### 从一段示范到实机试跑
+
+**任务类型：** 从示范中学习抓放（Pick-and-Place from a Demonstration）<br>
+**结果：** Piper X 使用 [`pick-and-show-box` 技能草稿](blogs/leapflow-on-real-hardware.zh.md#demo-teach)抓起盒子并举高展示。该草稿由 LeapFlow 根据一段示范视频和文字目标生成。
+
+<sub>技能学习模型：<strong><em>DeepSeek-V4.1-Flash-1214</em></strong></sub>
+
+<table align="center">
+<tr>
+<td align="center" valign="top"><a href="blogs/piper-x/videos/03a-human-box-demonstration.mp4"><img src="blogs/piper-x/images/human-demo.png" width="384" alt="抓取并展示盒子的示范视频"></a></td>
+<td align="center" valign="top"><a href="blogs/piper-x/videos/03b-robot-box-skill-execution.mp4"><img src="blogs/piper-x/images/robot-replay.png" width="384" alt="盒子任务实机试跑时的 Piper X 工作单元"></a></td>
+</tr>
+<tr>
+<td align="center"><strong>示范视频</strong></td>
+<td align="center"><strong>实机试跑</strong></td>
+</tr>
+</table>
+
+[**查看 Piper X 的四个实机案例**](blogs/leapflow-on-real-hardware.zh.md) · [专用模型辅助抓放](blogs/leapflow-on-real-hardware.zh.md#demo-gum-box) <sub>（专用模型：<strong><em>Decision 3.0 Nano</em></strong>）</sub>
+
+### 不止一台机械臂：设备接入与多节点组网
+
+- **接入更多设备。** 通过兼容适配器，LeapFlow 可以读取相机和传感器的数据，也可以调用仪器及其他硬件支持的操作。
+- **连接多个节点。** 设备既可接在本地，也可分布在多个边缘节点。LeapFlow 将[请求路由](#physical-ai)到设备所属节点。
+
+## 动态
 
 - **v0.13.0** — 持久化任务续接与有作用域的恢复，以及面向长周期软件与硬件任务的上下文管理改进
 - **v0.12.0** — LeapBoard 实时任务监控，支持会话级硬件观察与共享相机预览
@@ -61,6 +121,11 @@ LeapFlow 是**物理 RSI（recursive self-improvement，递归自我改进）基
 
 </details>
 
+## 社区
+
+<details>
+<summary>加入微信群或钉钉群</summary>
+
 <div align="center">
 
 **扫码加入 LeapFlow 交流群**
@@ -80,43 +145,7 @@ LeapFlow 是**物理 RSI（recursive self-improvement，递归自我改进）基
 
 </div>
 
-## 演示
-
-通用模型通过 LeapFlow 控制 Piper X：模型根据自然语言指令规划动作、检查反馈，机械臂控制器负责执行运动。
-
-### 从自然语言到实机动作
-
-<table align="center">
-<tr>
-<td align="center"><a href="blogs/piper-x/videos/01-apple-pick-and-place.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/apple.png"><img src="blogs/piper-x/images/01-apple-pick-and-place-preview.webp" width="352" alt="打开苹果抓放录像：Piper X 机械臂与 LeapFlow TUI"></picture></a></td>
-<td align="center"><a href="blogs/piper-x/videos/04-write-leap.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/write-leap-result.jpg"><img src="blogs/piper-x/images/04-write-leap-preview.webp" width="352" alt="打开纸面书写录像：Piper X 在本子上写 LEAP"></picture></a></td>
-</tr>
-<tr>
-<td valign="top"><strong><a href="blogs/leapflow-on-real-hardware.zh.md#demo-apple">抓放（Pick-and-Place）</a></strong><br><sub>DeepSeek-V4.1-Flash-1214</sub><br>夹取苹果，抬升后放回。</td>
-<td valign="top"><strong><a href="blogs/leapflow-on-real-hardware.zh.md#demo-handwriting">长时程富接触任务</a></strong><br><sub>Long-Horizon Contact-Rich Tasks · GPT-6.3-Astra</sub><br>在本子上写出了可辨认的 LEAP。</td>
-</tr>
-</table>
-
-### 看一遍演示视频，学到一个技能
-
-给 LeapFlow 一段演示视频和一句任务说明，它就能提炼动作步骤，生成 [`pick-and-show-box` 技能草稿](blogs/leapflow-on-real-hardware.zh.md#demo-teach)。
-
-<table align="center">
-<tr>
-<td align="center"><a href="blogs/piper-x/videos/03a-human-box-demonstration.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/human-demo.png"><img src="blogs/piper-x/images/03a-human-box-demonstration-preview.webp" width="352" alt="打开演示视频：抓起、举高展示并放回盒子"></picture></a></td>
-<td align="center"><a href="blogs/piper-x/videos/03b-robot-box-skill-execution.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/robot-replay.png"><img src="blogs/piper-x/images/03b-robot-box-skill-execution-preview.webp" width="352" alt="打开实机试跑录像：Piper X 执行盒子抓放技能草稿"></picture></a></td>
-</tr>
-<tr>
-<td valign="top"><strong>（a）演示视频</strong><br>抓起盒子，举高展示，再放回桌面。</td>
-<td valign="top"><strong>（b）Piper X 实机结果</strong><br><sub>学习模型：DeepSeek-V4.1-Flash-1214</sub><br>Piper X 用学到的技能抓起盒子并举高展示。</td>
-</tr>
-</table>
-
-短预览自动循环，点击可打开完整录像。
-
-[**完整实验报告**](blogs/leapflow-on-real-hardware.zh.md) · [Decision 3.0 Nano 参与口香糖盒抓放](blogs/leapflow-on-real-hardware.zh.md#demo-gum-box)
-
-Piper X 只是 LeapFlow [Physical AI](#physical-ai) 能力的一个例子。通过声明式设备描述和适配器，智能硬件、科学仪器和 IoT 设备的信号及其支持的操作，都可以通过统一的硬件接口接入 LeapFlow 工作流。设备既可连接到同一个节点，也可分布在多个边缘节点。更多设备接入和实机演示正在推进中。
+</details>
 
 ## 快速开始
 
@@ -151,10 +180,12 @@ leap
 /config llm set --base-url https://api.openai.com/v1 --model YOUR_MODEL --api-key YOUR_API_KEY
 ```
 
-凭据保存在本地密钥库中。基础安装同时包含两种传输层：OpenAI 兼容端点（OpenAI、DashScope、DeepSeek）与原生 Anthropic Messages；具体使用哪种格式由端点决定。
+凭据保存在本地密钥库中。
 
 <details>
-<summary>更安全的 Shell 配置方式</summary>
+<summary>支持的端点与安全的 Shell 配置方式</summary>
+
+基础安装同时包含两种传输层：OpenAI 兼容端点（OpenAI、DashScope、DeepSeek）与原生 Anthropic Messages；具体使用哪种格式由端点决定。
 
 ```bash
 leap config llm set --base-url https://api.openai.com/v1 --model YOUR_MODEL
@@ -168,10 +199,18 @@ leap config llm key            # 交互式输入密钥，不落入 shell 历史
 ```bash
 leap                          # 交互式 TUI
 leap "summarize this repo"    # 一次性对话
+```
+
+<details>
+<summary>恢复会话与切换运行模式</summary>
+
+```bash
 leap --resume SESSION_ID      # 从该会话最初的工作区恢复
 ```
 
 TUI 默认使用共享的 `leapd` daemon。`--no-daemon` 请求进程内执行；`--mock-host` 使用模拟平台替代原生桌面执行，但仍需配置可用的模型。
+
+</details>
 
 <details>
 <summary>macOS 上的原生桌面执行</summary>
@@ -186,6 +225,8 @@ leap host doctor
 请授予所需的 macOS 隐私权限。编码工具与硬件集成各有自己的前置条件；模拟桌面不会模拟真实设备。
 
 </details>
+
+如果配置或启动遇到问题，请参阅[故障排查](#故障排查)。
 
 ## 架构
 
@@ -205,6 +246,9 @@ leap host doctor
 
 多数扩展点遵循同一套插件契约，所有插件都由同一套机制完成发现、注入与释放。
 
+<details>
+<summary>插件扩展点</summary>
+
 | 扩展类型 | 作用 |
 |---|---|
 | 工具与 IM 集成 | 智能体可执行的动作，以及平台桥接 |
@@ -213,13 +257,18 @@ leap host doctor
 | 设备传输与推理策略 | 物理协议与策略选择 |
 | 视觉处理器 | 图像与视频理解 |
 
+</details>
+
 每个客户端持有自己的会话与工作区绑定。多个 TUI 可以共享同一 daemon/profile，而每个会话仍保留各自的对话与上下文状态。高频硬件控制留在拥有设备的节点上。
 
 ## 核心功能
 
 ### 编码与桌面
 
-定位 → 读取 → 编辑 → 验证代码；后端配置完成后，还可执行原生桌面动作：
+定位 → 读取 → 编辑 → 验证代码；后端配置完成后，还可执行原生桌面动作。先通过 `leap "summarize this repo"` 了解仓库，再提出有作用域的修改请求并加以验证。工具可用性可在 TUI 中通过 `/tool` 查看。
+
+<details>
+<summary>编码与桌面工具参考</summary>
 
 | 工具 | 用途 |
 |---|---|
@@ -231,7 +280,7 @@ leap host doctor
 | `web_fetch` | 只读的页面/API 抓取 |
 | `terminal_session` | 持久 Shell 会话，需显式启用 |
 
-先通过 `leap "summarize this repo"` 了解仓库，再提出有作用域的修改请求并加以验证。工具可用性可在 TUI 中通过 `/tool` 查看。
+</details>
 
 ### 学习与演化
 
@@ -239,11 +288,16 @@ leap host doctor
 
 *学习与演化路径总览。实线箭头表示主要处理流程；虚线箭头表示条件性要求与跨会话反馈。每条路径都有自己的触发条件与生命周期。*
 
+<details>
+<summary>学习与演化的阶段及产物</summary>
+
 | 路径 | 四个阶段 | 输出 / 后续 |
 |---|---|---|
 | 示范学习 | 证据采集 → 理解/评估 → 能力对齐 → 草稿发布 | 保留的证据、新的 DRAFT 技能，或针对已有技能的修订提案 |
 | 执行反馈 | 执行证据 → 会话收尾 → 回顾评估 → 知识/技能反馈 | 蒸馏知识与可审阅的修订；teacher 的采集假设仍需进一步验证 |
 | 能力演化 | 基于证据的需求 → 实时能力解析 → 受治理的变更 → 效果验证 | 已安装能力足够时复用/no-op；可满足但尚未满足的需求可进入受治理的变更 |
+
+</details>
 
 技能、蒸馏知识、能力目录/信任与因果记录在这些路径中逐步累积。记录涵盖被拒绝与 no-op 的分支，用以解释某项能力为何改变、或为何没有改变。
 
@@ -255,11 +309,14 @@ leap host doctor
 /teach import ./demo/organize-inbox.mp4 --goal "sort inbox into project folders"
 ```
 
+导入既不会启动实时记录器，也不会触发物理动作。视觉理解使用已配置的主多模态模型，证据与分析预算均有上限。是否发布取决于可学习性评估；未解决的问题可以保留证据而不产出草稿。复用前先审阅草稿。
+
+<details>
+<summary>CLI 导入、实时教学、技能审阅与评估</summary>
+
 ```bash
 leap teach --from-video ./demo/organize-inbox.mp4 --goal "sort inbox into project folders"
 ```
-
-导入既不会启动实时记录器，也不会触发物理动作。视觉理解使用已配置的主多模态模型，证据与分析预算均有上限。是否发布取决于可学习性评估；未解决的问题可以保留证据而不产出草稿。
 
 已发布的草稿把可读的 `SKILL.md` 与摘要绑定的 `task.json` 配对，后者记录意图、角色、子任务、条件、引用与未满足的需求。能力对齐是建议性的；历史证据与已保存的草稿并不能证明当前的运动就绪。
 
@@ -297,6 +354,8 @@ leap board evolution
 
 daemon 为指定会话封装新的证据，并把 teacher 工作持久化排队。评分可以在能力提案关闭时运行。通过 `leap config set evolution.enabled true`（默认 `false`）显式启用提案；任务相关性、实时解析、策略、验证、审批与生命周期仍支配每一次变更。
 
+</details>
+
 任务进度区分“已提交的阶段”与“经验证的结果”。工具调用完成或运动执行完毕，并不证明整个任务成功；所要求的条件必须由新的测量或恰当的独立观察来支撑。
 
 ### Physical AI
@@ -307,7 +366,10 @@ daemon 为指定会话封装新的证据，并把 teacher 工作持久化排队�
 
 *设备描述与多节点组网。每个节点拥有一个设备组；本地部署即单节点情形。*
 
-**硬件访问组件**
+一个**节点**管理一组设备。HCP（Hardware Context Protocol）描述设备及其操作；LHP（LeapFlow Hardware Protocol）发现设备，并把请求路由到所属节点。
+
+<details>
+<summary>硬件访问组件与设备声明</summary>
 
 | 组件 | 作用 | 范围 |
 |---|---|---|
@@ -317,19 +379,28 @@ daemon 为指定会话封装新的证据，并把 teacher 工作持久化排队�
 
 **节点**是拥有某个设备组的运行时；**设备网络（fabric）** 即 LHP 设备网络。YAML 描述身份、通道、安全范围与连接设置。已声明的设备在使用前会经过校验；操作在各处表现形式一致，但新的协议或厂商 SDK 仍需各自的集成与设备验证。
 
+</details>
+
 #### 多节点组网与设备操作流程
 
-[![经过检查的任务请求转为 HCP 操作，经 LHP 路由到设备所有者，并回传观察与结果](assets/readme/leapflow-hardware-access.en.svg)](assets/readme/leapflow-hardware-access.en.svg)
-
-*设备操作流程。本地与远程设备使用同一套操作模型；结果沿请求路径返回。*
-
-任务请求 → 适用的状态/安全/审批检查 → HCP 操作 → 按设备身份进行 LHP 路由 → 拥有节点的检查 → 适配器/设备 → 统一的观察与结果。节点可以拥有异构的机械臂、相机、传感器与仪器。高频采样与伺服控制留在设备附近；与任务相关的派生观察进入后续决策。
+节点可以拥有异构的机械臂、相机、传感器与仪器。高频采样与伺服控制留在设备附近；与任务相关的派生观察进入后续决策。
 
 “检查与审批”并不意味着只读检查或停机需要写入审批：涉及隐私的观察保留各自的同意要求，`hw_estop` 无需审批。写入操作继续受已声明的安全包络、有作用域的许可、租约与节点本地检查约束。
 
 主机负责就目标进行推理；节点本地技能在设备附近规划与执行。对于会产生动作的技能，请按 **规划 → 审阅/审批其摘要 → 执行 → 检查状态与最新结果证据** 的流程推进。审批只作用于该计划；无关的运动不会被授权。
 
+<details>
+<summary>设备操作流程图与 TUI 请求示例</summary>
+
+[![经过检查的任务请求转为 HCP 操作，经 LHP 路由到设备所有者，并回传观察与结果](assets/readme/leapflow-hardware-access.en.svg)](assets/readme/leapflow-hardware-access.en.svg)
+
+*设备操作流程。本地与远程设备使用同一套操作模型；结果沿请求路径返回。*
+
+任务请求 → 适用的状态/安全/审批检查 → HCP 操作 → 按设备身份进行 LHP 路由 → 拥有节点的检查 → 适配器/设备 → 统一的观察与结果。
+
 TUI 请求示例：“为我的工作单元规划所选的运动技能。展示它的参数与摘要，请我审批这一确切的计划，然后执行并汇报状态与最新的结果证据。”
+
+</details>
 
 <details>
 <summary>硬件工具与随附能力</summary>
@@ -401,26 +472,40 @@ leap hw verify my_sensor --as operator
 
 ### LeapBoard
 
+面向会话分析、硬件与演化的实时看板，由服务端驱动。在 TUI 中输入 `/board` 即可打开。
+
+<details>
+<summary>看板命令与自定义视图</summary>
+
 ```text
-/board
 /board hardware
 /board finance
 /board templates add ./custom.yaml
 ```
 
-面向会话分析、硬件与演化的实时、服务端驱动的看板。YAML 模板可以在不改动看板代码的前提下增加视图。外设发现、预览与设置沿用同一运行时的同意与写入路径。
+YAML 模板可以在不改动看板代码的前提下增加视图。外设发现、预览与设置沿用同一运行时的同意与写入路径。
+
+</details>
 
 ### 网关
 
-```text
-connect to Telegram
-```
+IM 集成（飞书、钉钉、Telegram、Slack）扩展了信号边界。入站事件经规范化、分类、过滤后被路由到相互隔离的聊天会话。可以对 LeapFlow 说 `connect to Telegram` 来开始配置。
 
-IM 集成（飞书、钉钉、Telegram、Slack）扩展了信号边界。入站事件经规范化、分类、过滤后被路由到相互隔离的聊天会话；配置过程是对话式的。自定义平台通过 manifest 与适配器接入，路由、隔离、审批与审计行为保持不变。
+<details>
+<summary>自定义平台适配器</summary>
+
+自定义平台通过 manifest 与适配器接入，路由、隔离、审批与审计行为保持不变。
+
+</details>
 
 ### 可选的只读模型专家
 
-接入受支持的决策、感知或评估模型，而不替换主对话模型。例如，在 TUI 中提出请求：
+接入受支持的决策、感知或评估模型，而不替换主对话模型。
+
+<details>
+<summary>模型专家的配置、诊断与数据边界</summary>
+
+例如，在 TUI 中提出请求：
 
 > 在 http://127.0.0.1:8080/v1 使用 OpenAI provider 和模型 YOUR_SERVED_MODEL，接入一个名为 chooser 的只读决策专家。它在本地处理数据。保持我的对话模型不变；保存之前展示提案并征求我的意见。
 
@@ -434,9 +519,14 @@ leap config llm services permissions chooser
 
 除非提供显式的有界 fixture，这些检查不会联系端点。证据使用调用方自有的会话 ID，并遵循独立的保留/披露同意；localhost 并不能证明处理发生在本地。原生 VLA（vision-language-action）与 WAM（world-action-model）模型的服务/解码、部署资格验证与物理策略授权，仍属于彼此独立的事项。
 
+</details>
+
 ## 参考
 
 ### 配置
+
+<details>
+<summary>设置项、默认值与 profile 隔离</summary>
 
 | 设置 | 默认值 / 作用 |
 |---|---|
@@ -449,6 +539,8 @@ leap config llm services permissions chooser
 
 `LEAPFLOW_PROFILE=work leap` 会在 `~/.leapflow/profiles/<name>/` 下选用一套独立的 daemon/配置/密钥库/数据库 profile。
 
+</details>
+
 ### 安全与恢复
 
 风险分类与有作用域的授权共同决定审批；危险的 shell 命令与硬件变更受治理，被禁止的破坏性命令仍会被拦截。敏感读取保留隐私同意。插件变更沿用同一套审批机制、沙箱/信任与可回滚的生命周期。
@@ -456,6 +548,9 @@ leap config llm services permissions chooser
 所有执行失败都进入同一条恢复决策路径。未知、部分完成或已提交的副作用禁止盲目重放：先检查当前状态，再按报告的下一步处理。可选的硬件观察建议不构成普遍适用的阻断门槛。取消与中止不同于经验证的任务完成。
 
 ### 可选依赖与预览特性
+
+<details>
+<summary>安装选项、节点前置条件与预览状态</summary>
 
 | 安装 extra | 用途 |
 |---|---|
@@ -469,7 +564,9 @@ LeapBoard 随基础安装提供。厂商 SDK 与 ROS 2 属于独立的节点本�
 
 自适应深度执行依据任务证据调整披露范围与推理深度，同时跨轮次复用已缓存的提示词前缀。Workflow Copilot 仍处于预览阶段：预测在内部计算，展示层尚待完成。
 
-## 进阶用法
+</details>
+
+### 进阶用法
 
 <details>
 <summary>CLI 内置命令</summary>
@@ -532,15 +629,17 @@ CLI 的 `--from-video PATH_OR_URL` 可重复指定；TUI 的 `/teach import` 接
 
 </details>
 
-## 开发
+### 开发
+
+<details>
+<summary>开发环境与测试命令</summary>
 
 ```bash
 make setup
 make test                     # lint + 离线单元/组件测试 + 真实 daemon journey
 ```
 
-<details>
-<summary>定向检查</summary>
+定向检查：
 
 ```bash
 make lint
@@ -553,7 +652,10 @@ leap-bench --help              # 可选的资格验证集成需要各自依赖
 
 </details>
 
-## 故障排查
+### 故障排查
+
+<details>
+<summary>常见现象与处理方法</summary>
 
 | 现象 | 下一步 |
 |---|---|
@@ -564,6 +666,8 @@ leap-bench --help              # 可选的资格验证集成需要各自依赖
 | `permit_required` | 生成主机签发密钥，并在节点上配置其公钥；参见 [LeapCalib](src/leapcalib/README.md) |
 | 媒体学习无法解码 / 缺少视觉证据 | 检查报告中的来源/解码器与主多模态模型要求；补充证据，但不要执行任务 |
 | 节点停机超时 | 检查结构化结果；物理状态仍未经验证 |
+
+</details>
 
 ## 许可证
 

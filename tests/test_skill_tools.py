@@ -18,6 +18,7 @@ from typing import Any, Mapping
 
 import pytest
 
+from leapflow.engine.context.result_budget import fit_result_to_budget
 from leapflow.hardware.fleet import FleetNode
 from leapflow.hardware.lhp.client import DirectLhpClient
 from leapflow.hardware.lhp.permit import (
@@ -55,6 +56,8 @@ from leapflow.hardware.skills.episodes import EpisodeSettings, latest_labels
 from leapflow.hardware.skills.protocol import (
     FAILURE_CALIBRATION_STALE,
     FAILURE_LEASE_LOST,
+    FAILURE_PLAN_STALE,
+    FAILURE_PLAN_UNKNOWN,
     FAILURE_STOPPED,
     FAILURE_TIMEOUT,
     FAILURE_UNKNOWN_SKILL,
@@ -372,12 +375,67 @@ async def test_observe_only_node_refuses_writes(tmp_path: Path, rigs: Any) -> No
     assert rig.gate.seen == [] and rig.sim.batches == []
 
 
-async def test_dry_run_returns_the_plan_and_moves_nothing(tmp_path: Path, rigs: Any) -> None:
-    rig = rigs(tmp_path)
-    result = await rig.service.hw_skill_run(**MOVE, dry_run=True)
-    assert result["ok"] and result["dry_run"] and result["plan"]["digest"]
-    assert result["side_effect_state"] == SIDE_EFFECT_NONE
+async def test_preview_handoff_survives_budgeting_and_executes_the_same_plan_once(
+    tmp_path: Path, rigs: Any,
+) -> None:
+    rig = rigs(tmp_path, write_mode=WRITE_MODE_PERMIT_REQUIRED, wrap=_Tampering)
+    preview = await rig.service.hw_skill_run(**MOVE, dry_run=True)
+    assert preview["ok"] and preview["dry_run"] and preview["plan"]["digest"]
+    assert preview["side_effect_state"] == SIDE_EFFECT_NONE
+    assert "approved_plan" in preview["next_step"] and "plan.args" in preview["next_step"]
     assert rig.gate.seen == [] and rig.sim.batches == []
+    assert not rig.runtime.status()
+
+    budget = len(fit_result_to_budget(preview, 100_000)) + 100
+    payload = {**preview, "diagnostics": "x" * budget}
+    fitted = json.loads(fit_result_to_budget(payload, budget))
+    assert fitted["context_compacted"] and "diagnostics" not in fitted
+    for field in ("ok", "dry_run", "workcell", "skill", "plan", "next_step", "side_effect_state"):
+        assert fitted[field] == preview[field]
+    omitted = json.loads(fit_result_to_budget(payload, 160))
+    assert omitted["context_fields_omitted"]
+    assert not {"workcell", "skill", "plan", "next_step"} & omitted.keys()
+
+    exact = {"workcell": fitted["workcell"], "skill": fitted["skill"],
+             "args": fitted["plan"]["args"], "approved_plan": fitted["plan"]}
+    result = await rig.service.hw_skill_run(**exact)
+    assert result["ok"] and result["side_effect_state"] == SIDE_EFFECT_COMMITTED, result
+    assert result["plan"]["digest"] == preview["plan"]["digest"]
+    assert [d.metadata["plan_digest"] for d in rig.gate.seen] == [preview["plan"]["digest"]]
+    link = rig.service._links[NODE_ID].client
+    assert link.calls.count("skill.plan") == link.calls.count("skill.execute") == 1
+    repeated = await rig.service.hw_skill_run(**exact)
+    assert repeated["failure_code"] == FAILURE_PLAN_UNKNOWN
+    assert len(rig.sim.batches) == 1
+
+
+@pytest.mark.parametrize(("case", "code"), [
+    ("denied", FAILURE_APPROVAL_DENIED),
+    ("edited", FAILURE_PLAN_UNVERIFIED),
+    ("expired", FAILURE_PLAN_UNKNOWN),
+    ("changed_start", FAILURE_PLAN_STALE),
+])
+async def test_invalid_preview_continuations_move_nothing(
+    tmp_path: Path, rigs: Any, monkeypatch: pytest.MonkeyPatch, case: str, code: str,
+) -> None:
+    rig = rigs(tmp_path, gate=_Gate(approve=case != "denied"), wrap=_Tampering)
+    preview = await rig.service.hw_skill_run(**MOVE, dry_run=True)
+    assert preview["ok"], preview
+    if case == "expired":
+        expired_at = rig.runtime._clock() + rig.runtime._settings.plan_ttl_s + 1
+        monkeypatch.setattr(rig.runtime, "_clock", lambda: expired_at)
+    elif case == "changed_start":
+        rig.sim.pose[2] += 50
+    result = await rig.service.hw_skill_run(
+        workcell=preview["workcell"], skill=preview["skill"], approved_plan=preview["plan"],
+        args=move_by(5) if case == "edited" else preview["plan"]["args"],
+    )
+    assert not result["ok"] and result["failure_code"] == code, result
+    assert result["side_effect_state"] == SIDE_EFFECT_NONE and result["next_step"]
+    assert not rig.sim.batches
+    link = rig.service._links[NODE_ID].client
+    assert link.calls.count("skill.plan") == 1
+    assert link.calls.count("skill.execute") == (case in {"expired", "changed_start"})
 
 
 async def test_a_successful_run_declares_its_program_as_task_progress(tmp_path: Path, rigs: Any) -> None:
@@ -508,13 +566,28 @@ async def test_a_plan_for_another_skill_is_never_shown(tmp_path: Path, rigs: Any
 
 
 async def test_an_unconfirmed_execute_is_uncertain_and_never_replayed(
-    tmp_path: Path, rigs: Any
+    tmp_path: Path, rigs: Any,
 ) -> None:
-    rig = rigs(tmp_path, wrap=lambda client: _Tampering(client, fail="skill.execute"))
-    result = await rig.service.hw_skill_run(**MOVE)
-    assert result["failure_code"] == FAILURE_EXECUTE_UNCONFIRMED
+    def lose_reply(method: str, reply: Any) -> Any:
+        if method == "skill.execute":
+            assert reply.get("run"), reply
+            raise OSError("reply lost after node accepted the run")
+        return reply
+
+    rig = rigs(tmp_path, stall=True, wrap=lambda client: _Tampering(client, on_reply=lose_reply))
+    preview = await rig.service.hw_skill_run(**MOVE, dry_run=True)
+    result = await rig.service.hw_skill_run(
+        workcell=preview["workcell"], skill=preview["skill"], args=preview["plan"]["args"],
+        approved_plan=preview["plan"],
+    )
+    assert result["failure_code"] == FAILURE_EXECUTE_UNCONFIRMED, result
     assert result["side_effect_state"] == SIDE_EFFECT_UNKNOWN and result["effect_uncertain"]
     assert "Do not run it again" in result["next_step"]
+    await _until(lambda: _run_ended(rig.runtime))
+    (run,) = rig.runtime.status()
+    assert run.plan.digest == preview["plan"]["digest"] and run.outcome.failure_code == FAILURE_LEASE_LOST
+    assert rig.service._links[NODE_ID].client.calls.count("skill.execute") == 1
+    assert len(rig.sim.batches) == 1
 
 
 # ── Resolution ───────────────────────────────────────────────────────────────

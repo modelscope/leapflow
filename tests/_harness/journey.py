@@ -164,8 +164,9 @@ class JourneyFactory:
     lands in the same place on every run.
     """
 
-    def __init__(self, mode: str) -> None:
+    def __init__(self, mode: str, *, cassette_root: Path | None = None) -> None:
         self._mode = mode
+        self._cassette_root = cassette_root
         self._stack = contextlib.ExitStack()
         self._journeys: list[Journey] = []
         self._roots: list[Path] = []
@@ -216,7 +217,7 @@ class JourneyFactory:
 
         upstream_base_url, upstream_api_key, upstream_model = upstream_from_env()
         proxy = CassetteProxy(
-            store_for(journey_id, mode=self._mode),
+            store_for(journey_id, mode=self._mode, root=self._cassette_root),
             mode=self._mode,
             script=script,
             upstream_base_url=upstream_base_url,
