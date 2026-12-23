@@ -219,18 +219,10 @@ def parse_responses_payload(payload: Any) -> ResponsesResult:
                 if text:
                     thinking_parts.append(str(text))
         elif item_type == "function_call":
-            raw_args = _field(item, "arguments", "{}")
-            try:
-                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-            except (json.JSONDecodeError, TypeError):
-                args = {}
-            if not isinstance(args, dict):
-                args = {}
-            tool_calls.append(ToolCallInfo(
-                id=str(_field(item, "call_id", "") or _field(item, "id", "")),
-                name=str(_field(item, "name", "") or ""),
-                arguments=args,
-                raw_arguments=raw_args if isinstance(raw_args, str) else None,
+            tool_calls.append(ToolCallInfo.from_wire(
+                str(_field(item, "call_id", "") or _field(item, "id", "")),
+                str(_field(item, "name", "") or ""),
+                _field(item, "arguments"),
             ))
     if not texts:
         fallback_text = _field(payload, "output_text", "")

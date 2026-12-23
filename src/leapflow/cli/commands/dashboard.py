@@ -30,11 +30,14 @@ _DEP_HINT = (
 
 def cmd_dashboard(args: argparse.Namespace) -> int:
     """Entry point for the ``leap board`` subcommand."""
-    settings = load_config()
-
-    # Lifecycle verbs reserve these names from the template positional, matching the
-    # TUI's /board verbs; they need no web dependency, so a broken install can clean up.
+    # Standalone Board access cannot authorize a task's Runtime view.
     verb = "" if getattr(args, "serve", False) else (getattr(args, "template", "") or "")
+    if verb == "runtime":
+        print("In the daemon-backed TUI running the task, enter /board runtime and use the browser tab it opens. The task can keep running.")
+        return 1
+
+    settings = load_config()
+    # Lifecycle verbs need no web dependency, so a broken install can clean up.
     if verb == "stop":
         return _stop(settings, everything=bool(getattr(args, "all", False)))
     if verb == "status":

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Protocol, runtime_checkable
@@ -19,6 +20,21 @@ class ToolCallInfo:
     name: str
     arguments: Dict[str, Any]
     raw_arguments: str | None = None
+    argument_error: str | None = None
+
+    @classmethod
+    def from_wire(cls, id: str, name: str, raw: Any) -> ToolCallInfo:
+        """Decode an OpenAI-compatible call without treating malformed input as {}."""
+        raw_text = raw if isinstance(raw, str) else None
+        if raw is None or (raw_text is not None and not raw_text.strip()):
+            return cls(id, name, {}, raw_text, "no argument object was returned")
+        try:
+            parsed = json.loads(raw_text) if raw_text is not None else raw
+        except (ValueError, RecursionError):
+            return cls(id, name, {}, raw_text, "arguments were not valid JSON")
+        if not isinstance(parsed, dict):
+            return cls(id, name, {}, raw_text, "arguments were not a JSON object")
+        return cls(id, name, parsed, raw_text)
 
 
 @dataclass

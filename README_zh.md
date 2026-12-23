@@ -56,11 +56,11 @@ LeapFlow 是**物理 RSI（recursive self-improvement，递归自我改进）基
 
 <table align="center">
 <tr>
-<td align="center" valign="top"><a href="blogs/piper-x/videos/04-write-leap.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/write-leap-result.jpg"><img src="blogs/piper-x/images/04-write-leap-preview.webp" width="384" alt="书写视频预览：Piper X 在本子上写下 LEAP"></picture></a></td>
+<td align="center" valign="top"><a href="blogs/piper-x/videos/04-write-leap-readme.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/write-leap-result.jpg"><img src="blogs/piper-x/images/04-write-leap-preview.webp" width="384" alt="书写视频预览：Piper X 在本子上写下 LEAP"></picture></a></td>
 <td align="center" valign="top"><a href="blogs/piper-x/images/write-leap-result.jpg"><img src="blogs/piper-x/images/write-leap-result.jpg" width="384" alt="本子上有蓝色墨水写成的 LEAP 四个字母，Piper X 夹着笔"></a></td>
 </tr>
 <tr>
-<td align="center"><a href="blogs/piper-x/videos/04-write-leap.mp4"><strong>书写视频（MP4）</strong></a></td>
+<td align="center"><a href="blogs/piper-x/videos/04-write-leap-readme.mp4"><strong>书写过程</strong></a></td>
 <td align="center"><strong>书写结果特写</strong></td>
 </tr>
 </table>
@@ -76,8 +76,8 @@ LeapFlow 是**物理 RSI（recursive self-improvement，递归自我改进）基
 
 <table align="center">
 <tr>
-<td align="center" valign="top"><a href="blogs/piper-x/videos/03a-human-box-demonstration.mp4"><img src="blogs/piper-x/images/human-demo.png" width="384" alt="抓取并展示盒子的示范视频"></a></td>
-<td align="center" valign="top"><a href="blogs/piper-x/videos/03b-robot-box-skill-execution.mp4"><img src="blogs/piper-x/images/robot-replay.png" width="384" alt="盒子任务实机试跑时的 Piper X 工作单元"></a></td>
+<td align="center" valign="top"><a href="blogs/piper-x/videos/03a-human-box-demonstration.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/human-demo.png"><img src="blogs/piper-x/images/03a-human-box-demonstration-preview.webp" width="384" alt="抓取并展示盒子的示范视频"></picture></a></td>
+<td align="center" valign="top"><a href="blogs/piper-x/videos/03b-robot-box-skill-execution.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/robot-replay.png"><img src="blogs/piper-x/images/03b-robot-box-skill-execution-preview.webp" width="384" alt="盒子任务实机试跑时的 Piper X 工作单元"></picture></a></td>
 </tr>
 <tr>
 <td align="center"><strong>示范视频</strong></td>

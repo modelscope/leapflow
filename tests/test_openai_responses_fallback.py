@@ -177,6 +177,36 @@ def test_parse_payload_extracts_text_tool_calls_thinking_and_usage() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("arguments", "expected_error"), [
+    ("{}", None),
+    ("", "no argument object was returned"),
+    ('{"x":', "arguments were not valid JSON"),
+    ("[]", "arguments were not a JSON object"),
+    ("null", "arguments were not a JSON object"),
+])
+async def test_tool_argument_shape_is_distinguished_on_both_wires(monkeypatch, arguments, expected_error) -> None:
+    chat_call = SimpleNamespace(id="call_1", function=SimpleNamespace(name="echo", arguments=arguments))
+    message = SimpleNamespace(content="", tool_calls=[chat_call])
+    chat_payload = SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="tool_calls")])
+    monkeypatch.setattr(AsyncCompletions, "create", AsyncMock(return_value=chat_payload))
+    monkeypatch.setattr(Completions, "create", Mock(return_value=chat_payload))
+    provider = _provider(max_retries=1)
+    try:
+        async_result = await provider.achat([], stream=False, tools=TOOLS)
+        sync_result = provider.chat([], stream=False, tools=TOOLS)
+        responses_result = parse_responses_payload(_payload([
+            SimpleNamespace(type="function_call", call_id="call_1", name="echo", arguments=arguments)
+        ]))
+    finally:
+        await provider.aclose()
+    for result in (async_result, sync_result, responses_result):
+        [call] = result.tool_calls
+        assert call.arguments == {}
+        assert call.argument_error == expected_error
+        assert call.raw_arguments == arguments
+
+
+@pytest.mark.asyncio
 async def test_tool_400_switches_to_responses_and_remembers_wire(monkeypatch) -> None:
     provider = _provider(max_retries=1)
     chat_create = AsyncMock(side_effect=_bad_request(REDIRECT_MESSAGE))

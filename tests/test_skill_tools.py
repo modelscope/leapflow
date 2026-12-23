@@ -298,6 +298,54 @@ async def test_list_qualifies_workcells_by_node(tmp_path: Path, rigs: Any) -> No
     assert narrowed["availability_scope"] == cell["availability_scope"]
 
 
+async def test_describe_workcell_skill_miss_guides_to_read_only_schema_lookup(tmp_path: Path, rigs: Any) -> None:
+    from leapflow.engine.context.context_control import ToolEvidenceBuilder
+    from leapflow.hardware.skill_tool_defs import build_skill_tools
+    from leapflow.hardware.skills.builtin.scene import skills as scene_skills
+    from leapflow.plugins.tool_plugins.bridge import BridgePlugin
+    from leapflow.tools.execution_context import ToolExecutionContext, reset_tool_context, set_tool_context
+
+    clients = []
+
+    def wrap(client: DirectLhpClient) -> _Tampering:
+        wrapped = _Tampering(client)
+        clients.append(wrapped)
+        return wrapped
+
+    rig = rigs(tmp_path, node_skills=scene_skills(), wrap=wrap)
+    tools = build_skill_tools(rig.service)
+    definitions = [tool.to_openai_schema() for tool in tools]
+    bridge = BridgePlugin()
+    bridge.bind_runtime(capability_catalog_provider=lambda: definitions)
+
+    for skill in ("perceive.snapshot", "perceive.lift", "grasp.propose"):
+        args = {"tool_name": skill}
+        miss = await bridge._tool_describe_handler(args)
+        feedback = ToolEvidenceBuilder().build("tool_describe", args, miss)
+        assert miss["ok"] is False and "activate_tools" not in miss
+        assert f'hw_skill_list with {{"skill": "{skill}"}}' in feedback["recovery_hint"]
+    assert clients == []  # A describe miss does not contact or invoke a node.
+
+    lookup = await bridge._tool_describe_handler({"tool_name": "hw_skill_list"})
+    assert lookup["activate_tools"] == ["hw_skill_list"]
+    for skill in ("perceive.snapshot", "perceive.lift", "grasp.propose"):
+        detail = await rig.service.hw_skill_list(skill=skill)
+        (cell,) = detail["workcells"]
+        (entry,) = cell["skills"]
+        assert cell["workcell"] == QUALIFIED
+        assert entry["skill_id"] == skill and entry["args_schema"]["type"] == "object"
+    assert clients[0].calls == ["skill.list"] * 3
+    assert rig.gate.seen == []
+
+    restricted = ToolExecutionContext.from_strings(workspace_root=str(tmp_path), capability_catalog=lambda: [])
+    token = set_tool_context(restricted)
+    try:
+        miss = await bridge._tool_describe_handler({"tool_name": "perceive.snapshot"})
+        assert "recovery_hint" not in miss
+    finally:
+        reset_tool_context(token)
+
+
 async def test_list_refuses_a_skill_no_workcell_offers(tmp_path: Path, rigs: Any) -> None:
     rig = rigs(tmp_path)
     result = await rig.service.hw_skill_list(skill="no.such_skill")

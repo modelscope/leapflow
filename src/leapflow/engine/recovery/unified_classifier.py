@@ -405,6 +405,8 @@ class UnifiedErrorClassifier:
                 recoverability=Recoverability.NON_RECOVERABLE,
                 side_effect_state=side_effect_state,
                 context=FailureContext.from_dict_args(tool_name=tool_name),
+                provider_hint=(RecoveryHint(hint_text=str(result.get("recovery_hint") or ""))
+                               if error_type == "invalid_arguments" else None),
             )
 
         if error_type == "capability_unavailable":

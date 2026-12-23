@@ -151,7 +151,10 @@ def build_skill_tools(service: "SkillService") -> list[ToolMetadata]:
                 },
             },
             handler=service.hw_skill_list,
-            x_leapflow=dict(_READ_METADATA),
+            x_leapflow={
+                **_READ_METADATA,
+                "catalog_entry_lookup": {"kind": "workcell skill ID", "id_parameter": "skill"},
+            },
             provides_capabilities=("hw.skill_list",),
         ),
         ToolMetadata(

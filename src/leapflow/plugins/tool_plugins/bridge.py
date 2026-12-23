@@ -7,6 +7,7 @@ Both tools are read-only, low-cost, and available at PCD CORE level.
 """
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
@@ -72,8 +73,6 @@ class BridgePlugin:
         )
 
         catalog = self._capability_catalog()
-        import json
-
         current_hash = hash(json.dumps(catalog, sort_keys=True, default=str))
         if self._index is None or current_hash != self._index_hash:
             entries = entries_from_tool_definitions(catalog)
@@ -118,9 +117,11 @@ class BridgePlugin:
             return {"ok": False, "error": "tool_name is required"}
 
         catalog = self._capability_catalog()
+        entry_lookups = []
         for td in catalog:
             func = td.get("function", {})
             name = str(func.get("name") or td.get("name") or "")
+            metadata = func.get("x_leapflow") or td.get("x_leapflow") or {}
             if name == tool_name:
                 observations = []
                 if params.get("include_observations") is True:
@@ -128,7 +129,6 @@ class BridgePlugin:
 
                     context = current_tool_context()
                     reader = context.capability_knowledge if context is not None else None
-                    metadata = func.get("x_leapflow") or td.get("x_leapflow") or {}
                     capabilities = list(metadata.get("provides_capabilities", ()))
                     if reader is not None:
                         observations = reader([name, *capabilities])
@@ -147,10 +147,25 @@ class BridgePlugin:
                         ),
                     },
                 }
-        return {
+            # A catalog can disclose schemas for entries that are not host tools.
+            # Mention only lookups declared on this caller's visible tools.
+            lookup = metadata.get("catalog_entry_lookup")
+            if name and isinstance(lookup, dict):
+                parameter, kind = lookup.get("id_parameter"), lookup.get("kind")
+                if isinstance(parameter, str) and parameter and isinstance(kind, str) and kind:
+                    arguments = json.dumps({parameter: tool_name}, ensure_ascii=False)
+                    entry_lookups.append(f"If this is a {kind}, use {name} with {arguments}.")
+        result: Dict[str, Any] = {
             "ok": False,
             "error": f"Tool '{tool_name}' not found in the registry.",
         }
+        if entry_lookups:
+            result["recovery_hint"] = (
+                "tool_describe accepts registered tool names, not IDs listed inside another tool's catalog. "
+                + " ".join(entry_lookups)
+                + " If the lookup tool is not yet callable, describe that tool by name first."
+            )
+        return result
 
     # ── Tool metadata ──
 

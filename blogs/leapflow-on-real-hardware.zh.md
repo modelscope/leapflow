@@ -19,7 +19,7 @@
 | Piper X 与平行夹爪 | 执行抓放与持笔书写动作，回传关节与末端状态 |
 | RealSense D435iF / D405 | 提供桌面全景与腕部近景 |
 | Jetson Orin NX | 边缘计算节点 |
-| LeapFlow | 组织观察、模型决策、计划审批与硬件技能执行；通过 LeapBoard 查看设备状态 |
+| LeapFlow | 组织观察、模型决策、计划审批与硬件技能执行；通过 LeapBoard 实时查看任务信号与设备状态 |
 
 **信号如何进入模型。** 任务指令作为文本进入对话，设备读数和动作结果作为结构化工具反馈进入后续推理。相机按需取帧：定位工具返回位置、尺寸等观测结果，需要目视检查时，才把选取的画面作为图像附件交给支持视觉输入的模型，不传连续视频流。
 
@@ -84,18 +84,18 @@
 
 **小结：** 模型从文字意图和有时序的图像中提炼任务步骤，不读取实时相机流或机械臂状态，也不复刻演示中的关节轨迹。
 
-<table>
+<table align="center">
 <tr>
-<td align="center">
-<a href="piper-x/videos/03a-human-box-demonstration.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="piper-x/images/human-demo.png"><img src="piper-x/images/03a-human-box-demonstration-preview.webp" width="352" alt="播放演示视频：抓取、举高和放回盒子"></picture></a>
+<td align="center" valign="top">
+<a href="piper-x/videos/03a-human-box-demonstration.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="piper-x/images/human-demo.png"><img src="piper-x/images/03a-human-box-demonstration-preview.webp" width="384" alt="播放演示视频：抓取、举高和放回盒子"></picture></a>
 </td>
-<td align="center">
-<a href="piper-x/videos/03b-robot-box-skill-execution.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="piper-x/images/robot-replay.png"><img src="piper-x/images/03b-robot-box-skill-execution-preview.webp" width="352" alt="播放实机结果：机械臂抓起盒子并举高展示"></picture></a>
+<td align="center" valign="top">
+<a href="piper-x/videos/03b-robot-box-skill-execution.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="piper-x/images/robot-replay.png"><img src="piper-x/images/03b-robot-box-skill-execution-preview.webp" width="384" alt="播放实机结果：机械臂抓起盒子并举高展示"></picture></a>
 </td>
 </tr>
 <tr>
-<td><strong>图 3a</strong> · 演示视频<br><sub>2× 播放 · <a href="piper-x/videos/03a-human-box-demonstration.mp4">▶ 完整 MP4</a></sub></td>
-<td><strong>图 3b</strong> · Piper X 抓起盒子并举高展示<br><sub>学习模型：DeepSeek-V4.1-Flash-1214</sub><br><sub>2× 播放 · <a href="piper-x/videos/03b-robot-box-skill-execution.mp4">▶ 完整 MP4</a></sub></td>
+<td align="center"><strong>视频 1</strong> · 演示视频<br><sub>2× 播放 · <a href="piper-x/videos/03a-human-box-demonstration.mp4">▶ 完整 MP4</a></sub></td>
+<td align="center"><strong>视频 2</strong> · Piper X 抓起盒子并举高展示<br><sub>学习模型：DeepSeek-V4.1-Flash-1214</sub><br><sub>2× 播放 · <a href="piper-x/videos/03b-robot-box-skill-execution.mp4">▶ 完整 MP4</a></sub></td>
 </tr>
 </table>
 
@@ -158,7 +158,18 @@ TUI 记录了 6 个运动批次、62 步，累计机械臂运动约 141.4 秒。
 </tr>
 </table>
 
-关节读数可以确认机械臂是否到位。盒子有没有被放下、纸上有没有留下笔迹，要靠动作后的图像或现场检查。上图展示的是 LeapBoard 的两种观测方式，不是各次实验的同步日志。
+关节读数可以确认机械臂是否到位。盒子有没有被放下、纸上有没有留下笔迹，要靠动作后的图像或现场检查。图 7a 与图 7b 展示的是 LeapBoard 的两种观测方式，不是各次实验的同步日志。
 
-LeapFlow 用硬件上下文协议（HCP）描述设备、通道、限值与连接方式。跨节点部署时，LeapFlow 硬件组网协议（LHP）将请求送到设备所属节点；本文不据此推断跨节点端到端性能。相机预览按需获取，适用时先征得隐私同意；会产生动作的计划单独审阅和审批，设备侧仍需检查安全条件。
+LeapFlow 用硬件上下文协议（HCP）描述设备、通道、限值与连接方式。跨节点部署时，LeapFlow 硬件组网协议（LHP）将请求送到设备所属节点；本文不据此推断跨节点端到端性能。模型按需接收相机帧，任务监控在任务发布图像时更新共享画面；独立预览仅使用缓存、不会启动采集，适用时先征得隐私同意；会产生动作的计划单独审阅和审批，设备侧仍需检查安全条件。
+
+### LeapBoard 实时任务监控
+
+任务运行期间，LeapBoard 会将选定的实时视觉与硬件状态信号送入 runtime 监控视图。在图 8 中，左侧视觉面板随任务共享的相机画面更新，右侧机器人状态面板在滚动的 5 分钟窗口内绘制夹爪位置、控制模式、运动状态、错误码等实时通道；状态栏显示当前会话、轮次、阶段、已用时，以及观察器、看板和渲染耗时。独立预览仅使用缓存画面，不会启动采集。
+
+这条监控信号流与模型输入相互独立：模型仍在需要时接收选定帧和结构化工具观测。
+
+<table>
+<tr><td align="center"><a href="piper-x/images/leapboard-runtime-monitor.png"><img src="piper-x/images/leapboard-runtime-monitor.png" width="960" alt="LeapBoard 任务运行监测：左侧实时视觉观察，右侧机器人状态通道"></a></td></tr>
+<tr><td><strong>图 8</strong> · LeapBoard 实时任务监控<br><sub>实时视觉与机器人状态信号会实时送入 LeapBoard runtime。点击原图查看通道细节。</sub></td></tr>
+</table>
 

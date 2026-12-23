@@ -37,6 +37,7 @@ Recovery read-only admission and typed probe receipts use this same boundary;
 no tool aliases or composite calls can grant replay of an uncertain operation.
 Recovery returns a typed decision to session finalization; the dispatch boundary
 restricts checkpoint read-back to declared observation tools.
+Native argument rejection shares this boundary so decoding errors never reach a handler.
 """
 
 from __future__ import annotations
@@ -233,12 +234,17 @@ class ToolDispatchEngine:
         if result.get("error_type") != "invalid_arguments":
             return
         missing = sorted(str(name) for name in (result.get("missing") or []) if name)
-        if not missing:
-            return
         counts_as_failure = result.get("counts_as_failure")
+        detail = str(result.get("error") or "Invalid tool arguments")
         result["counts_as_failure"] = True
         self._annotate_terminal_repeat(tool_name, {"missing": missing}, result)
-        if result.get("failure_code") != "repeated_terminal_failure":
+        if result.get("failure_code") == "repeated_terminal_failure":
+            result["error"] = f"{detail}. The model repeated the invalid call; neither attempt was dispatched."
+            result["recovery_hint"] = (
+                "Do not repeat the empty or invalid call. If the needed inputs are already known, "
+                "retry with a model that can submit the complete tool arguments. Otherwise, clarify the missing inputs."
+            )
+        else:
             result["counts_as_failure"] = counts_as_failure
 
     def _task_completion_tracker(self) -> TaskCompletionTracker:
@@ -759,6 +765,12 @@ class ToolDispatchEngine:
         result_budget = self._engine._effective_tool_result_budget()
         executed: list[Dict[str, Any]] = []
         original_names_by_id = {str(tc.id): str(tc.name) for tc in native_calls}
+        argument_errors = {str(tc.id): tc.argument_error for tc in native_calls if getattr(tc, "argument_error", None)}
+
+        async def dispatch_native(call: Dict[str, Any], call_id: str) -> Dict[str, Any]:
+            if error := argument_errors.get(call_id):
+                call = {**call, "argument_error": error}
+            return await self._execute_tool_with_ledger(call, handlers, tool_call_id=call_id)
 
         tc_wrappers = [
             ConcurrentToolCall(
@@ -788,11 +800,7 @@ class ToolDispatchEngine:
                     },
                 )
                 _show_progress("executing", normalized_name, step=i + 1, total=len(native_calls))
-                result = await self._execute_tool_with_ledger(
-                    tool_call_dict,
-                    handlers,
-                    tool_call_id=str(tc.id),
-                )
+                result = await dispatch_native(tool_call_dict, str(tc.id))
                 _clear_indicator()
                 self._engine._learning_bridge._emit_chat_event(
                     "tool_result",
@@ -893,11 +901,7 @@ class ToolDispatchEngine:
                     "normalized_tool_name": ctc.name,
                 }
                 async with _parallel_sem:
-                    return await self._execute_tool_with_ledger(
-                        tool_call_dict,
-                        handlers,
-                        tool_call_id=str(ctc.id),
-                    )
+                    return await dispatch_native(tool_call_dict, str(ctc.id))
 
             gather_results = await asyncio.gather(
                 *[_run_one(ctc) for ctc in concurrent],
@@ -1002,11 +1006,7 @@ class ToolDispatchEngine:
                 "original_tool_name": original_name,
                 "normalized_tool_name": ctc.name,
             }
-            result = await self._execute_tool_with_ledger(
-                tool_call_dict,
-                handlers,
-                tool_call_id=str(ctc.id),
-            )
+            result = await dispatch_native(tool_call_dict, str(ctc.id))
             _clear_indicator()
             _print_tool_result(ctc.name, result, enabled=self._engine._settings.verbose_progress)
             trace.record(
@@ -1292,6 +1292,15 @@ class ToolDispatchEngine:
         unavailable = self._capability_unavailable(resolution.normalized_name or proposed_name)
         if unavailable is not None:
             return unavailable
+        spec = registry.specs.get(normalized) if resolution.auto_executable else None
+        argument_error = tool_call.get("argument_error")
+        if argument_error or getattr(self._engine._settings, "agent_validate_tool_args", True):
+            invalid_args = _validate_tool_arguments(spec, args, tool_name=normalized, argument_error=argument_error)
+            if invalid_args is not None:
+                logger.info("tool_args_invalid: tool=%s detail=%s", normalized, invalid_args["error"])
+                self._annotate_argument_repair_repeat(normalized, invalid_args)
+                self._record_usage(normalized, invalid_args, 0.0)
+                return invalid_args
         if not resolution.auto_executable or resolution.normalized_name is None:
             # Semantic desktop tools are registered at runtime rather than in the
             # static name resolver. They still need the same failure fingerprint
@@ -1325,17 +1334,7 @@ class ToolDispatchEngine:
             return unresolved_result
 
         tool_name = resolution.normalized_name
-        spec = registry.specs.get(tool_name)
         policy = execution_policy_for(tool_name, spec)
-        if getattr(self._engine._settings, "agent_validate_tool_args", True):
-            invalid_args = _validate_tool_arguments(spec, args)
-            if invalid_args is not None:
-                logger.info(
-                    "tool_args_invalid: tool=%s missing=%s", tool_name, invalid_args.get("missing")
-                )
-                self._annotate_argument_repair_repeat(tool_name, invalid_args)
-                self._record_usage(tool_name, invalid_args, 0.0)
-                return invalid_args
         session_id = self._engine._current_session_id or "ephemeral"
         turn_id = self._engine._current_turn_id or f"turn-{self._engine._session_turn_count}"
         command_id = self._engine._current_command_id or turn_id

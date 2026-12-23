@@ -72,6 +72,29 @@ def test_validate_names_a_required_key_nested_in_an_object_argument() -> None:
     assert result["counts_as_failure"] is False
 
 
+def test_empty_hardware_call_repair_uses_advertised_envelope() -> None:
+    from types import SimpleNamespace
+
+    from leapflow.hardware.skill_tool_defs import build_skill_tools
+    from leapflow.tools.name_resolver import ToolRegistry
+
+    def noop() -> None:
+        pass
+
+    service = SimpleNamespace(**{f"hw_skill_{op}": noop for op in ("list", "run", "status", "stop", "label")})
+    definition = next(tool for tool in build_skill_tools(service) if tool.name == "hw_skill_run")
+    registry = ToolRegistry.from_definitions([{
+        "function": {"name": definition.name, "parameters": definition.parameters_schema,
+                     "x_leapflow": definition.x_leapflow},
+    }], {})
+    result = _validate_tool_arguments(registry.specs["hw_skill_run"], {})
+    assert result is not None
+    assert result["missing"] == ["skill", "workcell"]
+    assert result["side_effect_state"] == "none"
+    assert "top-level keys: skill, workcell" in result["recovery_hint"]
+    assert "payload fields inside args" in result["recovery_hint"]
+
+
 def test_validate_defers_keys_nested_in_the_declared_payload_to_the_handler() -> None:
     spec = ToolSpec(
         name="hw_skill_run",
