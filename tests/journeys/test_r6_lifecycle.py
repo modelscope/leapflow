@@ -31,7 +31,7 @@ from leapflow.daemon._transport import get_transport
 from tests._harness.cassette_proxy import answer, scripted, tool_call
 from tests._harness.journey import Journey, JourneyFactory
 from tests._harness.leapd import await_for, start_leapd
-from tests._harness.media_replay import bind_media_response
+from tests._harness.media_replay import CURRENT_PLUGIN_SOURCE, bind_media_response
 
 # Journey metadata read by tools/impact.py (see test_r1_conversation.py).
 SUBJECT_PATHS = (
@@ -136,7 +136,7 @@ async def test_r6_daemon_lifecycle(journeys: JourneyFactory) -> None:
     original = _prepare_refinable_document(journey)
     instruction = "Inspect the echoed text before concluding the workflow"
     raw_requests: list[dict] = []
-    bind_media_response(journey.proxy, raw_requests)
+    bind_media_response(journey.proxy, raw_requests, plugin_source=dsh_source)
     script.system_turns["You are a trajectory evaluator with perfect hindsight."] = [
         answer(json.dumps({"grades": [], "adaptation_verdicts": [], "skill_refinements": [{
             "invocation_id": "$request:/skill_outcomes/1/invocation/invocation_id",
@@ -152,7 +152,7 @@ async def test_r6_daemon_lifecycle(journeys: JourneyFactory) -> None:
         tool_call(
             "plugin_install",
             plugin_id=DSH_PLUGIN_ID,
-            source_path=str(dsh_source),
+            source_path=CURRENT_PLUGIN_SOURCE,
             version_label="r6",
         ),
         answer("Installed the hermetic DSH plugin."),
@@ -195,7 +195,9 @@ async def test_r6_daemon_lifecycle(journeys: JourneyFactory) -> None:
             "/r6-install Install the hermetic DSH echo plugin from this workspace.",
             workspace,
         )
-        assert _completed(installed, "plugin_install"), [event.type for event in installed]
+        result = next((event.metadata or {} for event in installed
+                       if event.type == "tool_complete" and event.content == "plugin_install"), {})
+        assert result.get("ok") is True, (result, [event.type for event in installed])
         status = await client.command_execute(
             "plugin status", DSH_PLUGIN_ID, session_id=SESSION
         )

@@ -13,10 +13,13 @@ import json
 import re
 from copy import deepcopy
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from tests._harness.cassette import CassetteResponse
 from tests._harness.cassette_proxy import CassetteProxy
+
+CURRENT_PLUGIN_SOURCE = "CURRENT_PLUGIN_SOURCE"
 
 
 def _result_texts(message: dict[str, Any]) -> list[str]:
@@ -103,8 +106,10 @@ def _stable_request(payload: dict[str, Any]) -> dict[str, Any]:
     return stable
 
 
-def bind_media_response(proxy: CassetteProxy, raw_requests: list[dict]) -> None:
-    """Wrap one seeded/replay test proxy; retain its accounting and mode behavior."""
+def bind_media_response(
+    proxy: CassetteProxy, raw_requests: list[dict], *, plugin_source: Path | None = None,
+) -> None:
+    """Bind offline response symbols to current request evidence or the supplied plugin fixture."""
     if proxy.mode not in ("seed", "replay"):
         raise ValueError("symbolic evidence is restricted to offline scripted providers")
     original = proxy.handle_chat
@@ -135,6 +140,12 @@ def bind_media_response(proxy: CassetteProxy, raw_requests: list[dict]) -> None:
                         if len(proposals) != 1:
                             raise ValueError("current prompt contains no unique owned acquisition proposal")
                         args["proposal_id"] = proposals.pop()
+                        function["arguments"] = json.dumps(args)
+                        changed = True
+                    if function["name"] == "plugin_install" and args.get("source_path") == CURRENT_PLUGIN_SOURCE:
+                        if plugin_source is None:
+                            raise ValueError("current journey did not supply a plugin source fixture")
+                        args["source_path"] = str(plugin_source)
                         function["arguments"] = json.dumps(args)
                         changed = True
                     continue

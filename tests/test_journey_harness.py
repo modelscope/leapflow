@@ -338,6 +338,41 @@ def test_lifecycle_proposal_replay_normalizes_references_without_rewriting_wire(
     assert fingerprint(stored) != fingerprint(incoming)  # User text is not a tool result.
 
 
+def test_plugin_fixture_source_binds_at_response_time(tmp_path: Path) -> None:
+    from tests._harness.cassette_proxy import scripted, tool_call
+    from tests._harness.media_replay import CURRENT_PLUGIN_SOURCE, bind_media_response
+
+    store = CassetteStore(tmp_path / "cassettes")
+    request = _chat_body("install the local fixture", stream=False)
+    seed = CassetteProxy(store, mode=SEED, script=scripted(tool_call(
+        "plugin_install", plugin_id="fixture_echo", source_path=CURRENT_PLUGIN_SOURCE,
+    )))
+    first = tmp_path / "seed-workspace" / "dsh-echo"
+    second = tmp_path / "replay workspace" / "dsh-echo"
+    bind_media_response(seed, [], plugin_source=first)
+
+    def tool_arguments(response: CassetteResponse) -> dict:
+        assert response.status == 200
+        (call,) = json.loads(response.body)["choices"][0]["message"]["tool_calls"]
+        assert call["function"]["name"] == "plugin_install"
+        return json.loads(call["function"]["arguments"])
+
+    assert tool_arguments(seed.handle_chat(request)) == {
+        "plugin_id": "fixture_echo", "source_path": str(first),
+    }
+    reloaded = CassetteStore(store.root)
+    record = reloaded.get(fingerprint(request))
+    assert record is not None
+    assert tool_arguments(record.responses[0])["source_path"] == CURRENT_PLUGIN_SOURCE
+
+    replay = CassetteProxy(reloaded, mode=REPLAY)
+    bind_media_response(replay, [], plugin_source=second)
+    assert tool_arguments(replay.handle_chat(request)) == {
+        "plugin_id": "fixture_echo", "source_path": str(second),
+    }
+    replay.assert_no_misses()
+
+
 def test_turn_identity_scrubbing_preserves_ordinal_and_task_content() -> None:
     first = _chat_body("Task ID: turn-2-012345abcdef; hash=012345abcdef")
     second = _chat_body("Task ID: turn-2-fedcba543210; hash=012345abcdef")
