@@ -116,6 +116,8 @@ Short previews loop automatically. Select one to open the full recording.
 
 [**Full experiment report**](blogs/leapflow-on-real-hardware.en.md) · [Box pick-and-place with Decision 3.0 Nano](blogs/leapflow-on-real-hardware.en.md#demo-gum-box)
 
+Piper X is one example of LeapFlow's [Physical AI](#physical-ai) support. The same hardware interface brings signals and supported actions from smart hardware, scientific instruments, and IoT devices into LeapFlow workflows through device descriptions and compatible adapters, whether the devices are connected to one node or distributed across multiple edge nodes. More device integrations and real-hardware demos are in progress.
+
 ## Quick Start
 
 **1. Install** — Python 3.10 or later:

@@ -116,6 +116,8 @@ LeapFlow 是**物理 RSI（recursive self-improvement，递归自我改进）基
 
 [**完整实验报告**](blogs/leapflow-on-real-hardware.zh.md) · [Decision 3.0 Nano 参与口香糖盒抓放](blogs/leapflow-on-real-hardware.zh.md#demo-gum-box)
 
+Piper X 只是 LeapFlow [Physical AI](#physical-ai) 能力的一个例子。通过声明式设备描述和适配器，智能硬件、科学仪器和 IoT 设备的信号及其支持的操作，都可以通过统一的硬件接口接入 LeapFlow 工作流。设备既可连接到同一个节点，也可分布在多个边缘节点。更多设备接入和实机演示正在推进中。
+
 ## 快速开始
 
 **1. 安装** — 需要 Python 3.10 或更高版本：
