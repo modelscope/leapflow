@@ -15,7 +15,7 @@
 [![prompt_toolkit](https://img.shields.io/badge/TUI-prompt__toolkit-1E8E3E?style=flat-square)](https://github.com/prompt-toolkit/python-prompt-toolkit)
 [![Ed25519](https://img.shields.io/badge/Plugins-Ed25519_signed-4B5563?style=flat-square)](https://cryptography.io/)
 
-[**Quick Start**](#quick-start) · [**Architecture**](#architecture) · [**Key Features**](#features) · [**Learn & Evolve**](#learn--evolve) · [**Physical AI**](#physical-ai) · [**Reference**](#reference)
+[**Demos**](#demos) · [**Quick Start**](#quick-start) · [**Architecture**](#architecture) · [**Key Features**](#features) · [**Learn & Evolve**](#learn--evolve) · [**Physical AI**](#physical-ai) · [**Reference**](#reference)
 
 </div>
 
@@ -34,12 +34,15 @@ The same runtime doubles as a desktop agent for coding, office and document work
 
 ### News
 
-- **v0.10.0** — Learn & Evolve for hardware: video and trajectory learning into reviewable skill drafts, evidence-driven skill refinement, and verified task outcomes for long-running hardware tasks.
-- **v0.9.0** — Optional VLA and decision-model specialists: declarative model services, read-only model queries, session-scoped evidence sharing, and consent-aware service lifecycle management.
+- **v0.13.0** — Durable task continuation with scoped recovery and improved context management for long-running software and hardware tasks.
+- **v0.12.0** — LeapBoard runtime task monitoring with session-scoped hardware observations and shared camera previews.
 
 <details>
-<summary>Previous releases (v0.8.3 and earlier)</summary>
+<summary>Previous releases (v0.11.0 and earlier)</summary>
 
+- **v0.11.0** — Streamlined quick-start and hardware guides, new architecture diagrams, and consolidated offline regression and journey tests.
+- **v0.10.0** — Learn & Evolve for hardware: video and trajectory learning into reviewable skill drafts, evidence-driven skill refinement, and verified task outcomes for long-running hardware tasks.
+- **v0.9.0** — Optional VLA and decision-model specialists: declarative model services, read-only model queries, session-scoped evidence sharing, and consent-aware service lifecycle management.
 - **v0.8.3** — Configurable tool-call budgets and guardrails for repeated calls and long-running tasks.
 - **v0.8.2** — Backend RPC reliability, durable monitor delivery, and hardware stream / fleet recovery improvements.
 - **v0.8.1** — Report-only hardware observation policy and profile-scoped `leap hw stop` with explicit shutdown consequences.
@@ -57,6 +60,61 @@ The same runtime doubles as a desktop agent for coding, office and document work
 - **v0.0.7** — 1M-class context windows, self-calibrating token estimator, concurrent-TUI session isolation.
 
 </details>
+
+<div align="center">
+
+**Scan to join the LeapFlow community group**
+
+<table align="center">
+  <tr>
+    <td align="center" width="240">
+      <img src="assets/readme/leapflow-wechat-group-qr.png" width="160" alt="LeapFlow WeChat group QR code"><br>
+      <sub>WeChat group</sub>
+    </td>
+    <td align="center" width="240">
+      <img src="assets/readme/leapflow-dingtalk-group-qr.png" width="160" alt="LeapFlow DingTalk group QR code"><br>
+      <sub>DingTalk group</sub>
+    </td>
+  </tr>
+</table>
+
+</div>
+
+## Demos
+
+On the Piper X workcell, LeapFlow lets general-purpose models plan actions from natural-language instructions and check feedback. The robot controller executes the motion.
+
+### From instructions to robot actions
+
+<table align="center">
+<tr>
+<td align="center"><a href="blogs/piper-x/videos/01-apple-pick-and-place.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/apple.png"><img src="blogs/piper-x/images/01-apple-pick-and-place-preview.webp" width="352" alt="Open the apple pick-and-place recording: Piper X and the LeapFlow TUI"></picture></a></td>
+<td align="center"><a href="blogs/piper-x/videos/04-write-leap.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/write-leap-result.jpg"><img src="blogs/piper-x/images/04-write-leap-preview.webp" width="352" alt="Open the handwriting recording: Piper X writes LEAP on paper"></picture></a></td>
+</tr>
+<tr>
+<td valign="top"><strong><a href="blogs/leapflow-on-real-hardware.en.md#demo-apple">Pick-and-Place</a></strong><br><sub>DeepSeek-V4.1-Flash-1214</sub><br>Grasp, lift, and return an apple.</td>
+<td valign="top"><strong><a href="blogs/leapflow-on-real-hardware.en.md#demo-handwriting">Long-Horizon Contact-Rich Tasks</a></strong><br><sub>GPT-6.3-Astra</sub><br>Wrote a legible LEAP in the notebook.</td>
+</tr>
+</table>
+
+### Learn a skill by watching once
+
+Given one demonstration video and a task description, LeapFlow extracts the action sequence and drafts the [`pick-and-show-box` skill](blogs/leapflow-on-real-hardware.en.md#demo-teach).
+
+<table align="center">
+<tr>
+<td align="center"><a href="blogs/piper-x/videos/03a-human-box-demonstration.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/human-demo.png"><img src="blogs/piper-x/images/03a-human-box-demonstration-preview.webp" width="352" alt="Open the demonstration video: pick up, display, and return a box"></picture></a></td>
+<td align="center"><a href="blogs/piper-x/videos/03b-robot-box-skill-execution.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/robot-replay.png"><img src="blogs/piper-x/images/03b-robot-box-skill-execution-preview.webp" width="352" alt="Open the robot trial: Piper X executes the draft box-handling skill"></picture></a></td>
+</tr>
+<tr>
+<td valign="top"><strong>(a) Demonstration video</strong><br>Pick up the box, hold it up, then return it to the table.</td>
+<td valign="top"><strong>(b) Result on Piper X</strong><br><sub>Model used to learn the skill: DeepSeek-V4.1-Flash-1214</sub><br>Piper X used the learned skill to pick up the box and hold it up for display.</td>
+</tr>
+</table>
+
+Short previews loop automatically. Select one to open the full recording.
+
+[**Full experiment report**](blogs/leapflow-on-real-hardware.en.md) · [Box pick-and-place with Decision 3.0 Nano](blogs/leapflow-on-real-hardware.en.md#demo-gum-box)
 
 ## Quick Start
 

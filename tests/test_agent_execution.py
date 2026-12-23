@@ -2723,7 +2723,9 @@ async def test_forced_synthesis_is_captured_before_background_sync(tmp_path):
     engine._budget_config = BudgetConfig(max_iterations=2)
     try:
         result = await engine.run("Read the fresh document")
-        assert result == "Visible forced answer"
+        assert result.startswith("Visible forced answer")
+        assert "Task state: incomplete" in result
+        assert engine._last_turn_outcome.task_state == "incomplete"
         assert engine._last_turn_outcome.final_answer == result
         assert engine._last_turn_outcome.status == "failed", "Synthesis alone does not verify task completion"
         assert "tool preamble" != engine._last_turn_outcome.final_answer

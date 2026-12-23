@@ -17,10 +17,20 @@ import yaml
 
 from leapflow.config import Settings
 from leapflow.config_transaction import config_transaction
+from leapflow.llm_endpoint import normalize_openai_base_url
 from leapflow.security.secrets import ScopedSecretResolver, secret_ref, secret_scope
 
 ConfigScope = Literal["profile", "workspace", "user"]
 SecretScope = Literal["profile", "global"]
+
+# OpenAI-compatible provider roots; written value is canonicalized so a pasted
+# full endpoint does not get a second /chat/completions appended by the SDK.
+_OPENAI_BASE_URL_KEYS = frozenset({
+    "llm.base_url",
+    "llm.aux_base_url",
+    "vlm.base_url",
+    "compression.base_url",
+})
 
 
 @dataclass(frozen=True)
@@ -983,6 +993,8 @@ class ConfigService:
         if spec.secret:
             return self._set_secret_backed_field(spec, str(value), scope=scope)
         coerced = _coerce_value(value, spec.value_type)
+        if spec.key in _OPENAI_BASE_URL_KEYS:
+            coerced = normalize_openai_base_url(str(coerced))
         if normalized == "llm.services":
             from leapflow.llm.services.config import declarations, parse_services
             coerced = declarations(parse_services(coerced))
@@ -1195,7 +1207,7 @@ class ConfigService:
             changed.extend(result.changed_keys)
             path = result.path
         for key, item in (
-            ("llm.base_url", base_url.rstrip("/") if base_url is not None else None),
+            ("llm.base_url", normalize_openai_base_url(base_url) if base_url is not None else None),
             ("llm.model", model),
             ("llm.context_length", context_length),
             ("llm.max_retries", max_retries),

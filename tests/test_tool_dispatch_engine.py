@@ -624,6 +624,39 @@ async def _collaboration_engine(tmp_path):
     return engine, memory
 
 
+def test_shell_preflight_evidence_survives_real_engine_dispatch(tmp_path):
+    import asyncio
+    import os
+    import pytest
+    from leapflow.engine.recovery.recovery_coordinator import RecoveryCoordinator
+    from leapflow.engine.recovery.strategies import default_strategies
+    from leapflow.tools.shell_tools import shell_run
+
+    if os.name == "nt":
+        pytest.skip("POSIX tilde expansion")
+
+    async def exercise():
+        engine, memory = await _collaboration_engine(tmp_path)
+        engine._current_session_id = "own"
+        engine._current_turn_id = "shell-path-test"
+        engine._recovery_coordinator = RecoveryCoordinator(strategies=default_strategies())
+        try:
+            dispatch = engine._tool_dispatch
+            success = await dispatch._execute_tool_with_ledger(
+                {"name": "shell_run", "arguments": {"command": "printf 'ok\\n' # ~141.7)"}},
+                {"shell_run": shell_run}, tool_call_id="calculation")
+            assert success["ok"] is True and success["execution_status"] == "completed"
+            failure = await dispatch._execute_tool_with_ledger(
+                {"name": "shell_run", "arguments": {"command": "echo ok", "cwd": "~141.7/absent"}},
+                {"shell_run": shell_run}, tool_call_id="invalid-path")
+            assert failure["failure_code"] == "shell_invalid_cwd"
+            assert failure["side_effect_state"] == "none" and not failure.get("side_effect_uncertain")
+            assert dispatch._evaluate_tool_failures([("shell_run", failure)], turn_id="shell-path-test") is None
+        finally:
+            memory.close()
+    asyncio.run(exercise())
+
+
 async def _consultation_capture(engine):
     from leapflow.domain.events import RecordScope
     from leapflow.layout import workspace_id_for_path

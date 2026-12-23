@@ -45,7 +45,7 @@ class RecoveryState:
     compress_phase_index: int = 0
     last_failure_timestamp: float = 0.0
     total_decisions: int = 0
-    current_turn_id: int = 0
+    current_turn_id: str | int = 0
 
 
 @runtime_checkable
@@ -312,7 +312,7 @@ class RecoveryCoordinator:
         """Access the one-shot guard (primarily for testing/introspection)."""
         return self._guard
 
-    def new_turn(self, turn_id: int = 0) -> None:
+    def new_turn(self, turn_id: str | int = 0) -> None:
         """Reset per-turn state for a new turn. Called at turn start."""
         self._guard.new_turn()
         self._budget.new_turn()

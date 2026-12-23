@@ -15,7 +15,7 @@
 [![prompt_toolkit](https://img.shields.io/badge/TUI-prompt__toolkit-1E8E3E?style=flat-square)](https://github.com/prompt-toolkit/python-prompt-toolkit)
 [![Ed25519](https://img.shields.io/badge/Plugins-Ed25519_signed-4B5563?style=flat-square)](https://cryptography.io/)
 
-[**快速开始**](#快速开始) · [**架构**](#架构) · [**核心功能**](#核心功能) · [**学习与演化**](#学习与演化) · [**Physical AI**](#physical-ai) · [**参考**](#参考)
+[**演示**](#演示) · [**快速开始**](#快速开始) · [**架构**](#架构) · [**核心功能**](#核心功能) · [**学习与演化**](#学习与演化) · [**Physical AI**](#physical-ai) · [**参考**](#参考)
 
 </div>
 
@@ -34,29 +34,87 @@ LeapFlow 是**物理 RSI（recursive self-improvement，递归自我改进）基
 
 ### 动态
 
-- **v0.10.0** — 面向硬件的学习与演化：把视频与轨迹学习转化为可审阅的技能草稿，依据证据细化技能，并为长周期硬件任务提供经验证的任务结果。
-- **v0.9.0** — 可选的 VLA 与决策模型专家：声明式模型服务、只读模型查询、会话级证据共享，以及带同意的服务生命周期管理。
+- **v0.13.0** — 持久化任务续接与有作用域的恢复，以及面向长周期软件与硬件任务的上下文管理改进
+- **v0.12.0** — LeapBoard 实时任务监控，支持会话级硬件观察与共享相机预览
 
 <details>
-<summary>更早的版本（v0.8.3 及以前）</summary>
+<summary>历史版本（v0.11.0 及以前）</summary>
 
-- **v0.8.3** — 可配置的工具调用预算与护栏，覆盖重复调用与长周期任务。
-- **v0.8.2** — 后端 RPC 可靠性、持久化监控投递，以及硬件流与设备集群恢复方面的改进。
-- **v0.8.1** — 仅报告的硬件观察策略，以及 profile 级 `leap hw stop`（会明确说明停机后果）。
-- **v0.8.0** — 面向节点本地硬件技能的批量运动规划与可插拔视图规划。
-- **v0.7.0** — LHP 硬件设备网络与集群生命周期、Piper 驱动、节点本地技能、LeapCalib、共享视觉、闭环执行，以及 Python 3.10 兼容。
-- **v0.6.0** — 基准资格验证套件（36 个场景、12 个外部集成）、受治理的硬件降级协调器、故障指纹、CUA 窗口目标契约与自适应上下文保留。
-- **v0.5.0** — LeapRobot：受治理的机器人控制、本地/远程 VLA 推理、实时伺服、遥操作与 episode 导出；hc.v1 描述符、机械臂与 ROS 2 传输。
-- **v0.4.0** — 渐进式工具披露、提示词前缀缓存、缓存命中遥测、技能策展器与调度器产品化。
-- **v0.3.0** — 事件溯源自演化流水线、`leap evolve` CLI，以及 LeapBoard 的演化视图与因果视图。
-- **v0.2.0** — Teacher/student 世界模型自演化、Hardware Context Protocol（hc.v0）、8 个通用硬件工具、LeapBoard 硬件透镜与设备预览流水线。
-- **v0.1.1** — DeepSeek Harness 插件兼容、受限 Node.js 桥接与组件感知的判定结论。
-- **v0.1.0** — 一等公民插件：自适应演化、插件市场（Ed25519 签名）、沙箱隔离与网关适配器。
-- **v0.0.9** — 实时信号流水线、TUI 思考过程展示、跨会话历史，以及长任务收敛加固。
-- **v0.0.8** — 跨平台 Windows 支持、带 cassette 回放的 journey 测试层与 CI。
-- **v0.0.7** — 百万级上下文窗口、自校准 token 估算器与并发 TUI 会话隔离。
+- **v0.11.0** — 精简快速开始与硬件指南、新增架构图，并整合离线回归与 journey 测试
+- **v0.10.0** — 面向硬件的学习与演化：把视频与轨迹学习转化为可审阅的技能草稿，依据证据细化技能，并为长周期硬件任务提供经验证的任务结果
+- **v0.9.0** — 可选的 VLA 与决策模型专家：声明式模型服务、只读模型查询、会话级证据共享，以及带同意的服务生命周期管理
+- **v0.8.3** — 可配置的工具调用预算与护栏，覆盖重复调用与长周期任务
+- **v0.8.2** — 后端 RPC 可靠性、持久化监控投递，以及硬件流与设备集群恢复方面的改进
+- **v0.8.1** — 仅报告的硬件观察策略，以及 profile 级 `leap hw stop`（会明确说明停机后果）
+- **v0.8.0** — 面向节点本地硬件技能的批量运动规划与可插拔视图规划
+- **v0.7.0** — LHP 硬件设备网络与集群生命周期、Piper 驱动、节点本地技能、LeapCalib、共享视觉、闭环执行，以及 Python 3.10 兼容
+- **v0.6.0** — 基准资格验证套件（36 个场景、12 个外部集成）、受治理的硬件降级协调器、故障指纹、CUA 窗口目标契约与自适应上下文保留
+- **v0.5.0** — LeapRobot：受治理的机器人控制、本地/远程 VLA 推理、实时伺服、遥操作与 episode 导出；hc.v1 描述符、机械臂与 ROS 2 传输
+- **v0.4.0** — 渐进式工具披露、提示词前缀缓存、缓存命中遥测、技能策展器与调度器产品化
+- **v0.3.0** — 事件溯源自演化流水线、`leap evolve` CLI，以及 LeapBoard 的演化视图与因果视图
+- **v0.2.0** — Teacher/student 世界模型自演化、Hardware Context Protocol（hc.v0）、8 个通用硬件工具、LeapBoard 硬件透镜与设备预览流水线
+- **v0.1.1** — DeepSeek Harness 插件兼容、受限 Node.js 桥接与组件感知的判定结论
+- **v0.1.0** — 一等公民插件：自适应演化、插件市场（Ed25519 签名）、沙箱隔离与网关适配器
+- **v0.0.9** — 实时信号流水线、TUI 思考过程展示、跨会话历史，以及长任务收敛加固
+- **v0.0.8** — 跨平台 Windows 支持、带 cassette 回放的 journey 测试层与 CI
+- **v0.0.7** — 百万级上下文窗口、自校准 token 估算器与并发 TUI 会话隔离
 
 </details>
+
+<div align="center">
+
+**扫码加入 LeapFlow 交流群**
+
+<table align="center">
+  <tr>
+    <td align="center" width="240">
+      <img src="assets/readme/leapflow-wechat-group-qr.png" width="160" alt="LeapFlow 微信交流群二维码"><br>
+      <sub>微信群</sub>
+    </td>
+    <td align="center" width="240">
+      <img src="assets/readme/leapflow-dingtalk-group-qr.png" width="160" alt="LeapFlow 钉钉交流群二维码"><br>
+      <sub>钉钉群</sub>
+    </td>
+  </tr>
+</table>
+
+</div>
+
+## 演示
+
+通用模型通过 LeapFlow 控制 Piper X：模型根据自然语言指令规划动作、检查反馈，机械臂控制器负责执行运动。
+
+### 从自然语言到实机动作
+
+<table align="center">
+<tr>
+<td align="center"><a href="blogs/piper-x/videos/01-apple-pick-and-place.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/apple.png"><img src="blogs/piper-x/images/01-apple-pick-and-place-preview.webp" width="352" alt="打开苹果抓放录像：Piper X 机械臂与 LeapFlow TUI"></picture></a></td>
+<td align="center"><a href="blogs/piper-x/videos/04-write-leap.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/write-leap-result.jpg"><img src="blogs/piper-x/images/04-write-leap-preview.webp" width="352" alt="打开纸面书写录像：Piper X 在本子上写 LEAP"></picture></a></td>
+</tr>
+<tr>
+<td valign="top"><strong><a href="blogs/leapflow-on-real-hardware.zh.md#demo-apple">抓放（Pick-and-Place）</a></strong><br><sub>DeepSeek-V4.1-Flash-1214</sub><br>夹取苹果，抬升后放回。</td>
+<td valign="top"><strong><a href="blogs/leapflow-on-real-hardware.zh.md#demo-handwriting">长时程富接触任务</a></strong><br><sub>Long-Horizon Contact-Rich Tasks · GPT-6.3-Astra</sub><br>在本子上写出了可辨认的 LEAP。</td>
+</tr>
+</table>
+
+### 看一遍演示视频，学到一个技能
+
+给 LeapFlow 一段演示视频和一句任务说明，它就能提炼动作步骤，生成 [`pick-and-show-box` 技能草稿](blogs/leapflow-on-real-hardware.zh.md#demo-teach)。
+
+<table align="center">
+<tr>
+<td align="center"><a href="blogs/piper-x/videos/03a-human-box-demonstration.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/human-demo.png"><img src="blogs/piper-x/images/03a-human-box-demonstration-preview.webp" width="352" alt="打开演示视频：抓起、举高展示并放回盒子"></picture></a></td>
+<td align="center"><a href="blogs/piper-x/videos/03b-robot-box-skill-execution.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/robot-replay.png"><img src="blogs/piper-x/images/03b-robot-box-skill-execution-preview.webp" width="352" alt="打开实机试跑录像：Piper X 执行盒子抓放技能草稿"></picture></a></td>
+</tr>
+<tr>
+<td valign="top"><strong>（a）演示视频</strong><br>抓起盒子，举高展示，再放回桌面。</td>
+<td valign="top"><strong>（b）Piper X 实机结果</strong><br><sub>学习模型：DeepSeek-V4.1-Flash-1214</sub><br>Piper X 用学到的技能抓起盒子并举高展示。</td>
+</tr>
+</table>
+
+短预览自动循环，点击可打开完整录像。
+
+[**完整实验报告**](blogs/leapflow-on-real-hardware.zh.md) · [Decision 3.0 Nano 参与口香糖盒抓放](blogs/leapflow-on-real-hardware.zh.md#demo-gum-box)
 
 ## 快速开始
 

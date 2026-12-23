@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
@@ -25,6 +26,19 @@ from leapflow.memory import (
 )
 from leapflow.skills.registry import Skill, SkillMetadata, SkillRegistry
 from leapflow.storage.trajectory_store import TrajectoryStore
+
+
+@pytest.fixture
+def recorded_chat_body() -> bytes:
+    """Replay a real non-streaming text reply at the HTTP or SDK boundary."""
+    from tests._harness.cassette import CassetteRecord
+
+    path = (Path(__file__).parent / "_fixtures" / "recordings" / "r1_conversation"
+            / "cassette-model-76802162bb96917f.cassette.json")
+    record = CassetteRecord.from_json(json.loads(path.read_text(encoding="utf-8")))
+    (response,) = record.responses
+    assert response.status == 200 and not response.is_stream
+    return response.body
 
 
 # ════════════════════════════════════════════════════════════════

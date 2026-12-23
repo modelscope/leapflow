@@ -18,7 +18,9 @@ is awaited at that loop's existing continuation boundary and retired on exit;
 projection, acquisition and presentation remain in focused helpers. Task-work
 convergence is a thin delegation to the existing invocation-local projection.
 Runtime adds one failure-contained routed-reference hook at context insertion;
-bounded provenance and cached observation remain in hardware/observability/."""
+bounded provenance and cached observation remain in hardware/observability/.
+Terminal decisions delegate to SessionPersistence; scoped continuation selection
+and proof projection stay in engine/session/."""
 
 from __future__ import annotations
 
@@ -39,6 +41,7 @@ from leapflow.engine.prefix_commitment import (
 )
 from leapflow.engine.research_ledger import ResearchLedger
 from leapflow.engine.agent_loop import AgentLoopFrame
+from leapflow.engine.session.task_continuation import TerminalRecovery
 from leapflow.engine.context.context_compressor import CompressorConfig, ContextCompressor
 from leapflow.engine.context.context_control import (
     ContextBudgetEstimator,
@@ -136,8 +139,6 @@ from leapflow.engine._message_helpers import (
     _unknown_tool_retry_prompt,
     _is_permission_hard_stop_payload,
     _tool_result_counts_as_failure,
-    _terminal_failure_text,
-    _interaction_metadata,
     _permission_hard_stop_from_results,
     _build_native_tool_assistant_message,
     _permission_override_message,
@@ -1890,7 +1891,7 @@ class AgentEngine:
         self._recovery_coordinator = RecoveryCoordinator(
             strategies=default_strategies(credential_availability=self._llm
                 if hasattr(self._llm, "has_rotatable_credentials") else None), budget=recovery_budget)
-        self._recovery_coordinator.new_turn(turn_id=budget.used)
+        self._recovery_coordinator.new_turn(turn_id=self._current_turn_id)
 
         # A restricted frame (e.g. a subagent) is offered only its permitted
         # tools; the root frame (tool_filter=None) sees the full registry,
@@ -1907,7 +1908,13 @@ class AgentEngine:
                 name: fn for name, fn in tool_handlers.items() if name in frame.tool_filter
             }
 
-        if user_text.lstrip().startswith("/"):
+        recovery_answer = self._session_persistence.continuation.prepare(frame)
+        if recovery_answer is not None:
+            answer = (await self._session_persistence.finalize_owned_turn(frame.user_text, recovery_answer)).final_answer
+            await sink.emit_final(answer)
+            return answer
+
+        if user_text.lstrip().startswith("/") and user_text.strip().split()[0] != "/recover":
             command_answer = await self._skill_dispatcher.dispatch_media_command(
                 user_text, catalog=tool_defs, handlers=tool_handlers, sink=sink,
             )
@@ -1920,14 +1927,18 @@ class AgentEngine:
             activation = await self._skill_dispatcher.prepare_document(slash_name, remaining)
             if activation.get("ok"):
                 user_text = activation["content"]
-            elif activation.get("recovery_content") and not self._tool_dispatch._evaluate_tool_failures(
-                    [("skill_activate", activation)], turn_id=budget.used):
-                user_text = activation["recovery_content"]
             else:
-                answer = str(activation.get("error", "Skill activation unavailable."))
-                self._session_persistence.finalize_turn(frame.user_text, answer, status="refused")
-                await sink.emit_final(answer)
-                return answer
+                terminal = self._tool_dispatch._evaluate_tool_failures(
+                    [("skill_activate", activation)], turn_id=self._current_turn_id)
+                if terminal is not None:
+                    return await self._session_persistence.finalize_terminal(terminal, sink)
+                if activation.get("recovery_content"):
+                    user_text = activation["recovery_content"]
+                else:
+                    answer = str(activation.get("error", "Skill activation unavailable."))
+                    answer = self._session_persistence.finalize_turn(frame.user_text, answer, status="refused").final_answer
+                    await sink.emit_final(answer)
+                    return answer
 
         trace = ExecutionTrace()
         assembly = await self._prompt_assembler._assemble_unified_prompt(
@@ -2060,6 +2071,8 @@ class AgentEngine:
                         envelope, recovery, budget, messages, tools_kwarg,
                         use_native_tools, planned_enable_thinking, sink,
                     )
+                    if _recovery_break == "terminal":
+                        return _recovery_updates["answer"]
                     if _recovery_break == "continue":
                         use_native_tools = _recovery_updates.get("use_native_tools", use_native_tools)
                         planned_enable_thinking = _recovery_updates.get("planned_enable_thinking", planned_enable_thinking)
@@ -2078,7 +2091,7 @@ class AgentEngine:
 
                 # Surface provider reasoning/thinking to sink
                 thinking = getattr(resp, "thinking_content", None)
-                if thinking and thinking.strip():
+                if thinking and thinking.strip() and frame.recovery_target is None:
                     await sink.emit_thinking(thinking.strip())
 
                 # Length continuation
@@ -2092,7 +2105,7 @@ class AgentEngine:
                 native_calls = getattr(resp, "tool_calls", None) or []
                 if native_calls:
                     # Surface pre-tool-call reasoning as thinking
-                    if content:
+                    if content and frame.recovery_target is None:
                         await sink.emit_thinking(content)
                     content = ""
                     assistant_msg = _build_native_tool_assistant_message(
@@ -2159,6 +2172,18 @@ class AgentEngine:
                             },
                         )
 
+                    permission_hard_stop = _permission_hard_stop_from_results(results)
+                    halt_reason = self._tool_dispatch._evaluate_tool_failures(
+                        [(item.get("name") or "", item["result"]) for item in results
+                         if isinstance(item.get("result"), dict) and _tool_result_counts_as_failure(item["result"])
+                         and not (_is_retryable_unknown_tool_result(item["result"]) and not unknown_tool_retry_used)],
+                        turn_id=self._current_turn_id,
+                    )
+                    if halt_reason is not None:
+                        return await self._session_persistence.finalize_terminal(halt_reason, sink,
+                            answer=_build_permission_recovery_text(permission_hard_stop) if permission_hard_stop else "",
+                            status="refused" if permission_hard_stop else "failed")
+
                     if self._tool_dispatch.task_completion_ready():
                         # Artifact evidence is stronger than optional visual re-checks:
                         # terminate tool selection before a later list/screenshot
@@ -2173,7 +2198,6 @@ class AgentEngine:
                         planned_enable_thinking = False
                         continue
 
-                    permission_hard_stop = _permission_hard_stop_from_results(results)
                     if permission_hard_stop:
                         terminal_refusal = _build_permission_recovery_text(permission_hard_stop)
                         logger.info(
@@ -2206,19 +2230,6 @@ class AgentEngine:
                             build_user_message_text(_unknown_tool_retry_prompt(retryable_unknown))
                         )
                         continue
-
-                    halt_reason = self._tool_dispatch._evaluate_tool_failures(
-                        [
-                            (item.get("name") or "", item["result"])
-                            for item in results
-                            if isinstance(item.get("result"), dict)
-                            and _tool_result_counts_as_failure(item["result"])
-                        ],
-                        turn_id=budget.used,
-                    )
-                    if halt_reason:
-                        fatal_error = halt_reason
-                        break
 
                     # Guardrail check after tool execution
                     if self._tool_dispatch._check_guardrail(messages) == "halt":
@@ -2262,7 +2273,9 @@ class AgentEngine:
                         )
                         async for chunk in guarded:
                             content_parts.append(chunk)
-                            await sink.emit_chunk(chunk)
+                            # Recovery prose is delivered only after evidence-based finalization.
+                            if frame.recovery_target is None:
+                                await sink.emit_chunk(chunk)
                         recovery.record_api_success()
                     except StaleStreamError as stale_exc:
                         _clear_indicator()
@@ -2299,6 +2312,8 @@ class AgentEngine:
                             envelope, recovery, budget, messages, tools_kwarg,
                             use_native_tools, planned_enable_thinking, sink,
                         )
+                        if _recovery_break == "terminal":
+                            return _recovery_updates["answer"]
                         if _recovery_break == "continue":
                             use_native_tools = _recovery_updates.get("use_native_tools", use_native_tools)
                             planned_enable_thinking = _recovery_updates.get("planned_enable_thinking", planned_enable_thinking)
@@ -2348,6 +2363,8 @@ class AgentEngine:
                             envelope, recovery, budget, messages, tools_kwarg,
                             use_native_tools, planned_enable_thinking, sink,
                         )
+                        if _recovery_break == "terminal":
+                            return _recovery_updates["answer"]
                         if _recovery_break == "continue":
                             use_native_tools = _recovery_updates.get("use_native_tools", use_native_tools)
                             planned_enable_thinking = _recovery_updates.get("planned_enable_thinking", planned_enable_thinking)
@@ -2365,7 +2382,7 @@ class AgentEngine:
 
                     # Surface provider reasoning/thinking to sink
                     thinking = getattr(resp, "thinking_content", None)
-                    if thinking and thinking.strip():
+                    if thinking and thinking.strip() and frame.recovery_target is None:
                         await sink.emit_thinking(thinking.strip())
 
                     # Length continuation for non-stream path
@@ -2502,6 +2519,15 @@ class AgentEngine:
             await self._tool_dispatch.append_tool_attachments(messages, [f"text-{budget.used}"])
             # SessionPersistence retains exact, scoped evidence for on-demand follow-ups.
 
+            if is_error and not (_is_retryable_unknown_tool_result(result) and not unknown_tool_retry_used):
+                halt_reason = self._tool_dispatch._evaluate_tool_failures(
+                    [(tool_name, result)], turn_id=self._current_turn_id)
+                if halt_reason is not None:
+                    permission_stop = _is_permission_hard_stop_payload(result)
+                    return await self._session_persistence.finalize_terminal(halt_reason, sink,
+                        answer=_build_permission_recovery_text(result) if permission_stop else "",
+                        status="refused" if permission_stop else "failed")
+
             if self._tool_dispatch.task_completion_ready():
                 messages.append(build_user_message_text(
                     "SYSTEM: task_completion_ready. Required artifact evidence is complete; "
@@ -2528,14 +2554,6 @@ class AgentEngine:
                 self._calibration_manager._maybe_break_commitment(tool_error=True)
                 messages.append(build_user_message_text(_unknown_tool_retry_prompt(result)))
                 continue
-
-            if is_error:
-                halt_reason = self._tool_dispatch._evaluate_tool_failures(
-                    [(tool_name, result)], turn_id=budget.used
-                )
-                if halt_reason:
-                    fatal_error = halt_reason
-                    break
 
             if self._tool_dispatch._check_guardrail(messages) == "halt":
                 content = ""  # A text tool request is not a final answer.
@@ -2646,7 +2664,7 @@ class AgentEngine:
                 decision,
                 coordinator.budget,
                 session_id=getattr(self, "_current_session_id", "") or "",
-                turn_id=budget.used,
+                turn_id=self._current_turn_id,
             )
         )
 
@@ -2688,27 +2706,8 @@ class AgentEngine:
             return "continue", {}
 
         else:
-            # Terminal: HALT_CLEAN, HALT_WITH_CHECKPOINT, ASK_USER, etc.
-            if decision.action == RecoveryAction.HALT_WITH_CHECKPOINT:
-                self._save_halt_checkpoint(
-                    decision,
-                    envelope,
-                    messages,
-                    budget_used=budget.used,
-                    tools_kwarg=tools_kwarg,
-                    use_native_tools=use_native_tools,
-                )
-            elif decision.action in (
-                RecoveryAction.HALT_CLEAN,
-            ):
-                self._audit_sink.update_outcome(
-                    decision.decision_id,
-                    "failure",
-                    reason="Terminal halt",
-                )
-            fatal_error = _terminal_failure_text(decision)
-            await sink.emit_error(fatal_error, _interaction_metadata(decision))
-            return "break", {"fatal_error": fatal_error}
+            answer = await self._session_persistence.finalize_terminal(TerminalRecovery(decision), sink)
+            return "terminal", {"answer": answer}
 
     # ── Unified Loop Helpers ───────────────────────────────────────────────
 
