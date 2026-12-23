@@ -516,7 +516,16 @@ class SkillService:
                 "dry_run": True,
                 **base,
                 "side_effect_state": SIDE_EFFECT_NONE,
-                "next_step": "Call hw_skill_run again without dry_run to run it (needs approval).",
+                "next_step": (
+                    "Preview only; nothing moved. If the user asks to proceed and this preview "
+                    "still applies, call hw_skill_run with this workcell and skill, plan.args "
+                    "unchanged as args, and the full plan unchanged as approved_plan. Omit dry_run. "
+                    "This submits the same plan to normal approval and live admission."
+                ),
+                "_context_fields": dict.fromkeys((
+                    "ok", "dry_run", "workcell", "skill", "plan", "next_step",
+                    "measurement_review", "task_review", "task_subtask_id", "task_association",
+                ), True),
             }
         gated = await self._approve(target, plan, base)
         if isinstance(gated, dict):

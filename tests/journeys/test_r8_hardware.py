@@ -32,7 +32,9 @@ Replay determinism is the load-bearing design constraint, and two facts shape it
   *non-streaming* channel are pure functions of the YAML (``sequence`` is 1,
   ``observed_at`` is scrubbed as an epoch), so those are safe to script.
 
-The model touches static ``setpoint``/``homed`` channels and one simulated
+The Home handoff case seeds a scratch cassette with scripted responses so it
+can submit the exact plan from the current daemon request, not a frozen digest.
+The bench case touches static ``setpoint``/``homed`` channels and one simulated
 multi-candidate sequence. Its selected digest-bound plan is also checked directly
 on the node, independently of the model-facing result budget. Further phases
 capture consented snapshot/clip evidence and exercise both primary adoption and
@@ -409,8 +411,106 @@ async def _media_phases(journey: Journey, node: Any, requests: list[dict[str, An
             assert not node.sim.batches and not node.runtime.status()
 
 
+async def _home_preview_phases(tmp_path: Path) -> None:
+    """Replay the preview and operator turn on a simulated arm, not a live model."""
+    from leapflow.hardware.lhp.permit import PermitIssuer, generate_keypair
+    from leapflow.hardware.skills.builtin.motion import Home
+    from leapflow.hardware.skills.kinematics import DhChain
+    from tests._harness.cassette import CassetteResponse
+    from tests._harness.cassette_proxy import SEED
+    from tests._harness.media_replay import bind_media_response
+    from tests._harness.planning import SAFE_JOINTS
+    from tests._harness.skill_stubs import WORKCELL_YAML, piper_context
+    from test_skill_tools import _Node
+
+    journeys = JourneyFactory(SEED, cassette_root=tmp_path)
+    chain = DhChain.from_mapping(piper_context().kinematics.dh)
+    node = _Node(tmp_path, PermitIssuer(generate_keypair()[0]), node_id="r8_handoff",
+                 cell={**WORKCELL_YAML, "home": {"joint.j1.position": 5.0}},
+                 node_skills=(Home(),), joints=SAFE_JOINTS, forward=chain.forward)
+    async with AsyncExitStack() as stack:
+        stack.callback(node.registry.calibration_store.close)
+        stack.push_async_callback(node.runtime.close)
+        stack.push_async_callback(node.server.stop)
+        stack.callback(journeys.close)
+        host, port = await node.server.start(host="127.0.0.1", port=0)
+        journey = await asyncio.to_thread(journeys, "r8_home_preview", script=scripted(
+            tool_call("hw_skill_run", workcell=f"r8_handoff/{WORKCELL_ID}", skill="motion.home", dry_run=True),
+            tool_call("hw_context_snapshot", level="minimal"),
+            answer("The Home preview passed. No motion was sent."),
+        ), requires_scripted_responses=True, max_llm_calls=6, skill_tools={
+            "r8-handoff": ("hw_skill_run", "hw_context_snapshot", "session_detail"),
+        }, extra_env={
+            "LEAPFLOW_HARDWARE_ENABLED": "1", "LEAPFLOW_HARDWARE_PROVIDERS": "yaml",
+            "LEAPFLOW_HARDWARE_FLEET_NODES": json.dumps([
+                {"node_id": "r8_handoff", "endpoint": f"tcp://{host}:{port}"},
+            ]),
+            # Exercise a model budget that fits the exact Home plan; unit tests cover omission.
+            "LEAPFLOW_LLM_CONTEXT_LENGTH": "131072",
+            "LEAPFLOW_MEMORY_INTEGRATION_ENABLED": "0",
+        })
+        requests: list[dict[str, Any]] = []
+        bind_media_response(journey.proxy, requests)
+        client = journey.client()
+        scope = {"session_id": "r8-home-preview", "workspace": str(journey.workspace("handoff"))}
+
+        with journey.phase("valid Home preview and older general snapshot, without motion"):
+            events = await _drive_with_auto_approval(
+                client, "/r8-handoff Preview Home, but do not execute yet.", **scope)
+            assert _completed_ok(events, "hw_skill_run"), _detail(events, "hw_skill_run")
+            assert _completed_ok(events, "hw_context_snapshot"), _detail(events, "hw_context_snapshot")
+            assert not any(event.type == "approval_request" for event in events)
+            assert not node.sim.batches and not node.runtime.status()
+            (preview,) = [json.loads(m["content"]) for m in requests[-1]["messages"]
+                          if m.get("role") == "tool" and '"dry_run": true' in m["content"]]
+            assert preview["next_step"] and "approved_plan" in preview["next_step"]
+
+        class SubmitRecalledPreview(ScriptedTurn):
+            def render(self, *, stream: bool, model: str) -> CassetteResponse:
+                (recalled,) = [json.loads(m["content"]) for m in requests[-1]["messages"]
+                               if m.get("role") == "tool"]
+                (message,) = recalled["result"]["messages"]
+                assert message["tool_name"] == "hw_skill_run"
+                # Compaction may trim unrelated result fields while preserving the full handoff.
+                handoff = json.loads(message["content"])
+                assert not handoff.get("context_fields_omitted")
+                plan = handoff["plan"]
+                assert plan == preview["plan"]
+                return tool_call(
+                    "hw_skill_run", workcell=handoff["workcell"], skill=handoff["skill"],
+                    args=plan["args"], approved_plan=plan,
+                ).render(stream=stream, model=model)
+
+        with journey.phase("operator proceeds; exact plan goes through approval and admission"):
+            before = len(requests)
+            journey.proxy._script = scripted(
+                tool_call("session_detail", session_id=scope["session_id"],
+                          message_ids=["HISTORICAL_MESSAGE:hw_skill_run"]),
+                SubmitRecalledPreview(),
+                answer("The approved Home move completed."),
+            )
+            events = await _drive_with_auto_approval(client,
+                "/r8-handoff I can see that the work area is clear now. The general snapshot is older. "
+                "Proceed with the validated Home preview; keep the live protections in effect.", **scope)
+            assert _completed_ok(events, "session_detail"), _detail(events, "session_detail")
+            assert preview["plan"]["digest"] not in json.dumps(requests[before]["messages"])
+            assert sum(event.type == "approval_request" for event in events) == 1
+            assert _completed_ok(events, "hw_skill_run"), _detail(events, "hw_skill_run")
+            (run,) = node.runtime.status()
+            assert run.plan.digest == preview["plan"]["digest"] and run.outcome.ok
+            assert len(node.sim.batches) == 1
+        journey.finish()
+
+
 @pytest.mark.asyncio
-async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
+async def test_r8_hardware_bench(
+    journeys: JourneyFactory, journey_mode: str, tmp_path: Path,
+) -> None:
+    from tests._harness.cassette_proxy import REPLAY, SEED
+
+    if journey_mode in (REPLAY, SEED):
+        # Exercise the handoff with the context budget it needs, without changing the bench tapes.
+        await _home_preview_phases(tmp_path)
     assert all(importlib.util.find_spec(name) is not None for name in ("cv2", "numpy")), (
         "R8 cassettes include the simulated camera node; install the vision extra with `uv sync --extra vision`."
     )

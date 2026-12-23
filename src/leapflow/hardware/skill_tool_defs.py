@@ -108,7 +108,12 @@ _RUN_SCHEMA: dict[str, Any] = {
         },
         "approved_plan": {
             "type": "object",
-            "description": "Reuse the exact full selected preview plan with its exact args; still requires approval and freshness. Expired/consumed plans refuse without replanning; incompatible with candidates.",
+            "description": (
+                "Pass the full returned plan unchanged with the preview's workcell and skill, "
+                "and plan.args unchanged as args. Omit dry_run to submit it to normal approval "
+                "and live admission. Expired or consumed plans refuse without replanning; "
+                "incompatible with candidates."
+            ),
         },
         "args": {
             "type": "object",
@@ -155,8 +160,22 @@ def build_skill_tools(service: "SkillService") -> list[ToolMetadata]:
                 "Run a node skill on a workcell (a perception query, a motion program, a "
                 "policy). The node plans the run; an actuating plan is shown to the user for "
                 "approval, then the node executes it while the host keeps its lease alive. Use "
-                "dry_run to see the plan with read-only reference rechecks, without moving. A failed run whose side_effect_state "
-                "is not 'none' must never be repeated: the next attempt is a new plan. "
+                "dry_run for preview only; it neither requests approval nor moves. When the user "
+                "asks to proceed and the preview still applies, follow its next_step rather than "
+                "replanning or declining on inference alone. If the complete preview is absent "
+                "from a later turn, use session_detail on its exact hw_skill_run evidence reference "
+                "in this session. If unavailable, incomplete, expired, or no longer applicable, "
+                "get a new preview; never reconstruct a plan. If it still cannot fit "
+                "(context_fields_omitted), report that limit rather than retrying the same preview. "
+                "Prefer specific, current operator observations to stale "
+                "snapshots, inferences, or advisories for the same directly observable fact. "
+                "Preserve observations and disclose disagreements and assumptions in the existing "
+                "review; reuse applicable consent and recheck only unresolved facts the plan needs. "
+                "Visual confirmation cannot prove grip force or payload retention, replace required "
+                "live telemetry, or waive protective limits or interlocks. "
+                "If blocked, report the concrete reason, whether a write was sent, and the next step. "
+                "If a failed run's side_effect_state is not 'none', verify what happened before "
+                "planning any further motion; never resend the write. "
                 "When reach/posture is uncertain or after unreachable, use advertised batch_planning: "
                 "submit complete task-equivalent grasp:gN / rz alternatives as candidates (at most 8, "
                 "or the node's lower max_candidates) in one call. The node validates and ranks them "

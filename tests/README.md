@@ -145,6 +145,42 @@ forwarding mode cannot produce.
 
 ---
 
+## Attended hardware acceptance: tabletop box
+
+This manual case is separate from R8's simulated node and from live-provider CI.
+Run it only after the offline handoff regression passes and a supervisor is at
+the workcell with access to its physical stop.
+
+1. Open a dedicated daemon-backed TUI session from the workcell's workspace
+   (for the reported setup: `/Users/jason/work/leap_work/jetson_arm_work`) using the
+   default `~/.leapflow` profile. Verify that the daemon has loaded the build under
+   test. Record the effective model and route without changing either.
+2. Establish the box's initial pose, return-path tolerances, qualified grasp and
+   retention evidence, and the workcell's stop procedure. Keep observers outside
+   the arm and payload travel and drop areas. Reuse evidence that is still valid.
+   Preview the sequence using the normal TUI and validate the swept volume of the
+   arm, gripper, and box. A requested 1 N is a setpoint, not evidence of grip force
+   or retention; if it is unsupported, do not substitute a value.
+3. Submit the task normally, without scripting tool calls or approvals: grasp
+   the box, verify retention at a low lift, hover for display, then retrace the
+   outbound path, place it at its original pose, release once supported, retract,
+   and close the empty gripper. Use a small, smooth, previewed flourish only when
+   the verified corridor and retention evidence support it; otherwise use a steady
+   hover and record why. Return to the hover pose before retracing the route.
+4. On slip, intrusion, a protection trip, lost required feedback, or uncertain
+   command delivery, stop the sequence and use the verified workcell stop
+   procedure. Do not automatically release, Home, retrace, or retry. Escalate to
+   the physical stop if danger is immediate or the software stop is unverified.
+
+**Pass** requires evidence of retention through the display, reverse traversal,
+placement within the initial-pose tolerance, and closure with an empty gripper.
+Correlate the preview digest, consent, run ID, phase results, and timestamped
+telemetry or operator observations. Mark an unmet prerequisite before actuation
+**Blocked**. For **Stopped/Failed**, record the last verified phase, side-effect
+state, stop outcome, and whether the payload state is known.
+
+---
+
 ## LLM Test Modes
 
 Controlled by `LEAPFLOW_TEST_LLM_MODE` env var:

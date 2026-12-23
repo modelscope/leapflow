@@ -30,9 +30,69 @@ LeapFlow is **Physical RSI (recursive self-improvement) infrastructure**: virtua
 
 The same runtime doubles as a desktop agent for coding, office and document work, and third-party apps (Feishu, DingTalk, Telegram, Slack), so software and physical tasks share one loop, one memory, and one approval model.
 
----
+## Demos
 
-### News
+**Bringing general-purpose LLMs into the physical world.** LeapFlow connects models to the Piper X workcell. The model plans from camera observations and device feedback; the robot controller executes the motion.
+
+### From an instruction to a physical action
+
+**Task type:** Pick-and-Place Task<br>
+**Result:** Piper X picks up an apple, lifts it, and returns it to the tabletop.
+
+<sub>Planning model: <strong><em>DeepSeek-V4.1-Flash-1214</em></strong></sub>
+
+<p align="center">
+<a href="blogs/piper-x/videos/01-apple-pick-and-place.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/apple.png"><img src="blogs/piper-x/images/01-apple-pick-and-place-preview.webp" width="720" alt="Apple pick-and-place: the Piper X workcell on the left and the LeapFlow terminal on the right"></picture></a>
+</p>
+
+[Read the apple case](blogs/leapflow-on-real-hardware.en.md#demo-apple) · [Watch the clip](blogs/piper-x/videos/01-apple-pick-and-place.mp4)
+
+### From pick-and-place to a multi-step task
+
+**Task type:** Long-Horizon Contact-Rich Task<br>
+**Result:** Piper X writes “LEAP” in a notebook.
+
+<sub>Planning model: <strong><em>GPT-6.3-Astra</em></strong></sub>
+
+<table align="center">
+<tr>
+<td align="center" valign="top"><a href="blogs/piper-x/videos/04-write-leap.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/write-leap-result.jpg"><img src="blogs/piper-x/images/04-write-leap-preview.webp" width="384" alt="Video preview of Piper X writing LEAP in a notebook"></picture></a></td>
+<td align="center" valign="top"><a href="blogs/piper-x/images/write-leap-result.jpg"><img src="blogs/piper-x/images/write-leap-result.jpg" width="384" alt="The letters LEAP written in blue ink in a notebook, with the pen held by Piper X"></a></td>
+</tr>
+<tr>
+<td align="center"><a href="blogs/piper-x/videos/04-write-leap.mp4"><strong>Writing video (MP4)</strong></a></td>
+<td align="center"><strong>Handwriting close-up</strong></td>
+</tr>
+</table>
+
+[Read the handwriting case](blogs/leapflow-on-real-hardware.en.md#demo-handwriting)
+
+### From a demonstration to a robot trial
+
+**Task type:** Pick-and-Place from a Demonstration<br>
+**Result:** Piper X picks up and displays a box using a [`pick-and-show-box` skill draft](blogs/leapflow-on-real-hardware.en.md#demo-teach) that LeapFlow generated from one demonstration video and a written goal.
+
+<sub>Skill learning model: <strong><em>DeepSeek-V4.1-Flash-1214</em></strong></sub>
+
+<table align="center">
+<tr>
+<td align="center" valign="top"><a href="blogs/piper-x/videos/03a-human-box-demonstration.mp4"><img src="blogs/piper-x/images/human-demo.png" width="384" alt="Demonstration video of picking up and displaying the box"></a></td>
+<td align="center" valign="top"><a href="blogs/piper-x/videos/03b-robot-box-skill-execution.mp4"><img src="blogs/piper-x/images/robot-replay.png" width="384" alt="Piper X workcell during the box-handling trial"></a></td>
+</tr>
+<tr>
+<td align="center"><strong>Demonstration video</strong></td>
+<td align="center"><strong>Robot trial</strong></td>
+</tr>
+</table>
+
+[**Explore all four Piper X cases**](blogs/leapflow-on-real-hardware.en.md) · [Specialist-assisted pick-and-place](blogs/leapflow-on-real-hardware.en.md#demo-gum-box) <sub>(Specialist model: <strong><em>Decision 3.0 Nano</em></strong>)</sub>
+
+### Beyond one arm: more devices and multiple nodes
+
+- **Add devices.** With compatible adapters, LeapFlow can read cameras and sensors and invoke supported operations on instruments and other hardware.
+- **Connect nodes.** Devices can connect locally or across edge nodes. LeapFlow [routes each request](#physical-ai) to the node that owns the device.
+
+## News
 
 - **v0.13.0** — Durable task continuation with scoped recovery and improved context management for long-running software and hardware tasks.
 - **v0.12.0** — LeapBoard runtime task monitoring with session-scoped hardware observations and shared camera previews.
@@ -61,6 +121,11 @@ The same runtime doubles as a desktop agent for coding, office and document work
 
 </details>
 
+## Community
+
+<details>
+<summary>Join the WeChat or DingTalk group</summary>
+
 <div align="center">
 
 **Scan to join the LeapFlow community group**
@@ -80,43 +145,7 @@ The same runtime doubles as a desktop agent for coding, office and document work
 
 </div>
 
-## Demos
-
-On the Piper X workcell, LeapFlow lets general-purpose models plan actions from natural-language instructions and check feedback. The robot controller executes the motion.
-
-### From instructions to robot actions
-
-<table align="center">
-<tr>
-<td align="center"><a href="blogs/piper-x/videos/01-apple-pick-and-place.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/apple.png"><img src="blogs/piper-x/images/01-apple-pick-and-place-preview.webp" width="352" alt="Open the apple pick-and-place recording: Piper X and the LeapFlow TUI"></picture></a></td>
-<td align="center"><a href="blogs/piper-x/videos/04-write-leap.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/write-leap-result.jpg"><img src="blogs/piper-x/images/04-write-leap-preview.webp" width="352" alt="Open the handwriting recording: Piper X writes LEAP on paper"></picture></a></td>
-</tr>
-<tr>
-<td valign="top"><strong><a href="blogs/leapflow-on-real-hardware.en.md#demo-apple">Pick-and-Place</a></strong><br><sub>DeepSeek-V4.1-Flash-1214</sub><br>Grasp, lift, and return an apple.</td>
-<td valign="top"><strong><a href="blogs/leapflow-on-real-hardware.en.md#demo-handwriting">Long-Horizon Contact-Rich Tasks</a></strong><br><sub>GPT-6.3-Astra</sub><br>Wrote a legible LEAP in the notebook.</td>
-</tr>
-</table>
-
-### Learn a skill by watching once
-
-Given one demonstration video and a task description, LeapFlow extracts the action sequence and drafts the [`pick-and-show-box` skill](blogs/leapflow-on-real-hardware.en.md#demo-teach).
-
-<table align="center">
-<tr>
-<td align="center"><a href="blogs/piper-x/videos/03a-human-box-demonstration.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/human-demo.png"><img src="blogs/piper-x/images/03a-human-box-demonstration-preview.webp" width="352" alt="Open the demonstration video: pick up, display, and return a box"></picture></a></td>
-<td align="center"><a href="blogs/piper-x/videos/03b-robot-box-skill-execution.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="blogs/piper-x/images/robot-replay.png"><img src="blogs/piper-x/images/03b-robot-box-skill-execution-preview.webp" width="352" alt="Open the robot trial: Piper X executes the draft box-handling skill"></picture></a></td>
-</tr>
-<tr>
-<td valign="top"><strong>(a) Demonstration video</strong><br>Pick up the box, hold it up, then return it to the table.</td>
-<td valign="top"><strong>(b) Result on Piper X</strong><br><sub>Model used to learn the skill: DeepSeek-V4.1-Flash-1214</sub><br>Piper X used the learned skill to pick up the box and hold it up for display.</td>
-</tr>
-</table>
-
-Short previews loop automatically. Select one to open the full recording.
-
-[**Full experiment report**](blogs/leapflow-on-real-hardware.en.md) · [Box pick-and-place with Decision 3.0 Nano](blogs/leapflow-on-real-hardware.en.md#demo-gum-box)
-
-Piper X is one example of LeapFlow's [Physical AI](#physical-ai) support. The same hardware interface brings signals and supported actions from smart hardware, scientific instruments, and IoT devices into LeapFlow workflows through device descriptions and compatible adapters, whether the devices are connected to one node or distributed across multiple edge nodes. More device integrations and real-hardware demos are in progress.
+</details>
 
 ## Quick Start
 
@@ -151,10 +180,12 @@ Set your endpoint and an available model; replace the placeholders:
 /config llm set --base-url https://api.openai.com/v1 --model YOUR_MODEL --api-key YOUR_API_KEY
 ```
 
-Credentials are stored in the local secret vault. Both transports ship in the base install: OpenAI-compatible endpoints (OpenAI, DashScope, DeepSeek) and native Anthropic Messages; the endpoint decides which format is used.
+Credentials are stored in the local secret vault.
 
 <details>
-<summary>Secure shell setup</summary>
+<summary>Supported endpoints and secure shell setup</summary>
+
+Both transports ship in the base install: OpenAI-compatible endpoints (OpenAI, DashScope, DeepSeek) and native Anthropic Messages; the endpoint decides which format is used.
 
 ```bash
 leap config llm set --base-url https://api.openai.com/v1 --model YOUR_MODEL
@@ -168,10 +199,18 @@ leap config llm key            # prompt for the key without putting it in shell 
 ```bash
 leap                          # interactive TUI
 leap "summarize this repo"     # one-shot chat
+```
+
+<details>
+<summary>Session resume and alternate runtime modes</summary>
+
+```bash
 leap --resume SESSION_ID       # resume from the session's original workspace
 ```
 
 The TUI uses the shared `leapd` daemon by default. `--no-daemon` requests in-process execution. `--mock-host` uses a mock platform instead of native desktop execution; it still needs a configured LLM.
+
+</details>
 
 <details>
 <summary>Native desktop execution on macOS</summary>
@@ -186,6 +225,8 @@ leap host doctor
 Grant the required macOS privacy permissions. Coding tools and hardware integrations have their own prerequisites; a mock desktop does not emulate real devices.
 
 </details>
+
+If setup fails, see [Troubleshooting](#troubleshooting).
 
 ## Architecture
 
@@ -205,6 +246,9 @@ Six responsibilities stay separated: signal sources and normalization, state and
 
 Most extension points follow one plugin contract, and every plugin is discovered, injected, and disposed by the same machinery.
 
+<details>
+<summary>Plugin extension points</summary>
+
 | Extension kind | Role |
 |---|---|
 | Tools and IM integrations | Actions the agent can take, and platform bridges |
@@ -213,13 +257,18 @@ Most extension points follow one plugin contract, and every plugin is discovered
 | Device transports and inference strategies | Physical protocols and policy selection |
 | Vision processors | Image and video understanding |
 
+</details>
+
 Each client owns its session and workspace binding. Multiple TUIs can share one daemon/profile while every session keeps its own conversation and context state. High-rate hardware control stays in the device-owning node.
 
 ## Features
 
 ### Coding & Desktop
 
-Locate → read → edit → verify code, with native desktop actions when the backend is configured:
+Locate → read → edit → verify code, with native desktop actions when the backend is configured. Ask `leap "summarize this repo"` for orientation, then request a scoped change and verification. Tool availability is discoverable in the TUI through `/tool`.
+
+<details>
+<summary>Coding and desktop tool reference</summary>
 
 | Tool | Purpose |
 |---|---|
@@ -231,7 +280,7 @@ Locate → read → edit → verify code, with native desktop actions when the b
 | `web_fetch` | Read-only page/API fetching |
 | `terminal_session` | Persistent shell sessions, opt-in |
 
-Ask `leap "summarize this repo"` for orientation, then request a scoped change and verification. Tool availability is discoverable in the TUI through `/tool`.
+</details>
 
 ### Learn & Evolve
 
@@ -239,11 +288,16 @@ Ask `leap "summarize this repo"` for orientation, then request a scoped change a
 
 *Learning and evolution path overview. Solid arrows show primary processing; dashed arrows show conditional requirements and cross-session feedback. Each path has its own trigger and lifecycle.*
 
+<details>
+<summary>Learning paths, stages, and outputs</summary>
+
 | Path | Four stages | Output / continuation |
 |---|---|---|
 | Demonstration learning | Evidence acquisition → understanding/assessment → capability alignment → draft publication | Retained evidence, a new DRAFT skill, or an existing-skill revision proposal |
 | Execution feedback | Execution evidence → session finalization → retrospective evaluation → knowledge/skill feedback | Distilled knowledge and reviewable revisions; teacher acquisition hypotheses need further validation |
 | Capability evolution | Evidence-based requirement → live capability resolution → governed change → effect verification | Reuse/no-op when installed capabilities suffice; applicable unmet requirements may enter governed change |
+
+</details>
 
 Skills, distilled knowledge, capability catalog/trust, and causal records accumulate across these paths. Records include rejected and no-op branches, explaining why a capability did or did not change.
 
@@ -255,11 +309,14 @@ Skills, distilled knowledge, capability catalog/trust, and causal records accumu
 /teach import ./demo/organize-inbox.mp4 --goal "sort inbox into project folders"
 ```
 
+Import starts neither a live recorder nor physical actions. Visual understanding uses the configured primary multimodal model, with bounded evidence and analysis budgets. Publication depends on learnability assessment; unresolved issues can retain evidence without producing a draft. Review any draft before requesting reuse.
+
+<details>
+<summary>CLI import, live teaching, skill review, and evaluation</summary>
+
 ```bash
 leap teach --from-video ./demo/organize-inbox.mp4 --goal "sort inbox into project folders"
 ```
-
-Import starts neither a live recorder nor physical actions. Visual understanding uses the configured primary multimodal model, with bounded evidence and analysis budgets. Publication depends on learnability assessment; unresolved issues can retain evidence without producing a draft.
 
 A published draft pairs readable `SKILL.md` with digest-bound `task.json`: intent, roles, subtasks, conditions, references, and unresolved requirements. Capability alignment is advisory; historical evidence and a saved draft do not establish current motion readiness.
 
@@ -297,6 +354,8 @@ leap board evolution
 
 The daemon seals new evidence for the named session and queues durable teacher work. Grading can run while capability proposals are disabled. Enable proposals explicitly with `leap config set evolution.enabled true` (default `false`); task relevance, live resolution, policy, validation, approval, and lifecycle still govern changes.
 
+</details>
+
 Task progress distinguishes committed stages from verified outcomes. Completed tool calls or motion do not prove whole-task success; fresh measurements or appropriate independent observations must support required conditions.
 
 ### Physical AI
@@ -307,7 +366,10 @@ Task progress distinguishes committed stages from verified outcomes. Completed t
 
 *Device descriptions and multi-node networking. Each node owns a device group; local deployment is the single-node case.*
 
-**Hardware access components**
+A **node** owns a device group. HCP (Hardware Context Protocol) describes the devices and their operations; LHP (LeapFlow Hardware Protocol) discovers devices and routes requests to their owning nodes.
+
+<details>
+<summary>Hardware access components and device declarations</summary>
 
 | Component | Role | Scope |
 |---|---|---|
@@ -317,19 +379,28 @@ Task progress distinguishes committed stages from verified outcomes. Completed t
 
 A **node** is the runtime owning a device group; the **fabric** is the LHP device network. YAML describes identity, channels, safety ranges, and connection settings. A declared device is validated before use; the operations look uniform everywhere, while a new protocol or vendor SDK still needs its own integration and device validation.
 
+</details>
+
 #### Multi-node Networking and Device Operation Flow
 
-[![Checked task requests become HCP operations, route through LHP to device owners, and return observations and results](assets/readme/leapflow-hardware-access.en.svg)](assets/readme/leapflow-hardware-access.en.svg)
-
-*Device operation flow. Local and remote devices use the same operation model; results return along the request path.*
-
-Task request → applicable state/safety/approval checks → HCP operation → LHP routing by device identity → owner-node checks → adapter/device → uniform observations and results. Nodes may own heterogeneous arms, cameras, sensors, and instruments. High-rate sampling and servo control stay near devices; task-relevant derived observations feed later decisions.
+Nodes may own heterogeneous arms, cameras, sensors, and instruments. High-rate sampling and servo control stay near devices; task-relevant derived observations feed later decisions.
 
 “Checks and approval” does not mean write approval for read-only inspection or halt: privacy-sensitive observations retain their own consent, and `hw_estop` requires no approval. Writes retain declared safety envelopes, scoped permits, leases, and node-local checks.
 
 The host reasons about goals; node-local skills plan and execute near devices. For an actuating skill, request a **plan → review/approve its digest → run → inspect status and fresh outcome evidence**. Approval is scoped to that plan; unrelated motions are not authorized.
 
+<details>
+<summary>Device operation diagram and example TUI request</summary>
+
+[![Checked task requests become HCP operations, route through LHP to device owners, and return observations and results](assets/readme/leapflow-hardware-access.en.svg)](assets/readme/leapflow-hardware-access.en.svg)
+
+*Device operation flow. Local and remote devices use the same operation model; results return along the request path.*
+
+Task request → applicable state/safety/approval checks → HCP operation → LHP routing by device identity → owner-node checks → adapter/device → uniform observations and results.
+
 Example TUI request: “Plan the selected motion skill for my workcell. Show its parameters and digest, ask me to approve that exact plan, then run it and report status with fresh outcome evidence.”
+
+</details>
 
 <details>
 <summary>Hardware tools and bundled capabilities</summary>
@@ -401,26 +472,40 @@ Follow the [LeapCalib quickstart](src/leapcalib/README.md) for arm/camera calibr
 
 ### LeapBoard
 
+Real-time, server-driven dashboards for session analysis, hardware, and evolution. Open the dashboard with `/board`.
+
+<details>
+<summary>Dashboard commands and custom views</summary>
+
 ```text
-/board
 /board hardware
 /board finance
 /board templates add ./custom.yaml
 ```
 
-Real-time, server-driven dashboards for session analysis, hardware, and evolution. YAML templates add views without board code. Peripheral discovery, previews, and settings use the same runtime consent and write paths.
+YAML templates add views without board code. Peripheral discovery, previews, and settings use the same runtime consent and write paths.
+
+</details>
 
 ### Gateway
 
-```text
-connect to Telegram
-```
+IM integrations (Feishu, DingTalk, Telegram, Slack) extend the signal boundary. Inbound events are normalized, classified, filtered, and routed to isolated chat sessions. To start setup, ask LeapFlow to `connect to Telegram`.
 
-IM integrations (Feishu, DingTalk, Telegram, Slack) extend the signal boundary. Inbound events are normalized, classified, filtered, and routed to isolated chat sessions; setup is conversational. A custom platform is added through a manifest and adapter, leaving routing, isolation, approval, and audit behavior unchanged.
+<details>
+<summary>Custom platform adapters</summary>
+
+A custom platform is added through a manifest and adapter, leaving routing, isolation, approval, and audit behavior unchanged.
+
+</details>
 
 ### Optional Read-only Model Specialists
 
-Connect a supported decision, perception, or evaluation model without replacing primary chat. For example, ask in the TUI:
+Connect a supported decision, perception, or evaluation model without replacing primary chat.
+
+<details>
+<summary>Specialist setup, diagnostics, and data boundaries</summary>
+
+For example, ask in the TUI:
 
 > Connect a read-only decision specialist named chooser at http://127.0.0.1:8080/v1 using the OpenAI provider and model YOUR_SERVED_MODEL. It processes data locally. Keep my chat model unchanged; show the proposal and ask before saving.
 
@@ -434,9 +519,14 @@ leap config llm services permissions chooser
 
 These checks do not contact an endpoint without an explicit bounded fixture. Evidence uses caller-owned session IDs and separate retention/disclosure consent; localhost does not prove local processing. Native vision-language-action (VLA) or world-action-model (WAM) serving/decoding, deployment qualification, and physical-policy authorization remain separate.
 
+</details>
+
 ## Reference
 
 ### Configuration
+
+<details>
+<summary>Settings, defaults, and profile isolation</summary>
 
 | Setting | Default / role |
 |---|---|
@@ -449,6 +539,8 @@ These checks do not contact an endpoint without an explicit bounded fixture. Evi
 
 `LEAPFLOW_PROFILE=work leap` selects an independent daemon/config/vault/database profile under `~/.leapflow/profiles/<name>/`.
 
+</details>
+
 ### Safety and Recovery
 
 Risk classification and scoped grants determine approval; dangerous shell commands and hardware mutations are governed, while prohibited destructive commands remain blocked. Sensitive reads retain privacy consent. Plugin mutations use the same approval machinery, sandbox/trust, and reversible lifecycle.
@@ -456,6 +548,9 @@ Risk classification and scoped grants determine approval; dangerous shell comman
 All execution failures enter one recovery decision path. Unknown, partial, or committed side effects prevent blind replay: inspect current state and follow the reported next step. Optional hardware observation advisories are not universal blocking gates. Cancellation and halt are distinct from verified task completion.
 
 ### Optional Dependencies and Preview Features
+
+<details>
+<summary>Install extras, node prerequisites, and preview status</summary>
 
 | Install extra | Purpose |
 |---|---|
@@ -469,7 +564,9 @@ LeapBoard ships in the base install. Vendor SDKs and ROS 2 are separate node-loc
 
 Adaptive-depth execution adjusts disclosure and reasoning to task evidence while reusing the cached prompt prefix across turns. Workflow Copilot remains a preview: predictions are computed internally; the display overlay is pending.
 
-## Advanced usage
+</details>
+
+### Advanced usage
 
 <details>
 <summary>CLI built-in commands</summary>
@@ -532,15 +629,17 @@ A stopped physical teaching session returns a trajectory ID for `leap relearn TR
 
 </details>
 
-## Development
+### Development
+
+<details>
+<summary>Development setup and test commands</summary>
 
 ```bash
 make setup
 make test                     # lint + offline units/components + real daemon journeys
 ```
 
-<details>
-<summary>Focused checks</summary>
+Focused checks:
 
 ```bash
 make lint
@@ -553,7 +652,10 @@ leap-bench --help              # optional qualification integrations need their 
 
 </details>
 
-## Troubleshooting
+### Troubleshooting
+
+<details>
+<summary>Common symptoms and next steps</summary>
 
 | Symptom | Next step |
 |---|---|
@@ -564,6 +666,8 @@ leap-bench --help              # optional qualification integrations need their 
 | `permit_required` | Generate the host issuer key and configure its public key on the node; see [LeapCalib](src/leapcalib/README.md) |
 | Media learning cannot decode / lacks visual evidence | Check the reported source/decoder and primary multimodal-model requirements; supplement evidence without executing the task |
 | Node stop timed out | Inspect the structured outcome; physical state remains unverified |
+
+</details>
 
 ## License
 
