@@ -293,6 +293,51 @@ def test_tool_result_identifiers_do_not_break_fingerprint_stability() -> None:
     )
 
 
+def test_lifecycle_proposal_replay_normalizes_references_without_rewriting_wire(tmp_path: Path) -> None:
+    from copy import deepcopy
+    from tests._harness.cassette import json_response
+    from tests._harness.media_replay import bind_media_response
+
+    first = "prop-0123456789abcdef"
+    current = "prop-fedcba9876543210"
+    stored = _chat_body("acquire the capability", stream=False)
+    for result in (
+        {"ok": True, "action": "propose", "lifecycle_proposal_id": first},
+        {"status": "generated", "proposal_id": first, "lifecycle_proposal_id": first},
+    ):
+        stored["messages"].append({"role": "tool", "tool_call_id": "call_1", "content": json.dumps(result)})
+
+    # A legacy recording has the old digest and raw proposal IDs in normalized tool messages.
+    legacy = normalize_request(stored)
+    for message in legacy["messages"][-2:]:
+        message["content"] = message["content"].replace("<PROPOSAL:1>", first)
+    response = json_response(tool_calls=[{"name": "plugin_install", "arguments": {"proposal_id": "CURRENT_PROPOSAL"}}])
+    store = CassetteStore(tmp_path)
+    store.put(CassetteRecord("legacy", legacy, (response,)))
+    replay = CassetteProxy(CassetteStore(tmp_path), mode=REPLAY)
+    bind_media_response(replay, [])
+
+    incoming = deepcopy(stored)
+    for message in incoming["messages"][-2:]:
+        message["content"] = message["content"].replace(first, current)
+    snapshot = deepcopy(incoming)
+    replayed = replay.handle_chat(incoming)
+    assert replayed.status == 200
+    assert current.encode() in replayed.body
+    assert incoming == snapshot
+    replay.assert_no_misses()
+
+    changed = deepcopy(incoming)
+    changed["messages"][-1]["content"] = changed["messages"][-1]["content"].replace("generated", "draft")
+    assert replay.handle_chat(changed).status == 400
+    changed = deepcopy(incoming)
+    changed["messages"][-1]["content"] = changed["messages"][-1]["content"].replace(current, first)
+    assert fingerprint(changed) != fingerprint(incoming)
+    for body in (stored, incoming):
+        body["messages"][1]["content"] = body["messages"][-1]["content"]
+    assert fingerprint(stored) != fingerprint(incoming)  # User text is not a tool result.
+
+
 def test_turn_identity_scrubbing_preserves_ordinal_and_task_content() -> None:
     first = _chat_body("Task ID: turn-2-012345abcdef; hash=012345abcdef")
     second = _chat_body("Task ID: turn-2-fedcba543210; hash=012345abcdef")

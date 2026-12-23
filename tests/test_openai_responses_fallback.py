@@ -47,21 +47,6 @@ def _provider(**kwargs) -> OpenAIChat:
     )
 
 
-def _completion() -> ChatCompletion:
-    return ChatCompletion.model_validate({
-        "id": "chatcmpl-1",
-        "object": "chat.completion",
-        "created": 0,
-        "model": "gpt-6.3-astra",
-        "choices": [{
-            "index": 0,
-            "finish_reason": "stop",
-            "message": {"role": "assistant", "content": "from-chat"},
-        }],
-        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-    })
-
-
 def _payload(output, *, status="completed", model="gpt-6.3-astra", usage=None) -> SimpleNamespace:
     return SimpleNamespace(output=output, status=status, model=model, usage=usage)
 
@@ -231,10 +216,11 @@ async def test_tool_400_switches_to_responses_and_remembers_wire(monkeypatch) ->
 
 
 @pytest.mark.asyncio
-async def test_after_switch_text_only_requests_keep_chat_completions(monkeypatch) -> None:
+async def test_after_switch_text_only_requests_keep_chat_completions(monkeypatch, recorded_chat_body: bytes) -> None:
     provider = _provider(max_retries=1)
     provider._use_responses_api = True
-    chat_create = AsyncMock(return_value=_completion())
+    completion = ChatCompletion.model_validate_json(recorded_chat_body)
+    chat_create = AsyncMock(return_value=completion)
     responses_create = AsyncMock(return_value=_text_payload("unused"))
     monkeypatch.setattr(AsyncCompletions, "create", chat_create)
     monkeypatch.setattr(AsyncResponses, "create", responses_create)
@@ -242,7 +228,7 @@ async def test_after_switch_text_only_requests_keep_chat_completions(monkeypatch
         response = await provider.achat(
             [{"role": "user", "content": "hi"}], stream=False, enable_thinking=False,
         )
-        assert response.content == "from-chat"
+        assert response.content == completion.choices[0].message.content
         assert chat_create.await_count == 1
         assert responses_create.await_count == 0
     finally:

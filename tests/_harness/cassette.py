@@ -28,7 +28,7 @@ import difflib
 import hashlib
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -95,6 +95,35 @@ def _normalize_content(content: Any) -> Any:
     return scrub(str(content))
 
 
+_LIFECYCLE_PROPOSAL_ID = re.compile(r"prop-[0-9a-f]{16}")
+
+
+def _normalize_proposal_refs(request: dict[str, Any]) -> dict[str, Any]:
+    """Canonicalize lifecycle references in tool results, not the wire payload."""
+    proposals: dict[str, str] = {}
+    messages = []
+    for message in request["messages"]:
+        messages.append(message)
+        content = message.get("content")
+        if message["role"] != "tool" or not message.get("tool_result") or not isinstance(content, str):
+            continue
+        if '"lifecycle_proposal_id"' not in content:
+            continue
+        try:
+            result = json.loads(content)
+        except json.JSONDecodeError:
+            continue
+        identity = result.get("lifecycle_proposal_id") if isinstance(result, dict) else None
+        if not isinstance(identity, str) or not _LIFECYCLE_PROPOSAL_ID.fullmatch(identity):
+            continue
+        symbol = proposals.setdefault(identity, f"<PROPOSAL:{len(proposals) + 1}>")
+        result["lifecycle_proposal_id"] = symbol
+        if result.get("proposal_id") == identity:
+            result["proposal_id"] = symbol
+        messages[-1] = {**message, "content": json.dumps(result, ensure_ascii=False)}
+    return {**request, "messages": messages} if proposals else request
+
+
 def normalize_request(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Reduce a chat-completions body to its fingerprint-relevant shape.
 
@@ -137,13 +166,17 @@ def normalize_request(payload: Mapping[str, Any]) -> dict[str, Any]:
     temperature = payload.get("temperature")
     if isinstance(temperature, (int, float)):
         normalized["temperature"] = round(float(temperature), 2)
-    return normalized
+    return _normalize_proposal_refs(normalized)
+
+
+def _request_key(request: Mapping[str, Any]) -> str:
+    canonical = json.dumps(request, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def fingerprint(payload: Mapping[str, Any]) -> str:
     """Return the stable cassette key for a chat-completions request body."""
-    canonical = json.dumps(normalize_request(payload), sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return _request_key(normalize_request(payload))
 
 
 # ── Records ──────────────────────────────────────────────────────────────
@@ -314,6 +347,14 @@ class CassetteStore:
             except (OSError, json.JSONDecodeError) as exc:
                 raise ValueError(f"unreadable cassette {path}: {exc}") from exc
             record = CassetteRecord.from_json(payload)
+            # Index existing snapshots by the same projection as incoming requests.
+            # No live re-recording or modification of their response bytes is needed.
+            request = _normalize_proposal_refs(record.request) if "messages" in record.request else record.request
+            if request is not record.request:
+                record = replace(record, request=request, fingerprint=_request_key(request))
+            previous = self._records.get(record.fingerprint)
+            if previous is not None and previous.responses != record.responses:
+                raise ValueError(f"conflicting cassette responses: {self._paths[record.fingerprint]} and {path}")
             self._records[record.fingerprint] = record
             self._paths[record.fingerprint] = path
 

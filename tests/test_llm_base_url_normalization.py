@@ -13,6 +13,7 @@ from __future__ import annotations
 import httpx
 import pytest
 import yaml
+from openai.types.chat import ChatCompletion
 
 from leapflow.config_service import ConfigService
 from leapflow.llm.openai_provider import OpenAIChat
@@ -44,28 +45,12 @@ def test_normalize_openai_base_url_is_idempotent() -> None:
     assert normalize_openai_base_url(once) == once
 
 
-async def test_provider_requests_single_chat_completions_segment() -> None:
+async def test_provider_requests_single_chat_completions_segment(recorded_chat_body: bytes) -> None:
     seen: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(str(request.url))
-        return httpx.Response(
-            200,
-            json={
-                "id": "chatcmpl-1",
-                "object": "chat.completion",
-                "created": 0,
-                "model": "gpt-6.3-astra",
-                "choices": [
-                    {
-                        "index": 0,
-                        "finish_reason": "stop",
-                        "message": {"role": "assistant", "content": "ok"},
-                    }
-                ],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-            },
-        )
+        return httpx.Response(200, content=recorded_chat_body, headers={"Content-Type": "application/json"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         provider = OpenAIChat(
@@ -80,7 +65,7 @@ async def test_provider_requests_single_chat_completions_segment() -> None:
             [{"role": "user", "content": "who are you"}], stream=False
         )
     assert seen == [FULL_ENDPOINT]
-    assert response.content == "ok"
+    assert response.content == ChatCompletion.model_validate_json(recorded_chat_body).choices[0].message.content
 
 
 @pytest.fixture()

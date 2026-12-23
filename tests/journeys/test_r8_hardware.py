@@ -382,8 +382,9 @@ async def _media_phases(journey: Journey, node: Any, requests: list[dict[str, An
             for prompt in ("Capture and retain a snapshot without motion.", "Capture and retain a bounded clip without motion."):
                 with journey.phase(prompt):
                     events = await _drive_with_auto_approval(client, f"/r8-capture {prompt}", session_id=session, workspace=str(workspace))
-                    assert _completed_ok(events, "hw_skill_run"), journey.daemon.tail_log()
-                    assert _detail(events, "hw_skill_run")["side_effect_state"] == "none"
+                    detail = _detail(events, "hw_skill_run")
+                    assert _completed_ok(events, "hw_skill_run"), (session, prompt, detail, journey.daemon.tail_log())
+                    assert detail["side_effect_state"] == "none"
                     assert not node.sim.batches
                     assert not (await client.approval_status()).get("pending")
             assert journey.proxy.stats.call_count - before == 4  # No automatic specialist consultation.
@@ -410,6 +411,9 @@ async def _media_phases(journey: Journey, node: Any, requests: list[dict[str, An
 
 @pytest.mark.asyncio
 async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
+    assert all(importlib.util.find_spec(name) is not None for name in ("cv2", "numpy")), (
+        "R8 cassettes include the simulated camera node; install the vision extra with `uv sync --extra vision`."
+    )
     devices_dir = Path(tempfile.mkdtemp(prefix="lfj-r8dev-"))
     (devices_dir / f"{DEVICE_ID}.yaml").write_text(DEVICE_YAML, encoding="utf-8")
     stack = AsyncExitStack()
@@ -429,11 +433,7 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
                              write_mode=WRITE_MODE_TRUSTED_V1)
         host, port = await node.start(host="127.0.0.1", port=0)
         stack.push_async_callback(node.stop)
-        media = None
-        media_endpoints = []
-        if all(importlib.util.find_spec(name) is not None for name in ("cv2", "numpy")):
-            media, media_host, media_port = await _media_node(devices_dir / "media", stack)
-            media_endpoints.append({"node_id": "r9", "endpoint": f"tcp://{media_host}:{media_port}"})
+        media, media_host, media_port = await _media_node(devices_dir / "media", stack)
         # Startup fetches the actual socket declaration; keep its owner loop responsive.
         journey = await asyncio.to_thread(lambda: journeys(
             "r8_hardware",
@@ -483,7 +483,7 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
             deadline_s=90.0,
             # Aggregate of the existing 15-call hardware and two 7-call media
             # paths; one daemon/deadline, with no increase to the combined ceiling.
-            max_llm_calls=29 if media is not None else 15,
+            max_llm_calls=29,
             max_llm_tokens=300_000,
             requires_scripted_responses=True,
             skill_tools={
@@ -505,7 +505,7 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
                 "LEAPFLOW_HARDWARE_FLEET_NODES": json.dumps([
                     {"node_id": "r8_planning", "endpoint": f"tcp://{host}:{port}"},
                     {"node_id": "r8_native", "endpoint": f"tcp://127.0.0.1:{native_port}"},
-                    *media_endpoints,
+                    {"node_id": "r9", "endpoint": f"tcp://{media_host}:{media_port}"},
                 ]),
                 "LEAPFLOW_HARDWARE_SHARE_FRAMES": "true",
                 "LEAPFLOW_LLM_SUPPORTS_VISION": "true",
@@ -531,8 +531,7 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
         from tests._harness.media_replay import bind_media_response
 
         raw_requests: list[dict[str, Any]] = []
-        if media is not None:
-            bind_media_response(journey.proxy, raw_requests)
+        bind_media_response(journey.proxy, raw_requests)
         workspace = journey.workspace("bench")
         client = journey.client(timeout_s=120.0)
 
@@ -718,13 +717,12 @@ async def test_r8_hardware_bench(journeys: JourneyFactory) -> None:
             native_registry = await _qualified_provider(journey, stack, devices_dir / "native")
             assert journey.proxy.stats.call_count - before == 5
 
-        if media is not None:
-            with journey.phase("media: scoped capture and optional advice without motion authority"):
-                # The native fleet endpoint stays reserved until all primary
-                # requests finish, so disconnect timing cannot change their context.
-                # Reset only synthetic responses, never aggregate accounting.
-                journey.proxy._script = scripted(*_media_script())
-                await _media_phases(journey, media, raw_requests)
+        with journey.phase("media: scoped capture and optional advice without motion authority"):
+            # The native fleet endpoint stays reserved until all primary
+            # requests finish, so disconnect timing cannot change their context.
+            # Reset only synthetic responses, never aggregate accounting.
+            journey.proxy._script = scripted(*_media_script())
+            await _media_phases(journey, media, raw_requests)
 
         with journey.phase("provider: qualified metadata crosses the existing fleet read RPC"):
             journey.proxy._script = scripted(answer(json.dumps({"model_info": {

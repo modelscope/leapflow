@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shlex
 import shutil
 from dataclasses import dataclass, field
@@ -57,8 +58,9 @@ async def _turn(journey: Journey, client: Any, message: str, workspace: str) -> 
 
 
 @pytest.mark.asyncio
-async def test_r5_learning_loop(journeys: JourneyFactory) -> None:
+async def test_r5_learning_loop(journeys: JourneyFactory, journey_mode: str) -> None:
     """Teaching records, stops, distills, and leaves an inspectable skill library."""
+    source = _original_media_source(journey_mode)
     script = scripted(
         answer("Noted the first step."),
         answer("Noted the second step."),
@@ -151,12 +153,22 @@ async def test_r5_learning_loop(journeys: JourneyFactory) -> None:
         with journey.phase("still usable: a normal turn works after teaching"):
             events = await _turn(journey, client, "Thanks, that is all.", workspace)
             assert not [event for event in events if event.type == "error"]
-        with journey.phase("persist: inspect completed teaching records after the daemon stops"):
-            await asyncio.to_thread(journey.daemon.stop)
-            await asyncio.to_thread(_assert_teaching_persistence, journey)
-    else:
-        await _finite_media_phases(journey, client, Path(workspace), script)
+    if source is not None:
+        await _finite_media_phases(journey, client, Path(workspace), script, source)
+    with journey.phase("persist: inspect completed teaching records after the daemon stops"):
+        await asyncio.to_thread(journey.daemon.stop)
+        await asyncio.to_thread(_assert_teaching_persistence, journey)
     journey.finish()
+
+
+def _original_media_source(mode: str) -> Path | None:
+    """Opt into source-specific assertions without requiring private media in CI."""
+    configured = os.environ.get("LEAPFLOW_TEST_R5_DEMO_VIDEO")
+    if not configured or mode not in {"replay", "seed"}:
+        return None
+    source = Path(configured).expanduser().resolve()
+    assert source.is_file(), f"Missing configured R5 demonstration: {source}"
+    return source
 
 
 # Source-specific acceptance observations from the full original and its interiors.
@@ -425,7 +437,7 @@ async def _media_command(client: Any, workspace: Path, session: str, args: str, 
 
 
 async def _finite_media_phases(
-    journey: Journey, client: Any, workspace: Path, script: Script
+    journey: Journey, client: Any, workspace: Path, script: Script, source: Path
 ) -> None:
     """Three coarse acceptance journeys, consolidated into the existing R5 case budget."""
     from dataclasses import replace
@@ -433,13 +445,6 @@ async def _finite_media_phases(
     from leapflow.learning.task_artifact import project_task, validate_pair
     from leapflow.storage.skill_docs import SkillDocStore
 
-    source = (
-        Path(__file__).resolve().parents[2]
-        / "temp/learn_evolve/data/微信视频2026-11-16_230820_221.mp4"
-    )
-    assert source.is_file(), (
-        "The approved original demonstration is required for this acceptance journey"
-    )
     local = workspace / "original.mp4"
     shutil.copyfile(source, local)
     raw, approvals = [], []
