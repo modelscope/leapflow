@@ -30,7 +30,7 @@ class PluginRegistryCheck:
             from leapflow.plugins import get_registry
 
             reg = get_registry()
-            plugins = list(reg.list_plugins())
+            plugins = sorted(set(reg.tool_owners.values()))
             if plugins:
                 f.pass_()
             else:
