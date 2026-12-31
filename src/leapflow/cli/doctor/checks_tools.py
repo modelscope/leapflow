@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 _CORE_TOOLS = frozenset({
     "file_read",
     "file_write",
-    "shell",
+    "shell_run",
     "web_fetch",
 })
 
@@ -53,7 +53,18 @@ class CoreToolsCheck:
 
             reg = get_registry()
             catalog = reg.capability_catalog()
-            registered_names = set(catalog.keys()) if isinstance(catalog, dict) else set()
+            registered_names = (
+                {
+                    name
+                    for item in catalog
+                    if isinstance(item, dict)
+                    and isinstance((fn := item.get("function")), dict)
+                    and isinstance((name := fn.get("name")), str)
+                    and name
+                }
+                if isinstance(catalog, list)
+                else set()
+            )
 
             missing = _CORE_TOOLS - registered_names
             if missing:
