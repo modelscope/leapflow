@@ -350,6 +350,29 @@ async def test_vault_check_pass(tmp_path: Path) -> None:
     assert f.ok is True
 
 
+@pytest.mark.asyncio
+async def test_plugin_registry_check_passes() -> None:
+    from leapflow.cli.doctor.checks_tools import PluginRegistryCheck
+
+    f = await PluginRegistryCheck().check()
+    assert f.ok is True
+    assert f.passed == 1
+    assert f.warnings == []
+
+
+@pytest.mark.asyncio
+async def test_plugin_registry_check_warns_when_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from leapflow.cli.doctor.checks_tools import PluginRegistryCheck
+
+    monkeypatch.setattr("leapflow.plugins.get_registry", lambda: SimpleNamespace(tool_owners={}))
+    f = await PluginRegistryCheck().check()
+    assert f.ok is True
+    assert f.passed == 0
+    assert len(f.warnings) == 1
+
+
 # ════════════════════════════════════════════════════════════════
 # CLI argparse
 # ════════════════════════════════════════════════════════════════
