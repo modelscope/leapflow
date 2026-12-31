@@ -350,6 +350,44 @@ async def test_vault_check_pass(tmp_path: Path) -> None:
     assert f.ok is True
 
 
+@pytest.mark.asyncio
+async def test_core_tools_check_passes() -> None:
+    from leapflow.cli.doctor.checks_tools import CoreToolsCheck
+
+    f = await CoreToolsCheck().check()
+    assert f.ok is True
+    assert f.passed == 1
+    assert f.warnings == []
+
+
+@pytest.mark.asyncio
+async def test_core_tools_check_reports_missing_from_list_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from leapflow.cli.doctor.checks_tools import CoreToolsCheck
+
+    catalog = [
+        {"type": "function", "function": {"name": "file_read"}},
+        {"type": "function", "function": {"name": "web_fetch"}},
+        {"type": "function", "function": None},
+        "malformed-entry",
+    ]
+    monkeypatch.setattr(
+        "leapflow.plugins.get_registry",
+        lambda: SimpleNamespace(capability_catalog=lambda: catalog),
+    )
+    f = await CoreToolsCheck().check()
+    assert f.ok is True
+    assert f.passed == 0
+    assert len(f.warnings) == 1
+    assert "file_write" in f.warnings[0]
+    assert "shell_run" in f.warnings[0]
+    assert "file_read" not in f.warnings[0]
+    assert "web_fetch" not in f.warnings[0]
+
+
 # ════════════════════════════════════════════════════════════════
 # CLI argparse
 # ════════════════════════════════════════════════════════════════
